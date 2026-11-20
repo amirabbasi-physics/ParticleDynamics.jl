@@ -37,7 +37,8 @@ end
 function evaluate(R, L, force; T=Float64, eps=0.65, sig=0.3166, rc=0.9)
     N = size(R, 2)
     st = build_simulation(; N=N, box=L, nonbonded=:lj, epsilon=eps, sigma=sig, cutoff=rc, skin=0.1,
-                          cap=Int32(256), precision=T === Float64 ? :f64 : :f32, spatial_reorder=false)
+                          cap=Int32(256), precision=T === Float64 ? :f64 : :f32, spatial_reorder=false,
+                          use_neighborlist=false)
     copyto!(st.rx, T.(R[1, :])); copyto!(st.ry, T.(R[2, :])); copyto!(st.rz, T.(R[3, :]))
     attach_dispersion!(st, force)
     @test nonbonded_backend(st) === :cluster
@@ -95,7 +96,7 @@ end
     @testset "workflow descriptor and validation" begin
         @test dispersion_spec(DispersionESP(real_cutoff=rc, tolerance=1e-4)).influence === :c2_esp
         st = build_simulation(; N=8, box=(3.0, 3.0, 3.0), nonbonded=:lj, epsilon=eps, sigma=sig, cutoff=1.0,
-                              precision=:f64, spatial_reorder=false)
+                              precision=:f64, spatial_reorder=false, use_neighborlist=false)
         @test_throws ArgumentError attach_dispersion!(st, DispersionESP(real_cutoff=0.9))   # cutoff mismatch
     end
 end
