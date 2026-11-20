@@ -287,7 +287,15 @@ end
     @test LennardJones(epsilon=1.0, sigma=1.0, cutoff=2.5).vdw_modifier === :none
     compiled = ParticleDynamics.Workflow.compile_forces(system, [lj(:potential_shift)]; precision=:f64)
     @test compiled.build_kwargs[:vdw_modifier] === :potential_shift
-    @test_throws ArgumentError ParticleDynamics.Workflow.compile_forces(system, [lj(:force_switch)]; precision=:f64)
+    @test_throws ArgumentError ParticleDynamics.Workflow.compile_forces(system, [lj(:not_a_modifier)]; precision=:f64)
+    compiled_sw = ParticleDynamics.Workflow.compile_forces(system,
+        [LennardJones(epsilon=1.0, sigma=1.0, cutoff=2.5, pairs=:all, vdw_modifier=:force_switch, switch_distance=2.0)];
+        precision=:f64)
+    @test compiled_sw.build_kwargs[:vdw_modifier] === :force_switch
+    @test compiled_sw.build_kwargs[:vdw_switch_distance] == 2.0
+    @test_throws ArgumentError ParticleDynamics.Workflow.compile_forces(system,
+        [LennardJones(epsilon=1.0, sigma=1.0, cutoff=2.5, pairs=:all, vdw_modifier=:potential_shift, switch_distance=2.0)];
+        precision=:f64)
 
     group = Group(:all, AllSelection())
     function evaluated(m; state=nothing)
