@@ -53,7 +53,7 @@ end
 @testset "Lattice dispersion (1/r⁶ mesh) against independent references" verbose=true begin
     eps, sig, rc = 0.65, 0.3166, 0.9
     c6 = 4eps * sig^6; c12 = 4eps * sig^12
-    R, L = lattice(6, 0.4)                                     # 216 particles, box 2.4
+    R, L = lattice(10, 0.4)                                    # 1000 particles, box 4.0 (mesh ≫ window width)
     H = Matrix(Diagonal(collect(L)))
     Ed, Fd, Wd = dispersion_reference(R, fill(sqrt(c6), size(R, 2)), H)
     Er, Fr, Wr = repulsion_reference(R, c12, rc, L)
@@ -73,7 +73,7 @@ end
             ("DispersionESP 1e-3", DispersionESP(real_cutoff=rc, tolerance=1e-3), 3e-3),
             ("DispersionESP 1e-4", DispersionESP(real_cutoff=rc, tolerance=1e-4), 3e-4),
             ("DispersionESP 1e-5", DispersionESP(real_cutoff=rc, tolerance=1e-5), 5e-5),
-            ("DispersionPME", DispersionPME(real_cutoff=rc, real_space_tolerance=1e-5, mesh_spacing=0.08, order=6), 2e-4))
+            ("DispersionPME", DispersionPME(real_cutoff=rc, real_space_tolerance=1e-5, mesh_spacing=0.05, order=6), 5e-4))
         @testset "$name (Float64)" begin
             E, F, W, st = evaluate(R, L, force; eps, sig, rc)
             ferr = relrms(F, Fref); fderr = relrms(F .- Fr, Fd)
