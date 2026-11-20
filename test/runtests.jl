@@ -118,6 +118,8 @@ using .TestUtils
         include("test_rigid_water_gpu.jl")
         include("test_collisions.jl")
         include("test_io_gsd.jl")
+        include("test_cupotential_features_gpu.jl")
+        include("test_lattice_dispersion_gpu.jl")
         include("test_regressions.jl")
     end
 end
