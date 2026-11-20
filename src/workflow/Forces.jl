@@ -540,8 +540,8 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
                eforce.mesh === nothing && dforce.mesh === nothing &&
                eforce.order === nothing && dforce.order === nothing &&
                eforce.window_shape === nothing && dforce.window_shape === nothing
-                Kq = Electrostatics.resolve_mesh(elec_spec, system.box)
-                Kd = Electrostatics.resolve_mesh(disp_spec, system.box)
+                Kq = Electrostatics.resolve_mesh(elec_spec, system.box.lengths)
+                Kd = Electrostatics.resolve_mesh(disp_spec, system.box.lengths)
                 K = max.(Kq, Kd)
                 P = max(elec_spec.window.order, disp_spec.window.order)
                 c1 = max(elec_spec.window.shape, disp_spec.window.shape)
