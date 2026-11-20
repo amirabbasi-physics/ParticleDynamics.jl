@@ -208,6 +208,23 @@ function make_charged_polymer_melt(::Type{T}; nchains::Int=250, nbeads::Int=32,
     box = (L, L, L)
     mimg(x) = x - L * round(x / L)
 
+    ng = ceil(Int, cbrt(N))
+    a_lat = L / ng
+    sites = Vector{NTuple{3,Float64}}(undef, ng^3)
+    k_site = 0
+    for iz in 0:(ng - 1)
+        iy_rng = iseven(iz) ? (0:(ng - 1)) : ((ng - 1):-1:0)
+        for iy in iy_rng
+            ix_rng = iseven(iz + iy) ? (0:(ng - 1)) : ((ng - 1):-1:0)
+            for ix in ix_rng
+                k_site += 1
+                sites[k_site] = ((ix + 0.5) * a_lat - 0.5 * L,
+                                 (iy + 0.5) * a_lat - 0.5 * L,
+                                 (iz + 0.5) * a_lat - 0.5 * L)
+            end
+        end
+    end
+
     R = Matrix{Float64}(undef, 3, N)
     q = zeros(Float64, N)
     bonds = Tuple{Int32,Int32}[]
@@ -215,24 +232,25 @@ function make_charged_polymer_melt(::Type{T}; nchains::Int=250, nbeads::Int=32,
     b_len = 0.33
     idx = 0
     for c in 1:nchains
-        x = (rand(rng) - 0.5) * L; y = (rand(rng) - 0.5) * L; z = (rand(rng) - 0.5) * L
         for b in 1:nbeads
             idx += 1
-            R[1, idx] = mimg(x); R[2, idx] = mimg(y); R[3, idx] = mimg(z)
+            sx, sy, sz = sites[idx]
+            R[1, idx] = mimg(sx + 0.01 * randn(rng))
+            R[2, idx] = mimg(sy + 0.01 * randn(rng))
+            R[3, idx] = mimg(sz + 0.01 * randn(rng))
             b % 4 == 0 && (q[idx] = -0.5)
             if b < nbeads
                 push!(bonds, (Int32(idx), Int32(idx + 1)))
                 push!(ex, (idx, idx + 1, 0.0))
             end
-            u = normalize(randn(rng, 3))
-            x += b_len * u[1]; y += b_len * u[2]; z += b_len * u[3]
         end
     end
     for k in 1:(ncounter + nsolvent)
         idx += 1
-        R[1, idx] = (rand(rng) - 0.5) * L
-        R[2, idx] = (rand(rng) - 0.5) * L
-        R[3, idx] = (rand(rng) - 0.5) * L
+        sx, sy, sz = sites[idx]
+        R[1, idx] = mimg(sx + 0.01 * randn(rng))
+        R[2, idx] = mimg(sy + 0.01 * randn(rng))
+        R[3, idx] = mimg(sz + 0.01 * randn(rng))
         k <= ncounter && (q[idx] = +0.5)
     end
     @assert sum(q) == 0.0
