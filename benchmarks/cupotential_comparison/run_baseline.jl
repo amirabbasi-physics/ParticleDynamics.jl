@@ -38,9 +38,9 @@ function converged_reference(maker, T_ref=Float64; rc_ref=1.2)
     # Relax initial configuration gently in Float64 so NVE starts near equilibrium
     if !haskey(meta, :triples)
         minimize!(st_ref; method=FIRE(dt_initial=1e-4, dt_max=1e-3),
-                  max_steps=QUICK ? 80 : 250, force_tolerance=50.0, max_displacement=0.01)
+                  max_iterations=QUICK ? 80 : 250, force_tolerance=50.0, max_displacement=0.01)
     else
-        cs = csvr(st_ref; temperature=meta.kBT, tau=0.05, dt=0.001)
+        cs = csvr(st_ref; temperature=meta.kBT, tau=0.05)
         for _ in 1:(QUICK ? 300 : 1_500)
             step!(st_ref, cs, 0.001; compute_energy=false)
         end
@@ -59,7 +59,8 @@ function load_snapshot!(st::SimulationState{T}, snap) where {T}
     copyto!(st.vx, T.(vx)); copyto!(st.vy, T.(vy)); copyto!(st.vz, T.(vz))
     if st.rigid_water !== nothing
         RW = ParticleDynamics.RigidWaterConstraints
-        RW.constrain_velocities!(st.rigid_water.ws, st.rx, st.ry, st.rz, st.vx, st.vy, st.vz, st.box3)
+        ws = st.rigid_water.workspace
+        RW.constrain_velocities!(ws, st.rx, st.ry, st.rz, st.vx, st.vy, st.vz, RW._water_box(ws, st.box3))
     end
     SimulationCore.invalidate_forces!(st)
     return st

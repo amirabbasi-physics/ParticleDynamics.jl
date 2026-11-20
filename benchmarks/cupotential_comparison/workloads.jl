@@ -165,9 +165,7 @@ function make_spce_water(::Type{T}; nx::Int=22, ny::Int=22, nz::Int=21,
     if electrostatics_spec !== nothing
         attach_electrostatics!(st, electrostatics_spec; exceptions=ex)
     end
-    attach_rigid_water!(st, triples; oh=oh, hh=hh)
-    RW = ParticleDynamics.RigidWaterConstraints
-    RW.constrain_velocities!(st.rigid_water.ws, st.rx, st.ry, st.rz, st.vx, st.vy, st.vz, st.box3)
+    attach_rigid_water!(st, triples; oh=oh, hh=hh)   # also projects the velocities onto the constraints
     SimulationCore.invalidate_forces!(st)
     return st, (R=R, q=q, types=ty, masses=m, box=box, kBT=kBT, sigma_pair=sig,
                 epsilon_pair=eps, triples=triples, exceptions=ex, oh=oh, hh=hh)

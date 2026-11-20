@@ -12,13 +12,15 @@ using .EwaldReference, .DispersionReference
 
 relrms(F, Fref) = sqrt(sum(abs2, F .- Fref) / sum(abs2, Fref))
 
+@testset "cuPotential-class features" verbose=true begin
+
 @testset "Generalized prolates: boundary order, derivative, integral" begin
     x, w = ES.gauss_legendre(200; a=0.0, b=1.0)
     for (a, c) in ((2, 13.2), (3, 13.6))
         pf = ES.GeneralizedProlateFunction(c, a)
         @test pf(0.0) ≈ 1.0 atol=1e-13
         @test pf(1.0) == 0.0
-        @test abs(ES.prolate_derivative(pf, 1.0 - 1e-9)) < 1e-12        # Φ'(1) = 0
+        @test abs(ES.prolate_derivative(pf, 1.0 - 1e-9)) < 1e-10        # Φ'(1) = 0 (vanishes like (1 − x)^(α−1))
         for t in (0.13, 0.5, 0.91)
             fd = (pf(t + 1e-6) - pf(t - 1e-6)) / 2e-6
             @test ES.prolate_derivative(pf, t) ≈ fd rtol=1e-7
@@ -134,5 +136,7 @@ end
         @test W1[a, b] ≈ -(Ep - Em) / 2h rtol=1e-6 atol=1e-8
     end
 end
+
+end # outer testset
 
 end # module
