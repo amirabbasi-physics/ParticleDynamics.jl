@@ -79,14 +79,24 @@ end
 # (label, rc, builder(T, box) -> NamedTuple of maker keywords)
 function configurations()
     legacy(es; rc) = (T, box) -> (cutoff=rc, vdw_modifier=:potential_shift, electrostatics_spec=electrostatics_spec(es, T))
-    function native(rc, tol; fixed=true, fused=false)
+    # tol: Coulomb tolerance; dtol: dispersion tolerance (its forces are ~1/50 of the Coulomb
+    # forces in these systems, so a looser relative tolerance gives a comparable absolute error).
+    # fused=:dispersion puts both on the finer dispersion mesh; fused=:coulomb puts the dispersion
+    # on the Coulomb mesh and window (one mesh of the legacy size).
+    function native(rc, tol; dtol=tol, fixed=true, fused=:none)
         return (T, box) -> begin
-            d = DispersionESP(real_cutoff=rc, tolerance=tol)
+            d = DispersionESP(real_cutoff=rc, tolerance=dtol)
             e = coul((real_cutoff=rc, tolerance=tol, continuity=:c2))
-            if fused   # both meshes on the (finer) dispersion mesh with the shared C² window
+            if fused === :dispersion
                 mesh = ES.resolve_mesh(dispersion_spec(d, T), Float64.(box))
-                d = DispersionESP(real_cutoff=rc, tolerance=tol, mesh=mesh)
+                d = DispersionESP(real_cutoff=rc, tolerance=dtol, mesh=mesh)
                 e = coul((real_cutoff=rc, tolerance=tol, continuity=:c2, mesh=mesh))
+            elseif fused === :coulomb
+                es = electrostatics_spec(e, T)
+                mesh = ES.resolve_mesh(es, Float64.(box))
+                e = coul((real_cutoff=rc, tolerance=tol, continuity=:c2, mesh=mesh))
+                d = DispersionESP(real_cutoff=rc, tolerance=dtol, mesh=mesh, order=es.window.order,
+                                  window_shape=es.window.shape)
             end
             (cutoff=rc, vdw_modifier=:none, electrostatics_spec=electrostatics_spec(e, T),
              dispersion_spec=dispersion_spec(d, T), force_accumulation=fixed ? :fixed64 : :float32)
@@ -99,10 +109,16 @@ function configurations()
         ("legacy_ESP_rc0.7", 0.7, legacy(coul((real_cutoff=0.7, tolerance=1e-4)); rc=0.7)),
         ("C2_ESP+DispESP_rc0.70_f32acc", 0.70, native(0.70, 1e-4; fixed=false)),
         ("C2_ESP+DispESP_rc0.70_fixed64", 0.70, native(0.70, 1e-4)),
-        ("C2_ESP+DispESP_rc0.70_fused", 0.70, native(0.70, 1e-4; fused=true)),
+        ("C2_ESP+DispESP_rc0.70_fused", 0.70, native(0.70, 1e-4; fused=:dispersion)),
         ("C2_ESP+DispESP_rc0.65_fixed64", 0.65, native(0.65, 1e-4)),
+        ("C2_ESP+DispESP1e-3_rc0.70_coulmesh", 0.70, native(0.70, 1e-4; dtol=1e-3, fused=:coulomb)),
+        ("C2_ESP+DispESP1e-3_rc0.65_coulmesh", 0.65, native(0.65, 1e-4; dtol=1e-3, fused=:coulomb)),
+        ("C2_ESP3e-4+DispESP1e-3_rc0.70_coulmesh", 0.70, native(0.70, 3e-4; dtol=1e-3, fused=:coulomb)),
     ]
 end
+const CONFIG_FILTER = get(ENV, "PD_BENCH_CONFIGS", "")
+selected_configs() = isempty(CONFIG_FILTER) ? configurations() :
+    filter(c -> any(p -> occursin(p, c[1]), split(CONFIG_FILTER, ",")), configurations())
 
 const ALL_SUITES = [
     (name="nacl_10k", maker=(T; kw...) -> make_nacl_melt(T; ncell=11, kw...)),
@@ -121,7 +137,7 @@ for suite in suites
     println("\n--- Float64 ground truth for $(suite.name) (C⁰ ESP 1e-9 + DispersionESP 1e-8, rc = 1.2 nm) ---")
     snap = reference(suite.maker)
     box = snap.meta.box
-    for (label, rc, kwfn) in configurations(), T in precisions
+    for (label, rc, kwfn) in selected_configs(), T in precisions
         local st, meta
         try
             st, meta = suite.maker(T; kwfn(T, box)...)
