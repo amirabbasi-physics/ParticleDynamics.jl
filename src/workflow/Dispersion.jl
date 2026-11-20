@@ -179,8 +179,8 @@ function tune_dispersion(st::SimulationState{T}, force::DispersionESP; target::R
                 err = relerr(F, Fref)
                 best = (force=f, mesh=mesh, relative_force_error=err)
                 err <= Float64(target) && return best
-            catch
-                continue
+            catch err
+                err isa ArgumentError || rethrow()
             end
         end
         return best === nothing ? error("tune_dispersion could not evaluate any candidate tolerance.") : best

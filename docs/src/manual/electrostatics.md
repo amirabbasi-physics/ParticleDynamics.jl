@@ -8,7 +8,9 @@ with three particle-mesh solvers that share one mesh engine:
 | [`PME`](@ref) | smooth particle-mesh Ewald | Gaussian | cardinal B-spline | analytic | 1 forward, 1 inverse |
 | [`PPPM`](@ref)`(differentiation=:ad)` | P3M, optimal influence function | Gaussian | B-spline | analytic | 1 forward, 1 inverse |
 | [`PPPM`](@ref)`(differentiation=:ik)` | P3M, optimal influence function | Gaussian | B-spline | reciprocal-space field | 1 forward, 3 inverse |
-| [`ESP`](@ref) | Ewald summation with prolates | prolate (PSWF) | prolate window | analytic | 1 forward, 1 inverse |
+| [`ESP`](@ref) | Ewald summation with prolates (`continuity=:c0` or `:c2`) | prolate (PSWF / generalized) | prolate window | analytic | 1 forward, 1 inverse |
+| [`DispersionESP`](@ref) | C² lattice `1/r⁶` dispersion | C² generalized prolate | C² prolate window | analytic | 1 forward, 1 inverse (fused when co-gridded with `ESP`) |
+| [`DispersionPME`](@ref) | Gaussian (Essmann/Wennberg) `1/r⁶` dispersion | Gaussian `1/r⁶` | B-spline | analytic | 1 forward, 1 inverse |
 
 The solvers run on the GPU and combine with the short-range interactions
 in your integrator.
@@ -215,6 +217,35 @@ Forces agree to the 6-digit precision of the GROMACS trajectory dump. Against
 LAMMPS `pppm 1e-9`, all three methods differ by the same 1.6e-7 (energy) and
 6e-7 (forces), which is LAMMPS's own discretisation error at that setting.
 
+## C²-continuous ESP and lattice dispersion
+
+Passing `continuity=:c2` to [`ESP`](@ref) replaces the order-zero prolate split
+and window with Slepian generalized prolates (`(1 − x²)² φ(x)` for the radial
+split and `(1 − y²)³ φ(y)` for the assignment window), so the real-space split
+and its first two derivatives vanish identically at `real_cutoff` and the mesh
+force and force derivative remain continuous across every grid plane.
+
+### Lattice dispersion
+
+[`DispersionESP`](@ref) (C² prolate) and [`DispersionPME`](@ref) (Gaussian
+Essmann/Wennberg) complement [`LennardJones`](@ref) by splitting the attractive
+`−c6/r⁶` interaction into a C² short-range pair kernel and a smooth reciprocal
+mesh (including the mandatory `k = 0` term in both energy and diagonal virial,
+plus real-space exclusion cancellation and device-resident barostat support).
+Geometric `c6` tables are split exactly; Lorentz–Berthelot pair tables put
+`−√c6ᵢᵢ √c6ⱼⱼ Φ₆(r)` on the mesh and carry the residual
+`−(c6ᵢⱼ − √c6ᵢᵢ √c6ⱼⱼ)/r⁶` in real space with a C² quintic switch on
+`[lb_switch_fraction * real_cutoff, real_cutoff]`.
+
+When [`ESP`](@ref)`(continuity=:c2)` and [`DispersionESP`](@ref) share a mesh
+and window (automatic in the workflow when neither pins conflicting settings),
+`ClusterBackend` executes a single fused dual-mesh `(q, √c6)` pass: one spread,
+one batched 2-field cuFFT R2C/C2R pair, one spectral solve, and one gather.
+GSD snapshots record dispersion settings in `log/dispersion/settings` and
+restore them via [`dispersion_from_gsd`](@ref); [`tune_dispersion`](@ref)
+selects the coarsest `DispersionESP` tolerance meeting a measured relative RMS
+force error target.
+
 ## Solver reference
 
 ```@docs
@@ -223,6 +254,11 @@ ParticleDynamics.PPPM
 ParticleDynamics.ESP
 ParticleDynamics.ElectrostaticsForce
 ParticleDynamics.electrostatics_from_gsd
+ParticleDynamics.DispersionESP
+ParticleDynamics.DispersionPME
+ParticleDynamics.DispersionForce
+ParticleDynamics.dispersion_from_gsd
+ParticleDynamics.tune_dispersion
 ```
 
 ## Provenance

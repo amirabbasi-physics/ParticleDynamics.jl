@@ -253,8 +253,8 @@ electrostatics_spec(f::ElectrostaticsForce, ::Type{<:AbstractFloat}) = electrost
 
 function c2_esp_order_for_tolerance(eps::Real)
     d = -log10(Float64(eps))
-    d <= 4.15 && return 5
-    d <= 4.75 && return 6
+    d <= 3.55 && return 5
+    d <= 4.35 && return 6
     d <= 5.35 && return 7
     d <= 6.35 && return 8
     c1 = Electrostatics.generalized_prolate_shape_for_tolerance(Float64(eps) / 2, 3)

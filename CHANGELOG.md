@@ -21,8 +21,26 @@ All notable user-visible changes to this project will be documented in this file
   `:potential_shift`), the workflow form of the `build_simulation` keyword.
   It also applies to a state supplied with `state=`.
 
-### Long-range electrostatics
+### Long-range electrostatics and lattice dispersion
 
+- `ESP` now accepts `continuity=:c2` (default `:c0`), using Slepian generalized
+  prolates (`(1 − x²)² φ(x)` for the radial split, `(1 − y²)³ φ(y)` for the
+  assignment window) so forces and force derivatives remain continuous across
+  both the real-space cutoff and grid-plane crossings.
+- New long-range `1/r⁶` lattice-dispersion solvers `DispersionESP` (C² prolate)
+  and `DispersionPME` (Essmann/Wennberg Gaussian), including the mandatory
+  `k = 0` energy and diagonal virial term, exclusion cancellation, Lorentz–Berthelot
+  pair-table support (C²-switched residual), device-resident barostat refresh,
+  GSD serialization (`dispersion_from_gsd`), and `tune_dispersion`.
+- Co-gridded `ESP(continuity=:c2)` and `DispersionESP` automatically execute a
+  fused dual-mesh `(q, √c6)` pipeline (single spread, batched 2-field cuFFT,
+  single spectral solve, single gather) inside `DeviceEngine` CUDA graphs.
+- `LennardJones` and `set_vdw_modifier!` now support C² cutoff switches
+  `vdw_modifier=:force_switch` and `:potential_switch` (`switch_distance`) on
+  both `:ell` and `:cluster` backends.
+- Deterministic 64-bit fixed-point slot force accumulation on `Float32`
+  cluster-pair runs (`ClusterPairList(force_accumulation=:fixed64)`,
+  `set_force_accumulation!`), eliminating schedule-dependent atomic rounding.
 - The prolate window of `ESP` is evaluated on the device with one polynomial
   per stencil node in Horner form; the force weights are the exact derivative
   of the same polynomial. This replaces the Chebyshev series, which stays as
