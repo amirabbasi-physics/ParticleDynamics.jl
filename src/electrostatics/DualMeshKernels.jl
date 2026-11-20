@@ -7,14 +7,14 @@
 # runs a single batched 2-field cuFFT R2C/C2R pair, solves both spectra in one
 # pass, and gathers `−qᵢ ∇φ_q − s6ᵢ ∇φ_d` in one pass.
 
-mutable struct DualMeshWorkspace{T,PF,PB}
+mutable struct DualMeshWorkspace{T,G,S,PF,PB}
     mesh::NTuple{3,Int}
     grid2::CuArray{T,4}               # (K1, K2, K3, 2)
-    grid_q_flat::SubArray{T,1,CuArray{T,1},Tuple{UnitRange{Int}},true}
-    grid_d_flat::SubArray{T,1,CuArray{T,1},Tuple{UnitRange{Int}},true}
+    grid_q_flat::G                    # contiguous 1D views of the two fields
+    grid_d_flat::G
     spec2::CuArray{Complex{T},4}      # (K1÷2+1, K2, K3, 2)
-    spec_q_flat::SubArray{Complex{T},1,CuArray{Complex{T},1},Tuple{UnitRange{Int}},true}
-    spec_d_flat::SubArray{Complex{T},1,CuArray{Complex{T},1},Tuple{UnitRange{Int}},true}
+    spec_q_flat::S
+    spec_d_flat::S
     plan_fwd::PF
     plan_bwd::PB
     acc::CuArray{Float64,1}           # 7-element combined energy + 6 virial accumulator

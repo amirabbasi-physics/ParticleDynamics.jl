@@ -31,7 +31,8 @@ nm / kJ·mol⁻¹ / ps / e units, rock-salt lattice thermally perturbed and rela
 function make_nacl_melt(::Type{T}; ncell::Int=11, temp_K::Real=1200.0,
                         cutoff::Real=1.0, skin::Real=0.1, dt::Real=0.002,
                         vdw_modifier::Symbol=:none, electrostatics_spec=nothing,
-                        seed::Int=2026) where {T<:AbstractFloat}
+                        dispersion_spec=nothing, force_accumulation::Symbol=:float32,
+                        vdw_switch_distance=nothing, seed::Int=2026) where {T<:AbstractFloat}
     rng = MersenneTwister(seed)
     a = 0.60   # lattice constant in nm (liquid NaCl density ~ 1.5 g/cm³)
     L = ncell * a
@@ -76,7 +77,8 @@ function make_nacl_melt(::Type{T}; ncell::Int=11, temp_K::Real=1200.0,
                           mass=T.(m), temperature=T(kBT), dt=T(dt),
                           precision=T === Float64 ? :f64 : :f32, charges=q,
                           spatial_reorder=false, nonbonded_backend=:cluster,
-                          vdw_modifier=vdw_modifier)
+                          vdw_modifier=vdw_modifier,
+                          _new_build_kwargs(vdw_switch_distance, force_accumulation)...)
     copyto!(st.rx, T.(R[1, :])); copyto!(st.ry, T.(R[2, :])); copyto!(st.rz, T.(R[3, :]))
     copyto!(st.vx, T.(V[1, :])); copyto!(st.vy, T.(V[2, :])); copyto!(st.vz, T.(V[3, :]))
     copyto!(st.typeid, ty)
@@ -86,6 +88,7 @@ function make_nacl_melt(::Type{T}; ncell::Int=11, temp_K::Real=1200.0,
     if electrostatics_spec !== nothing
         attach_electrostatics!(st, electrostatics_spec)
     end
+    dispersion_spec === nothing || attach_dispersion!(st, dispersion_spec)
     SimulationCore.invalidate_forces!(st)
     return st, (R=R, q=q, types=ty, masses=m, box=box, kBT=kBT, sigma_pair=sig, epsilon_pair=eps, exceptions=Tuple{Int,Int,Float64}[])
 end
@@ -102,7 +105,8 @@ function make_spce_water(::Type{T}; nx::Int=22, ny::Int=22, nz::Int=21,
                          temp_K::Real=300.0, cutoff::Real=1.0, skin::Real=0.1,
                          dt::Real=0.002, vdw_modifier::Symbol=:none,
                          electrostatics_spec=nothing, lz_scale::Real=1.0,
-                         seed::Int=7) where {T<:AbstractFloat}
+                         dispersion_spec=nothing, force_accumulation::Symbol=:float32,
+                         vdw_switch_distance=nothing, seed::Int=7) where {T<:AbstractFloat}
     rng = MersenneTwister(seed)
     a = 0.3104   # ~0.998 g/cm³ liquid water density
     Lx = nx * a; Ly = ny * a; Lz = nz * a * Float64(lz_scale)
@@ -155,7 +159,8 @@ function make_spce_water(::Type{T}; nx::Int=22, ny::Int=22, nz::Int=21,
                           mass=T.(m), temperature=T(kBT), dt=T(dt),
                           precision=T === Float64 ? :f64 : :f32, charges=q,
                           spatial_reorder=false, neigh_interval=10_000,
-                          nonbonded_backend=:cluster, vdw_modifier=vdw_modifier)
+                          nonbonded_backend=:cluster, vdw_modifier=vdw_modifier,
+                          _new_build_kwargs(vdw_switch_distance, force_accumulation)...)
     copyto!(st.rx, T.(R[1, :])); copyto!(st.ry, T.(R[2, :])); copyto!(st.rz, T.(R[3, :]))
     copyto!(st.vx, T.(V[1, :])); copyto!(st.vy, T.(V[2, :])); copyto!(st.vz, T.(V[3, :]))
     copyto!(st.typeid, ty)
@@ -165,6 +170,7 @@ function make_spce_water(::Type{T}; nx::Int=22, ny::Int=22, nz::Int=21,
     if electrostatics_spec !== nothing
         attach_electrostatics!(st, electrostatics_spec; exceptions=ex)
     end
+    dispersion_spec === nothing || attach_dispersion!(st, dispersion_spec)
     attach_rigid_water!(st, triples; oh=oh, hh=hh)   # also projects the velocities onto the constraints
     SimulationCore.invalidate_forces!(st)
     return st, (R=R, q=q, types=ty, masses=m, box=box, kBT=kBT, sigma_pair=sig,
@@ -191,7 +197,8 @@ function make_charged_polymer_melt(::Type{T}; nchains::Int=250, nbeads::Int=32,
                                    nsolvent::Int=22_000, temp_K::Real=300.0,
                                    cutoff::Real=1.0, skin::Real=0.1, dt::Real=0.002,
                                    vdw_modifier::Symbol=:none, electrostatics_spec=nothing,
-                                   seed::Int=42) where {T<:AbstractFloat}
+                                   dispersion_spec=nothing, force_accumulation::Symbol=:float32,
+                                   vdw_switch_distance=nothing, seed::Int=42) where {T<:AbstractFloat}
     rng = MersenneTwister(seed)
     npoly = nchains * nbeads
     ncounter = npoly ÷ 4
@@ -242,17 +249,28 @@ function make_charged_polymer_melt(::Type{T}; nchains::Int=250, nbeads::Int=32,
                           exclude_bonded_pairs=true,
                           precision=T === Float64 ? :f64 : :f32, charges=q,
                           spatial_reorder=false, nonbonded_backend=:cluster,
-                          vdw_modifier=vdw_modifier)
+                          vdw_modifier=vdw_modifier,
+                          _new_build_kwargs(vdw_switch_distance, force_accumulation)...)
     copyto!(st.rx, T.(R[1, :])); copyto!(st.ry, T.(R[2, :])); copyto!(st.rz, T.(R[3, :]))
     copyto!(st.vx, T.(V[1, :])); copyto!(st.vy, T.(V[2, :])); copyto!(st.vz, T.(V[3, :]))
     if electrostatics_spec !== nothing
         attach_electrostatics!(st, electrostatics_spec; exceptions=ex)
     end
+    dispersion_spec === nothing || attach_dispersion!(st, dispersion_spec)
     # Brief soft/FIRE relaxation should be done by benchmark driver before NVE
     SimulationCore.invalidate_forces!(st)
     return st, (R=R, q=q, box=box, kBT=kBT, bonds=bonds, exceptions=ex)
 end
 
 mean_vec(V) = sum(V; dims=2) ./ size(V, 2)
+
+# Keywords that only the feat/cupotential-native builder knows; omitted at their defaults so the
+# same workloads also build on v0.7.0.
+function _new_build_kwargs(vdw_switch_distance, force_accumulation::Symbol)
+    kw = Pair{Symbol,Any}[]
+    vdw_switch_distance === nothing || push!(kw, :vdw_switch_distance => vdw_switch_distance)
+    force_accumulation === :float32 || push!(kw, :force_accumulation => force_accumulation)
+    return (; kw...)
+end
 
 end # module BenchWorkloads
