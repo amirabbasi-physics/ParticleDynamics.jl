@@ -110,6 +110,50 @@ end
     return acc
 end
 
+"""
+    DispersionPolynomial{T,NE,NF,MONO}
+
+Device description of the smooth long-range part `Φ₆(r)` of a `1/r⁶` lattice-dispersion split
+(`Electrostatics.AbstractDispersionSplit`) inside its cutoff: energy polynomial `pe ≈ Φ₆` and
+force polynomial `pf ≈ −(1/r) dΦ₆/dr`, both in `x = r²·sx − 1 ∈ [−1, 1]`. The pair kernel then
+evaluates `−c6 (1/r⁶ − Φ₆)` inside `r_c` (C² to zero at `r_c` for the prolate split), while the
+mesh carries `−s6ᵢ s6ⱼ Φ₆` for every periodic pair. `active=false` is the inert placeholder.
+"""
+struct DispersionPolynomial{T,NE,NF,MONO}
+    rc2::T
+    sx::T
+    active::Bool
+    pe::NTuple{NE,T}
+    pf::NTuple{NF,T}
+end
+
+no_dispersion(::Type{T}) where {T} = DispersionPolynomial{T,1,1,true}(zero(T), one(T), false, (zero(T),), (zero(T),))
+
+@inline poly_eval(c::DispersionPolynomial{T,NE,NF,true}, p::NTuple, x::T) where {T,NE,NF} = horner(p, x)
+@inline poly_eval(c::DispersionPolynomial{T,NE,NF,false}, p::NTuple, x::T) where {T,NE,NF} = ES.clenshaw(p, x)
+
+"""
+    dispersion_polynomial(split; T=Float32, cutoff=nothing, tol=nothing, energy_tol=nothing)
+
+Fit `Φ₆` and `−(1/r)dΦ₆/dr` of a dispersion split on `[0, r_c²]` (relative tolerances as
+[`coulomb_polynomial`](@ref): 1e-7/1e-8 in Float32, 1e-11 in Float64).
+"""
+function dispersion_polynomial(split::ES.AbstractDispersionSplit; T::Type=Float32, cutoff=nothing,
+                               tol=nothing, energy_tol=nothing)
+    ftol = tol === nothing ? (T === Float64 ? 1e-11 : 1e-7) : Float64(tol)
+    etol = energy_tol === nothing ? (T === Float64 ? 1e-11 : 1e-8) : Float64(energy_tol)
+    rc = cutoff === nothing ? (split isa ES.C2ProlateDispersionSplit ? split.cutoff :
+                               throw(ArgumentError("cutoff required for a Gaussian dispersion split"))) : Float64(cutoff)
+    rc2 = rc^2
+    s_of(x) = (x + 1.0) * rc2 / 2
+    ce = ES.chebyshev_fit_adaptive(x -> ES.dispersion_long_range_correction(split, s_of(x))[1]; tol=etol)
+    cf = ES.chebyshev_fit_adaptive(x -> ES.dispersion_long_range_correction(split, s_of(x))[2]; tol=ftol)
+    mono = T === Float32 && max(length(ce), length(cf)) <= 20
+    pe = mono ? _chebyshev_to_monomial(ce) : ce
+    pf = mono ? _chebyshev_to_monomial(cf) : cf
+    return DispersionPolynomial{T,length(pe),length(pf),mono}(T(rc2), T(2 / rc2), true, Tuple(T.(pe)), Tuple(T.(pf)))
+end
+
 # LJ kinds: 0 none, 1 type table in shared memory, 2 separable (per-atom
 # √c6, √c12, one cutoff), 3 type table read through the read-only cache.
 const LJ_NONE = 0
@@ -120,22 +164,48 @@ const LJ_MIXED = 4   # per-particle σ: σij = (σi + σj)/2, rc = factor·σij,
 const MAX_SHARED_TABLE = 256
 
 """
-    pair_force(r2, rinv, qq, c6, c12, lrc2, esh, excluded, coul, Val(LJK), Val(LJEXCL), Val(COUL), Val(E))
+    pair_force(r2, rinv, qq, c6, c12, lrc2, esh, excluded, coul, Val(LJK), Val(LJEXCL), Val(COUL), Val(E)[, disp, Val(DISP)])
         -> (f, e)
 
 Scalar force factor `f` (force on i = `f · (rᵢ − rⱼ)`) and pair energy `e`.
+
+With lattice dispersion (`DISP`), the attractive `−c6/r⁶` term is split: inside the dispersion
+cutoff the pair carries `−c6 (1/r⁶ − Φ₆(r))` (`esh` then shifts only the repulsion), and an
+LJ-excluded pair carries `+c6 Φ₆(r)` inside / `+c6/r⁶` outside the cutoff, cancelling what the
+mesh adds for it.
 """
 @inline function pair_force(r2::T, rinv::T, qq::T, c6::T, c12::T, lrc2::T, esh::T, excluded::Bool,
+                            coul::CoulombPolynomial{T}, vlj::Val{LJK}, vljx::Val{LJEXCL}, vc::Val{COUL},
+                            ve::Val{E}) where {T,LJK,LJEXCL,COUL,E}
+    return pair_force(r2, rinv, qq, c6, c12, lrc2, esh, excluded, coul, vlj, vljx, vc, ve, no_dispersion(T), Val(false))
+end
+
+@inline function pair_force(r2::T, rinv::T, qq::T, c6::T, c12::T, lrc2::T, esh::T, excluded::Bool,
                             coul::CoulombPolynomial{T}, ::Val{LJK}, ::Val{LJEXCL}, ::Val{COUL},
-                            ::Val{E}) where {T,LJK,LJEXCL,COUL,E}
+                            ::Val{E}, disp::DispersionPolynomial{T}, ::Val{DISP}) where {T,LJK,LJEXCL,COUL,E,DISP}
     f = zero(T)
     e = zero(T)
     rinv2 = rinv * rinv
     if LJK != LJ_NONE
-        use = (r2 < lrc2) & !(LJEXCL & excluded)
+        exl = LJEXCL & excluded
+        use = (r2 < lrc2) & !exl
         ir6 = rinv2 * rinv2 * rinv2
-        f += ifelse(use, (T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2, zero(T))
-        E && (e += ifelse(use, (c12 * ir6 - c6) * ir6 - esh, zero(T)))
+        if DISP
+            inr6 = r2 < disp.rc2
+            x6 = muladd(r2, disp.sx, -one(T))
+            pf6 = poly_eval(disp, disp.pf, x6)
+            f += ifelse(use, T(12) * c12 * ir6 * ir6 * rinv2, zero(T))
+            f += ifelse(exl, ifelse(inr6, c6 * pf6, T(6) * c6 * ir6 * rinv2),
+                        ifelse(inr6, -c6 * (T(6) * ir6 * rinv2 - pf6), zero(T)))
+            if E
+                pe6 = poly_eval(disp, disp.pe, x6)
+                e += ifelse(use, c12 * ir6 * ir6 - esh, zero(T))
+                e += ifelse(exl, ifelse(inr6, c6 * pe6, c6 * ir6), ifelse(inr6, -c6 * (ir6 - pe6), zero(T)))
+            end
+        else
+            f += ifelse(use, (T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2, zero(T))
+            E && (e += ifelse(use, (c12 * ir6 - c6) * ir6 - esh, zero(T)))
+        end
     end
     if COUL
         inr = r2 < coul.rc2

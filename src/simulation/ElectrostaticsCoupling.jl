@@ -111,9 +111,9 @@ function detach_electrostatics!(st::SimulationState{T}) where {T}
     st.electrostatics = nothing
     cfg = st.cluster_config
     # an uncharged state returns to ELL when the cluster backend came from attaching charges
-    (cfg !== nothing && get(cfg, :auto, false)) && set_nonbonded_backend!(st, :ell)
-    fill!(st.virial_global, zero(T))
-    fill!(st.virial_global_accum, zero(T))
+    (cfg !== nothing && get(cfg, :auto, false) && st.dispersion === nothing) && set_nonbonded_backend!(st, :ell)
+    st.dispersion === nothing && (fill!(st.virial_global, zero(T)); fill!(st.virial_global_accum, zero(T)))
+    st.cluster = nothing
     invalidate_forces!(st)
     return st
 end
@@ -209,6 +209,9 @@ function set_box!(st::SimulationState{T}, box) where {T<:AbstractFloat}
     end
     if st.electrostatics !== nothing
         Electrostatics.refresh_geometry!(st.electrostatics, Float64.(newbox))
+    end
+    if st.dispersion !== nothing
+        Electrostatics.refresh_geometry!(st.dispersion, Float64.(newbox))
     end
     if D == 3
         st.box3 = newbox

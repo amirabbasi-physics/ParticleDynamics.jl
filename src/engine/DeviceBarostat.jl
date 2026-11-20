@@ -274,6 +274,7 @@ function enqueue_crescale!(run, b; launch::Bool=true)
         kw(k6, (state, _baro_invalidate_refs_kernel!, refs, run.r, bar.buf, geom), N)
     end
     b.solver === nothing || ES.device_influence!(b.solver, geom; launch)
+    (hasproperty(b, :dsolver) && b.dsolver !== nothing) && ES.device_dispersion_influence!(b.dsolver, geom; launch)
     return nothing
 end
 
@@ -328,6 +329,7 @@ function sync_device_box!(e, st)
     e.run.neighbors.box = box
     b.eng.list.box = box
     b.solver === nothing || (b.solver.box = Float64.(box))
+    b.dsolver === nothing || (b.dsolver.box = Float64.(box))
     e.graph_box = box   # the graphs read the device box: no recapture
     return nothing
 end

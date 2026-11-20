@@ -116,6 +116,8 @@ external force providers with a split graph per step (see
 stencil lists, whose per-type cutoffs the pair models apply on one list of the
 largest radius."""
 function engine_supported(st::SC.SimulationState,spec)
+    # lattice dispersion runs on the cluster-pair backend only
+    (st.dispersion===nothing || st.nonbonded_backend===:cluster) || return false
     spec isa SC.NVESpec || langevin_supported(st,spec) || csvr_supported(st,spec) || nhc_supported(st,spec) ||
         brownian_supported(st,spec) || return false
     st.external_potential===nothing || return external_supported(st)
@@ -530,8 +532,9 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
     CP.setup!(eng,box)
     pc=st.pressure_control
     baro=(evaluation || pc===nothing) ? nothing : DeviceCRescale(st,pc.control,pc.interval,dt)
-    backend=ClusterBackend(eng,st.electrostatics,st.charge,st.typeid,st.electrostatics===nothing ? nothing : st.virial_global;
-        barostat=baro)
+    meshed=st.electrostatics!==nothing || st.dispersion!==nothing
+    backend=ClusterBackend(eng,st.electrostatics,st.charge,st.typeid,meshed ? st.virial_global : nothing;
+        barostat=baro,dsolver=st.dispersion,dw=st.dispersion===nothing ? nothing : SC.dispersion_weights(st))
     thermostat=_thermostat(st,spec)
     features=make_features(st,spec)
     spec_real=thermostat isa Union{LangevinData,BrownianData} ? (thermostat.gamma,thermostat.noise) : ()

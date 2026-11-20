@@ -45,6 +45,7 @@ export IntegratorSpec, VVSpec, BAOABSpec, BAOASpec, GSMSpec, BrownianSpec, EMSpe
 export velocityverlet, baoab, baoa, gsm, eulerheun, eulermaruyama, nve, nosehooverchain, csvr
 export AbstractExternalPotential, external_forces!, attach_external_potential!, detach_external_potential!
 export attach_electrostatics!, detach_electrostatics!, set_charges!, charges, electrostatic_energy, set_box!
+export attach_dispersion!, detach_dispersion!, dispersion_energy
 export set_nonbonded_backend!, nonbonded_backend, set_vdw_modifier!, vdw_modifier
 export attach_rigid_water!, kinetic_dof, constraint_virial_trace, molecular_virial_trace,
        attach_pressure_control!, detach_pressure_control!
@@ -292,6 +293,7 @@ include("simulation/ExternalPotential.jl")
 include("simulation/ForceEvaluation.jl")
 include("simulation/ElectrostaticsCoupling.jl")
 include("simulation/ClusterCoupling.jl")
+include("simulation/DispersionCoupling.jl")
 include("simulation/RigidWaterCoupling.jl")
 include("simulation/ConfigurationEvaluation.jl")
 include("simulation/Minimization.jl")

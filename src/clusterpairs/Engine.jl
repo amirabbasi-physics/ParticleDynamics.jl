@@ -12,7 +12,7 @@ since the build and re-pruned when it moved more than half the prune buffer
 since the last prune. `rmax` is the largest interaction cutoff; the list
 radius is `rmax + skin` and the prune radius `rmax + prune_buffer`.
 """
-mutable struct ClusterPairEngine{T,CP}
+mutable struct ClusterPairEngine{T,CP,DP}
     list::ClusterPairList{T}
     ljk::Int
     lj_excluded::Bool
@@ -37,6 +37,9 @@ mutable struct ClusterPairEngine{T,CP}
     source::Any            # identity of the objects the engine was built from
     corrections::Any       # nothing or bond-exclusion corrections (see `bond_exclusion_rows`)
     vtrace::CuVector{Float64}   # virial-trace accumulator Σ r·f of trace passes (barostat sampling)
+    dispersion::Bool            # lattice dispersion: the c6 term is split, the mesh carries its long range
+    disp::DP                    # DispersionPolynomial (inert when `dispersion == false`)
+    dselfc::T                   # Φ₆(0): self energy +½ Φ₆(0) s6ᵢ² per particle
 end
 
 """
@@ -54,7 +57,7 @@ beyond the bonded pairs.
 function ClusterPairEngine(::Type{T}, N::Integer, box::NTuple{3,<:Real}; lj=nothing, coulomb=nothing,
                            selfc::Real=0.0, rmax::Real, skin::Real, prune_buffer::Real=0.5 * skin,
                            exceptions=nothing, lj_excluded::Bool=false, corrections=nothing,
-                           source=nothing) where {T}
+                           source=nothing, dispersion=nothing, dselfc::Real=0.0) where {T}
     skin >= 0 && prune_buffer >= 0 && prune_buffer <= skin ||
         throw(ArgumentError("cluster pairs need 0 ≤ prune_buffer ≤ skin."))
     ljk = LJ_NONE
@@ -89,11 +92,21 @@ function ClusterPairEngine(::Type{T}, N::Integer, box::NTuple{3,<:Real}; lj=noth
     coul = coulomb === nothing ? CoulombPolynomial{T,1,1,true}(zero(T), zero(T), one(T), zero(T), false, (zero(T),), (zero(T),)) :
            coulomb
     exo, exj, exs = exceptions === nothing ? (nothing, nothing, nothing) : exceptions
+    disp = dispersion === nothing ? no_dispersion(T) : dispersion
+    if dispersion !== nothing
+        ljk == LJ_SEPARABLE || throw(ArgumentError(
+            "Lattice dispersion needs geometric c6 mixing with one Lennard-Jones cutoff (c6_ij = √c6_ii √c6_jj); " *
+            "Lorentz–Berthelot or per-pair cutoffs are not supported yet."))
+        isapprox(Float64(lrc2u), Float64(disp.rc2); rtol=1e-6) || throw(ArgumentError(
+            "The Lennard-Jones cutoff ($(sqrt(Float64(lrc2u)))) must equal the dispersion real_cutoff ($(sqrt(Float64(disp.rc2))))."))
+        irc6 = T(1 / Float64(lrc2u)^3)        # the repulsion shift c12/r_c¹² is always applied
+    end
     list = ClusterPairList(N, box, T)
-    return ClusterPairEngine{T,typeof(coul)}(list, ljk, lj_excluded, ljp, ntypes, s6t, s12t, lrc2u, irc6,
+    return ClusterPairEngine{T,typeof(coul),typeof(disp)}(list, ljk, lj_excluded, ljp, ntypes, s6t, s12t, lrc2u, irc6,
                                              coulomb !== nothing, coul, T(selfc), T(rmax), T(skin), T(prune_buffer),
                                              exo, exj, exs, CuMatrix{T}(undef, 0, 3), CuVector{T}(undef, 0),
-                                             CuMatrix{T}(undef, 0, 6), source, corrections, CUDA.zeros(Float64, 1))
+                                             CuMatrix{T}(undef, 0, 6), source, corrections, CUDA.zeros(Float64, 1),
+                                             dispersion !== nothing, disp, T(dselfc))
 end
 
 # (√c6, √c12, cutoff²) per type when the table factorises with one cutoff for
@@ -216,9 +229,10 @@ function enqueue_pairs!(eng::ClusterPairEngine{T}, compute_energy::Bool, ::Val{P
     rp2 = (eng.rmax + eng.prune_buffer)^2
     lst = PRUNE ? (L.scio, L.cjf, L.m8f, L.xido) : (L.sciw, L.cjw, L.m8w, L.xidw)
     args = (eng.fc, eng.Ec, eng.Vc, L.xs, L.ys, L.zs, L.qs, L.ts, L.s6, L.s12, lst..., L.masks,
-            L.counts, L.geom, eng.ljp, eng.ntypes, eng.lrc2u, eng.irc6, eng.coul)
+            L.counts, L.geom, eng.ljp, eng.ntypes, eng.lrc2u, eng.irc6, eng.coul, eng.disp)
     _launch_cluster_kernel!(args, L.m8o, rp2, Val(eng.ljk), Val(eng.lj_excluded), Val(eng.coulomb),
-                            Val(compute_energy), Val(true), Val(PRUNE), L.NSmax, eng.vtrace, Val(trace))
+                            Val(compute_energy), Val(true), Val(PRUNE), L.NSmax, eng.vtrace, Val(trace),
+                            Val(eng.dispersion))
     return nothing
 end
 
@@ -231,7 +245,8 @@ function enqueue_scatter!(eng::ClusterPairEngine{T}, rx, ry, rz, q, fx, fy, fz, 
     charged = eng.coulomb && q !== nothing
     @cuda threads=th blocks=bl _scatter_kernel!(fx, fy, fz, Epot, V, eng.fc, eng.Ec, eng.Vc, L.perm,
                                                 charged ? q : L.qs, T(0.5) * eng.coul.C * eng.selfc,
-                                                Val(compute_energy), Val(charged), Val(add))
+                                                Val(compute_energy), Val(charged), Val(add),
+                                                L.s6, T(0.5) * eng.dselfc, Val(eng.dispersion))
     if charged && L.npmax > 0
         th, bl = _launch1(L.npmax)
         @cuda threads=th blocks=bl _scaled_pairs_kernel!(fx, fy, fz, Epot, V, L.pi, L.pj, L.pc, rx, ry, rz, q,
@@ -374,13 +389,13 @@ function _split_factor(NS::Integer)
     return Int32(clamp(cld(32 * _SM_COUNT[], max(NS, 1)), 1, 32))
 end
 
-function _launch_cluster_kernel!(args, m8out, rp2, vlj, vljx, vc, ve, vs, vp, NS, vtr, vt=Val(false))
+function _launch_cluster_kernel!(args, m8out, rp2, vlj, vljx, vc, ve, vs, vp, NS, vtr, vt=Val(false), vd=Val(false))
     NS == 0 && return nothing
     k = _split_factor(NS)
     if k == 1
-        @cuda threads=SUPER blocks=NS _cluster_pair_kernel!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vp, vtr, vt)
+        @cuda threads=SUPER blocks=NS _cluster_pair_kernel!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vp, vtr, vt, vd)
     else
-        @cuda threads=SUPER blocks=NS * k _cluster_pair_kernel!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vp, vtr, vt)
+        @cuda threads=SUPER blocks=NS * k _cluster_pair_kernel!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vp, vtr, vt, vd)
     end
     return nothing
 end

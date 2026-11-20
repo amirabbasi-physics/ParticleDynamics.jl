@@ -463,6 +463,7 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
     nonbonded = Force[]
     bonded = Force[]
     electrostatic = Force[]
+    dispersion = Force[]
     for force in force_list
         if force isa Union{LennardJones,WCA,SoftRepulsive}
             push!(nonbonded, force)
@@ -470,6 +471,8 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
             push!(bonded, force)
         elseif force isa ElectrostaticsForce
             push!(electrostatic, force)
+        elseif force isa DispersionForce
+            push!(dispersion, force)
         else
             throw(ArgumentError("Unsupported workflow force type $(typeof(force))."))
         end
@@ -479,6 +482,10 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
         throw(ArgumentError("Only one nonbonded force family may be active per simulation with the current engine."))
     length(electrostatic) <= 1 ||
         throw(ArgumentError("Only one long-range electrostatics force may be active per simulation."))
+    length(dispersion) <= 1 ||
+        throw(ArgumentError("Only one lattice-dispersion force may be active per simulation."))
+    isempty(dispersion) || (length(nonbonded) == 1 && only(nonbonded) isa LennardJones) ||
+        throw(ArgumentError("$(nameof(typeof(only(dispersion)))) complements a LennardJones force; add exactly one."))
 
     build_kwargs = Dict{Symbol,Any}()
     post_build_hooks = Function[]
@@ -513,6 +520,13 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
         push!(post_build_hooks, st -> SimulationCore.attach_electrostatics!(st, elec_spec; charges=q, exceptions=exc))
         metadata[:electrostatics] = elec_spec
         metadata[:electrostatic_exceptions] = exc
+    end
+
+    if !isempty(dispersion)
+        length(system.box) == 3 || throw(ArgumentError("Lattice dispersion requires a 3D ParticleSystem."))
+        disp_spec = dispersion_spec(only(dispersion), T)
+        push!(post_build_hooks, st -> SimulationCore.attach_dispersion!(st, disp_spec))
+        metadata[:dispersion] = disp_spec
     end
 
     if isempty(nonbonded) && elec_spec === nothing

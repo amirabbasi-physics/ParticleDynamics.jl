@@ -70,6 +70,10 @@ function cell_supported(st::SimulationState{T}, box) where {T}
         2 * st.electrostatics.spec.real_cutoff <= minimum(newbox) ||
             return "real-space Coulomb cutoff exceeds half the box $(newbox)"
     end
+    if st.dispersion !== nothing
+        2 * st.dispersion.spec.real_cutoff <= minimum(newbox) ||
+            return "real-space dispersion cutoff exceeds half the box $(newbox)"
+    end
     return nothing
 end
 

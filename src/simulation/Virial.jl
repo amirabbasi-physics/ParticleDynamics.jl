@@ -21,7 +21,7 @@ virial_components(st::SimulationState) =
 True while a term without a per-particle virial decomposition (the
 reciprocal-space electrostatic tensor) contributes to `st.virial_global`.
 """
-has_global_virial(st::SimulationState) = st.electrostatics !== nothing
+has_global_virial(st::SimulationState) = st.electrostatics !== nothing || st.dispersion !== nothing
 
 """
     global_virial_trace(st; accumulated=false)

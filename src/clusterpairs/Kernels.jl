@@ -37,9 +37,9 @@ end
 
 function _cluster_pair_kernel!(fc, Ec, Vc, xs, ys, zs, qs, ts, s6, s12, sci, cjl, m8, xid, masks, counts,
                                box::Union{NTuple{3,T},AbstractVector{T}}, ljp, ntypes::Int32, lrc2u::T, irc6::T, coul::CP,
-                               nsplit::Int32, m8out, rp2::T, ::Val{SPLIT}, vlj::Val{LJK}, vljx::Val{LJEXCL},
+                               disp::DPL, nsplit::Int32, m8out, rp2::T, ::Val{SPLIT}, vlj::Val{LJK}, vljx::Val{LJEXCL},
                                vc::Val{COUL}, ve::Val{E}, ::Val{SHIFT}, ::Val{PRUNE}, vtr,
-                               ::Val{VT}) where {T,CP,SPLIT,LJK,LJEXCL,COUL,E,SHIFT,PRUNE,VT}
+                               ::Val{VT}, vd::Val{DISP}=Val(false)) where {T,CP,DPL,SPLIT,LJK,LJEXCL,COUL,E,SHIFT,PRUNE,VT,DISP}
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
     tid = threadIdx().x - Int32(1)
     ti = tid & Int32(7); tj = tid >> Int32(3); w = tid >> Int32(5)
@@ -134,14 +134,15 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs, ys, zs, qs, ts, s6, s12, sci, cjl
                     elseif LJK == LJ_SEPARABLE
                         a6i, a12i = sab[ii]
                         c6 = a6i * a6j; c12 = a12i * a12j; lrc2 = lrc2u
-                        esh = E ? (c12 * irc6 - c6) * irc6 : zero(T)
+                        # with lattice dispersion only the repulsion is shifted (the c6 part is C² at r_c)
+                        esh = E ? (DISP ? c12 * irc6 * irc6 : (c12 * irc6 - c6) * irc6) : zero(T)
                     elseif LJK == LJ_MIXED
                         sij = T(0.5) * (sab[ii][1] + a6j); s2 = sij * sij; s6v = s2 * s2 * s2
                         c6 = mix4e * s6v; c12 = c6 * s6v; lrc2 = mixf2 * s2; esh = mixsh
                     else
                         c6 = zero(T); c12 = zero(T); lrc2 = zero(T); esh = zero(T)
                     end
-                    f, en = pair_force(r2, rinv, qi * qj, c6, c12, lrc2, esh, excluded, coul, vlj, vljx, vc, ve)
+                    f, en = pair_force(r2, rinv, qi * qj, c6, c12, lrc2, esh, excluded, coul, vlj, vljx, vc, ve, disp, vd)
                     # padding (NaN coordinates) and the lower triangle of the
                     # diagonal tile contribute exact zeros
                     f = ifelse(ok, f, zero(T))
@@ -205,7 +206,8 @@ end
 # zeroing of the slot buffers for the next evaluation.
 # ADD: the slots already hold the mesh force and energy (a gather in set mode ran first).
 function _scatter_kernel!(fx, fy, fz, Epot, V, fc, Ec, Vc, perm, q, halfCself::T,
-                          ::Val{E}, ::Val{CHARGED}, ::Val{ADD}=Val(false)) where {T,E,CHARGED,ADD}
+                          ::Val{E}, ::Val{CHARGED}, ::Val{ADD}=Val(false),
+                          s6s=nothing, halfdself=zero(T), ::Val{DISP}=Val(false)) where {T,E,CHARGED,ADD,DISP}
     s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     s > length(perm) && return
     @inbounds begin
@@ -221,6 +223,10 @@ function _scatter_kernel!(fx, fy, fz, Epot, V, fc, Ec, Vc, perm, q, halfCself::T
                 if CHARGED
                     qi = q[i]
                     ei -= halfCself * qi * qi
+                end
+                if DISP   # the mesh's dispersion self-interaction −½ Φ₆(0) s6ᵢ² is removed here
+                    s6i = s6s[s]
+                    ei += T(halfdself) * s6i * s6i
                 end
                 Epot[i] = ADD ? Epot[i] + ei : ei
                 for k in 1:6

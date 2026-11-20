@@ -121,7 +121,7 @@ end
 # The box is not part of the key: a box change (set_box!, barostats) only
 # rebuilds the list, which `update_list!` does when the box differs.
 function _cluster_source(st::SimulationState)
-    return (st.electrostatics, st.nb_kind, st.pair_lj, st.sigma_pair, st.epsilon_pair, st.rcut_pair,
+    return (st.electrostatics, st.dispersion, st.nb_kind, st.pair_lj, st.sigma_pair, st.epsilon_pair, st.rcut_pair,
             st.cluster_config, st.vdw_modifier, st.bonds, st.exclude_bonded, st.typeid, st.sigma_particle, st.rcut_factor)
 end
 
@@ -150,6 +150,13 @@ function _cluster_engine!(st::SimulationState{T}) where {T}
         selfc = Float64(s.selfc)
         length(s.exj) > 0 && (exceptions = (s.exo, s.exj, s.exs))
     end
+    dispersion = nothing
+    dselfc = 0.0
+    if st.dispersion !== nothing
+        dsp = st.dispersion
+        dispersion = ClusterPairs.dispersion_polynomial(dsp.spec.split; T=T, cutoff=dsp.spec.real_cutoff)
+        dselfc = Float64(dsp.selfc)
+    end
     rmax = max(rlj, rcoul)
     rmax > 0 || throw(ArgumentError("The cluster-pair backend needs a vdW term or an electrostatics solver."))
     # Bond exclusions of the vdW term: one tile mask for the bonded pairs and the
@@ -164,7 +171,8 @@ function _cluster_engine!(st::SimulationState{T}) where {T}
     st.cluster = ClusterPairs.ClusterPairEngine(T, length(st.rx), st.box3; lj=lj, coulomb=coulomb, selfc=selfc,
                                                 rmax=rmax, skin=cfg.skin, prune_buffer=cfg.prune_buffer,
                                                 exceptions=exceptions, lj_excluded=lj_excluded,
-                                                corrections=corrections, source=src)
+                                                corrections=corrections, source=src,
+                                                dispersion=dispersion, dselfc=dselfc)
     nl, np = get(cfg, :intervals, (0, 0))
     st.cluster.list.nstlist = Int32(nl); st.cluster.list.nstprune = Int32(np)
     return st.cluster

@@ -24,10 +24,34 @@ struct ClusterBackend
     order::Any      # mesh traversal order (copy of the cluster order; see cluster_step_parts)
     Vglobal::Any    # mesh global virial (st.virial_global), or nothing
     barostat::Any   # DeviceCRescale (device-resident pressure control), or nothing
+    dsolver::Any    # ES.DispersionSolver (1/r⁶ lattice dispersion), or nothing
+    dw::Any         # device per-particle √c6 weights (SC.TypeWeights), or nothing
 end
 
-ClusterBackend(eng,solver,q,typ,Vglobal;barostat=nothing)=ClusterBackend(eng,solver,q,typ,
-    solver===nothing ? nothing : copy(CP.mesh_order(eng)),Vglobal,barostat)
+ClusterBackend(eng,solver,q,typ,Vglobal;barostat=nothing,dsolver=nothing,dw=nothing)=ClusterBackend(eng,solver,q,typ,
+    (solver===nothing && dsolver===nothing) ? nothing : copy(CP.mesh_order(eng)),Vglobal,barostat,dsolver,dw)
+
+_has_mesh(b::ClusterBackend)=b.solver!==nothing || b.dsolver!==nothing
+# Mesh transforms (Coulomb, then dispersion) and gathers. With both meshes the dispersion gather adds
+# to the Coulomb one (`set` applies to the first gather only) and adds its virial to the global one.
+function _mesh_transform!(b::ClusterBackend,r,e::Bool,order;geom=nothing)
+    b.solver===nothing || ES.mesh_transform!(b.solver,r...,b.q,e,order;geom)
+    b.dsolver===nothing || ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom)
+    return nothing
+end
+function _mesh_gather!(b::ClusterBackend,r,f,energy,e::Bool,order;geom=nothing,set::Bool=false)
+    b.solver===nothing || ES.mesh_gather!(b.solver,r...,b.q,f...,energy,b.Vglobal,e,order;geom,set)
+    b.dsolver===nothing || ES.mesh_gather!(b.dsolver,r...,b.dw,f...,energy,b.Vglobal,e,order;geom,
+                                           set=set && b.solver===nothing,add_virial=b.solver!==nothing)
+    return nothing
+end
+_gather_sets(b::ClusterBackend)=b.solver===nothing || ES.gather_sets(b.solver)
+# trace steps (barostat sampling without energies): the global virial from the solves' reductions
+function _store_trace_virial!(b::ClusterBackend;geom=nothing)
+    b.solver===nothing || ES._store_global_virial!(b.Vglobal,b.solver.ws.acc,b.solver.ubg)
+    b.dsolver===nothing || ES._update_dispersion_global_virial!(b.Vglobal,b.dsolver,geom;add=b.solver!==nothing)
+    return nothing
+end
 
 function _cluster_error_kernel!(state,counts)
     @inbounds if counts[CP.CL_ERR]==CP.CL_ERR_CAPACITY
@@ -68,10 +92,10 @@ function cluster_forces!(run,b::ClusterBackend;energy::Bool=false)
     # list follows before the scatter.
     CP.enqueue_pairs!(eng,energy,Val(false))
     CP.enqueue_scatter!(eng,r...,b.q,run.f...,run.energy,run.virial,energy)
-    if b.solver!==nothing
+    if _has_mesh(b)
         order=CP.mesh_order(eng)
-        ES.mesh_transform!(b.solver,r...,b.q,energy,order;geom=run.neighbors.geom)
-        ES.mesh_gather!(b.solver,r...,b.q,run.f...,run.energy,b.Vglobal,energy,order;geom=run.neighbors.geom)
+        _mesh_transform!(b,r,energy,order;geom=run.neighbors.geom)
+        _mesh_gather!(b,r,run.f,run.energy,energy,order;geom=run.neighbors.geom)
         copyto!(b.order,order)
     end
     return nothing
@@ -123,7 +147,7 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     # pairs (one register per thread) instead of energies and per-particle virial tensors
     # GATHER_EARLY: the final mesh gather writes the forces in the parallel node, beside the
     # pair pass; the pair scatter (in the join) adds to them
-    early=GATHER_EARLY[] && b.solver!==nothing && ES.gather_sets(b.solver)
+    early=GATHER_EARLY[] && _has_mesh(b) && _gather_sets(b)
     scatter(e::Bool;add::Bool=false)=() -> CP.enqueue_scatter!(eng,r...,b.q,run.f...,run.energy,run.virial,e;trace=virial,add)
     pairs(e::Bool;scattered::Bool=true)=() -> begin
         CP.enqueue_pairs!(eng,e,Val(false);trace=virial)
@@ -134,12 +158,12 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     # refreshed after the final gather.
     geom=run.neighbors.geom   # the device box
     # the mesh virial of a trace step: the solve's energy/virial reduction, stored as the global virial
-    gather(e::Bool;set::Bool=false)=() -> (b.solver===nothing || begin
-        ES.mesh_gather!(b.solver,r...,b.q,run.f...,run.energy,b.Vglobal,e,b.order;geom,set)
-        (virial && !e) && ES._store_global_virial!(b.Vglobal,b.solver.ws.acc,b.solver.ubg)
+    gather(e::Bool;set::Bool=false)=() -> (_has_mesh(b) && begin
+        _mesh_gather!(b,r,run.f,run.energy,e,b.order;geom,set)
+        (virial && !e) && _store_trace_virial!(b;geom)
     end; nothing)
-    transform(e::Bool)=() -> ES.mesh_transform!(b.solver,r...,b.q,e || virial,b.order;geom)
-    mesh(e::Bool;final::Bool=false)=b.solver===nothing ? nothing :
+    transform(e::Bool)=() -> _mesh_transform!(b,r,e || virial,b.order;geom)
+    mesh(e::Bool;final::Bool=false)=!_has_mesh(b) ? nothing :
         (final && early) ? () -> (transform(e)(); gather(e;set=true)()) : transform(e)
     # Rebuild sections are numbered k = 1, 2, … in step order (marked on the device), so
     # capacity recovery resumes at the failed one: a cluster section from its decision,
@@ -201,7 +225,7 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     join=() -> begin
         early ? scatter(energy;add=true)() : gather(energy)()
         # the mesh's copy of the cluster order changes only at a build: not on fast steps (FOLD_TAIL)
-        (b.solver===nothing || (fold && fast)) || CP.kcopy!(b.order,CP.mesh_order(eng))
+        (!_has_mesh(b) || (fold && fast)) || CP.kcopy!(b.order,CP.mesh_order(eng))
         features_after_force!(run;energy)
         energy && enqueue_virial_sample!(run,b)   # device pressure control: virial for the next event
         virial && !energy && enqueue_virial_trace_sample!(run,b)

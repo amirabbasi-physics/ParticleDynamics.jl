@@ -88,6 +88,7 @@ using .SimulationCore: IntegratorSpec, VVSpec, BAOABSpec, BAOASpec, GSMSpec, Bro
 using .SimulationCore: velocityverlet, baoab, baoa, gsm, eulerheun, eulermaruyama, nve, nosehooverchain, csvr
 using .SimulationCore: AbstractExternalPotential, external_forces!, attach_external_potential!, detach_external_potential!
 using .SimulationCore: attach_electrostatics!, detach_electrostatics!, set_charges!, charges, electrostatic_energy, set_box!
+using .SimulationCore: attach_dispersion!, detach_dispersion!, dispersion_energy
 using .SimulationCore: set_nonbonded_backend!, nonbonded_backend, set_vdw_modifier!, vdw_modifier
 using .SimulationCore: attach_rigid_water!, kinetic_dof, constraint_virial_trace, molecular_virial_trace,
     attach_pressure_control!, detach_pressure_control!
@@ -110,6 +111,7 @@ using .Workflow: Simulation, ParticleSystem, Particles, Topology, PeriodicBox,
     HarmonicAngleForce, CosineSquaredAngleForce, UreyBradleyAngleForce, PeriodicDihedralForce, OPLSDihedralForce,
     RyckaertBellemansDihedralForce, HarmonicImproperForce, PeriodicImproperForce,
     ElectrostaticsForce, PME, PPPM, ESP, electrostatics_spec, electrostatics_from_gsd, tune_electrostatics,
+    DispersionForce, DispersionESP, DispersionPME, dispersion_spec,
     Integrator, Method, VelocityVerlet, BAOAB, BAOA, GSM, EulerHeun, EulerMaruyama, OUSpectrum,
     Barostat, StochasticCellRescaling, MonteCarloBarostat, barostat_diagnostics, barostat_state_record, restore_barostat!,
     ConstantVolume, Langevin, Brownian, ActiveOrnsteinUhlenbeck,
@@ -171,6 +173,8 @@ export Filters, BondedForces, ParticleGroups, Thermostats, SimulationCore,
        HarmonicAngleForce, CosineSquaredAngleForce, UreyBradleyAngleForce, PeriodicDihedralForce, OPLSDihedralForce,
        RyckaertBellemansDihedralForce, HarmonicImproperForce, PeriodicImproperForce,
        ElectrostaticsForce, PME, PPPM, ESP, electrostatics_spec, electrostatics_from_gsd, tune_electrostatics,
+       DispersionForce, DispersionESP, DispersionPME, dispersion_spec,
+       attach_dispersion!, detach_dispersion!, dispersion_energy,
        Integrator, Method, VelocityVerlet, BAOAB, BAOA, GSM, EulerHeun, EulerMaruyama, OUSpectrum,
        Barostat, StochasticCellRescaling, MonteCarloBarostat, barostat_diagnostics, barostat_state_record, restore_barostat!,
        ConstantVolume, Langevin, Brownian, ActiveOrnsteinUhlenbeck,
