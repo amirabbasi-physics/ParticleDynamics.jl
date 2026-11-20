@@ -74,12 +74,13 @@ function PairTable(; sigma, epsilon, cutoff, type_names)
 end
 
 """
-    LennardJones(; epsilon, sigma, cutoff, pairs=:all, mode=:standard, pair_table=nothing, neighborlist=nothing, vdw_modifier=:none)
+    LennardJones(; epsilon, sigma, cutoff, pairs=:all, mode=:standard, pair_table=nothing, neighborlist=nothing,
+                   vdw_modifier=:none, switch_distance=nothing)
 
-Workflow Lennard-Jones force descriptor. `vdw_modifier` sets the energy
-convention at the cutoff: `:none` truncates, `:potential_shift` uses
-`u(r) − u(r_c)` (the GROMACS default). Forces, virials and dynamics are the same
-for both; only energies differ.
+Workflow Lennard-Jones force descriptor. `vdw_modifier` sets the convention at the cutoff:
+`:none` truncates, `:potential_shift` uses `u(r) − u(r_c)` (the GROMACS default; forces
+unchanged), `:force_switch` / `:potential_switch` smoothly switch the force or potential to zero
+between `switch_distance` (default `0.85·cutoff`) and `cutoff` (C², no force jump at the cutoff).
 """
 @kwdef struct LennardJones <: Force
     epsilon = nothing
@@ -90,6 +91,7 @@ for both; only energies differ.
     pair_table = nothing
     neighborlist = nothing
     vdw_modifier::Symbol = :none
+    switch_distance = nothing
 end
 
 """
@@ -371,12 +373,18 @@ function _compile_nonbonded(system::ParticleSystem, force::LennardJones, ::Type{
                                              _pair_table_kwargs(system, force, :lj, T; list_floor)
     kwargs, post, meta = compiled
     modifier = force.vdw_modifier
+    rsw = force.switch_distance
+    (rsw === nothing || modifier in (:force_switch, :potential_switch)) ||
+        throw(ArgumentError("LennardJones switch_distance only applies to vdw_modifier=:force_switch or :potential_switch."))
     kwargs[:vdw_modifier] = modifier
+    rsw === nothing || (kwargs[:vdw_switch_distance] = Float64(rsw))
     modifier === :none && return kwargs, post, meta
-    # A supplied state (`state=`) is not rebuilt, so the post-build hook applies the shift too.
+    # A supplied state (`state=`) is not rebuilt, so the post-build hook applies the modifier too.
     shifted_post = st -> begin
         post(st)
-        st.vdw_modifier === modifier || SimulationCore.set_vdw_modifier!(st, modifier)
+        want = rsw === nothing ? nothing : Float64(rsw)
+        same = st.vdw_modifier === modifier && (want === nothing || st.vdw_switch_distance == want)
+        same || SimulationCore.set_vdw_modifier!(st, modifier; switch_distance=want)
         st
     end
     return kwargs, shifted_post, meta

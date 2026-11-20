@@ -244,9 +244,12 @@ function set_vdw_modifier!(st::SimulationState, modifier::Symbol; switch_distanc
     modifier === :none || st.nb_kind == NB_KIND_LJ ||
         throw(ArgumentError("vdw_modifier=:$(modifier) applies to Lennard-Jones (nonbonded=:lj) only"))
     rsw = if modifier in (:force_switch, :potential_switch)
-        rc_min = st.sigma_pair !== nothing ?
-            minimum(Float64(st.rcut_pair[i]) for i in eachindex(st.rcut_pair) if Array(st.epsilon_pair)[i] > 0; init=Float64(st.pair_lj.rcut)) :
+        rc_min = if st.sigma_pair !== nothing
+            rc_h = Float64.(Array(st.rcut_pair)); eps_h = Float64.(Array(st.epsilon_pair))
+            minimum((rc_h[i] for i in eachindex(rc_h) if eps_h[i] > 0); init=Float64(st.pair_lj.rcut))
+        else
             Float64(st.pair_lj.rcut)
+        end
         val = switch_distance === nothing ? 0.85 * rc_min : Float64(switch_distance)
         (isfinite(val) && 0.0 < val < rc_min) ||
             throw(ArgumentError("switch_distance=$(val) must satisfy 0 < switch_distance < cutoff ($(rc_min))."))

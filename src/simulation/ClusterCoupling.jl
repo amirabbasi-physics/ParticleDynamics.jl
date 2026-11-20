@@ -88,6 +88,8 @@ function _cluster_supported(st::SimulationState)
     # collision counting: the device engine keeps contact rows for it
     st.nb_kind in (NB_KIND_LJ, NB_KIND_WCA, NB_KIND_NONE) ||
         throw(ArgumentError("The cluster-pair backend supports LJ, WCA or no vdW term; soft repulsion runs on the :ell backend (without electrostatics)."))
+    st.vdw_modifier in (:none, :potential_shift) ||
+        throw(ArgumentError("vdw_modifier=:$(st.vdw_modifier) is not yet supported on the cluster-pair backend (charged systems); use :none or :potential_shift there."))
     return nothing
 end
 
