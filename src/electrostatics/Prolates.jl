@@ -217,6 +217,22 @@ function prolate_derivative(pf::GeneralizedProlateFunction, x::Real)
     return omx2^(a - 1) * (-2.0 * a * xf * poly + omx2 * dpoly)
 end
 
+function prolate_second_derivative_zero(pf::GeneralizedProlateFunction)
+    a = pf.alpha
+    nmax = 2 * (length(pf.coeffs) - 1)
+    P0 = _jacobi_sym_all(0.0, nmax, a)
+    poly0 = sum(pf.coeffs[k] * P0[2 * (k - 1) + 1] for k in eachindex(pf.coeffs))
+    d2poly0 = 0.0
+    if nmax >= 2
+        P2 = _jacobi_sym_all(0.0, nmax - 2, a + 2)
+        for k in 2:length(pf.coeffs)
+            n = 2 * (k - 1)
+            d2poly0 += pf.coeffs[k] * 0.25 * (n + 2 * a + 1.0) * (n + 2 * a + 2.0) * P2[n - 1]
+        end
+    end
+    return -2.0 * a * poly0 + d2poly0
+end
+
 """
     prolate_integral(pf::GeneralizedProlateFunction, x) -> ∫₀ˣ Φ_α^c(t) dt
 

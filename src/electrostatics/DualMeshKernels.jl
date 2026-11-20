@@ -178,7 +178,7 @@ function _gather_ad_dual_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6, orde
             elseif (qi != zero(T)) | (s6i != zero(T))
                 fx[i] += fmx; fy[i] += fmy; fz[i] += fmz
             end
-            if ENERGY
+            if ENERGY && (SET || (qi != zero(T)) | (s6i != zero(T)))
                 invV = 1.0 / (Float64(Lx) * Float64(Ly) * Float64(Lz))
                 em = T(0.5) * (qi * phiq + s6i * phid) + T(bgq_v * invV) * qi + T(bgd_v * invV) * s6i
                 Epot[i] = SET ? em : (Epot[i] + em)

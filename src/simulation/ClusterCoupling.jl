@@ -88,8 +88,12 @@ function _cluster_supported(st::SimulationState)
     # collision counting: the device engine keeps contact rows for it
     st.nb_kind in (NB_KIND_LJ, NB_KIND_WCA, NB_KIND_NONE) ||
         throw(ArgumentError("The cluster-pair backend supports LJ, WCA or no vdW term; soft repulsion runs on the :ell backend (without electrostatics)."))
-    st.vdw_modifier in (:none, :potential_shift) ||
-        throw(ArgumentError("vdw_modifier=:$(st.vdw_modifier) is not yet supported on the cluster-pair backend (charged systems); use :none or :potential_shift there."))
+    if st.vdw_modifier in (:force_switch, :potential_switch)
+        st.nb_kind == NB_KIND_LJ ||
+            throw(ArgumentError("vdw_modifier=:$(st.vdw_modifier) applies to Lennard-Jones states only."))
+        st.sigma_particle === nothing ||
+            throw(ArgumentError("vdw_modifier=:$(st.vdw_modifier) does not support per-particle mixed σ on the cluster-pair backend."))
+    end
     return nothing
 end
 
@@ -122,7 +126,8 @@ end
 # rebuilds the list, which `update_list!` does when the box differs.
 function _cluster_source(st::SimulationState)
     return (st.electrostatics, st.dispersion, st.nb_kind, st.pair_lj, st.sigma_pair, st.epsilon_pair, st.rcut_pair,
-            st.cluster_config, st.vdw_modifier, st.bonds, st.exclude_bonded, st.typeid, st.sigma_particle, st.rcut_factor)
+            st.cluster_config, st.vdw_modifier, st.bonds, st.exclude_bonded, st.typeid, st.sigma_particle, st.rcut_factor,
+            st.vdw_switch_distance, st.force_accumulation)
 end
 
 _same_source(a, b) = length(a) == length(b) && all(x -> x[1] === x[2] || (isbits(x[1]) && x[1] == x[2]), zip(a, b))
@@ -154,8 +159,17 @@ function _cluster_engine!(st::SimulationState{T}) where {T}
     dselfc = 0.0
     if st.dispersion !== nothing
         dsp = st.dispersion
-        dispersion = ClusterPairs.dispersion_polynomial(dsp.spec.split; T=T, cutoff=dsp.spec.real_cutoff)
+        dispersion = ClusterPairs.dispersion_polynomial(dsp.spec.split; T=T, cutoff=dsp.spec.real_cutoff,
+                                                        lb_switch_fraction=dsp.spec.lb_switch_fraction)
         dselfc = Float64(dsp.selfc)
+    end
+    ljsw = ClusterPairs.no_lj_switch(T)
+    if st.vdw_modifier in (:force_switch, :potential_switch)
+        lj === nothing && throw(ArgumentError("vdw_modifier=:$(st.vdw_modifier) needs a Lennard-Jones term."))
+        rcs = unique(Float64(e[3]) for e in lj.table if e[3] > 0 && (e[1] != 0 || e[2] != 0))
+        length(rcs) <= 1 || throw(ArgumentError(
+            "vdw_modifier=:$(st.vdw_modifier) on the cluster-pair backend needs one Lennard-Jones cutoff for all pairs."))
+        ljsw = ClusterPairs.lj_cluster_switch(T, st.vdw_switch_distance, sqrt(isempty(rcs) ? rlj^2 : rcs[1]), st.vdw_modifier)
     end
     rmax = max(rlj, rcoul)
     rmax > 0 || throw(ArgumentError("The cluster-pair backend needs a vdW term or an electrostatics solver."))
@@ -172,7 +186,8 @@ function _cluster_engine!(st::SimulationState{T}) where {T}
                                                 rmax=rmax, skin=cfg.skin, prune_buffer=cfg.prune_buffer,
                                                 exceptions=exceptions, lj_excluded=lj_excluded,
                                                 corrections=corrections, source=src,
-                                                dispersion=dispersion, dselfc=dselfc)
+                                                dispersion=dispersion, dselfc=dselfc, ljsw=ljsw,
+                                                force_accumulation=st.force_accumulation)
     nl, np = get(cfg, :intervals, (0, 0))
     st.cluster.list.nstlist = Int32(nl); st.cluster.list.nstprune = Int32(np)
     return st.cluster

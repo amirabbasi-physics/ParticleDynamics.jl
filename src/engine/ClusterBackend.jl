@@ -26,20 +26,33 @@ struct ClusterBackend
     barostat::Any   # DeviceCRescale (device-resident pressure control), or nothing
     dsolver::Any    # ES.DispersionSolver (1/r⁶ lattice dispersion), or nothing
     dw::Any         # device per-particle √c6 weights (SC.TypeWeights), or nothing
+    dual::Any       # ES.DualMeshWorkspace: Coulomb and dispersion share mesh and stencil (one fused
+                    # spread, one batched FFT pair, one gather), or nothing
 end
 
-ClusterBackend(eng,solver,q,typ,Vglobal;barostat=nothing,dsolver=nothing,dw=nothing)=ClusterBackend(eng,solver,q,typ,
-    (solver===nothing && dsolver===nothing) ? nothing : copy(CP.mesh_order(eng)),Vglobal,barostat,dsolver,dw)
+"""Fuse the Coulomb and dispersion meshes when both solvers use the same mesh and window
+(`DUAL_MESH[]`, default on); otherwise they run one after the other."""
+const DUAL_MESH=Ref(true)
+
+function ClusterBackend(eng,solver,q,typ,Vglobal;barostat=nothing,dsolver=nothing,dw=nothing)
+    order=(solver===nothing && dsolver===nothing) ? nothing : copy(CP.mesh_order(eng))
+    dual=(DUAL_MESH[] && solver!==nothing && dsolver!==nothing && q!==nothing &&
+          ES.dual_mesh_compatible(solver,dsolver)) ? ES.get_dual_workspace(solver,dsolver) : nothing
+    return ClusterBackend(eng,solver,q,typ,order,Vglobal,barostat,dsolver,dw,dual)
+end
 
 _has_mesh(b::ClusterBackend)=b.solver!==nothing || b.dsolver!==nothing
 # Mesh transforms (Coulomb, then dispersion) and gathers. With both meshes the dispersion gather adds
 # to the Coulomb one (`set` applies to the first gather only) and adds its virial to the global one.
 function _mesh_transform!(b::ClusterBackend,r,e::Bool,order;geom=nothing)
+    b.dual===nothing || return ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom)
     b.solver===nothing || ES.mesh_transform!(b.solver,r...,b.q,e,order;geom)
     b.dsolver===nothing || ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom)
     return nothing
 end
 function _mesh_gather!(b::ClusterBackend,r,f,energy,e::Bool,order;geom=nothing,set::Bool=false)
+    b.dual===nothing || return ES.dual_mesh_gather!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,f...,energy,b.Vglobal,e,order;
+                                                    geom,set)
     b.solver===nothing || ES.mesh_gather!(b.solver,r...,b.q,f...,energy,b.Vglobal,e,order;geom,set)
     b.dsolver===nothing || ES.mesh_gather!(b.dsolver,r...,b.dw,f...,energy,b.Vglobal,e,order;geom,
                                            set=set && b.solver===nothing,add_virial=b.solver!==nothing)
@@ -48,6 +61,7 @@ end
 _gather_sets(b::ClusterBackend)=b.solver===nothing || ES.gather_sets(b.solver)
 # trace steps (barostat sampling without energies): the global virial from the solves' reductions
 function _store_trace_virial!(b::ClusterBackend;geom=nothing)
+    b.dual===nothing || return ES._store_dual_global_virial!(b.Vglobal,b.dual,b.solver,b.dsolver,geom)
     b.solver===nothing || ES._store_global_virial!(b.Vglobal,b.solver.ws.acc,b.solver.ubg)
     b.dsolver===nothing || ES._update_dispersion_global_virial!(b.Vglobal,b.dsolver,geom;add=b.solver!==nothing)
     return nothing

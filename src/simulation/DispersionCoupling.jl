@@ -2,8 +2,10 @@
 #   Long-range 1/r⁶ lattice dispersion: state coupling
 # =========================
 
-# √c6 of every particle type from the state's Lennard-Jones description (geometric mixing),
-# and the single Lennard-Jones cutoff. Per-particle σ and non-geometric tables are refused.
+# √c6 of every particle type from the state's Lennard-Jones description and the single
+# Lennard-Jones cutoff. Geometric tables are split exactly; non-geometric (Lorentz–Berthelot)
+# tables put `−√c6ᵢᵢ √c6ⱼⱼ Φ₆` on the mesh and carry the residual `−(c6ᵢⱼ − √c6ᵢᵢ √c6ⱼⱼ)/r⁶`
+# C²-switched to zero on `[lb_switch_fraction·r_c, r_c]` in the pair kernel (Wennberg et al. 2015).
 function _dispersion_type_weights(st::SimulationState{T}) where {T}
     st.nb_kind == NB_KIND_LJ ||
         throw(ArgumentError("Lattice dispersion needs a Lennard-Jones state (nonbonded=:lj)."))
@@ -11,10 +13,11 @@ function _dispersion_type_weights(st::SimulationState{T}) where {T}
         throw(ArgumentError("Lattice dispersion does not support per-particle σ (mixed-size LJ) yet."))
     lj, _ = _cluster_lj_table(st)
     sep = ClusterPairs._separable(lj.table, Int(lj.ntypes))
-    sep === nothing && throw(ArgumentError(
-        "Lattice dispersion needs geometric c6 mixing (c6_ij = √c6_ii √c6_jj) with one cutoff; " *
-        "Lorentz–Berthelot pair tables are not supported yet."))
-    s6t, _, rc2 = sep
+    if sep !== nothing
+        s6t, _, rc2 = sep
+        return s6t, sqrt(rc2)
+    end
+    s6t, rc2 = ClusterPairs._table_dispersion_weights(lj.table, Int(lj.ntypes))
     return s6t, sqrt(rc2)
 end
 

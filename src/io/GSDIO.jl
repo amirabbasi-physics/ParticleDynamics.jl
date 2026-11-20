@@ -388,7 +388,8 @@ per-type values via `types_names`). With `charge=nothing`, a charged state
 writes `st.charge`. While a long-range electrostatics solver is attached, the
 frame also records its exact settings (`log/electrostatics/settings`) and
 exception list (`log/electrostatics/exceptions`) for restarts; see
-`electrostatics_from_gsd`.
+`electrostatics_from_gsd`. An attached lattice-dispersion solver is recorded the same way
+(`log/dispersion/settings`; see `dispersion_from_gsd`).
 Set `write_forces`, `write_unwrapped`, or `write_virial` to additionally store
 forces, unwrapped positions (requires `unwrapped_positions=true` in
 [`build_simulation`](@ref)), or the virial tensor. Output is written in
@@ -482,6 +483,14 @@ function write_gsd_frame!(h, st; diameter=nothing, mass=nothing, charge=nothing,
         exc = Electrostatics.exceptions_record(st.electrostatics)
         isempty(exc) || GSDFiles.write_chunk_raw!(h.user, "log/electrostatics/exceptions"; type_code=UInt8(10),
                                                   N=length(exc) ÷ 3, M=3, data=exc)
+    end
+    if hasproperty(st, :dispersion) && st.dispersion !== nothing
+        drec = Electrostatics.dispersion_settings_record(st.dispersion)
+        GSDFiles.write_chunk_raw!(h.user, "log/dispersion/settings"; type_code=UInt8(10),
+                                  N=length(drec), M=1, data=drec)
+        dexc = Electrostatics.dispersion_exceptions_record(st.dispersion)
+        isempty(dexc) || GSDFiles.write_chunk_raw!(h.user, "log/dispersion/exceptions"; type_code=UInt8(10),
+                                                   N=length(dexc) ÷ 3, M=3, data=dexc)
     end
     GSDFiles.write_particles_position!(h, T.(posM))
     if write_velocities

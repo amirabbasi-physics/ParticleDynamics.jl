@@ -18,9 +18,15 @@ abstract type DispersionForce <: Force end
 
 C²-continuous prolate lattice dispersion (the dispersion analogue of `ESP(continuity=:c2)`):
 the short-range part of `−c6/r⁶` and its first two derivatives vanish at `real_cutoff`, and a
-C² prolate window spreads `√c6ᵢ` onto the mesh. `real_cutoff` must equal the `LennardJones`
-cutoff; c6 must mix geometrically (one `LennardJones` epsilon/sigma, or a `PairTable` whose c6
-factorises). Bonded (LJ-excluded) pairs are removed from the mesh too.
+C² prolate window spreads `√c6ᵢ` onto the mesh. `real_cutoff` must equal the (single)
+`LennardJones` cutoff. Geometric c6 tables are split exactly; non-geometric (Lorentz–Berthelot)
+tables put `√c6ᵢᵢ √c6ⱼⱼ` on the mesh and keep the residual `−(c6ᵢⱼ − √c6ᵢᵢ √c6ⱼⱼ)/r⁶` in real
+space, C²-switched to zero between `lb_switch_fraction·real_cutoff` and `real_cutoff`.
+Bonded (LJ-excluded) pairs are removed from the mesh too.
+
+The default mesh spacing is `π r_c / u_disp` with `u_disp = u₀/0.78` (`u₀` the 1D bandlimit of
+the split's prolate): `Φ̂₆(k)` lacks the `1/k²` damping of Coulomb, so its mainlobe must sit
+well inside the window's alias-free band.
 """
 @kwdef struct DispersionESP <: DispersionForce
     real_cutoff = nothing
@@ -32,6 +38,7 @@ factorises). Bonded (LJ-excluded) pairs are removed from the mesh too.
     mesh_spacing = nothing
     influence::Symbol = :optimal
     alias_order::Int = 2
+    lb_switch_fraction::Float64 = 0.85
 end
 
 """
@@ -68,7 +75,7 @@ function dispersion_spec(f::DispersionESP, ::Type{T}=Float64) where {T<:Abstract
     c = f.split_shape === nothing ? Electrostatics.generalized_prolate_shape_for_tolerance(eps, 2) : Float64(f.split_shape)
     P = f.order === nothing ? c2_esp_order_for_tolerance(eps) : Int(f.order)
     c1 = f.window_shape === nothing ? c2_esp_window_shape(eps, P, T) : Float64(f.window_shape)
-    u0 = Electrostatics.generalized_prolate_bandlimit(Electrostatics.GeneralizedProlateFunction(c, 2))
+    u0 = Electrostatics.c2_dispersion_bandlimit(Electrostatics.GeneralizedProlateFunction(c, 2))
     spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? pi * rc / u0 : f.mesh_spacing
     f.influence in (:optimal, :deconvolution) ||
         throw(ArgumentError("DispersionESP influence must be :optimal or :deconvolution; got $(f.influence)."))
@@ -76,7 +83,8 @@ function dispersion_spec(f::DispersionESP, ::Type{T}=Float64) where {T<:Abstract
         split=Electrostatics.C2ProlateDispersionSplit(rc, c),
         window=Electrostatics.C2ProlateWindow(P, c1),
         mesh=f.mesh, mesh_spacing=spacing,
-        influence=f.influence === :optimal ? :c2_esp : :c2_esp_deconvolution, alias_order=f.alias_order)
+        influence=f.influence === :optimal ? :c2_esp : :c2_esp_deconvolution, alias_order=f.alias_order,
+        lb_switch_fraction=f.lb_switch_fraction)
 end
 
 function dispersion_spec(f::DispersionPME, ::Type{T}=Float64) where {T<:AbstractFloat}
@@ -93,3 +101,38 @@ end
 
 SimulationCore.attach_dispersion!(st::SimulationState{T}, f::DispersionForce) where {T} =
     SimulationCore.attach_dispersion!(st, dispersion_spec(f, T))
+
+"""
+    dispersion_from_settings(record) -> DispersionForce
+
+Rebuild the exact workflow descriptor from a settings record
+(`Electrostatics.dispersion_settings_record`); the stored mesh is used verbatim.
+"""
+function dispersion_from_settings(rec::AbstractVector{<:Real})
+    length(rec) >= 13 && rec[1] == 1.0 || throw(ArgumentError("Unsupported dispersion settings record."))
+    method = Int(rec[2])
+    rc = Float64(rec[3])
+    mesh = (Int(rec[7]), Int(rec[8]), Int(rec[9]))
+    if method == 1
+        return DispersionPME(; real_cutoff=rc, beta=Float64(rec[4]), real_space_tolerance=nothing,
+                             mesh=mesh, order=Int(rec[5]))
+    elseif method == 3 || method == 4
+        return DispersionESP(; real_cutoff=rc, tolerance=nothing, split_shape=Float64(rec[4]), order=Int(rec[5]),
+                             window_shape=Float64(rec[6]), mesh=mesh, alias_order=Int(rec[10]),
+                             influence=method == 3 ? :optimal : :deconvolution,
+                             lb_switch_fraction=Float64(rec[13]))
+    end
+    throw(ArgumentError("Unknown dispersion method code $(method)."))
+end
+
+"""
+    dispersion_from_gsd(path; frame=-1) -> DispersionForce or nothing
+
+Descriptor of the lattice-dispersion solver recorded in a GSD frame (`nothing` if the
+frame carries no dispersion record).
+"""
+function dispersion_from_gsd(path::AbstractString; frame::Integer=-1)
+    rec = read_gsd_log(path, "log/dispersion/settings"; frame=frame)
+    rec === nothing && return nothing
+    return dispersion_from_settings(rec)
+end

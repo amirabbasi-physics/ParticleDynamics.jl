@@ -35,11 +35,31 @@ end
     return v
 end
 
+# 64-bit deterministic fixed-point slot force accumulation (`force_accumulation = :fixed64`):
+# power-of-two scale `2^30` (`≈ 1.07e9`) gives `~9.3e-10` force resolution with `±2^60` clamp
+# per atomic add (`8×` headroom below `typemax(Int64)`), making slot accumulation associative
+# and bit-identical across warp schedules.
+const FIXED64_SCALE = Float32(1 << 30)
+const FIXED64_INV_SCALE = Float32(2.0^-30)
+const FIXED64_CLAMP = Float32(2.0^60)
+
+@inline function _to_fixed64(f::Float32)
+    s = f * FIXED64_SCALE
+    return isfinite(s) ? unsafe_trunc(Int64, round(clamp(s, -FIXED64_CLAMP, FIXED64_CLAMP))) : Int64(0)
+end
+
+@inline _acc_force(::AbstractMatrix{T}, v::T) where {T<:AbstractFloat} = v
+@inline _acc_force(::AbstractMatrix{Int64}, v::Float32) = _to_fixed64(v)
+
+@inline _read_force(fc::AbstractMatrix{T}, s, d::Integer, ::Type{T}) where {T<:AbstractFloat} = @inbounds fc[s, d]
+@inline _read_force(fc::AbstractMatrix{Int64}, s, d::Integer, ::Type{Float32}) =
+    (@inbounds Float32(fc[s, d])) * FIXED64_INV_SCALE
+
 function _cluster_pair_kernel!(fc, Ec, Vc, xs, ys, zs, qs, ts, s6, s12, sci, cjl, m8, xid, masks, counts,
                                box::Union{NTuple{3,T},AbstractVector{T}}, ljp, ntypes::Int32, lrc2u::T, irc6::T, coul::CP,
-                               disp::DPL, nsplit::Int32, m8out, rp2::T, ::Val{SPLIT}, vlj::Val{LJK}, vljx::Val{LJEXCL},
+                               disp::DPL, ljsw::LJSW, nsplit::Int32, m8out, rp2::T, ::Val{SPLIT}, vlj::Val{LJK}, vljx::Val{LJEXCL},
                                vc::Val{COUL}, ve::Val{E}, ::Val{SHIFT}, ::Val{PRUNE}, vtr,
-                               ::Val{VT}, vd::Val{DISP}=Val(false)) where {T,CP,DPL,SPLIT,LJK,LJEXCL,COUL,E,SHIFT,PRUNE,VT,DISP}
+                               ::Val{VT}, vd::Val{DISP}=Val(false)) where {T,CP,DPL,LJSW,SPLIT,LJK,LJEXCL,COUL,E,SHIFT,PRUNE,VT,DISP}
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
     tid = threadIdx().x - Int32(1)
     ti = tid & Int32(7); tj = tid >> Int32(3); w = tid >> Int32(5)
@@ -50,7 +70,7 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs, ys, zs, qs, ts, s6, s12, sci, cjl
     # every block after an outer-list overflow do nothing (uniform per block)
     @inbounds (S >= counts[CL_NS] || counts[CL_ERR] != Int32(0)) && return
     sxq = CuStaticSharedArray(NTuple{4,T}, SUPER)
-    sab = CuStaticSharedArray(NTuple{2,T}, (LJK == LJ_SEPARABLE || LJK == LJ_MIXED) ? SUPER : 1)
+    sab = CuStaticSharedArray(NTuple{2,T}, (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || DISP) ? SUPER : 1)
     stb = CuStaticSharedArray(Int32, SUPER)
     sljp = CuStaticSharedArray(NTuple{4,T}, LJK == LJ_TABLE_SHARED ? MAX_SHARED_TABLE : 1)
     xs = CUDA.Const(xs); ys = CUDA.Const(ys); zs = CUDA.Const(zs); qs = CUDA.Const(qs); ts = CUDA.Const(ts)
@@ -59,7 +79,11 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs, ys, zs, qs, ts, s6, s12, sci, cjl
     @inbounds begin
         a = S * Int32(SUPER) + tid + Int32(1)
         sxq[tid + 1] = (xs[a], ys[a], zs[a], qs[a])
-        (LJK == LJ_SEPARABLE || LJK == LJ_MIXED) && (sab[tid + 1] = (s6[a], s12[a]))
+        if LJK == LJ_SEPARABLE || LJK == LJ_MIXED
+            sab[tid + 1] = (s6[a], s12[a])
+        elseif DISP
+            sab[tid + 1] = (s6[a], zero(T))
+        end
         mix4e, _, mixf2, mixsh = LJK == LJ_MIXED ? ljp[1] : (zero(T), zero(T), zero(T), zero(T))
         (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL) && (stb[tid + 1] = (ts[a] - Int32(1)) * ntypes)
         if LJK == LJ_TABLE_SHARED
@@ -98,7 +122,7 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs, ys, zs, qs, ts, s6, s12, sci, cjl
             js = cj * Int32(CLUSTER) + tj + Int32(1)
             xj = xs[js]; yj = ys[js]; zj = zs[js]; qj = qs[js]
             tyj = (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL) ? ts[js] : Int32(0)
-            a6j = (LJK == LJ_SEPARABLE || LJK == LJ_MIXED) ? s6[js] : zero(T)
+            a6j = (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || DISP) ? s6[js] : zero(T)
             a12j = LJK == LJ_SEPARABLE ? s12[js] : zero(T)
             fjx = zero(T); fjy = zero(T); fjz = zero(T)
             ej = zero(T); vj1 = zero(T); vj2 = zero(T); vj3 = zero(T); vj4 = zero(T); vj5 = zero(T); vj6 = zero(T)
@@ -129,20 +153,22 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs, ys, zs, qs, ts, s6, s12, sci, cjl
                     rinv = CUDA.rsqrt(r2)
                     if LJK == LJ_TABLE_SHARED
                         c6, c12, lrc2, esh = sljp[stb[ii] + tyj]
+                        c6m = DISP ? sab[ii][1] * a6j : c6
                     elseif LJK == LJ_TABLE_GLOBAL
                         c6, c12, lrc2, esh = ljp[stb[ii] + tyj]
+                        c6m = DISP ? sab[ii][1] * a6j : c6
                     elseif LJK == LJ_SEPARABLE
                         a6i, a12i = sab[ii]
-                        c6 = a6i * a6j; c12 = a12i * a12j; lrc2 = lrc2u
+                        c6 = a6i * a6j; c12 = a12i * a12j; lrc2 = lrc2u; c6m = c6
                         # with lattice dispersion only the repulsion is shifted (the c6 part is C² at r_c)
                         esh = E ? (DISP ? c12 * irc6 * irc6 : (c12 * irc6 - c6) * irc6) : zero(T)
                     elseif LJK == LJ_MIXED
                         sij = T(0.5) * (sab[ii][1] + a6j); s2 = sij * sij; s6v = s2 * s2 * s2
-                        c6 = mix4e * s6v; c12 = c6 * s6v; lrc2 = mixf2 * s2; esh = mixsh
+                        c6 = mix4e * s6v; c12 = c6 * s6v; lrc2 = mixf2 * s2; esh = mixsh; c6m = c6
                     else
-                        c6 = zero(T); c12 = zero(T); lrc2 = zero(T); esh = zero(T)
+                        c6 = zero(T); c12 = zero(T); lrc2 = zero(T); esh = zero(T); c6m = zero(T)
                     end
-                    f, en = pair_force(r2, rinv, qi * qj, c6, c12, lrc2, esh, excluded, coul, vlj, vljx, vc, ve, disp, vd)
+                    f, en = pair_force(r2, rinv, qi * qj, c6, c12, lrc2, esh, excluded, coul, vlj, vljx, vc, ve, disp, vd, c6m, ljsw)
                     # padding (NaN coordinates) and the lower triangle of the
                     # diagonal tile contribute exact zeros
                     f = ifelse(ok, f, zero(T))
@@ -162,7 +188,7 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs, ys, zs, qs, ts, s6, s12, sci, cjl
             end
             (PRUNE && (tid & Int32(31)) == Int32(0)) && (m8out[Int32(2) * e - Int32(1) + w] = UInt8(pm))
             r = _reduce3(fjx, fjy, fjz, ti)
-            ti < Int32(3) && (Definitions.@red fc[js, ti + Int32(1)] += r)
+            ti < Int32(3) && (Definitions.@red fc[js, ti + Int32(1)] += _acc_force(fc, r))
             if E
                 rv1 = _reduce3(vj1, vj2, vj3, ti)
                 rv2 = _reduce3(vj4, vj5, vj6, ti)
@@ -190,7 +216,9 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs, ys, zs, qs, ts, s6, s12, sci, cjl
         if lane < Int32(8)
             Base.Cartesian.@nexprs 8 c -> begin
                 ai = S * Int32(SUPER) + Int32((c - 1) * 8) + lane + Int32(1)
-                Definitions.@red fc[ai, 1] += fxi_c; Definitions.@red fc[ai, 2] += fyi_c; Definitions.@red fc[ai, 3] += fzi_c
+                Definitions.@red fc[ai, 1] += _acc_force(fc, fxi_c)
+                Definitions.@red fc[ai, 2] += _acc_force(fc, fyi_c)
+                Definitions.@red fc[ai, 3] += _acc_force(fc, fzi_c)
                 if E
                     Definitions.@red Ec[ai] += ei_c
                     Definitions.@red Vc[ai, 1] += w1i_c; Definitions.@red Vc[ai, 2] += w2i_c; Definitions.@red Vc[ai, 3] += w3i_c
@@ -210,13 +238,17 @@ function _scatter_kernel!(fx, fy, fz, Epot, V, fc, Ec, Vc, perm, q, halfCself::T
                           s6s=nothing, halfdself=zero(T), ::Val{DISP}=Val(false)) where {T,E,CHARGED,ADD,DISP}
     s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     s > length(perm) && return
+    Z = eltype(fc)
     @inbounds begin
         i = perm[s]
         if i != Int32(0)
+            fxs = _read_force(fc, s, 1, T)
+            fys = _read_force(fc, s, 2, T)
+            fzs = _read_force(fc, s, 3, T)
             if ADD
-                fx[i] += fc[s, 1]; fy[i] += fc[s, 2]; fz[i] += fc[s, 3]
+                fx[i] += fxs; fy[i] += fys; fz[i] += fzs
             else
-                fx[i] = fc[s, 1]; fy[i] = fc[s, 2]; fz[i] = fc[s, 3]
+                fx[i] = fxs; fy[i] = fys; fz[i] = fzs
             end
             if E
                 ei = Ec[s]
@@ -234,7 +266,7 @@ function _scatter_kernel!(fx, fy, fz, Epot, V, fc, Ec, Vc, perm, q, halfCself::T
                 end
             end
         end
-        fc[s, 1] = zero(T); fc[s, 2] = zero(T); fc[s, 3] = zero(T)
+        fc[s, 1] = zero(Z); fc[s, 2] = zero(Z); fc[s, 3] = zero(Z)
         if E
             Ec[s] = zero(T)
             for k in 1:6

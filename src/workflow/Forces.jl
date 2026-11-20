@@ -41,18 +41,21 @@ Neighbor-list policy for workflow nonbonded forces.
 end
 
 """
-    ClusterPairList(; buffer=0.1, prune_buffer=nothing)
+    ClusterPairList(; buffer=0.1, prune_buffer=nothing, force_accumulation=:float32)
 
 Cluster-pair traversal for 3D Lennard-Jones (uniform or pair table) and
 real-space Coulomb: one fused kernel over a Newton-3 list of 8×8 particle
 tiles. The list radius is the largest
 interaction cutoff plus `buffer`; between rebuilds the list is pruned to the
 cutoff plus `prune_buffer` (default `buffer/2`). Bond exclusions of the vdW
-term are not supported (use `CellList`).
+term are not supported (use `CellList`). `force_accumulation=:fixed64` (Float32 states)
+accumulates the pair forces of each slot in 64-bit fixed point (`2⁻³⁰` resolution), so the
+summation is associative and the forces are bitwise reproducible across launches.
 """
 @kwdef struct ClusterPairList
     buffer::Float64 = 0.1
     prune_buffer::Union{Nothing,Float64} = nothing
+    force_accumulation::Symbol = :float32
 end
 
 """
@@ -264,6 +267,9 @@ function _neighbor_kwargs(force)
         kwargs[:skin] = Float64(spec.buffer)
         kwargs[:nonbonded_backend] = :cluster
         kwargs[:prune_buffer] = spec.prune_buffer
+        spec.force_accumulation in (:float32, :fixed64, :auto) ||
+            throw(ArgumentError("ClusterPairList force_accumulation must be :float32, :fixed64 or :auto."))
+        kwargs[:force_accumulation] = spec.force_accumulation
         # the cluster engine keeps its own list; no typed stencil list is built
         return kwargs, false
     end

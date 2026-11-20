@@ -12,7 +12,7 @@ since the build and re-pruned when it moved more than half the prune buffer
 since the last prune. `rmax` is the largest interaction cutoff; the list
 radius is `rmax + skin` and the prune radius `rmax + prune_buffer`.
 """
-mutable struct ClusterPairEngine{T,CP,DP}
+mutable struct ClusterPairEngine{T,CP,DP,SW}
     list::ClusterPairList{T}
     ljk::Int
     lj_excluded::Bool
@@ -32,6 +32,8 @@ mutable struct ClusterPairEngine{T,CP,DP}
     exj::Union{Nothing,CuVector{Int32}}
     exs::Union{Nothing,CuVector{T}}
     fc::CuMatrix{T}
+    fc_i64::CuMatrix{Int64}
+    use_fixed64::Bool
     Ec::CuVector{T}
     Vc::CuMatrix{T}
     source::Any            # identity of the objects the engine was built from
@@ -40,6 +42,7 @@ mutable struct ClusterPairEngine{T,CP,DP}
     dispersion::Bool            # lattice dispersion: the c6 term is split, the mesh carries its long range
     disp::DP                    # DispersionPolynomial (inert when `dispersion == false`)
     dselfc::T                   # Φ₆(0): self energy +½ Φ₆(0) s6ᵢ² per particle
+    ljsw::SW                    # C² short-range LJ switch (`LJClusterSwitch`, inert when MODE == 0)
 end
 
 """
@@ -57,9 +60,12 @@ beyond the bonded pairs.
 function ClusterPairEngine(::Type{T}, N::Integer, box::NTuple{3,<:Real}; lj=nothing, coulomb=nothing,
                            selfc::Real=0.0, rmax::Real, skin::Real, prune_buffer::Real=0.5 * skin,
                            exceptions=nothing, lj_excluded::Bool=false, corrections=nothing,
-                           source=nothing, dispersion=nothing, dselfc::Real=0.0) where {T}
+                           source=nothing, dispersion=nothing, dselfc::Real=0.0,
+                           ljsw=no_lj_switch(T), force_accumulation::Symbol=:float32) where {T}
     skin >= 0 && prune_buffer >= 0 && prune_buffer <= skin ||
         throw(ArgumentError("cluster pairs need 0 ≤ prune_buffer ≤ skin."))
+    force_accumulation in (:float32, :fixed64, :auto) ||
+        throw(ArgumentError("force_accumulation must be :float32, :fixed64 or :auto."))
     ljk = LJ_NONE
     ljp = CuVector{NTuple{4,T}}(undef, 1)
     ntypes = Int32(1)
@@ -94,19 +100,44 @@ function ClusterPairEngine(::Type{T}, N::Integer, box::NTuple{3,<:Real}; lj=noth
     exo, exj, exs = exceptions === nothing ? (nothing, nothing, nothing) : exceptions
     disp = dispersion === nothing ? no_dispersion(T) : dispersion
     if dispersion !== nothing
-        ljk == LJ_SEPARABLE || throw(ArgumentError(
-            "Lattice dispersion needs geometric c6 mixing with one Lennard-Jones cutoff (c6_ij = √c6_ii √c6_jj); " *
-            "Lorentz–Berthelot or per-pair cutoffs are not supported yet."))
-        isapprox(Float64(lrc2u), Float64(disp.rc2); rtol=1e-6) || throw(ArgumentError(
-            "The Lennard-Jones cutoff ($(sqrt(Float64(lrc2u)))) must equal the dispersion real_cutoff ($(sqrt(Float64(disp.rc2))))."))
-        irc6 = T(1 / Float64(lrc2u)^3)        # the repulsion shift c12/r_c¹² is always applied
+        if ljk == LJ_SEPARABLE
+            isapprox(Float64(lrc2u), Float64(disp.rc2); rtol=1e-6) || throw(ArgumentError(
+                "The Lennard-Jones cutoff ($(sqrt(Float64(lrc2u)))) must equal the dispersion real_cutoff ($(sqrt(Float64(disp.rc2))))."))
+            irc6 = T(1 / Float64(lrc2u)^3)        # the repulsion shift c12/r_c¹² is always applied
+        elseif ljk == LJ_TABLE_SHARED || ljk == LJ_TABLE_GLOBAL
+            s6_diag, rc2_tab = _table_dispersion_weights(lj.table, Int(ntypes))
+            isapprox(rc2_tab, Float64(disp.rc2); rtol=1e-6) || throw(ArgumentError(
+                "The Lennard-Jones cutoff ($(sqrt(rc2_tab))) must equal the dispersion real_cutoff ($(sqrt(Float64(disp.rc2))))."))
+            s6t = CuVector{T}(T.(s6_diag))
+            lrc2u = T(rc2_tab)
+            irc6 = T(1 / rc2_tab^3)
+            shifted = [let (c6, c12, rc2, _) = entry
+                           esh = (rc2 > zero(T) && (c6 != zero(T) || c12 != zero(T))) ? T(Float64(c12) / rc2_tab^6) : zero(T)
+                           (c6, c12, rc2, esh)
+                       end for entry in lj.table]
+            ljp = CuVector{NTuple{4,T}}(shifted)
+        else
+            throw(ArgumentError("Lattice dispersion requires uniform or pair-table Lennard-Jones with a single cutoff."))
+        end
     end
+    use_fixed64 = (T === Float32) && (force_accumulation in (:fixed64, :auto))
     list = ClusterPairList(N, box, T)
-    return ClusterPairEngine{T,typeof(coul),typeof(disp)}(list, ljk, lj_excluded, ljp, ntypes, s6t, s12t, lrc2u, irc6,
-                                             coulomb !== nothing, coul, T(selfc), T(rmax), T(skin), T(prune_buffer),
-                                             exo, exj, exs, CuMatrix{T}(undef, 0, 3), CuVector{T}(undef, 0),
-                                             CuMatrix{T}(undef, 0, 6), source, corrections, CUDA.zeros(Float64, 1),
-                                             dispersion !== nothing, disp, T(dselfc))
+    return ClusterPairEngine{T,typeof(coul),typeof(disp),typeof(ljsw)}(
+        list, ljk, lj_excluded, ljp, ntypes, s6t, s12t, lrc2u, irc6,
+        coulomb !== nothing, coul, T(selfc), T(rmax), T(skin), T(prune_buffer),
+        exo, exj, exs, CuMatrix{T}(undef, 0, 3), CuMatrix{Int64}(undef, 0, 3), use_fixed64,
+        CuVector{T}(undef, 0), CuMatrix{T}(undef, 0, 6), source, corrections,
+        CUDA.zeros(Float64, 1), dispersion !== nothing, disp, T(dselfc), ljsw)
+end
+
+# Diagonal √c6_aa and single cutoff² for arbitrary (e.g. Lorentz–Berthelot) LJ pair tables.
+function _table_dispersion_weights(table, n::Int)
+    c6_diag = [Float64(table[(a - 1) * n + a][1]) for a in 1:n]
+    any(<(0), c6_diag) && throw(ArgumentError("Lattice dispersion requires nonnegative diagonal c6 coefficients."))
+    rcs = unique(Float64(table[(a - 1) * n + b][3]) for a in 1:n, b in 1:n
+                 if table[(a - 1) * n + b][1] != 0 || table[(a - 1) * n + b][2] != 0)
+    length(rcs) <= 1 || throw(ArgumentError("Lattice dispersion requires a single cutoff across all active LJ pairs."))
+    return sqrt.(c6_diag), isempty(rcs) ? 0.0 : rcs[1]
 end
 
 # (√c6, √c12, cutoff²) per type when the table factorises with one cutoff for
@@ -132,10 +163,11 @@ function _pack!(eng::ClusterPairEngine{T}, rx, ry, rz, q, typ) where {T}
     th, bl = _launch1(L.nslot)
     charged = eng.coulomb && q !== nothing
     qq = charged ? q : L.qs
+    disptab = eng.dispersion && (eng.ljk == LJ_TABLE_SHARED || eng.ljk == LJ_TABLE_GLOBAL)
     @cuda threads=th blocks=bl _pack_kernel!(L.xs, L.ys, L.zs, L.qs, L.ts, L.s6, L.s12, L.perm, rx, ry, rz, qq, typ,
                                              eng.s6t, eng.s12t, L.xw0, L.yw0, L.zw0, L.rx0, L.ry0, L.rz0,
                                              L.geom, Val(charged), Val(eng.ljk == LJ_SEPARABLE), Val(false),
-                                             Val(eng.ljk == LJ_MIXED))
+                                             Val(eng.ljk == LJ_MIXED), Val(disptab))
     return nothing
 end
 
@@ -147,6 +179,9 @@ function setup!(eng::ClusterPairEngine{T}, box) where {T}
         eng.fc = CUDA.zeros(T, L.nslot, 3)
         eng.Ec = CUDA.zeros(T, L.nslot)
         eng.Vc = CUDA.zeros(T, L.nslot, 6)
+    end
+    if eng.use_fixed64 && size(eng.fc_i64, 1) != L.nslot
+        eng.fc_i64 = CUDA.zeros(Int64, L.nslot, 3)
     end
     return changed
 end
@@ -228,13 +263,17 @@ function enqueue_pairs!(eng::ClusterPairEngine{T}, compute_energy::Bool, ::Val{P
     L = eng.list
     rp2 = (eng.rmax + eng.prune_buffer)^2
     lst = PRUNE ? (L.scio, L.cjf, L.m8f, L.xido) : (L.sciw, L.cjw, L.m8w, L.xidw)
-    args = (eng.fc, eng.Ec, eng.Vc, L.xs, L.ys, L.zs, L.qs, L.ts, L.s6, L.s12, lst..., L.masks,
-            L.counts, L.geom, eng.ljp, eng.ntypes, eng.lrc2u, eng.irc6, eng.coul, eng.disp)
+    args = (_slot_forces(eng), eng.Ec, eng.Vc, L.xs, L.ys, L.zs, L.qs, L.ts, L.s6, L.s12, lst..., L.masks,
+            L.counts, L.geom, eng.ljp, eng.ntypes, eng.lrc2u, eng.irc6, eng.coul, eng.disp, eng.ljsw)
     _launch_cluster_kernel!(args, L.m8o, rp2, Val(eng.ljk), Val(eng.lj_excluded), Val(eng.coulomb),
                             Val(compute_energy), Val(true), Val(PRUNE), L.NSmax, eng.vtrace, Val(trace),
                             Val(eng.dispersion))
     return nothing
 end
+
+"""Slot force accumulator of the pair kernel: Float32/Float64 `fc`, or the deterministic Int64
+fixed-point `fc_i64` (`force_accumulation = :fixed64`)."""
+_slot_forces(eng::ClusterPairEngine) = eng.use_fixed64 ? eng.fc_i64 : eng.fc
 
 # Slot buffers → storage order (overwrites the force slot), self energy, the
 # scaled/out-of-list exception pairs and the bond-exclusion corrections.
@@ -243,7 +282,7 @@ function enqueue_scatter!(eng::ClusterPairEngine{T}, rx, ry, rz, q, fx, fy, fz, 
     L = eng.list
     th, bl = _launch1(L.nslot)
     charged = eng.coulomb && q !== nothing
-    @cuda threads=th blocks=bl _scatter_kernel!(fx, fy, fz, Epot, V, eng.fc, eng.Ec, eng.Vc, L.perm,
+    @cuda threads=th blocks=bl _scatter_kernel!(fx, fy, fz, Epot, V, _slot_forces(eng), eng.Ec, eng.Vc, L.perm,
                                                 charged ? q : L.qs, T(0.5) * eng.coul.C * eng.selfc,
                                                 Val(compute_energy), Val(charged), Val(add),
                                                 L.s6, T(0.5) * eng.dselfc, Val(eng.dispersion))

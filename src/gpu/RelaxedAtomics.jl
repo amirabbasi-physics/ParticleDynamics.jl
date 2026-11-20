@@ -7,7 +7,7 @@
 # which is what CUDA C's `atomicAdd` gives: a single fence-free `RED`/`ATOM` instruction.
 # The additions are the same; their order was already unspecified.
 
-for (T, lt, op) in ((Float32, "float", "fadd"), (Float64, "double", "fadd"), (Int32, "i32", "add")),
+for (T, lt, op) in ((Float32, "float", "fadd"), (Float64, "double", "fadd"), (Int32, "i32", "add"), (Int64, "i64", "add")),
     (AS, scope) in ((1, "device"), (3, "block"))
     ir = """define void @entry(ptr addrspace($AS) %p, $lt %v) #0 {
         %old = atomicrmw $op ptr addrspace($AS) %p, $lt %v syncscope("$scope") monotonic

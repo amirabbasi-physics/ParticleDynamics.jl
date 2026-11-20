@@ -377,7 +377,7 @@ end
 function _pack_kernel!(xs, ys, zs, qs, ts, s6s, s12s, perm, rx, ry, rz, q, typ, s6t, s12t,
                        xw0, yw0, zw0, rx0, ry0, rz0,
                        box::Union{NTuple{3,T},AbstractVector{T}}, ::Val{CHARGED}, ::Val{SEP}, ::Val{BUILD},
-                       ::Val{MIX}) where {T,CHARGED,SEP,BUILD,MIX}
+                       ::Val{MIX}, ::Val{DISPTAB}=Val(false)) where {T,CHARGED,SEP,BUILD,MIX,DISPTAB}
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
     s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     s > length(perm) && return
@@ -385,7 +385,7 @@ function _pack_kernel!(xs, ys, zs, qs, ts, s6s, s12s, perm, rx, ry, rz, q, typ, 
         i = perm[s]
         if i == Int32(0)
             xs[s] = T(NaN); ys[s] = T(NaN); zs[s] = T(NaN); qs[s] = zero(T); ts[s] = Int32(1)
-            if SEP || MIX
+            if SEP || MIX || DISPTAB
                 s6s[s] = zero(T); s12s[s] = zero(T)
             end
         else
@@ -404,6 +404,8 @@ function _pack_kernel!(xs, ys, zs, qs, ts, s6s, s12s, perm, rx, ry, rz, q, typ, 
             ts[s] = ty
             if SEP
                 s6s[s] = s6t[ty]; s12s[s] = s12t[ty]
+            elseif DISPTAB
+                s6s[s] = s6t[ty]
             elseif MIX   # per-particle σ (s6t holds σ by particle)
                 s6s[s] = s6t[i]
             end

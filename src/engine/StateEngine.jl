@@ -385,21 +385,22 @@ end
 _spec_signature(spec::BrownianFamily)=(typeof(spec).name.name,pointer(spec.params.gamma),
     pointer(spec.params.noise_scale),spec.params.dt)
 _spec_signature(spec)=(:unsupported,objectid(spec))
-_fingerprint(st,dt,spec)=(_spec_signature(spec),feature_signatures(st,spec),_fingerprint(st,dt)...)
+_fingerprint(st,dt,spec)=(_spec_signature(spec),feature_signatures(st,spec),_fingerprint(st,dt))
 _fingerprint(st,dt)=(map(a->a===nothing ? nothing : pointer(a),_particle_arrays(st)),
     map(a->a===nothing ? nothing : pointer(a),(st.sigma_particle,st.sigma_pair,st.epsilon_pair,st.rcut_pair)),
-    length(st.rx),_box(st),st.pair_lj,st.nb_kind,st.softrep,st.rcut_factor,st.vdw_modifier,st.vdw_switch_distance,
-    st.force_accumulation,st.mass,dt,st.reorder_interval,_feature_signature(st))
+    (length(st.rx),_box(st),st.pair_lj,st.nb_kind,st.softrep,st.rcut_factor,st.vdw_modifier,st.vdw_switch_distance,
+     st.force_accumulation,st.mass,dt,st.reorder_interval),
+    _feature_signature(st))
 
 # Everything `engine_supported` inspects besides coefficients: attaching any of
 # these changes the fingerprint and forces a fresh support check.
-_feature_signature(st)=(st.rz===nothing,st.nonbonded_backend,typeof(st.nbh),st.mass_particle===nothing,
+_feature_signature(st)=((st.rz===nothing,st.nonbonded_backend,typeof(st.nbh),st.mass_particle===nothing,
     st.bonds===nothing,st.bonding===nothing,st.bonded===nothing,st.charge===nothing,st.electrostatics===nothing,
-    st.dispersion===nothing,st.external_potential===nothing,st.freeze_mask===nothing,st.coll_enabled,st.rigid_water===nothing,
-    st.rx_unwrap===nothing,st.cluster===nothing,
-    st.cluster===nothing ? nothing : objectid(st.cluster),st.electrostatics===nothing ? nothing : objectid(st.electrostatics),
-    st.dispersion===nothing ? nothing : objectid(st.dispersion),
-    st.pressure_control===nothing ? nothing : objectid(st.pressure_control))
+    st.dispersion===nothing,st.external_potential===nothing,st.freeze_mask===nothing),
+    (st.coll_enabled,st.rigid_water===nothing,st.rx_unwrap===nothing,st.cluster===nothing,
+     st.cluster===nothing ? nothing : objectid(st.cluster),st.electrostatics===nothing ? nothing : objectid(st.electrostatics),
+     st.dispersion===nothing ? nothing : objectid(st.dispersion),
+     st.pressure_control===nothing ? nothing : objectid(st.pressure_control)))
 
 _thermostat(st,spec::SC.NVESpec)=nothing
 function _thermostat(st,spec::SC.CSVRSpec)

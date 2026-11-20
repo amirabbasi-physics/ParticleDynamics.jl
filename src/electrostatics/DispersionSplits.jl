@@ -141,14 +141,23 @@ function dispersion_long_range_correction(sp::C2ProlateDispersionSplit, s::Float
     inv_m5 = 1.0 / sp.m5
     rc6 = rc^6
     phi = (inv_m5 / rc6) * sum(sp.wu[j] * (sp.u[j]^5) * sp.pf(t * sp.u[j]) for j in eachindex(sp.u))
-    if t < 1e-4
-        h = 1e-4
-        d2 = (sp.pf(h) - 2.0 * sp.pf(0.0) + sp.pf(-h)) / (h * h)
+    if t < 1e-7
+        d2 = prolate_second_derivative_zero(sp.pf)
         return phi, -(inv_m5 / (rc6 * rc * rc)) * (d2 / 8.0)
     end
     dp = sum(sp.wu[j] * (sp.u[j]^6) * prolate_derivative(sp.pf, t * sp.u[j]) for j in eachindex(sp.u))
     return phi, -(inv_m5 / (rc6 * rc * r)) * dp
 end
+
+"""
+    c2_dispersion_bandlimit(pf::GeneralizedProlateFunction) -> Float64
+
+Effective dimensionless spectral bandlimit `u = k r_c` for `C2ProlateDispersionSplit`.
+Unlike `1/r` Coulomb (`4π/k²`), the 3D dispersion kernel `Φ̂₆(k)` has no `1/k²`
+damping, so placing the mesh Nyquist wavevector at `u₀ / 0.78` keeps the `Φ̂₆(k)`
+mainlobe outside the `C2ProlateWindow` first alias passband `2π − θ`.
+"""
+c2_dispersion_bandlimit(pf::GeneralizedProlateFunction) = generalized_prolate_bandlimit(pf) / 0.78
 
 """
     dispersion_beta_from_tolerance(cutoff, tol) -> β
