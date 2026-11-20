@@ -160,8 +160,8 @@ function tune_dispersion(st::SimulationState{T}, force::DispersionESP; target::R
                Electrostatics.solver_mesh(st.dispersion)
     end
     relerr(a, b) = begin
-        num = sum(abs2, a[1] .- b[1]) + sum(abs2, a[2] .- b[2]) + sum(abs2, a[3] .- b[3])
-        den = sum(abs2, b[1]) + sum(abs2, b[2]) + sum(abs2, b[3])
+        num = Base.sum(abs2, a[1] .- b[1]) + Base.sum(abs2, a[2] .- b[2]) + Base.sum(abs2, a[3] .- b[3])
+        den = Base.sum(abs2, b[1]) + Base.sum(abs2, b[2]) + Base.sum(abs2, b[3])
         den > 0 ? sqrt(num / den) : 0.0
     end
     try
