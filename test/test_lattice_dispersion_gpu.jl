@@ -248,9 +248,49 @@ end
     @test relrms(Float64.(fx[1]), Float64.(ff[1])) < 2e-6
     st = build_simulation(; N=8, box=(3.0, 3.0, 3.0), nonbonded=:lj, cutoff=1.0, precision=:f32,
                           use_neighborlist=false, force_accumulation=:fixed64)
-    @test st.force_accumulation === :fixed64
+    @test force_accumulation(st) === :fixed64
+    set_force_accumulation!(st, :float32)
+    @test force_accumulation(st) === :float32
+    @test_throws ArgumentError set_force_accumulation!(st, :bogus)
     @test_throws ArgumentError build_simulation(; N=8, box=(3.0, 3.0, 3.0), nonbonded=:lj, cutoff=1.0,
                                                 precision=:f32, force_accumulation=:bogus)
+    # Overlap clamp safety: two particles nearly on top of each other stay finite without Int64 wraparound
+    st_ov = build_simulation(; N=2, box=(4.0, 4.0, 4.0), nonbonded=:lj, epsilon=1.0f0, sigma=1.0f0, cutoff=1.2f0,
+                             skin=0.1f0, precision=:f32, use_neighborlist=false, nonbonded_backend=:cluster,
+                             force_accumulation=:fixed64)
+    copyto!(st_ov.rx, Float32[0.0, 0.05]); copyto!(st_ov.ry, Float32[0.0, 0.0]); copyto!(st_ov.rz, Float32[0.0, 0.0])
+    SC.evaluate_forces_into_f!(st_ov, false)
+    fx_ov = Array(st_ov.fx)
+    @test all(isfinite, fx_ov) && fx_ov[1] < 0f0 && fx_ov[2] > 0f0 && fx_ov[1] == -fx_ov[2]
+    st = nothing; st_ov = nothing; GC.gc(); CUDA.reclaim()
+end
+
+# ------------------------------------------------------------------------------
+# tune_dispersion & workflow co-gridding of C² ESP + DispersionESP
+# ------------------------------------------------------------------------------
+@testset "tune_dispersion and workflow co-gridding" begin
+    R, L = lattice(8, 0.45; seed=31)
+    N = size(R, 2)
+    st = build_simulation(; N=N, box=L, nonbonded=:lj, epsilon=0.65, sigma=0.3166, cutoff=0.9, skin=0.1,
+                          cap=Int32(256), precision=:f64, spatial_reorder=false, use_neighborlist=false)
+    copyto!(st.rx, R[1, :]); copyto!(st.ry, R[2, :]); copyto!(st.rz, R[3, :])
+    tuned = tune_dispersion(st, DispersionESP(real_cutoff=0.9); target=1e-4)
+    @test tuned.relative_force_error <= 1e-4
+    @test st.dispersion === nothing                                     # restored previous state
+    # Workflow co-gridding puts ESP(continuity=:c2) + DispersionESP on a compatible shared mesh/window
+    q = [isodd(i) ? 0.4 : -0.4 for i in 1:N]
+    sys = ParticleSystem(Matrix(R'); box=L, charges=q)
+    comp = ParticleDynamics.Workflow.compile_forces(sys, [
+        LennardJones(epsilon=0.65, sigma=0.3166, cutoff=0.9, pairs=:neighborlist,
+                     neighborlist=ClusterPairList(buffer=0.1, force_accumulation=:fixed64)),
+        ESP(coulomb_prefactor=138.935, real_cutoff=0.9, tolerance=1e-4, continuity=:c2),
+        DispersionESP(real_cutoff=0.9, tolerance=1e-3),
+    ]; precision=:f32)
+    @test comp.build_kwargs[:force_accumulation] === :fixed64
+    @test comp.metadata[:electrostatics].mesh == comp.metadata[:dispersion].mesh
+    @test comp.metadata[:electrostatics].window.order == comp.metadata[:dispersion].window.order
+    @test comp.metadata[:electrostatics].window.shape == comp.metadata[:dispersion].window.shape
+    st = nothing; GC.gc(); CUDA.reclaim()
 end
 
 # ------------------------------------------------------------------------------

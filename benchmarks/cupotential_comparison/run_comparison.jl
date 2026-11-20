@@ -32,13 +32,17 @@ const QUICK = get(ENV, "PD_BENCH_QUICK", "0") == "1"
 const BENCH_STEPS = QUICK ? 400 : 2_000
 const DRIFT_STEPS = QUICK ? 5_000 : 50_000
 const SKIP_DRIFT = get(ENV, "PD_BENCH_SKIP_DRIFT", "0") == "1"
+const BENCH_SKIN = parse(Float64, get(ENV, "PD_BENCH_SKIN", "0.20"))
+const BENCH_INTERVALS = let s = strip(get(ENV, "PD_BENCH_INTERVALS", ""))
+    isempty(s) ? nothing : Tuple(parse.(Int, split(s, ",")))
+end
 const OUT_DIR = joinpath(@__DIR__, "results")
 mkpath(OUT_DIR)
 const DT = 0.002
 
 device_name = CUDA.name(CUDA.device())
 println("=== ParticleDynamics comparison: legacy vs native C² solvers ===")
-println("GPU: $(device_name) | Quick mode: $(QUICK)")
+println("GPU: $(device_name) | Quick: $(QUICK) | skin=$(BENCH_SKIN) nm | list_intervals=$(BENCH_INTERVALS)")
 
 coul(f) = ESP(; coulomb_prefactor=COULOMB_NM_KJMOL, f...)
 
@@ -113,7 +117,8 @@ function configurations()
         ("C2_ESP+DispESP_rc0.65_fixed64", 0.65, native(0.65, 1e-4)),
         ("C2_ESP+DispESP1e-3_rc0.70_coulmesh", 0.70, native(0.70, 1e-4; dtol=1e-3, fused=:coulomb)),
         ("C2_ESP+DispESP1e-3_rc0.65_coulmesh", 0.65, native(0.65, 1e-4; dtol=1e-3, fused=:coulomb)),
-        ("C2_ESP3e-4+DispESP1e-3_rc0.70_coulmesh", 0.70, native(0.70, 3e-4; dtol=1e-3, fused=:coulomb)),
+        ("C2_ESP+DispESP1e-3_rc0.60_coulmesh", 0.60, native(0.60, 1e-4; dtol=1e-3, fused=:coulomb)),
+        ("C2_ESP3e-4+DispESP1e-3_rc0.65_coulmesh", 0.65, native(0.65, 3e-4; dtol=1e-3, fused=:coulomb)),
     ]
 end
 const CONFIG_FILTER = get(ENV, "PD_BENCH_CONFIGS", "")
@@ -121,10 +126,12 @@ selected_configs() = isempty(CONFIG_FILTER) ? configurations() :
     filter(c -> any(p -> occursin(p, c[1]), split(CONFIG_FILTER, ",")), configurations())
 
 const ALL_SUITES = [
-    (name="nacl_10k", maker=(T; kw...) -> make_nacl_melt(T; ncell=11, kw...)),
-    (name="spce_30k", maker=(T; kw...) -> make_spce_water(T; nx=22, ny=22, nz=21, kw...)),
-    (name="slab_15k", maker=(T; kw...) -> make_spce_slab(T; nx=16, ny=16, nz_film=20, kw...)),
-    (name="spce_96k", maker=(T; kw...) -> make_spce_water(T; nx=32, ny=32, nz=32, kw...)),
+    (name="nacl_10k",    maker=(T; kw...) -> make_nacl_melt(T; ncell=11, skin=BENCH_SKIN, kw...)),
+    (name="nacl_64k",    maker=(T; kw...) -> make_nacl_melt(T; ncell=20, skin=BENCH_SKIN, kw...)),
+    (name="spce_30k",    maker=(T; kw...) -> make_spce_water(T; nx=22, ny=22, nz=21, skin=BENCH_SKIN, kw...)),
+    (name="slab_15k",    maker=(T; kw...) -> make_spce_slab(T; nx=16, ny=16, nz_film=20, skin=BENCH_SKIN, kw...)),
+    (name="spce_96k",    maker=(T; kw...) -> make_spce_water(T; nx=32, ny=32, nz=32, skin=BENCH_SKIN, kw...)),
+    (name="polymer_32k", maker=(T; kw...) -> make_charged_polymer_melt(T; skin=BENCH_SKIN, kw...)),
 ]
 selected = split(get(ENV, "PD_BENCH_SUITES", "nacl_10k,spce_30k,slab_15k"), ",")
 suites = filter(s -> s.name in selected, ALL_SUITES)
@@ -141,6 +148,10 @@ for suite in suites
         local st, meta
         try
             st, meta = suite.maker(T; kwfn(T, box)...)
+            if BENCH_INTERVALS !== nothing
+                set_nonbonded_backend!(st, :cluster; skin=BENCH_SKIN, prune_buffer=0.5 * BENCH_SKIN,
+                                       list_intervals=BENCH_INTERVALS)
+            end
         catch err
             @warn "configuration failed to build" suite.name label exception=(err, catch_backtrace())
             continue

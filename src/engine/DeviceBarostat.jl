@@ -328,8 +328,8 @@ function sync_device_box!(e, st)
     st.box3 = box
     e.run.neighbors.box = box
     b.eng.list.box = box
-    b.solver === nothing || (b.solver.box = Float64.(box))
-    b.dsolver === nothing || (b.dsolver.box = Float64.(box))
+    b.solver === nothing || (b.solver.box = Float64.(box); ES._refresh_background!(b.solver))
+    b.dsolver === nothing || (b.dsolver.box = Float64.(box); ES._refresh_dispersion_zero_mode!(b.dsolver))
     e.graph_box = box   # the graphs read the device box: no recapture
     return nothing
 end

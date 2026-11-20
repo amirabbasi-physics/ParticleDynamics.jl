@@ -530,7 +530,43 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
 
     if !isempty(dispersion)
         length(system.box) == 3 || throw(ArgumentError("Lattice dispersion requires a 3D ParticleSystem."))
-        disp_spec = dispersion_spec(only(dispersion), T)
+        dforce = only(dispersion)
+        disp_spec = dispersion_spec(dforce, T)
+        # Co-grid C² ESP + DispersionESP automatically when neither pins conflicting mesh/window,
+        # activating the fused dual-mesh (q, √c6) pipeline in ClusterBackend.
+        if elec_spec !== nothing && dforce isa DispersionESP
+            eforce = only(electrostatic)
+            if eforce isa ESP && eforce.continuity === :c2 &&
+               eforce.mesh === nothing && dforce.mesh === nothing &&
+               eforce.order === nothing && dforce.order === nothing &&
+               eforce.window_shape === nothing && dforce.window_shape === nothing
+                Kq = Electrostatics.resolve_mesh(elec_spec, system.box)
+                Kd = Electrostatics.resolve_mesh(disp_spec, system.box)
+                K = max.(Kq, Kd)
+                P = max(elec_spec.window.order, disp_spec.window.order)
+                c1 = max(elec_spec.window.shape, disp_spec.window.shape)
+                win = Electrostatics.C2ProlateWindow(P, c1)
+                elec_spec = Electrostatics.ElectrostaticsSpec(;
+                    coulomb_prefactor=elec_spec.coulomb_prefactor,
+                    relative_permittivity=elec_spec.relative_permittivity,
+                    real_cutoff=elec_spec.real_cutoff, split=elec_spec.split, window=win,
+                    mesh=K, influence=elec_spec.influence, alias_order=elec_spec.alias_order,
+                    net_charge=elec_spec.net_charge, boundary=elec_spec.boundary,
+                    real_space_modifier=elec_spec.real_space_modifier,
+                    net_charge_tolerance=elec_spec.net_charge_tolerance)
+                disp_spec = Electrostatics.DispersionSpec(;
+                    real_cutoff=disp_spec.real_cutoff, split=disp_spec.split, window=win,
+                    mesh=K, influence=disp_spec.influence, alias_order=disp_spec.alias_order,
+                    real_space_modifier=disp_spec.real_space_modifier,
+                    lb_switch_fraction=disp_spec.lb_switch_fraction)
+                exc = metadata[:electrostatic_exceptions]
+                q = copy(system.charges)
+                # Replace the electrostatics attachment hook so the co-gridded spec is attached.
+                pop!(post_build_hooks)
+                push!(post_build_hooks, st -> SimulationCore.attach_electrostatics!(st, elec_spec; charges=q, exceptions=exc))
+                metadata[:electrostatics] = elec_spec
+            end
+        end
         push!(post_build_hooks, st -> SimulationCore.attach_dispersion!(st, disp_spec))
         metadata[:dispersion] = disp_spec
     end

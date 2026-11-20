@@ -46,7 +46,7 @@ export velocityverlet, baoab, baoa, gsm, eulerheun, eulermaruyama, nve, nosehoov
 export AbstractExternalPotential, external_forces!, attach_external_potential!, detach_external_potential!
 export attach_electrostatics!, detach_electrostatics!, set_charges!, charges, electrostatic_energy, set_box!
 export attach_dispersion!, detach_dispersion!, dispersion_energy
-export set_nonbonded_backend!, nonbonded_backend, set_vdw_modifier!, vdw_modifier
+export set_nonbonded_backend!, nonbonded_backend, set_vdw_modifier!, vdw_modifier, set_force_accumulation!, force_accumulation
 export attach_rigid_water!, kinetic_dof, constraint_virial_trace, molecular_virial_trace,
        attach_pressure_control!, detach_pressure_control!
 export EvaluationRequest, evaluate_configuration!, total_potential_energy, total_virial_trace, total_configurational_virial

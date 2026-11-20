@@ -89,7 +89,7 @@ using .SimulationCore: velocityverlet, baoab, baoa, gsm, eulerheun, eulermaruyam
 using .SimulationCore: AbstractExternalPotential, external_forces!, attach_external_potential!, detach_external_potential!
 using .SimulationCore: attach_electrostatics!, detach_electrostatics!, set_charges!, charges, electrostatic_energy, set_box!
 using .SimulationCore: attach_dispersion!, detach_dispersion!, dispersion_energy
-using .SimulationCore: set_nonbonded_backend!, nonbonded_backend, set_vdw_modifier!, vdw_modifier
+using .SimulationCore: set_nonbonded_backend!, nonbonded_backend, set_vdw_modifier!, vdw_modifier, set_force_accumulation!, force_accumulation
 using .SimulationCore: attach_rigid_water!, kinetic_dof, constraint_virial_trace, molecular_virial_trace,
     attach_pressure_control!, detach_pressure_control!
 using .SimulationCore: EvaluationRequest, evaluate_configuration!, total_potential_energy, total_virial_trace, total_configurational_virial
@@ -111,7 +111,7 @@ using .Workflow: Simulation, ParticleSystem, Particles, Topology, PeriodicBox,
     HarmonicAngleForce, CosineSquaredAngleForce, UreyBradleyAngleForce, PeriodicDihedralForce, OPLSDihedralForce,
     RyckaertBellemansDihedralForce, HarmonicImproperForce, PeriodicImproperForce,
     ElectrostaticsForce, PME, PPPM, ESP, electrostatics_spec, electrostatics_from_gsd, tune_electrostatics,
-    DispersionForce, DispersionESP, DispersionPME, dispersion_spec, dispersion_from_gsd,
+    DispersionForce, DispersionESP, DispersionPME, dispersion_spec, dispersion_from_gsd, tune_dispersion,
     Integrator, Method, VelocityVerlet, BAOAB, BAOA, GSM, EulerHeun, EulerMaruyama, OUSpectrum,
     Barostat, StochasticCellRescaling, MonteCarloBarostat, barostat_diagnostics, barostat_state_record, restore_barostat!,
     ConstantVolume, Langevin, Brownian, ActiveOrnsteinUhlenbeck,
@@ -153,7 +153,7 @@ export Filters, BondedForces, ParticleGroups, Thermostats, SimulationCore,
        # Dynamic cell
        set_cell_and_positions!, set_cell_and_molecules!, cell_volume, cell_supported, total_kinetic_energy, mechanical_pressure,
        # Long-range electrostatics (low level)
-       Electrostatics, ClusterPairs, set_nonbonded_backend!, nonbonded_backend, set_vdw_modifier!, vdw_modifier, attach_electrostatics!, detach_electrostatics!, set_charges!, charges, electrostatic_energy, set_box!,
+       Electrostatics, ClusterPairs, set_nonbonded_backend!, nonbonded_backend, set_vdw_modifier!, vdw_modifier, set_force_accumulation!, force_accumulation, attach_electrostatics!, detach_electrostatics!, set_charges!, charges, electrostatic_energy, set_box!,
        # Writers
        CSVWriter, XYZWriter,
        write_xyz!, write_observables_csv!, gsd_open, gsd_close, write_gsd_frame!, read_gsd_frame!, read_gsd_log,
@@ -173,7 +173,7 @@ export Filters, BondedForces, ParticleGroups, Thermostats, SimulationCore,
        HarmonicAngleForce, CosineSquaredAngleForce, UreyBradleyAngleForce, PeriodicDihedralForce, OPLSDihedralForce,
        RyckaertBellemansDihedralForce, HarmonicImproperForce, PeriodicImproperForce,
        ElectrostaticsForce, PME, PPPM, ESP, electrostatics_spec, electrostatics_from_gsd, tune_electrostatics,
-       DispersionForce, DispersionESP, DispersionPME, dispersion_spec, dispersion_from_gsd,
+       DispersionForce, DispersionESP, DispersionPME, dispersion_spec, dispersion_from_gsd, tune_dispersion,
        attach_dispersion!, detach_dispersion!, dispersion_energy,
        Integrator, Method, VelocityVerlet, BAOAB, BAOA, GSM, EulerHeun, EulerMaruyama, OUSpectrum,
        Barostat, StochasticCellRescaling, MonteCarloBarostat, barostat_diagnostics, barostat_state_record, restore_barostat!,

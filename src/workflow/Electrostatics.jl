@@ -253,15 +253,20 @@ electrostatics_spec(f::ElectrostaticsForce, ::Type{<:AbstractFloat}) = electrost
 
 function c2_esp_order_for_tolerance(eps::Real)
     d = -log10(Float64(eps))
-    d <= 3.35 && return 6
-    d <= 4.35 && return 7
-    d <= 5.05 && return 8
+    d <= 4.15 && return 5
+    d <= 4.75 && return 6
+    d <= 5.35 && return 7
+    d <= 6.35 && return 8
     c1 = Electrostatics.generalized_prolate_shape_for_tolerance(Float64(eps) / 2, 3)
     return clamp(Electrostatics.max_c2_prolate_order(c1) - 1, 8, 16)
 end
 
 function c2_esp_window_shape(eps::Real, P::Integer, ::Type{T}) where {T<:AbstractFloat}
-    c1 = Electrostatics.generalized_prolate_shape_for_tolerance(Float64(eps) / 2, 3)
+    c_tol = Electrostatics.generalized_prolate_shape_for_tolerance(Float64(eps) / 2, 3)
+    # At fixed stencil width P <= 8, tightening c₁ to 2P − 0.5 narrows the window's alias
+    # passband (halving force error at P = 5..7) while keeping Nyquist attenuation well above
+    # Float32 resolution and sidelobes below ε/2.
+    c1 = P <= 8 ? min(c_tol, 2.0 * Float64(P) - 0.5) : c_tol
     Electrostatics.c2_window_resolved(P, c1, T) && P <= Electrostatics.max_c2_prolate_order(c1) && return c1
     lo = c1
     hi = c1 + 0.5

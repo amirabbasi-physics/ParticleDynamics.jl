@@ -136,3 +136,60 @@ function dispersion_from_gsd(path::AbstractString; frame::Integer=-1)
     rec === nothing && return nothing
     return dispersion_from_settings(rec)
 end
+
+"""
+    tune_dispersion(st, force::DispersionESP; target, reference_tolerance=max(target / 1000, 1e-8))
+        -> (force, mesh, relative_force_error)
+
+Measure the relative RMS force error of `force` on `st` against a tight `DispersionESP`
+reference at the same cutoff, and return a `DispersionESP` descriptor whose measured error
+is at or below `target` (using the coarsest mesh that meets `target`). Restores `st`'s
+previous dispersion state before returning.
+"""
+function tune_dispersion(st::SimulationState{T}, force::DispersionESP; target::Real,
+                         reference_tolerance::Real=max(Float64(target) / 1000, T === Float32 ? 1e-6 : 1e-8)) where {T}
+    0 < target < 1 || throw(ArgumentError("tune_dispersion target must lie in (0, 1)."))
+    st.rz === nothing && throw(ArgumentError("tune_dispersion needs a 3D state."))
+    rc = _dispersion_cutoff(force)
+    s0 = st.dispersion
+    nb0 = st.nonbonded_backend
+    function eval_forces(f)
+        SimulationCore.attach_dispersion!(st, dispersion_spec(f, T))
+        SimulationCore.evaluate_forces_into_f!(st, false)
+        return (Float64.(Array(st.fx)), Float64.(Array(st.fy)), Float64.(Array(st.fz))),
+               Electrostatics.solver_mesh(st.dispersion)
+    end
+    relerr(a, b) = begin
+        num = sum(abs2, a[1] .- b[1]) + sum(abs2, a[2] .- b[2]) + sum(abs2, a[3] .- b[3])
+        den = sum(abs2, b[1]) + sum(abs2, b[2]) + sum(abs2, b[3])
+        den > 0 ? sqrt(num / den) : 0.0
+    end
+    try
+        fref = DispersionESP(real_cutoff=rc, tolerance=Float64(reference_tolerance),
+                             lb_switch_fraction=force.lb_switch_fraction)
+        Fref, _ = eval_forces(fref)
+        # Try candidate tolerances from loose to tight and pick the coarsest meeting `target`.
+        cands = Float64[1e-2, 3e-3, 1e-3, 3e-4, 1e-4, 3e-5, 1e-5, 3e-6, 1e-6]
+        best = nothing
+        for tol in cands
+            f = DispersionESP(real_cutoff=rc, tolerance=tol, influence=force.influence,
+                              alias_order=force.alias_order, lb_switch_fraction=force.lb_switch_fraction)
+            try
+                F, mesh = eval_forces(f)
+                err = relerr(F, Fref)
+                best = (force=f, mesh=mesh, relative_force_error=err)
+                err <= Float64(target) && return best
+            catch
+                continue
+            end
+        end
+        return best === nothing ? error("tune_dispersion could not evaluate any candidate tolerance.") : best
+    finally
+        if s0 === nothing
+            SimulationCore.detach_dispersion!(st)
+            nb0 === :ell && SimulationCore.set_nonbonded_backend!(st, :ell)
+        else
+            SimulationCore.attach_dispersion!(st, s0.spec)
+        end
+    end
+end

@@ -275,6 +275,32 @@ Current Lennard-Jones cutoff modifier (`:none`, `:potential_shift`, `:force_swit
 vdw_modifier(st::SimulationState) = st.vdw_modifier
 vdw_switch_distance(st::SimulationState) = st.vdw_switch_distance
 
+"""
+    set_force_accumulation!(st, mode) -> st
+
+Set the slot force accumulation mode of the `:cluster` nonbonded backend:
+- `:float32` (default): native floating-point relaxed atomics;
+- `:fixed64` / `:auto`: deterministic 64-bit integer fixed-point accumulation on `Float32` states
+  (`2⁻³⁰` resolution, clamped at `±2⁶⁰` per atomic add; bitwise reproducible across launches).
+"""
+function set_force_accumulation!(st::SimulationState, mode::Symbol)
+    mode in (:float32, :fixed64, :auto) ||
+        throw(ArgumentError("force_accumulation must be :float32, :fixed64 or :auto."))
+    st.force_accumulation === mode && return st
+    _drop_engine!(st.engine, st)
+    st.force_accumulation = mode
+    st.cluster = nothing
+    invalidate_forces!(st)
+    return st
+end
+
+"""
+    force_accumulation(st) -> Symbol
+
+Current cluster-pair slot force accumulation mode (`:float32`, `:fixed64`, or `:auto`).
+"""
+force_accumulation(st::SimulationState) = st.force_accumulation
+
 function _slot_of_kernel!(slot_of, tag)
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     i <= length(tag) && (@inbounds slot_of[tag[i]] = Int32(i))

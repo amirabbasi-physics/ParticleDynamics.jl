@@ -57,6 +57,14 @@ function get_dual_workspace(sq::ElectrostaticsSolver{T}, sd::DispersionSolver{T}
     return w::DualMeshWorkspace{T}
 end
 
+@inline _zspread_off!(grid, base, zoff::NTuple{P,Int32}, q12, w3::NTuple{P}) where {P} =
+    (ntuple(j -> (Definitions.@red grid[base + zoff[j]] += q12 * w3[j]; nothing), Val(P)); nothing)
+
+@inline function _zgather_off(grid, base, zoff::NTuple{P,Int32}, w3::NTuple{P,T}, d3::NTuple{P,T}) where {P,T}
+    c = ntuple(j -> (@inbounds grid[base + zoff[j]]), Val(P))
+    return sum(ntuple(j -> w3[j] * c[j], Val(P))), sum(ntuple(j -> d3[j] * c[j], Val(P)))
+end
+
 function _spread_dual_lines_kernel!(grid_q, grid_d, rx, ry, rz, q, s6, order,
                                     box, K1::Int32, K2::Int32, K3::Int32, stencil::S) where {S}
     T = eltype(rx)
@@ -75,6 +83,7 @@ function _spread_dual_lines_kernel!(grid_q, grid_d, rx, ry, rz, q, s6, order,
         k1 = _window_base(stencil, u1); k2 = _window_base(stencil, u2); k3 = _window_base(stencil, u3)
         w3 = ntuple(k -> _lane_shfl(wl[3], o[3] + Int32(k)), Val(P))
         stride = K1 * K2
+        zoff = ntuple(j -> stride * _wrap_node(k3 + Int32(j - 1), K3), Val(P))
         for r in 0:cld(P * P, MESH_LANES) - 1
             l = lane + Int32(r * MESH_LANES)
             j1 = l % Int32(P); j2 = min(l ÷ Int32(P), Int32(P - 1))
@@ -83,8 +92,8 @@ function _spread_dual_lines_kernel!(grid_q, grid_d, rx, ry, rz, q, s6, order,
                 n1 = _wrap_node(k1 + j1, K1); n2 = _wrap_node(k2 + j2, K2)
                 base = n1 + K1 * n2 + Int32(1)
                 wxy = wx * wy
-                qi != zero(T) && _zspread!(grid_q, base, stride, k3, K3, qi * wxy, w3)
-                s6i != zero(T) && _zspread!(grid_d, base, stride, k3, K3, s6i * wxy, w3)
+                qi != zero(T) && _zspread_off!(grid_q, base, zoff, qi * wxy, w3)
+                s6i != zero(T) && _zspread_off!(grid_d, base, zoff, s6i * wxy, w3)
             end
         end
     end
@@ -142,6 +151,7 @@ function _gather_ad_dual_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6, orde
         w3 = ntuple(k -> _lane_shfl(wl[3], o[3] + Int32(k)), Val(P))
         d3 = ntuple(k -> _lane_shfl(dl[3], o[3] + Int32(k)), Val(P))
         stride = K1 * K2
+        zoff = ntuple(j -> stride * _wrap_node(k3 + Int32(j - 1), K3), Val(P))
         has_any = active && ((qi != zero(T)) | (s6i != zero(T)))
         for r in 0:cld(P * P, MESH_LANES) - 1
             l = lane + Int32(r * MESH_LANES)
@@ -153,13 +163,15 @@ function _gather_ad_dual_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6, orde
                 base = n1 + K1 * n2 + Int32(1)
                 w12 = wx * wy; dxwy = dx * wy; wxdy = wx * dy
                 if qi != zero(T)
-                    sq0, sqz = _zgather(grid_q, base, stride, k3, K3, w3, d3)
-                    phiq = muladd(w12, sq0, phiq); gqz = muladd(w12, sqz, gqz)
+                    sq0, sqz = _zgather_off(grid_q, base, zoff, w3, d3)
+                    ENERGY && (phiq = muladd(w12, sq0, phiq))
+                    gqz = muladd(w12, sqz, gqz)
                     gqx = muladd(dxwy, sq0, gqx); gqy = muladd(wxdy, sq0, gqy)
                 end
                 if s6i != zero(T)
-                    sd0, sdz = _zgather(grid_d, base, stride, k3, K3, w3, d3)
-                    phid = muladd(w12, sd0, phid); gdz = muladd(w12, sdz, gdz)
+                    sd0, sdz = _zgather_off(grid_d, base, zoff, w3, d3)
+                    ENERGY && (phid = muladd(w12, sd0, phid))
+                    gdz = muladd(w12, sdz, gdz)
                     gdx = muladd(dxwy, sd0, gdx); gdy = muladd(wxdy, sd0, gdy)
                 end
             end
