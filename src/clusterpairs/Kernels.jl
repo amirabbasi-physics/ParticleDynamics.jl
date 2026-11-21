@@ -55,13 +55,26 @@ end
 @inline _read_force(fc::AbstractMatrix{Int64}, s, d::Integer, ::Type{Float32}) =
     (@inbounds Float32(fc[s, d])) * FIXED64_INV_SCALE
 
+# Flush-to-zero Float32 reciprocal square root (`X1`): lowers to a single `MUFU.RSQ`
+# instruction on NVPTX instead of the 5-instruction subnormal-safe wrapper of `CUDA.rsqrt`.
+# Identical for every normal `r² ≥ 1.18e-38`; Float64 continues to use `CUDA.rsqrt`.
+@inline _rsqrt_ftz(x::Float32) = ccall("llvm.nvvm.rsqrt.approx.ftz.f", llvmcall, Cfloat, (Cfloat,), x)
+@inline _rsqrt_ftz(x::Float64) = CUDA.rsqrt(x)
+
 function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractVector{CT}, zs::AbstractVector{CT},
                                qs, ts, s6, s12, sci, cjl, m8, xid, masks, counts,
                                box::Union{NTuple{3,T},AbstractVector{T}}, ljp, ntypes::Int32, lrc2u::T, irc6::T, coul::CP,
                                disp::DPL, ljsw::LJSW, nsplit::Int32, m8out, rp2::T, ::Val{SPLIT}, vlj::Val{LJK}, vljx::Val{LJEXCL},
                                vc::Val{COUL}, ve::Val{E}, ::Val{SHIFT}, ::Val{PRUNE}, vtr,
-                               ::Val{VT}, vd::Val{DISP}=Val(false)) where {T,CT,CP,DPL,LJSW,SPLIT,LJK,LJEXCL,COUL,E,SHIFT,PRUNE,VT,DISP}
+                               ::Val{VT}, vd::Val{DISP}, vsame::Val{SAME_RC},
+                               vfast::Val{FAST}) where {T,CT,CP,DPL,LJSW,SPLIT,LJK,LJEXCL,COUL,E,SHIFT,PRUNE,VT,DISP,SAME_RC,FAST}
     I32 = (CT === Int32) && (T === Float32)
+    SWM = _lj_switch_mode(ljsw)
+    PREFOLD_C = FAST && COUL
+    # Prefold 6/12 into SMEM for LJ_SEPARABLE and LJ_TABLE_SHARED when !E && SWM != 2
+    # (LJ_LB_SHARED computes c6/c12 dynamically from (hs_i + hs_j)^6 * e4_i * e4_j).
+    PREFOLD_LJ6 = FAST && !E && !DISP && (SWM != 2) && (LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED)
+    PREFOLD_LJ12 = FAST && !E && (SWM != 2) && (LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED)
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
     tid = threadIdx().x - Int32(1)
     ti = tid & Int32(7); tj = tid >> Int32(3); w = tid >> Int32(5)
@@ -82,12 +95,15 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
     cjl = CUDA.Const(cjl); m8 = CUDA.Const(m8); masks = CUDA.Const(masks); xid = CUDA.Const(xid)
     @inbounds begin
         a = S * Int32(SUPER) + tid + Int32(1)
+        q_smem = PREFOLD_C ? (coul.C * qs[a]) : qs[a]
         if I32
-            sxq[tid + 1] = (xs[a], ys[a], zs[a], reinterpret(Int32, qs[a]))
+            sxq[tid + 1] = (xs[a], ys[a], zs[a], reinterpret(Int32, q_smem))
         else
-            sxq[tid + 1] = (xs[a], ys[a], zs[a], qs[a])
+            sxq[tid + 1] = (xs[a], ys[a], zs[a], q_smem)
         end
-        if LJK == LJ_SEPARABLE || LJK == LJ_MIXED
+        if LJK == LJ_SEPARABLE
+            sab[tid + 1] = (PREFOLD_LJ6 ? T(6) * s6[a] : s6[a], PREFOLD_LJ12 ? T(12) * s12[a] : s12[a])
+        elseif LJK == LJ_MIXED
             sab[tid + 1] = (s6[a], s12[a])
         elseif DISP
             sab[tid + 1] = (s6[a], zero(T))
@@ -97,7 +113,12 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
         if LJK == LJ_TABLE_SHARED
             k = tid + Int32(1)
             while k <= ntypes * ntypes
-                sljp[k] = ljp[k]
+                if PREFOLD_LJ6 || PREFOLD_LJ12
+                    c6e, c12e, rc2e, eshe = ljp[k]
+                    sljp[k] = (PREFOLD_LJ6 ? T(6) * c6e : c6e, PREFOLD_LJ12 ? T(12) * c12e : c12e, rc2e, eshe)
+                else
+                    sljp[k] = ljp[k]
+                end
                 k += Int32(SUPER)
             end
         elseif LJK == LJ_LB_SHARED
@@ -189,7 +210,7 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
                         keep = vote_any_sync(0xffffffff, ok & ((r2 < rp2) | excluded))
                         pm |= ifelse(keep, UInt32(1) << (c - 1), UInt32(0))
                     end
-                    rinv = CUDA.rsqrt(r2)
+                    rinv = (FAST && T === Float32) ? _rsqrt_ftz(r2) : CUDA.rsqrt(r2)
                     if LJK == LJ_TABLE_SHARED
                         c6, c12, lrc2, esh = sljp[stb[ii] + tyj]
                         c6m = DISP ? sab[ii][1] * a6j : c6
@@ -216,7 +237,9 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
                     else
                         c6 = zero(T); c12 = zero(T); lrc2 = zero(T); esh = zero(T); c6m = zero(T)
                     end
-                    f, en = pair_force(r2, rinv, qq, c6, c12, lrc2, esh, excluded, coul, vlj, vljx, vc, ve, disp, vd, c6m, ljsw)
+                    f, en = pair_force(r2, rinv, qq, c6, c12, lrc2, esh, excluded, coul, vlj, vljx, vc, ve,
+                                       disp, vd, c6m, ljsw, Val(PREFOLD_C), Val(PREFOLD_LJ6), Val(PREFOLD_LJ12),
+                                       vsame, vfast)
                     # padding (NaN coordinates) and the lower triangle of the
                     # diagonal tile contribute exact zeros
                     f = ifelse(ok, f, zero(T))

@@ -45,6 +45,7 @@ mutable struct ClusterPairEngine{T,CP,DP,SW}
     disp::DP                    # DispersionPolynomial (inert when `dispersion == false`)
     dselfc::T                   # Φ₆(0): self energy +½ Φ₆(0) s6ᵢ² per particle
     ljsw::SW                    # C² short-range LJ switch (`LJClusterSwitch`, inert when MODE == 0)
+    same_rc::Bool               # true when active LJ (and dispersion) cutoff matches coul.rc2
 end
 
 """
@@ -160,6 +161,30 @@ function ClusterPairEngine(::Type{T}, N::Integer, box::NTuple{3,<:Real}; lj=noth
             throw(ArgumentError("Lattice dispersion requires uniform or pair-table Lennard-Jones with a single cutoff."))
         end
     end
+    same_rc = false
+    if coulomb !== nothing
+        # Float32 `rcut_pair` stores T(rc), so `Float64(T(rc))^2` can differ from `Float64(rc)^2`
+        # by 1 ULP (~1.4e-7); match with the same tolerance used for dispersion cutoff validation.
+        rc_rtol = T === Float32 ? 1e-6 : 1e-12
+        rc_match(rc2) = isapprox(Float64(rc2), Float64(coul.rc2); rtol=rc_rtol, atol=0.0)
+        rc_ok = dispersion === nothing || (rc_match(disp.rc2) && disp.sx == coul.sx)
+        if rc_ok && (ljk == LJ_SEPARABLE || ljk == LJ_LB_SHARED)
+            same_rc = rc_match(lrc2u)
+        elseif rc_ok && (ljk == LJ_TABLE_SHARED || ljk == LJ_TABLE_GLOBAL) && lj !== nothing
+            n = Int(ntypes)
+            tab = lj.table
+            if dispersion === nothing
+                same_rc = all(entry -> rc_match(entry[3]) ||
+                                       (entry[1] == 0 && entry[2] == 0 && entry[4] == 0), tab)
+            else
+                s6d = [Float64(tab[(a - 1) * n + a][1]) for a in 1:n]
+                same_rc = all(begin
+                    e = tab[(a - 1) * n + b]
+                    rc_match(e[3]) || (e[1] == 0 && e[2] == 0 && e[4] == 0 && (s6d[a] == 0.0 || s6d[b] == 0.0))
+                end for a in 1:n, b in 1:n)
+            end
+        end
+    end
     use_fixed64 = (T === Float32) && (force_accumulation in (:fixed64, :auto))
     list = ClusterPairList(N, box, T)
     return ClusterPairEngine{T,typeof(coul),typeof(disp),typeof(ljsw)}(
@@ -167,7 +192,7 @@ function ClusterPairEngine(::Type{T}, N::Integer, box::NTuple{3,<:Real}; lj=noth
         coulomb !== nothing, coul, T(selfc), T(rmax), T(skin), T(prune_buffer),
         exo, exj, exs, exlj, CuMatrix{T}(undef, 0, 3), CuMatrix{Int64}(undef, 0, 3), use_fixed64,
         CuVector{T}(undef, 0), CuMatrix{T}(undef, 0, 6), source, corrections,
-        CUDA.zeros(Float64, 1), dispersion !== nothing, disp, T(dselfc), ljsw)
+        CUDA.zeros(Float64, 1), dispersion !== nothing, disp, T(dselfc), ljsw, same_rc)
 end
 
 # Diagonal √c6_aa and single cutoff² for arbitrary (e.g. Lorentz–Berthelot) LJ pair tables.
@@ -308,9 +333,11 @@ function enqueue_pairs!(eng::ClusterPairEngine{T}, compute_energy::Bool, ::Val{P
     cx, cy, cz = _use_int32_slots(T) ? (L.ix, L.iy, L.iz) : (L.xs, L.ys, L.zs)
     args = (_slot_forces(eng), eng.Ec, eng.Vc, cx, cy, cz, L.qs, L.ts, L.s6, L.s12, lst..., L.masks,
             L.counts, L.geom, ljp_arg, eng.ntypes, eng.lrc2u, eng.irc6, eng.coul, eng.disp, eng.ljsw)
+    fast = FAST_PAIR_BODY[]
+    same_rc = fast && eng.same_rc
     _launch_cluster_kernel!(args, L.m8o, rp2, Val(eng.ljk), Val(eng.lj_excluded), Val(eng.coulomb),
                             Val(compute_energy), Val(eng.irc6 != zero(T)), Val(PRUNE), L.NSmax, eng.vtrace, Val(trace),
-                            Val(eng.dispersion))
+                            Val(eng.dispersion), Val(same_rc), Val(fast))
     return nothing
 end
 
@@ -503,13 +530,13 @@ function _split_factor(NS::Integer)
     return Int32(clamp(cld(32 * _SM_COUNT[], max(NS, 1)), 1, 32))
 end
 
-function _launch_cluster_kernel!(args, m8out, rp2, vlj, vljx, vc, ve, vs, vp, NS, vtr, vt=Val(false), vd=Val(false))
+function _launch_cluster_kernel!(args, m8out, rp2, vlj, vljx, vc, ve, vs, vp, NS, vtr, vt, vd, vsame, vfast)
     NS == 0 && return nothing
     k = _split_factor(NS)
     if k == 1
-        @cuda threads=SUPER blocks=NS _cluster_pair_kernel!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vp, vtr, vt, vd)
+        @cuda threads=SUPER blocks=NS _cluster_pair_kernel!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vp, vtr, vt, vd, vsame, vfast)
     else
-        @cuda threads=SUPER blocks=NS * k _cluster_pair_kernel!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vp, vtr, vt, vd)
+        @cuda threads=SUPER blocks=NS * k _cluster_pair_kernel!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vp, vtr, vt, vd, vsame, vfast)
     end
     return nothing
 end

@@ -30,8 +30,15 @@ end
 
 # MONO: monomial coefficients evaluated by Horner (Float32, low degree);
 # otherwise Chebyshev coefficients evaluated by Clenshaw (Float64 accuracy).
+"""Enable fast pair-body optimizations (`X1` FTZ rsqrt, `X3` prefolded C/6/12,
+`X4` unified cutoff when rc_coul == rc_lj, `X7` even-odd Horner) in ClusterPairs."""
+const FAST_PAIR_BODY = Ref(true)
+
 @inline poly_eval(c::CoulombPolynomial{T,NE,NF,true}, p::NTuple, x::T) where {T,NE,NF} = horner(p, x)
 @inline poly_eval(c::CoulombPolynomial{T,NE,NF,false}, p::NTuple, x::T) where {T,NE,NF} = ES.clenshaw(p, x)
+@inline poly_eval(c::CoulombPolynomial{T,NE,NF,true}, p::NTuple, x::T, ::Val{true}) where {T,NE,NF} = horner_evenodd(p, x)
+@inline poly_eval(c::CoulombPolynomial{T,NE,NF,true}, p::NTuple, x::T, ::Val{false}) where {T,NE,NF} = horner(p, x)
+@inline poly_eval(c::CoulombPolynomial{T,NE,NF,false}, p::NTuple, x::T, ::Val{F}) where {T,NE,NF,F} = ES.clenshaw(p, x)
 
 # Chebyshev series in x → monomial coefficients in x.
 function _chebyshev_to_monomial(c::AbstractVector{<:Real})
@@ -110,6 +117,34 @@ end
     return acc
 end
 
+# Even/odd dual-chain Horner (`X7`): evaluates P_even(x²) + x·P_odd(x²) with
+# interleaved independent FMA chains and compile-time literal tuple indexing
+# (zero risk of dynamic tuple spill on GPU), halving FMA dependency latency.
+@generated function horner_evenodd(c::NTuple{N,T}, x::T) where {N,T}
+    N <= 3 && return :(horner(c, x))
+    ne = isodd(N) ? N : N - 1
+    no = isodd(N) ? N - 1 : N
+    exs = Expr[
+        :(x2 = x * x),
+        :(pe = @inbounds c[$ne]),
+        :(po = @inbounds c[$no]),
+    ]
+    if isodd(N)
+        push!(exs, :(pe = muladd(pe, x2, @inbounds c[$(ne - 2)])))
+        for k in (ne - 4):-2:1
+            push!(exs, :(po = muladd(po, x2, @inbounds c[$(k + 1)])))
+            push!(exs, :(pe = muladd(pe, x2, @inbounds c[$k])))
+        end
+    else
+        for k in (ne - 2):-2:1
+            push!(exs, :(pe = muladd(pe, x2, @inbounds c[$k])))
+            push!(exs, :(po = muladd(po, x2, @inbounds c[$(k + 1)])))
+        end
+    end
+    push!(exs, :(return muladd(po, x, pe)))
+    return Expr(:block, Expr(:meta, :inline), exs...)
+end
+
 """
     DispersionPolynomial{T,NE,NF,MONO}
 
@@ -134,6 +169,9 @@ no_dispersion(::Type{T}) where {T} =
 
 @inline poly_eval(c::DispersionPolynomial{T,NE,NF,true}, p::NTuple, x::T) where {T,NE,NF} = horner(p, x)
 @inline poly_eval(c::DispersionPolynomial{T,NE,NF,false}, p::NTuple, x::T) where {T,NE,NF} = ES.clenshaw(p, x)
+@inline poly_eval(c::DispersionPolynomial{T,NE,NF,true}, p::NTuple, x::T, ::Val{true}) where {T,NE,NF} = horner_evenodd(p, x)
+@inline poly_eval(c::DispersionPolynomial{T,NE,NF,true}, p::NTuple, x::T, ::Val{false}) where {T,NE,NF} = horner(p, x)
+@inline poly_eval(c::DispersionPolynomial{T,NE,NF,false}, p::NTuple, x::T, ::Val{F}) where {T,NE,NF,F} = ES.clenshaw(p, x)
 
 """
     dispersion_polynomial(split; T=Float32, cutoff=nothing, lb_switch_fraction=0.85, tol=nothing, energy_tol=nothing)
@@ -168,6 +206,8 @@ struct LJClusterSwitch{T,MODE}
     A6::T; B6::T; C6::T
     A12::T; B12::T; C12::T
 end
+
+@inline _lj_switch_mode(::LJClusterSwitch{T,MODE}) where {T,MODE} = MODE
 
 no_lj_switch(::Type{T}) where {T} =
     LJClusterSwitch{T,0}(zero(T), one(T), zero(T), zero(T), zero(T), zero(T), zero(T), zero(T))
@@ -233,25 +273,42 @@ end
 end
 
 @inline function pair_force(r2::T, rinv::T, qq::T, c6::T, c12::T, lrc2::T, esh::T, excluded::Bool,
+                            coul::CoulombPolynomial{T}, vlj::Val{LJK}, vljx::Val{LJEXCL}, vc::Val{COUL},
+                            ve::Val{E}, disp::DispersionPolynomial{T}, vd::Val{DISP},
+                            c6m::T, ljsw::LJClusterSwitch{T,VDWMOD}) where {T,LJK,LJEXCL,COUL,E,DISP,VDWMOD}
+    return pair_force(r2, rinv, qq, c6, c12, lrc2, esh, excluded, coul, vlj, vljx, vc, ve,
+                      disp, vd, c6m, ljsw, Val(false), Val(false), Val(false), Val(false), Val(false))
+end
+
+@inline function pair_force(r2::T, rinv::T, qq::T, c6::T, c12::T, lrc2::T, esh::T, excluded::Bool,
                             coul::CoulombPolynomial{T}, ::Val{LJK}, ::Val{LJEXCL}, ::Val{COUL},
                             ::Val{E}, disp::DispersionPolynomial{T}, ::Val{DISP},
-                            c6m::T, ljsw::LJClusterSwitch{T,VDWMOD}) where {T,LJK,LJEXCL,COUL,E,DISP,VDWMOD}
+                            c6m::T, ljsw::LJClusterSwitch{T,VDWMOD},
+                            ::Val{PREFOLD_C}, ::Val{PREFOLD_LJ6}, ::Val{PREFOLD_LJ12},
+                            ::Val{SAME_RC}, ::Val{FAST}) where {T,LJK,LJEXCL,COUL,E,DISP,VDWMOD,PREFOLD_C,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC,FAST}
     f = zero(T)
     e = zero(T)
     rinv2 = rinv * rinv
+    # Share rinv3 = rinv * rinv2 across LJ (ir6 = rinv3²) and Coulomb (saves 1 FMUL when both active)
+    rinv3 = (COUL && FAST && LJK != LJ_NONE) ? (rinv * rinv2) : zero(T)
+    inr_c = (COUL && SAME_RC) ? (r2 < coul.rc2) : false
+    x_shared = zero(T)
     if LJK != LJ_NONE
         exl = LJEXCL & excluded
-        use = (r2 < lrc2) & !exl
-        ir6 = rinv2 * rinv2 * rinv2
+        use = (SAME_RC ? inr_c : (r2 < lrc2)) & !exl
+        ir6 = (COUL && FAST) ? (rinv3 * rinv3) : (rinv2 * rinv2 * rinv2)
         if DISP
-            inr6 = r2 < disp.rc2
-            x6 = muladd(r2, disp.sx, -one(T))
-            pf6 = poly_eval(disp, disp.pf, x6)
-            f += ifelse(use, T(12) * c12 * ir6 * ir6 * rinv2, zero(T))
-            f += ifelse(exl, ifelse(inr6, c6m * pf6, T(6) * c6m * ir6 * rinv2),
-                        ifelse(inr6, -c6m * (T(6) * ir6 * rinv2 - pf6), zero(T)))
+            inr6 = SAME_RC ? inr_c : (r2 < disp.rc2)
+            x6 = SAME_RC ? muladd(r2, coul.sx, -one(T)) : muladd(r2, disp.sx, -one(T))
+            x_shared = x6
+            pf6 = poly_eval(disp, disp.pf, x6, Val(FAST))
+            ir8 = ir6 * rinv2
+            f12 = PREFOLD_LJ12 ? (c12 * ir6 * ir8) : (T(12) * c12 * ir6 * ir8)
+            f += ifelse(use, f12, zero(T))
+            f += ifelse(exl, ifelse(inr6, c6m * pf6, T(6) * c6m * ir8),
+                        ifelse(inr6, -c6m * (T(6) * ir8 - pf6), zero(T)))
             if E
-                pe6 = poly_eval(disp, disp.pe, x6)
+                pe6 = poly_eval(disp, disp.pe, x6, Val(FAST))
                 e += ifelse(use, c12 * ir6 * ir6 - esh, zero(T))
                 e += ifelse(exl, ifelse(inr6, c6m * pe6, c6m * ir6), ifelse(inr6, -c6m * (ir6 - pe6), zero(T)))
             end
@@ -263,7 +320,7 @@ end
                 om = one(T) - t
                 dsw = T(-30) * t2 * om * om * disp.inv_dw
                 u0_dc = -dc6 * ir6
-                f0_dc = -T(6) * dc6 * ir6 * rinv2
+                f0_dc = -T(6) * dc6 * ir8
                 f += ifelse(use & inr6, sw * f0_dc - (dsw * rinv) * u0_dc, zero(T))
                 E && (e += ifelse(use & inr6, sw * u0_dc, zero(T)))
             end
@@ -271,8 +328,12 @@ end
             r = r2 * rinv
             xs = max(r - ljsw.rsw, zero(T))
             xs2 = xs * xs; xs3 = xs2 * xs; xs4 = xs2 * xs2
-            f0 = (T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2
-            df = c12 * T(12) * muladd(ljsw.B12, xs3, ljsw.A12 * xs2) - c6 * T(6) * muladd(ljsw.B6, xs3, ljsw.A6 * xs2)
+            f0 = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
+                 (muladd(c12, ir6, -c6) * ir6 * rinv2) :
+                 ((T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2)
+            df = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
+                 (c12 * muladd(ljsw.B12, xs3, ljsw.A12 * xs2) - c6 * muladd(ljsw.B6, xs3, ljsw.A6 * xs2)) :
+                 (c12 * T(12) * muladd(ljsw.B12, xs3, ljsw.A12 * xs2) - c6 * T(6) * muladd(ljsw.B6, xs3, ljsw.A6 * xs2))
             f += ifelse(use, f0 - df * rinv, zero(T))
             if E
                 u0 = c12 * (ir6 * ir6 - ljsw.C12) - c6 * (ir6 - ljsw.C6)
@@ -291,24 +352,33 @@ end
             f += ifelse(use, sw * f0 - (dsw * rinv) * u0, zero(T))
             E && (e += ifelse(use, sw * u0, zero(T)))
         else
-            f += ifelse(use, (T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2, zero(T))
+            flj = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
+                  (muladd(c12, ir6, -c6) * ir6 * rinv2) :
+                  ((T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2)
+            f += ifelse(use, flj, zero(T))
             E && (e += ifelse(use, (c12 * ir6 - c6) * ir6 - esh, zero(T)))
         end
     end
     if COUL
-        inr = r2 < coul.rc2
-        x = muladd(r2, coul.sx, -one(T))
-        pf = poly_eval(coul, coul.pf, x)
-        rinv3 = rinv * rinv2
-        fx = ifelse(excluded, ifelse(inr, -pf, ifelse(coul.has_mesh, -rinv3, zero(T))),
-                    ifelse(inr, rinv3 - pf, zero(T)))
-        cq = coul.C * qq
-        f += cq * fx
+        inr = SAME_RC ? inr_c : (r2 < coul.rc2)
+        x = (DISP && SAME_RC && LJK != LJ_NONE) ? x_shared : muladd(r2, coul.sx, -one(T))
+        pf = poly_eval(coul, coul.pf, x, Val(FAST))
+        r3 = (FAST && LJK != LJ_NONE) ? rinv3 : (rinv * rinv2)
+        fx = FAST ?
+             ifelse(inr, ifelse(excluded, -pf, r3 - pf),
+                    ifelse(excluded & coul.has_mesh, -r3, zero(T))) :
+             ifelse(excluded, ifelse(inr, -pf, ifelse(coul.has_mesh, -r3, zero(T))),
+                    ifelse(inr, r3 - pf, zero(T)))
+        cq = PREFOLD_C ? qq : (coul.C * qq)
+        f = muladd(cq, fx, f)
         if E
-            pe = poly_eval(coul, coul.pe, x)
-            ex = ifelse(excluded, ifelse(inr, pe, ifelse(coul.has_mesh, -rinv, zero(T))),
+            pe = poly_eval(coul, coul.pe, x, Val(FAST))
+            ex = FAST ?
+                 ifelse(inr, ifelse(excluded, pe, rinv + pe - coul.eshift),
+                        ifelse(excluded & coul.has_mesh, -rinv, zero(T))) :
+                 ifelse(excluded, ifelse(inr, pe, ifelse(coul.has_mesh, -rinv, zero(T))),
                         ifelse(inr, rinv + pe - coul.eshift, zero(T)))
-            e += cq * ex
+            e = muladd(cq, ex, e)
         end
     end
     return f, e
