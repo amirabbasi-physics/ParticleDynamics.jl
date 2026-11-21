@@ -327,7 +327,8 @@ end
 function enqueue_pairs!(eng::ClusterPairEngine{T}, compute_energy::Bool, ::Val{PRUNE};
                         trace::Bool=false) where {T,PRUNE}
     L = eng.list
-    rp2 = (eng.rmax + eng.prune_buffer)^2
+    rp2 = PRUNE ? (eng.rmax + eng.prune_buffer)^2 :
+          nextfloat(max(T(Float64(eng.rmax)^2), eng.lrc2u, eng.coul.rc2, eng.disp.rc2))
     lst = PRUNE ? (L.scio, L.cjf, L.m8f, L.xido) : (L.sciw, L.cjw, L.m8w, L.xidw)
     ljp_arg = eng.ljk == LJ_LB_SHARED ? eng.lb_ljp : eng.ljp
     cx, cy, cz = _use_int32_slots(T) ? (L.ix, L.iy, L.iz) : (L.xs, L.ys, L.zs)
@@ -530,8 +531,43 @@ function _split_factor(NS::Integer)
     return Int32(clamp(cld(32 * _SM_COUNT[], max(NS, 1)), 1, 32))
 end
 
-function _launch_cluster_kernel!(args, m8out, rp2, vlj, vljx, vc, ve, vs, vp, NS, vtr, vt, vd, vsame, vfast)
+function _launch_cluster_kernel!(args, m8out, rp2::T, vlj::Val{LJK}, vljx, vc, ve::Val{E}, vs, vp::Val{PRUNE},
+                                 NS, vtr, vt, vd::Val{DISP}, vsame, vfast) where {T,LJK,E,PRUNE,DISP}
     NS == 0 && return nothing
+    if CP4E_OPT[] && !PRUNE
+        if E
+            k = max(Int32(1), _split_factor(NS) ÷ Int32(2))
+            if T === Float32
+                if k == 1
+                    @cuda threads=2*SUPER blocks=NS maxregs=96 _cluster_pair_kernel_half4!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame, vfast)
+                else
+                    @cuda threads=2*SUPER blocks=NS * k maxregs=96 _cluster_pair_kernel_half4!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame, vfast)
+                end
+            else
+                if k == 1
+                    @cuda threads=2*SUPER blocks=NS _cluster_pair_kernel_half4!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame, vfast)
+                else
+                    @cuda threads=2*SUPER blocks=NS * k _cluster_pair_kernel_half4!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame, vfast)
+                end
+            end
+        else
+            k = _split_factor(NS)
+            if T === Float32 && !(DISP && LJK == LJ_TABLE_SHARED)
+                if k == 1
+                    @cuda threads=SUPER blocks=NS maxregs=64 _cluster_pair_kernel_skip!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame, vfast)
+                else
+                    @cuda threads=SUPER blocks=NS * k maxregs=64 _cluster_pair_kernel_skip!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame, vfast)
+                end
+            else
+                if k == 1
+                    @cuda threads=SUPER blocks=NS _cluster_pair_kernel_skip!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame, vfast)
+                else
+                    @cuda threads=SUPER blocks=NS * k _cluster_pair_kernel_skip!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame, vfast)
+                end
+            end
+        end
+        return nothing
+    end
     k = _split_factor(NS)
     if k == 1
         @cuda threads=SUPER blocks=NS _cluster_pair_kernel!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vp, vtr, vt, vd, vsame, vfast)
