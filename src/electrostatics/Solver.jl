@@ -373,7 +373,8 @@ from the transformed grid, and store the global virial.
 gather_sets(s::ElectrostaticsSolver) = !is_ik(s)
 
 function mesh_gather!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, fx, fy, fz, Epot, Vglobal,
-                      compute_energy::Bool, order; geom=nothing, set::Bool=false) where {T}
+                      compute_energy::Bool, order; geom=nothing, set::Bool=false,
+                      perm=nothing, nsup=nothing) where {T}
     set && !gather_sets(s) && throw(ArgumentError("mesh_gather!(set=true) needs the analytic-differentiation gather"))
     ws = s.ws
     K1, K2, K3 = Int32.(ws.mesh)
@@ -385,6 +386,13 @@ function mesh_gather!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, fx, fy, fz, Epo
         @cuda threads=pthreads blocks=pblocks _gather_ik_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order,
             ff[1], ff[2], ff[3], ws.grid_flat, Lb, K1, K2, K3, s.stencil, bg_v,
             Val(compute_energy))
+    elseif GATHER_SMEM[] && perm !== nothing && nsup !== nothing && _stencil_order(s.stencil) <= 8
+        nsmax = length(perm) ÷ 64
+        if nsmax > 0
+            @cuda threads=GATHER_SMEM_THREADS blocks=nsmax _gather_ad_lines_smem_kernel!(
+                fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, ws.grid_flat, Lb, K1, K2, K3,
+                s.stencil, bg_v, _gather_tile_cap(T), Val(compute_energy), Val(set))
+        end
     else
         @cuda threads=128 blocks=cld(length(rx) * MESH_LANES, 128) _gather_ad_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz,
             q, order, ws.grid_flat, Lb, K1, K2, K3, s.stencil, bg_v, Val(compute_energy), Val(set))

@@ -313,14 +313,46 @@ function _gather_disp_ad_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, s6, order, 
     return
 end
 
+function _gather_disp_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, s6,
+                                            perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
+                                            grid, box, K1::Int32, K2::Int32, K3::Int32, stencil::S,
+                                            zcoef_s6tot::Float64, ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}) where {S,CAP,ENERGY,SET}
+    T = eltype(rx)
+    i, s6i, phi, gx, gy, gz, Lx, Ly, Lz = _gather_ad_smem_sums(
+        rx, ry, rz, s6, perm, nsup, grid, box, K1, K2, K3, stencil, Val(CAP), Val(ENERGY))
+    bg = ENERGY ? T(-zcoef_s6tot / (Float64(Lx) * Float64(Ly) * Float64(Lz))) : zero(T)
+    @inbounds if SET && i != Int32(0)
+        fx[i] = -(s6i * gx * (T(K1) / Lx))
+        fy[i] = -(s6i * gy * (T(K2) / Ly))
+        fz[i] = -(s6i * gz * (T(K3) / Lz))
+        ENERGY && (Epot[i] = T(0.5) * s6i * phi + bg * s6i)
+    elseif !SET && i != Int32(0) && s6i != zero(T)
+        fx[i] -= s6i * gx * (T(K1) / Lx)
+        fy[i] -= s6i * gy * (T(K2) / Ly)
+        fz[i] -= s6i * gz * (T(K3) / Lz)
+        ENERGY && (Epot[i] += T(0.5) * s6i * phi + bg * s6i)
+    end
+    return
+end
+
 function mesh_gather!(s::DispersionSolver{T}, rx, ry, rz, s6, fx, fy, fz, Epot, Vglobal,
-                      compute_energy::Bool, order; geom=nothing, set::Bool=false, add_virial::Bool=false) where {T}
+                      compute_energy::Bool, order; geom=nothing, set::Bool=false, add_virial::Bool=false,
+                      perm=nothing, nsup=nothing) where {T}
     ws = s.ws
     K1, K2, K3 = Int32.(ws.mesh)
     Lb = geom === nothing ? T.(s.box) : geom
-    @cuda threads=128 blocks=cld(length(rx) * MESH_LANES, 128) _gather_disp_ad_lines_kernel!(
-        fx, fy, fz, Epot, rx, ry, rz, s6, order, ws.grid_flat, Lb, K1, K2, K3, s.stencil,
-        s.zcoef * s.s6total, Val(compute_energy), Val(set))
+    if GATHER_SMEM[] && perm !== nothing && nsup !== nothing && _stencil_order(s.stencil) <= 8
+        nsmax = length(perm) ÷ 64
+        if nsmax > 0
+            @cuda threads=GATHER_SMEM_THREADS blocks=nsmax _gather_disp_ad_lines_smem_kernel!(
+                fx, fy, fz, Epot, rx, ry, rz, s6, perm, nsup, ws.grid_flat, Lb, K1, K2, K3, s.stencil,
+                s.zcoef * s.s6total, _gather_tile_cap(T), Val(compute_energy), Val(set))
+        end
+    else
+        @cuda threads=128 blocks=cld(length(rx) * MESH_LANES, 128) _gather_disp_ad_lines_kernel!(
+            fx, fy, fz, Epot, rx, ry, rz, s6, order, ws.grid_flat, Lb, K1, K2, K3, s.stencil,
+            s.zcoef * s.s6total, Val(compute_energy), Val(set))
+    end
     compute_energy && _update_dispersion_global_virial!(Vglobal, s, geom; add=add_virial)
     return nothing
 end

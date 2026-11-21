@@ -38,6 +38,8 @@ end
 const DUAL_MESH=Ref(true)
 """Super-cluster shared-memory tile spread (alias of `Electrostatics.SPREAD_SMEM`)."""
 const SPREAD_SMEM=ES.SPREAD_SMEM
+"""Super-cluster shared-memory tile gather (alias of `Electrostatics.GATHER_SMEM`)."""
+const GATHER_SMEM=ES.GATHER_SMEM
 
 function _mesh_grid_bytes(solver,dsolver,dual)
     dual!==nothing && return 2*prod(dual.mesh)*sizeof(eltype(dual.grid2))
@@ -102,11 +104,13 @@ function _mesh_transform!(b::ClusterBackend,r,e::Bool,order;geom=nothing)
     return nothing
 end
 function _mesh_gather!(b::ClusterBackend,r,f,energy,e::Bool,order;geom=nothing,set::Bool=false)
+    perm=ES.GATHER_SMEM[] ? b.perm : nothing
+    nsup=ES.GATHER_SMEM[] ? b.nsup : nothing
     b.dual===nothing || return ES.dual_mesh_gather!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,f...,energy,b.Vglobal,e,order;
-                                                    geom,set)
-    b.solver===nothing || ES.mesh_gather!(b.solver,r...,b.q,f...,energy,b.Vglobal,e,order;geom,set)
+                                                    geom,set,perm,nsup)
+    b.solver===nothing || ES.mesh_gather!(b.solver,r...,b.q,f...,energy,b.Vglobal,e,order;geom,set,perm,nsup)
     b.dsolver===nothing || ES.mesh_gather!(b.dsolver,r...,b.dw,f...,energy,b.Vglobal,e,order;geom,
-                                           set=set && b.solver===nothing,add_virial=b.solver!==nothing)
+                                           set=set && b.solver===nothing,add_virial=b.solver!==nothing,perm,nsup)
     return nothing
 end
 _gather_sets(b::ClusterBackend)=b.solver===nothing || ES.gather_sets(b.solver)
@@ -301,7 +305,7 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
         # the mesh's copy of the cluster order/perm changes only at a build: not on fast steps (FOLD_TAIL)
         if _has_mesh(b) && !(fold && fast)
             CP.kcopy!(b.order,CP.mesh_order(eng))
-            ES.SPREAD_SMEM[] && _kcopy_mesh_perm!(b)
+            (ES.SPREAD_SMEM[] || ES.GATHER_SMEM[]) && _kcopy_mesh_perm!(b)
         end
         features_after_force!(run;energy)
         energy && enqueue_virial_sample!(run,b)   # device pressure control: virial for the next event
