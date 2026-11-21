@@ -400,7 +400,7 @@ _fingerprint(st,dt)=(map(a->a===nothing ? nothing : pointer(a),_particle_arrays(
     map(a->a===nothing ? nothing : pointer(a),(st.sigma_particle,st.sigma_pair,st.epsilon_pair,st.rcut_pair)),
     (length(st.rx),_box(st),st.pair_lj,st.nb_kind,st.softrep,st.rcut_factor,st.vdw_modifier,st.vdw_switch_distance,
      st.force_accumulation,st.mass,dt,st.reorder_interval,CP.LB_SHARED[],CP.INT32_SLOTS[],
-     CP.FAST_PAIR_BODY[],CP.CP4E_OPT[],Electrostatics.SPREAD_SMEM[],Electrostatics.GATHER_SMEM[]),
+     CP.FAST_PAIR_BODY[],CP.CP4E_OPT[],CP.FAST_PRUNE[],CP.FAST_SEARCH[],Electrostatics.SPREAD_SMEM[],Electrostatics.GATHER_SMEM[]),
     _feature_signature(st))
 
 # Everything `engine_supported` inspects besides coefficients: attaching any of

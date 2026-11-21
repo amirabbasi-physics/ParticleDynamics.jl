@@ -1039,3 +1039,186 @@ function _cluster_pair_kernel_half4!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abs
     end
     return
 end
+
+
+# =========================
+#   CP4f: Fast distance-only pruning kernel (256-thread 4-slice, LDS.128 sx, I32 + F32/F64 bbox PBC hoist)
+# =========================
+const FAST_PRUNE = Ref(true)
+
+function _prune_only_kernel_fast!(m8o, xs::AbstractVector{CT}, ys::AbstractVector{CT}, zs::AbstractVector{CT}, qs,
+                                  scio, cjf, m8f, xid, masks, counts,
+                                  box::Union{NTuple{3,T},AbstractVector{T}}, rp2::T, nsplit::Int32,
+                                  ::Val{NSLICE}, ::Val{SPLIT}) where {T,CT,NSLICE,SPLIT}
+    I32 = (CT === Int32) && (T === Float32)
+    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    tid = threadIdx().x - Int32(1)
+    slice = NSLICE == 1 ? Int32(0) : (tid >> Int32(6))
+    ltid = NSLICE == 1 ? tid : (tid & Int32(63))
+    ti = ltid & Int32(7); tj = ltid >> Int32(3); w = ltid >> Int32(5); lane = ltid & Int32(31)
+    S = SPLIT ? (blockIdx().x - Int32(1)) ÷ nsplit : blockIdx().x - Int32(1)
+    @inbounds (S >= counts[CL_NS] || counts[CL_ERR] != Int32(0)) && return
+    sx = CuStaticSharedArray(NTuple{4,CT}, SUPER)
+    sbb = CuStaticSharedArray(T, I32 ? 1 : 12)
+    xs = CUDA.Const(xs); ys = CUDA.Const(ys); zs = CUDA.Const(zs); qs = CUDA.Const(qs)
+    scio = CUDA.Const(scio); cjf = CUDA.Const(cjf); m8f = CUDA.Const(m8f)
+    xid = CUDA.Const(xid); masks = CUDA.Const(masks)
+    @inbounds begin
+        if slice == Int32(0)
+            a = S * Int32(SUPER) + ltid + Int32(1)
+            xi0 = xs[a]; yi0 = ys[a]; zi0 = zs[a]
+            if I32
+                sx[ltid + Int32(1)] = (xi0, yi0, zi0, ifelse(isnan(qs[a]), Int32(0), Int32(1)))
+            else
+                sx[ltid + Int32(1)] = (xi0, yi0, zi0, zero(T))
+                lx = isnan(xi0) ? T(Inf) : xi0; ux = isnan(xi0) ? T(-Inf) : xi0
+                ly = isnan(yi0) ? T(Inf) : yi0; uy = isnan(yi0) ? T(-Inf) : yi0
+                lz = isnan(zi0) ? T(Inf) : zi0; uz = isnan(zi0) ? T(-Inf) : zi0
+                for off in (16, 8, 4, 2, 1)
+                    lx = min(lx, shfl_down_sync(0xffffffff, lx, off))
+                    ux = max(ux, shfl_down_sync(0xffffffff, ux, off))
+                    ly = min(ly, shfl_down_sync(0xffffffff, ly, off))
+                    uy = max(uy, shfl_down_sync(0xffffffff, uy, off))
+                    lz = min(lz, shfl_down_sync(0xffffffff, lz, off))
+                    uz = max(uz, shfl_down_sync(0xffffffff, uz, off))
+                end
+                if lane == Int32(0)
+                    b = w * Int32(6)
+                    sbb[b + Int32(1)] = lx; sbb[b + Int32(2)] = ux
+                    sbb[b + Int32(3)] = ly; sbb[b + Int32(4)] = uy
+                    sbb[b + Int32(5)] = lz; sbb[b + Int32(6)] = uz
+                end
+            end
+        end
+        sync_threads()
+        if !I32
+            if tid == Int32(0)
+                hx0 = T(0.5) * Lx; hy0 = T(0.5) * Ly; hz0 = T(0.5) * Lz
+                minx = min(sbb[1], sbb[7]);  maxx = max(sbb[2], sbb[8])
+                miny = min(sbb[3], sbb[9]);  maxy = max(sbb[4], sbb[10])
+                minz = min(sbb[5], sbb[11]); maxz = max(sbb[6], sbb[12])
+                shx0 = T(0.5) * (maxx - minx) + eps(T) * T(8) * max(Lx, max(abs(minx), abs(maxx)))
+                shy0 = T(0.5) * (maxy - miny) + eps(T) * T(8) * max(Ly, max(abs(miny), abs(maxy)))
+                shz0 = T(0.5) * (maxz - minz) + eps(T) * T(8) * max(Lz, max(abs(minz), abs(maxz)))
+                sbb[1] = T(0.5) * (minx + maxx); sbb[2] = T(0.5) * (miny + maxy); sbb[3] = T(0.5) * (minz + maxz)
+                sbb[4] = hx0 - shx0; sbb[5] = hy0 - shy0; sbb[6] = hz0 - shz0
+                sbb[7] = hx0; sbb[8] = hy0; sbb[9] = hz0
+                sbb[10] = one(T) / Lx; sbb[11] = one(T) / Ly; sbb[12] = one(T) / Lz
+            end
+            sync_threads()
+        end
+        iLx_s = I32 ? Lx * _INV_2P32_F32 : zero(T)
+        iLy_s = I32 ? Ly * _INV_2P32_F32 : zero(T)
+        iLz_s = I32 ? Lz * _INV_2P32_F32 : zero(T)
+        scx = I32 ? zero(T) : sbb[1]; scy = I32 ? zero(T) : sbb[2]; scz = I32 ? zero(T) : sbb[3]
+        limx = I32 ? zero(T) : sbb[4]; limy = I32 ? zero(T) : sbb[5]; limz = I32 ? zero(T) : sbb[6]
+        rp2 = rp2 + eps(T) * (T(16) * sqrt(rp2) * max(Lx, Ly, Lz) + T(16) * rp2)
+        if SPLIT
+            part = (blockIdx().x - Int32(1)) % nsplit
+            e0 = scio[S + 1]; ne = scio[S + 2] - e0
+            ea = e0 + (ne * part) ÷ nsplit; eb = e0 + (ne * (part + Int32(1))) ÷ nsplit
+        else
+            ea = scio[S + 1]; eb = scio[S + 2]
+        end
+        S8 = S * Int32(8)
+        for e in (ea + Int32(1) + slice):Int32(NSLICE):eb
+            imask = UInt32(m8f[Int32(2) * e - Int32(1) + w])
+            pm = UInt32(0)
+            if imask != UInt32(0)
+                ent = cjf[e]
+                cj = Int32(ent >> 6)
+                hasx = (ent & UInt32(1)) != UInt32(0)
+                js = cj * Int32(CLUSTER) + tj + Int32(1)
+                xj = xs[js]; yj = ys[js]; zj = zs[js]
+                live_j = I32 ? !isnan(qs[js]) : true
+                offdiag = (cj >> Int32(3)) != S
+                if I32
+                    if !hasx && offdiag
+                        Base.Cartesian.@nexprs 8 c -> begin
+                            if (imask >> (c - 1)) & UInt32(1) != UInt32(0)
+                                xi, yi, zi, li = sx[(c - 1) * 8 + ti + 1]
+                                dx = Float32(xi - xj) * iLx_s
+                                dy = Float32(yi - yj) * iLy_s
+                                dz = Float32(zi - zj) * iLz_s
+                                r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
+                                keep = vote_any_sync(0xffffffff, (li != Int32(0)) & live_j & (r2 < rp2))
+                                pm |= ifelse(keep, UInt32(1) << (c - 1), UInt32(0))
+                            end
+                        end
+                    else
+                        xb = hasx ? (xid[e] - Int32(1)) * Int32(8) : Int32(0)
+                        while imask != UInt32(0)
+                            c0 = Int32(trailing_zeros(imask))
+                            imask &= imask - UInt32(1)
+                            xi, yi, zi, li = sx[c0 * Int32(8) + ti + Int32(1)]
+                            dx = Float32(xi - xj) * iLx_s
+                            dy = Float32(yi - yj) * iLy_s
+                            dz = Float32(zi - zj) * iLz_s
+                            r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
+                            ok = ((cj != S8 + c0) | (tj > ti)) & (li != Int32(0)) & live_j
+                            excluded = hasx ? (((masks[xb + c0 + Int32(1)] >> (ti * Int32(8) + tj)) & UInt64(1)) != UInt64(0)) : false
+                            keep = vote_any_sync(0xffffffff, ok & ((r2 < rp2) | excluded))
+                            pm |= ifelse(keep, UInt32(1) << c0, UInt32(0))
+                        end
+                    end
+                else
+                    if !hasx && offdiag
+                        need_pbc = vote_any_sync(0xffffffff, (abs(scx - xj) > limx) | (abs(scy - yj) > limy) | (abs(scz - zj) > limz))
+                        if !need_pbc
+                            Base.Cartesian.@nexprs 8 c -> begin
+                                if (imask >> (c - 1)) & UInt32(1) != UInt32(0)
+                                    xi, yi, zi, _ = sx[(c - 1) * 8 + ti + 1]
+                                    dx = xi - xj; dy = yi - yj; dz = zi - zj
+                                    r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
+                                    keep = vote_any_sync(0xffffffff, r2 < rp2)
+                                    pm |= ifelse(keep, UInt32(1) << (c - 1), UInt32(0))
+                                end
+                            end
+                        else
+                            hx = sbb[7]; hy = sbb[8]; hz = sbb[9]
+                            Lx2 = T(2) * hx; Ly2 = T(2) * hy; Lz2 = T(2) * hz
+                            iLx = sbb[10]; iLy = sbb[11]; iLz = sbb[12]
+                            while imask != UInt32(0)
+                                c0 = Int32(trailing_zeros(imask))
+                                imask &= imask - UInt32(1)
+                                xi, yi, zi, _ = sx[c0 * Int32(8) + ti + Int32(1)]
+                                dx = xi - xj; dy = yi - yj; dz = zi - zj
+                                if vote_any_sync(0xffffffff, (abs(dx) > hx) | (abs(dy) > hy) | (abs(dz) > hz))
+                                    dx = muladd(-Lx2, round(dx * iLx), dx)
+                                    dy = muladd(-Ly2, round(dy * iLy), dy)
+                                    dz = muladd(-Lz2, round(dz * iLz), dz)
+                                end
+                                r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
+                                keep = vote_any_sync(0xffffffff, r2 < rp2)
+                                pm |= ifelse(keep, UInt32(1) << c0, UInt32(0))
+                            end
+                        end
+                    else
+                        hx = sbb[7]; hy = sbb[8]; hz = sbb[9]
+                        Lx2 = T(2) * hx; Ly2 = T(2) * hy; Lz2 = T(2) * hz
+                        iLx = sbb[10]; iLy = sbb[11]; iLz = sbb[12]
+                        xb = hasx ? (xid[e] - Int32(1)) * Int32(8) : Int32(0)
+                        while imask != UInt32(0)
+                            c0 = Int32(trailing_zeros(imask))
+                            imask &= imask - UInt32(1)
+                            xi, yi, zi, _ = sx[c0 * Int32(8) + ti + Int32(1)]
+                            dx = xi - xj; dy = yi - yj; dz = zi - zj
+                            if vote_any_sync(0xffffffff, (abs(dx) > hx) | (abs(dy) > hy) | (abs(dz) > hz))
+                                dx = muladd(-Lx2, round(dx * iLx), dx)
+                                dy = muladd(-Ly2, round(dy * iLy), dy)
+                                dz = muladd(-Lz2, round(dz * iLz), dz)
+                            end
+                            r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
+                            ok = ((cj != S8 + c0) | (tj > ti)) & (r2 < T(Inf))
+                            excluded = hasx ? (((masks[xb + c0 + Int32(1)] >> (ti * Int32(8) + tj)) & UInt64(1)) != UInt64(0)) : false
+                            keep = vote_any_sync(0xffffffff, ok & ((r2 < rp2) | excluded))
+                            pm |= ifelse(keep, UInt32(1) << c0, UInt32(0))
+                        end
+                    end
+                end
+            end
+            lane == Int32(0) && (m8o[Int32(2) * e - Int32(1) + w] = UInt8(pm))
+        end
+    end
+    return
+end

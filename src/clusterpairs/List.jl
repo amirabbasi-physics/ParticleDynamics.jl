@@ -596,6 +596,135 @@ end
 
 # scio = [0; entries up to and including each super-cluster] from the inclusive scan
 # over (super-cluster, column slot) counts; NE = the last value, checked against the capacity
+
+
+const FAST_SEARCH = Ref(true)
+
+@inline function _mic_h(d::T, h::T, L::T) where {T}
+    d -= (d > h) * L
+    d += (d < -h) * L
+    return d
+end
+
+@inline function _bbgap2_h(c1x::T, c1y::T, c1z::T, h1x::T, h1y::T, h1z::T,
+                           c2x::T, c2y::T, c2z::T, h2x::T, h2y::T, h2z::T,
+                           hx::T, hy::T, hz::T, Lx::T, Ly::T, Lz::T) where {T}
+    gx = max(abs(_mic_h(c1x - c2x, hx, Lx)) - h1x - h2x, zero(T))
+    gy = max(abs(_mic_h(c1y - c2y, hy, Ly)) - h1y - h2y, zero(T))
+    gz = max(abs(_mic_h(c1z - c2z, hz, Lz)) - h1z - h2z, zero(T))
+    return muladd(gx, gx, muladd(gy, gy, gz * gz))
+end
+
+# Fast warp-parallel search (CP4f): caches S 8 i-cluster bboxes in per-warp SMEM (4 warps/block = 768B F32),
+# culls each j-cluster against S super-cluster bbox before the 8 i-cluster loop, skips empty warps.
+function _search_warp_kernel_fast!(cnt, incl, cjout, ncs::Int32, counts, sc_col, col_sc_off, ncx::Int32, ncy::Int32,
+                                   mx::Int32, my::Int32, bcx, bcy, bcz, bhx, bhy, bhz, sbcx, sbcy, sbcz, sbhx, sbhy, sbhz,
+                                   box::Union{NTuple{3,T},AbstractVector{T}}, rl2::T, ::Val{FILL}) where {T,FILL}
+    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    hx = T(0.5) * Lx; hy = T(0.5) * Ly; hz = T(0.5) * Lz
+    tid = threadIdx().x - Int32(1)
+    lane = tid & Int32(31)
+    wloc = tid >> Int32(5)
+    gw = (blockIdx().x - Int32(1)) * (blockDim().x >> Int32(5)) + wloc
+    S = gw ÷ ncs + Int32(1); k = gw % ncs
+    @inbounds S > counts[CL_NS] && return
+    @inbounds (FILL && counts[CL_ERR] != Int32(0)) && return
+    sib = CuStaticSharedArray(NTuple{6,T}, 4 * CLUSTER)
+    bcx = CUDA.Const(bcx); bcy = CUDA.Const(bcy); bcz = CUDA.Const(bcz)
+    bhx = CUDA.Const(bhx); bhy = CUDA.Const(bhy); bhz = CUDA.Const(bhz)
+    sbcx = CUDA.Const(sbcx); sbcy = CUDA.Const(sbcy); sbcz = CUDA.Const(sbcz)
+    sbhx = CUDA.Const(sbhx); sbhy = CUDA.Const(sbhy); sbhz = CUDA.Const(sbhz)
+    sc_col = CUDA.Const(sc_col); col_sc_off = CUDA.Const(col_sc_off)
+    @inbounds begin
+        c = sc_col[S]
+        cx = c % ncx; cy = c ÷ ncx
+        nxr = min(Int32(2) * mx + Int32(1), ncx); nyr = min(Int32(2) * my + Int32(1), ncy)
+        k >= nxr * nyr && return
+        dy = k ÷ nxr; dx = k % nxr
+        x0 = nxr == ncx ? Int32(0) : cx - mx
+        y0 = nyr == ncy ? Int32(0) : cy - my
+        slot = gw + Int32(1)
+        out = FILL ? incl[slot] - cnt[slot] : Int32(0)
+        n = Int32(0)
+        s1x = sbcx[S]; s1y = sbcy[S]; s1z = sbcz[S]; h1x = sbhx[S]; h1y = sbhy[S]; h1z = sbhz[S]
+        ci0 = (S - Int32(1)) * Int32(CLUSTER)
+        wbase = wloc * Int32(CLUSTER)
+        ix_l = T(NaN)
+        if lane < Int32(CLUSTER)
+            ci = ci0 + lane + Int32(1)
+            ix_l = bcx[ci]
+            sib[wbase + lane + Int32(1)] = (ix_l, bcy[ci], bcz[ci], bhx[ci], bhy[ci], bhz[ci])
+        end
+        live_i = CUDA.vote_ballot_sync(0xffffffff, (lane < Int32(CLUSTER)) & !isnan(ix_l)) & UInt32(0xff)
+        sync_warp()
+        rl2_s = rl2 * (one(T) + T(16) * eps(T))
+        cc = mod(x0 + dx, ncx) + ncx * mod(y0 + dy, ncy) + Int32(1)
+        lo = col_sc_off[cc] + Int32(1); hi = col_sc_off[cc + Int32(1)]
+        base = lo
+        while base <= hi
+            S2 = base + lane
+            ok = (S2 <= hi) && (S2 >= S)
+            if ok
+                ok = _bbgap2_h(s1x, s1y, s1z, h1x, h1y, h1z, sbcx[S2], sbcy[S2], sbcz[S2],
+                               sbhx[S2], sbhy[S2], sbhz[S2], hx, hy, hz, Lx, Ly, Lz) < rl2
+            end
+            if !vote_any_sync(0xffffffff, ok)
+                base += Int32(32)
+                continue
+            end
+            mlo = UInt32(0); mhi = UInt32(0); k8 = Int32(0)
+            if ok
+                for j in Int32(1):Int32(CLUSTER)
+                    cj = (S2 - Int32(1)) * Int32(CLUSTER) + j
+                    jx = bcx[cj]
+                    m = UInt32(0)
+                    if !isnan(jx)
+                        jy = bcy[cj]; jz = bcz[cj]; hjx = bhx[cj]; hjy = bhy[cj]; hjz = bhz[cj]
+                        if _bbgap2_h(s1x, s1y, s1z, h1x, h1y, h1z, jx, jy, jz, hjx, hjy, hjz,
+                                     hx, hy, hz, Lx, Ly, Lz) < rl2_s
+                            im = live_i
+                            while im != UInt32(0)
+                                kk0 = Int32(trailing_zeros(im))
+                                im &= im - UInt32(1)
+                                ci = ci0 + kk0 + Int32(1)
+                                cj >= ci || continue
+                                ix, iy, iz, hix, hiy, hiz = sib[wbase + kk0 + Int32(1)]
+                                if _bbgap2_h(ix, iy, iz, hix, hiy, hiz, jx, jy, jz, hjx, hjy, hjz,
+                                             hx, hy, hz, Lx, Ly, Lz) < rl2
+                                    m |= UInt32(1) << kk0
+                                end
+                            end
+                        end
+                    end
+                    if j <= Int32(4)
+                        mlo |= m << (Int32(8) * (j - Int32(1)))
+                    else
+                        mhi |= m << (Int32(8) * (j - Int32(5)))
+                    end
+                    k8 += (m != UInt32(0)) ? Int32(1) : Int32(0)
+                end
+            end
+            off, total = _warp_exclusive_scan(k8, lane)
+            if FILL && k8 > Int32(0)
+                w = out + n + off
+                for j in Int32(1):Int32(CLUSTER)
+                    m = j <= Int32(4) ? (mlo >> (Int32(8) * (j - Int32(1)))) & UInt32(0xff) :
+                                        (mhi >> (Int32(8) * (j - Int32(5)))) & UInt32(0xff)
+                    if m != UInt32(0)
+                        w += Int32(1)
+                        cj = (S2 - Int32(1)) * Int32(CLUSTER) + j
+                        cjout[w] = (UInt32(cj - Int32(1)) << 9) | m
+                    end
+                end
+            end
+            n += total
+            base += Int32(32)
+        end
+        (!FILL && lane == Int32(0)) && (cnt[slot] = n)
+    end
+    return
+end
+
 function _entry_offsets_kernel!(scio, incl, counts, necap::Int32, ncs::Int32)
     S = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     S > length(scio) - 1 && return
@@ -1086,11 +1215,19 @@ function build!(L::ClusterPairList{T}, rx, ry, rz; exo=nothing, exj=nothing, exs
              L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz, g, rl2)
     wblocks = cld(L.NSmax * Int(L.ncs), 4)       # one warp per (super-cluster, column slot), 4 per block
     kfill!(L.cntS, Int32(0))
-    @cuda threads=128 blocks=wblocks _search_warp_kernel!(L.cntS, L.cntS, L.cjo, L.ncs, sargs..., Val(false))
-    incl = scan!(L.scan_scs, L.cntS)
-    t6, b6 = _launch1(L.NSmax)
-    @cuda threads=t6 blocks=b6 _entry_offsets_kernel!(L.scio, incl, c, Int32(L.necap), L.ncs)
-    @cuda threads=128 blocks=wblocks _search_warp_kernel!(L.cntS, incl, L.cjo, L.ncs, sargs..., Val(true))
+    if FAST_SEARCH[]
+        @cuda threads=128 blocks=wblocks _search_warp_kernel_fast!(L.cntS, L.cntS, L.cjo, L.ncs, sargs..., Val(false))
+        incl = scan!(L.scan_scs, L.cntS)
+        t6, b6 = _launch1(L.NSmax)
+        @cuda threads=t6 blocks=b6 _entry_offsets_kernel!(L.scio, incl, c, Int32(L.necap), L.ncs)
+        @cuda threads=128 blocks=wblocks _search_warp_kernel_fast!(L.cntS, incl, L.cjo, L.ncs, sargs..., Val(true))
+    else
+        @cuda threads=128 blocks=wblocks _search_warp_kernel!(L.cntS, L.cntS, L.cjo, L.ncs, sargs..., Val(false))
+        incl = scan!(L.scan_scs, L.cntS)
+        t6, b6 = _launch1(L.NSmax)
+        @cuda threads=t6 blocks=b6 _entry_offsets_kernel!(L.scio, incl, c, Int32(L.necap), L.ncs)
+        @cuda threads=128 blocks=wblocks _search_warp_kernel!(L.cntS, incl, L.cjo, L.ncs, sargs..., Val(true))
+    end
     @cuda threads=256 blocks=L.NSmax _sort_entries_kernel!(L.cjo, L.scio, c)
     # exclusions
     te, be = _launch1(L.necap)

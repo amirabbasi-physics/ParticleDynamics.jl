@@ -512,10 +512,22 @@ function enqueue_prune!(eng::ClusterPairEngine{T}, rx, ry, rz; mark::Union{Nothi
     # Evaluations outside the schedule decide by displacement from them (`enqueue_decide!(…;
     # fixed=false)`) and pass `mark=true`.
     (mark === nothing ? L.nstlist == 0 : mark) && mark_pruned!(L, rx, ry, rz)
-    NS = L.NSmax; k = _split_factor(NS)
+    NS = L.NSmax
     cx, cy, cz = _use_int32_slots(T) ? (L.ix, L.iy, L.iz) : (L.xs, L.ys, L.zs)
-    @cuda threads=SUPER blocks=NS * k _prune_only_kernel!(L.m8o, cx, cy, cz, L.qs, L.scio, L.cjf, L.m8f, L.xido, L.masks,
-                                                          L.counts, L.geom, T(eng.rmax + eng.prune_buffer)^2, Int32(k))
+    if FAST_PRUNE[]
+        k = _split_factor_prune(NS)
+        if k == 1
+            @cuda threads=4*SUPER blocks=NS _prune_only_kernel_fast!(L.m8o, cx, cy, cz, L.qs, L.scio, L.cjf, L.m8f, L.xido, L.masks,
+                                                                     L.counts, L.geom, T(eng.rmax + eng.prune_buffer)^2, Int32(1), Val(4), Val(false))
+        else
+            @cuda threads=4*SUPER blocks=NS * k _prune_only_kernel_fast!(L.m8o, cx, cy, cz, L.qs, L.scio, L.cjf, L.m8f, L.xido, L.masks,
+                                                                         L.counts, L.geom, T(eng.rmax + eng.prune_buffer)^2, k, Val(4), Val(true))
+        end
+    else
+        k = _split_factor(NS)
+        @cuda threads=SUPER blocks=NS * k _prune_only_kernel!(L.m8o, cx, cy, cz, L.qs, L.scio, L.cjf, L.m8f, L.xido, L.masks,
+                                                              L.counts, L.geom, T(eng.rmax + eng.prune_buffer)^2, Int32(k))
+    end
     compact!(L, L.m8o, L.sciw, L.cjw, L.m8w, L.xidw)
     return nothing
 end
@@ -529,6 +541,13 @@ function _split_factor(NS::Integer)
         _SM_COUNT[] = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
     end
     return Int32(clamp(cld(32 * _SM_COUNT[], max(NS, 1)), 1, 32))
+end
+
+function _split_factor_prune(NS::Integer)
+    if _SM_COUNT[] == 0
+        _SM_COUNT[] = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+    end
+    return Int32(clamp(cld(8 * _SM_COUNT[], max(NS, 1)), 1, 16))
 end
 
 function _launch_cluster_kernel!(args, m8out, rp2::T, vlj::Val{LJK}, vljx, vc, ve::Val{E}, vs, vp::Val{PRUNE},
