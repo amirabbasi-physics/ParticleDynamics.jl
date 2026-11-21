@@ -68,6 +68,27 @@ forces in 64-bit signed fixed point (`2⁻³⁰` resolution, clamped at `±2⁶�
 atomic update) before converting back to `Float32`. Integer addition is strictly
 associative, eliminating schedule-dependent rounding noise across launches.
 
+## Per-pair 1–4 LJ and Coulomb scaling
+
+Biomolecular force fields (AMBER, CHARMM, OPLS) exclude 1–2 and 1–3 nonbonded
+pairs and scale 1–4 Lennard-Jones and Coulomb interactions independently. On the
+`:cluster` backend, supply 4-tuples `(i, j, coul_scale, lj_scale)` to
+`attach_electrostatics!` (or call `set_lj_exceptions!(st, pairs)` for uncharged
+systems):
+
+```julia
+# Exclude 1-2/1-3 pairs and apply AMBER 1-4 scaling (1/1.2 Coulomb, 0.5 LJ)
+exceptions = [
+    (Int32(1), Int32(2), 0.0, 0.0),
+    (Int32(1), Int32(4), 1.0 / 1.2, 0.5),
+]
+attach_electrostatics!(st, espec; exceptions=exceptions)
+```
+
+All four `vdw_modifier` modes (`:none`, `:potential_shift`, `:force_switch`,
+`:potential_switch`), `DispersionESP` out-of-list cancellation, and GSD
+round-trip serialization preserve exact per-pair `lj_scale` factors.
+
 ## Bonded models and mixtures
 
 Use `Topology` to supply connectivity and combine pair forces with

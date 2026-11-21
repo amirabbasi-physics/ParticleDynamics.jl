@@ -150,14 +150,19 @@ independently of the cutoff. Periodic images keep the full interaction. The
 real-space sum itself never skips pairs, and Lennard-Jones exclusions never
 delete Coulomb pairs. Workflow descriptors collect exceptions from
 `exclusions=:topology` (`Topology.exclusions`, scale 0), `exclude_bonded=true`,
-and `scaled_pairs=[(i, j, s), …]`.
+and `scaled_pairs=[(i, j, s), …]`. On the `:cluster` backend, 4-tuples
+`(i, j, coul_scale, lj_scale)` scale Coulomb and Lennard-Jones independently
+(including exact `DispersionESP` out-of-list cancellation).
 
 ## Charged systems
 
 `net_charge=:error` (default) rejects a nonzero total charge. With
 `net_charge=:background` a uniform neutralising background adds
 `−C π Q²/(2α²V)` (Gaussian) or `−C π r_c² m₂ Q²/V` (prolate). It contributes
-the same amount to each diagonal virial component and adds no force.
+the same amount to each diagonal virial component and adds no force; under
+device-resident `StochasticCellRescaling` NPT, both `U_bg(V)` and its diagonal
+virial refresh dynamically on the GPU at every volume update with zero graph
+recaptures.
 
 ## Save and continue
 
