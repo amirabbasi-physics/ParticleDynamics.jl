@@ -37,7 +37,7 @@ end
 
 # Euler–Maruyama step, and the Heun final step (f at x_m, x0 from `saved`).
 function _bd_step_kernel!(r::NTuple{D,<:CuDeviceVector{T}},saved,f::NTuple{D,<:CuDeviceVector{T}},
-                          gamma,noise,dq,dU,tags,state,seed::UInt64,dt::T,box::NTuple{D,T},fx) where {D,T}
+                          gamma,noise,dq,dU,tags,state,seed::UInt64,dt::T,box,fx) where {D,T}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(r[1]) && return nothing
     @inbounds begin
@@ -46,9 +46,10 @@ function _bd_step_kernel!(r::NTuple{D,<:CuDeviceVector{T}},saved,f::NTuple{D,<:C
         fi=_get(f,i)
         x0=saved===nothing ? _get(r,i) : _get(saved,i)
         Δ=map((b,c)->μ*b*dt+μ*c,fi,ξ)
-        xw=map((a,p,L)->_bd_wrap(a+p,L),x0,Δ,box)
+        Lbox=Definitions.box_lengths(box,Val(D))
+        xw=map((a,p,L)->_bd_wrap(a+p,L),x0,Δ,Lbox)
         displace!(fx,i,Δ)                             # staged: unwrap += Δ (midpoint moves excluded)
-        w=_dot(fi,map((a,b,L)->_bd_wrap(a-b,L),xw,x0,box))
+        w=_dot(fi,map((a,b,L)->_bd_wrap(a-b,L),xw,x0,Lbox))
         saved===nothing || _put!(saved,i,_get(r,i))   # leave x_m in the velocity slots
         _put!(r,i,xw)
         dq[i]+=w; dU[i]+=w
@@ -58,7 +59,7 @@ end
 
 # Heun midpoint: save x in the velocity slots, move to x_m.
 function _bd_midpoint_kernel!(r::NTuple{D,<:CuDeviceVector{T}},saved,f::NTuple{D,<:CuDeviceVector{T}},
-                              gamma,noise,tags,state,seed::UInt64,dt::T,box::NTuple{D,T},fx) where {D,T}
+                              gamma,noise,tags,state,seed::UInt64,dt::T,box,fx) where {D,T}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(r[1]) && return nothing
     @inbounds begin
@@ -66,15 +67,15 @@ function _bd_midpoint_kernel!(r::NTuple{D,<:CuDeviceVector{T}},saved,f::NTuple{D
         ξ=_bd_noise(T,Val(D),noise,tags,state,seed,i,fx,true)
         x=_get(r,i)
         _put!(saved,i,x)
-        _put!(r,i,map((a,b,c,L)->_bd_wrap(a+T(0.5)*(μ*b*dt+μ*c),L),x,_get(f,i),ξ,box))
+        _put!(r,i,map((a,b,c,L)->_bd_wrap(a+T(0.5)*(μ*b*dt+μ*c),L),x,_get(f,i),ξ,Definitions.box_lengths(box,Val(D))))
     end
     return nothing
 end
 
 _bd_step_args(run,b::BrownianData)=(run.r,b.midpoint ? run.v : nothing,run.f,b.gamma,b.noise,b.dq,b.dU,b.tags,
-    run.neighbors.state,b.seed,run.dt,run.neighbors.box,run.fx)
+    run.neighbors.state,b.seed,run.dt,run.neighbors.geom,run.fx)
 _bd_mid_args(run,b::BrownianData)=(run.r,run.v,run.f,b.gamma,b.noise,b.tags,run.neighbors.state,b.seed,run.dt,
-    run.neighbors.box,run.fx)
+    run.neighbors.geom,run.fx)
 
 function _bd_launch!(run,kernel,args;launch::Bool=true)
     s=run.neighbors.state; N=length(run.r[1])

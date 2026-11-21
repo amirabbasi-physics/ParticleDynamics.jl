@@ -207,6 +207,10 @@ mutable struct SimulationState{T<:AbstractFloat}
     dispersion_s6::Union{Nothing,CuArray{T,1}}
     # Nonbonded slot force accumulation mode on `:cluster` (`:float32` default, `:fixed64` deterministic Int64).
     force_accumulation::Symbol
+    # Optional per-pair Lennard-Jones exceptions `(i, j, lj_scale)` in build-time particle ids.
+    lj_exceptions::Vector{Tuple{Int32,Int32,Float64}}
+    # Optional general holonomic bond-length ConstraintClusters workspace (`attach_constraint_clusters!`).
+    constraint_clusters::Any
 end
 
 """

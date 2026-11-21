@@ -51,9 +51,12 @@ _map_signature(st)=st.tag===nothing || !SC._has_topology(st) ? nothing :
 
 """Engine observables: virial component `c` of particle `i`, plus the bonded rows
 when a bonded feature writes them (staged `_combine_virial!` adds them too)."""
-@inline obs_virial(fx::Tuple,virial,i,c)=_obs_virial(_find(fx,Val(:vbond)),virial,i,c)+_obs_cvir(_find(fx,Val(:vcons)),i,c)
+@inline obs_virial(fx::Tuple,virial,i,c)=_obs_virial(_find(fx,Val(:vbond)),virial,i,c)+
+    _obs_cvir(_find(fx,Val(:vcons)),i,c)+_obs_cclust(_find(fx,Val(:vclust)),i,c)
 @inline _obs_cvir(::Nothing,i,c)=0.0
 @inline _obs_cvir(p,i,c)=Float64(@inbounds p.vcons[i,c])   # rigid-water constraint virial
+@inline _obs_cclust(::Nothing,i,c)=0.0
+@inline _obs_cclust(p,i,c)=Float64(@inbounds p.vclust[i,c]) # constraint-cluster virial
 @inline _obs_virial(::Nothing,virial,i,c)=Float64(@inbounds virial[i,c])
 @inline _obs_virial(p,virial,i,c)=Float64(@inbounds virial[i,c])+Float64(@inbounds p.vbond[i,c])
 
@@ -147,9 +150,14 @@ function at_boundary!(f::BondFeature)
 end
 
 # ---------------------------------------------------------------------------
-# Typed bonded families (`st.bonded::BondedForces.BondedTerms`), the staged
-# two-pass kernels. Without legacy bonds the staged path zeroes the bonded virial
-# rows on energy evaluations before the families add to them.
+# Typed bonded families (`st.bonded::BondedForces.BondedTerms`).
+# Default (`BONDED_DIRECT[] = true`): single-pass direct-accumulation grouped
+# kernel (up to 4 families in one launch, fence-free monotonic atomics, inline
+# error latch, device box). `BONDED_DIRECT[] = false` keeps the two-pass
+# interaction + gather reference path. Without legacy bonds the path zeroes
+# the bonded virial rows on energy evaluations before the families add to them.
+const BONDED_DIRECT=Ref(true)
+
 struct BondedTermsFeature{B,V,G,S} <: EngineFeature
     terms::B
     zero_virial::Bool   # no legacy bonds
@@ -157,32 +165,66 @@ struct BondedTermsFeature{B,V,G,S} <: EngineFeature
     tag::G              # slot → id, or nothing (unsorted)
     slot_of::S          # id → slot, or nothing
 end
-make_feature(::Type{BondedTermsFeature},st,spec)=st.bonded===nothing ? nothing :
-    BondedTermsFeature(st.bonded,st.bonds===nothing || st.bonding===nothing,st.virial_bonded,_topology_map(st)...)
-feature_signature(::Type{BondedTermsFeature},st,spec)=st.bonded===nothing ? nothing : (objectid(st.bonded),_map_signature(st))
+function make_feature(::Type{BondedTermsFeature},st,spec)
+    st.bonded===nothing && return nothing
+    isempty(st.bonded) || fill!(st.bonded.status,typemax(Int32))
+    return BondedTermsFeature(st.bonded,st.bonds===nothing || st.bonding===nothing,st.virial_bonded,_topology_map(st)...)
+end
+feature_signature(::Type{BondedTermsFeature},st,spec)=st.bonded===nothing ? nothing :
+    (objectid(st.bonded),_map_signature(st),BONDED_DIRECT[])
 device_part(f::BondedTermsFeature)=f.zero_virial ? (vbond=f.virial,) : nothing   # else BondFeature exposes the rows
 
 _families_launch!(run,f,::Tuple{},idx,ev;launch)=nothing
 function _families_launch!(run,f,fams::Tuple,idx,ev;launch)
     fam=first(fams); n=length(fam.table)
     if n>0
-        T=eltype(run.r[1]); D=length(run.r); box=run.neighbors.box; h=map(x->T(0.5)*x,box)
+        D=length(run.r)
         rz=D==3 ? run.r[3] : run.r[1]; fz=D==3 ? run.f[3] : run.f[1]   # 2D: placeholders, as staged
         tbl=fam.table; K=length(tbl.atoms)
         _feature_launch!(run,BondedForces._bonded_interaction_kernel!,(fam.kind,fam.coeffs,tbl.atoms,tbl.ptype,
-            run.r[1],run.r[2],rz,box,h,fam.lfx,fam.lfy,fam.lfz,fam.lE,fam.lW,f.terms.status,idx,ev,f.slot_of),n;launch)
+            run.r[1],run.r[2],rz,run.neighbors.geom,Val(D),fam.lfx,fam.lfy,fam.lfz,fam.lE,fam.lW,f.terms.status,idx,ev,f.slot_of),n;launch)
         _feature_launch!(run,BondedForces._bonded_gather_kernel!,(run.f[1],run.f[2],fz,run.energy,f.virial,
             tbl.offsets,tbl.entries,fam.lfx,fam.lfy,fam.lfz,fam.lE,fam.lW,Val(K),Val(D),ev,f.tag),length(run.r[1]);launch)
     end
     return _families_launch!(run,f,Base.tail(fams),idx+1,ev;launch)
 end
 
+function _families_direct_launch!(run,f,terms,ev::Val{EV};launch::Bool) where {EV}
+    D=length(run.r)
+    rz=D==3 ? run.r[3] : run.r[1]; fz=D==3 ? run.f[3] : run.f[1]
+    E_arg=EV ? run.energy : nothing
+    V_arg=EV ? f.virial : nothing
+    geom=run.neighbors.geom
+    state=run.neighbors.state
+    err_idx=Int(NL.DN_ERROR); err_code=Int64(NL.DN_FEATURE_ERROR)
+    threads=BondedForces._BONDED_DIRECT_THREADS
+    for chunk in BondedForces._bonded_direct_chunks(terms.families,threads,EV)
+        if chunk[1]
+            fams_t,ends_t,total_blocks=chunk[2],chunk[3],chunk[4]
+            args=(fams_t,ends_t,run.r[1],run.r[2],rz,geom,run.f[1],run.f[2],fz,E_arg,V_arg,
+                  terms.status,state,err_idx,err_code,f.slot_of,Val(D),ev)
+            _feature_launch!(run,BondedForces._grouped_bonded_kernel!,args,total_blocks*threads;launch,threads)
+        else
+            payload,n=chunk[2],chunk[3]
+            kind,coeffs,atoms,ptype,lE,fam_idx=payload
+            args=(kind,coeffs,atoms,ptype,lE,run.r[1],run.r[2],rz,geom,run.f[1],run.f[2],fz,E_arg,V_arg,
+                  terms.status,state,err_idx,err_code,fam_idx,f.slot_of,Val(D),ev)
+            _feature_launch!(run,BondedForces._bonded_direct_kernel!,args,n;launch,threads)
+        end
+    end
+    return nothing
+end
+
 function after_force!(run,f::BondedTermsFeature;energy::Bool,launch::Bool=true)
     energy && f.zero_virial && _feature_launch!(run,_fill_kernel!,(f.virial,zero(eltype(f.virial))),length(f.virial);launch)
     terms=f.terms
     isempty(terms) && return nothing
+    ev=energy ? Val(true) : Val(false)
+    if BONDED_DIRECT[]
+        return _families_direct_launch!(run,f,terms,ev;launch)
+    end
     _feature_launch!(run,_fill_kernel!,(terms.status,typemax(Int32)),length(terms.status);launch)
-    _families_launch!(run,f,terms.families,1,energy ? Val(true) : Val(false);launch)
+    _families_launch!(run,f,terms.families,1,ev;launch)
     _feature_launch!(run,_latch_kernel!,(run.neighbors.state,terms.status,typemax(Int32)),1;launch)
     return nothing
 end

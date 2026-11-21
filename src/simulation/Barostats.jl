@@ -50,8 +50,8 @@ abstract type PressureControl end
 
 function _check_barostat_state(st::SimulationState, name; molecular::Bool=false)
     # Rigid water: Monte Carlo moves and C-rescale scale molecules.
-    molecular || st.rigid_water === nothing ||
-        throw(ArgumentError("$(name) does not support rigid water (molecular pressure); use MonteCarloVolumeMove"))
+    molecular || (st.rigid_water === nothing && st.constraint_clusters === nothing) ||
+        throw(ArgumentError("$(name) does not support holonomic constraints (molecular pressure); use MonteCarloVolumeMove"))
     _is_3d(st) || throw(ArgumentError("$(name) is implemented for isotropic 3D cells only."))
     st.external_potential === nothing || throw(ArgumentError("$(name) does not support external potentials."))
     st.freeze_mode == FREEZE_NONE || throw(ArgumentError("$(name) requires all particles mobile (no freeze controls)."))
@@ -247,9 +247,140 @@ end
 
 # ------------------------- device-resident pressure control -------------------------
 
-"""Pressure control applied inside device step graphs: `control` every `interval` steps."""
-struct DevicePressureControl
-    control::StochasticCellRescalingState
+"""
+    MonteCarloBarostatSpec(; pressure, temperature=nothing, kT=nothing, frequency=25,
+                             mode=:isotropic, scale=:molecules, seed=0x4d434231,
+                             max_dV_frac=0.01, tune=true)
+
+Device-resident Monte Carlo barostat specification (OpenMM-style uniform `ΔV` moves
+with exact `Float64` Metropolis criterion and counter-based Philox RNG). Supports:
+- `mode = :isotropic` (scales `Lx, Ly, Lz` isotropically),
+- `mode = :semiisotropic` (scales `xy` and `z` independently, alternating per attempt;
+  `pressure` may be a scalar or `(P_xy, P_z)`),
+- `mode = :z` / `:z_only` (scales `Lz` only at fixed cross-section `Lx * Ly`, for slabs/membranes).
+- `scale = :molecules` (default: rigid center-of-mass translation of every rigid water,
+  bonded connected component, and monatomic ion/atom) or `:atoms`.
+- `tune = true` (default): OpenMM's adaptive step-size rule (every 10 attempts per axis:
+  `< 25%` acceptance scales `dV_max /= 1.1`, `> 75%` scales `dV_max *= 1.1`).
+
+Does not require virials and works with any potential (including non-neutral Ewald/PME/ESP
+with dynamic `U_bg(V)`, dispersion mesh, rigid waters, bonded biomolecules, and external potentials).
+Attach with [`attach_pressure_control!`](@ref).
+"""
+mutable struct MonteCarloBarostatSpec <: PressureControl
+    pressure_xy::Float64
+    pressure_z::Float64
+    kT::Float64
+    frequency::Int
+    mode::Symbol
+    scale::Symbol
+    seed::UInt64
+    max_dV_frac::Float64
+    tune::Bool
+    # Live counters & adaptive state (synced from device)
+    attempts::Int
+    accepts::Int
+    rejected_domain::Int
+    attempts_xy::Int
+    accepts_xy::Int
+    attempts_z::Int
+    accepts_z::Int
+    batch_attempts_xy::Int
+    batch_accepts_xy::Int
+    batch_attempts_z::Int
+    batch_accepts_z::Int
+    dV_max_xy::Float64
+    dV_max_z::Float64
+    volume_change::Float64
+    energy_change::Float64
+    pv_work::Float64
+    last_dH::Float64
+    last_accepted::Bool
+end
+
+function _normalize_mc_mode(mode::Symbol)
+    mode === :z_only && return :z
+    mode in (:isotropic, :semiisotropic, :z) ||
+        throw(ArgumentError("MonteCarloBarostatSpec mode must be :isotropic, :semiisotropic, or :z (:z_only); got :$(mode)"))
+    return mode
+end
+
+function _parse_mc_pressure(pressure)
+    if pressure isa Real
+        p = Float64(pressure)
+        isfinite(p) || throw(ArgumentError("pressure must be finite"))
+        return (p, p)
+    elseif (pressure isa Tuple || pressure isa AbstractVector) && length(pressure) == 2
+        pxy = Float64(pressure[1]); pz = Float64(pressure[2])
+        (isfinite(pxy) && isfinite(pz)) || throw(ArgumentError("pressure components must be finite"))
+        return (pxy, pz)
+    else
+        throw(ArgumentError("pressure must be a finite Real or 2-element (P_xy, P_z); got $(typeof(pressure))"))
+    end
+end
+
+function MonteCarloBarostatSpec(; pressure, temperature=nothing, kT=nothing,
+                                frequency::Union{Nothing,Integer}=nothing,
+                                interval::Union{Nothing,Integer}=nothing,
+                                mode::Symbol=:isotropic, scale::Symbol=:molecules,
+                                seed::Integer=0x4d434231, max_dV_frac::Real=0.01,
+                                tune::Bool=true)
+    pxy, pz = _parse_mc_pressure(pressure)
+    temp = if kT !== nothing && temperature !== nothing
+        isapprox(Float64(kT), Float64(temperature); rtol=1e-12) ||
+            throw(ArgumentError("kT=$(kT) and temperature=$(temperature) disagree"))
+        Float64(kT)
+    elseif kT !== nothing
+        Float64(kT)
+    elseif temperature !== nothing
+        Float64(temperature)
+    else
+        throw(ArgumentError("MonteCarloBarostatSpec requires either `kT` or `temperature`"))
+    end
+    temp > 0 && isfinite(temp) || throw(ArgumentError("kT/temperature must be positive and finite"))
+    freq = if frequency !== nothing && interval !== nothing
+        Int(frequency) == Int(interval) || throw(ArgumentError("frequency=$(frequency) and interval=$(interval) disagree"))
+        Int(frequency)
+    elseif frequency !== nothing
+        Int(frequency)
+    elseif interval !== nothing
+        Int(interval)
+    else
+        25
+    end
+    freq >= 1 || throw(ArgumentError("frequency must be >= 1"))
+    m = _normalize_mc_mode(mode)
+    scale in (:molecules, :atoms) || throw(ArgumentError("scale must be :molecules or :atoms; got :$(scale)"))
+    0 < Float64(max_dV_frac) < 0.5 || throw(ArgumentError("max_dV_frac must lie in (0, 0.5)"))
+    return MonteCarloBarostatSpec(pxy, pz, temp, freq, m, scale, UInt64(seed), Float64(max_dV_frac), Bool(tune),
+                                  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, NaN, false)
+end
+
+function _check_mc_barostat_state(st::SimulationState, mc::MonteCarloBarostatSpec)
+    _is_3d(st) || throw(ArgumentError("MonteCarloBarostatSpec requires a 3D periodic simulation state."))
+    st.freeze_mode == FREEZE_NONE ||
+        throw(ArgumentError("MonteCarloBarostatSpec requires all particles mobile (no freeze controls)."))
+    (st.tag === nothing || st.last_reorder_step < 0) ||
+        throw(ArgumentError("MonteCarloBarostatSpec requires spatial reordering to be off."))
+    (mc.scale === :molecules || (st.rigid_water === nothing && st.constraint_clusters === nothing)) ||
+        throw(ArgumentError("MonteCarloBarostatSpec with holonomic constraints requires scale=:molecules."))
+    return nothing
+end
+
+function MonteCarloBarostatSpec(st::SimulationState; kwargs...)
+    mc = MonteCarloBarostatSpec(; kwargs...)
+    _check_mc_barostat_state(st, mc)
+    V0 = cell_volume(st)
+    mc.dV_max_xy = mc.max_dV_frac * V0
+    mc.dV_max_z = mc.max_dV_frac * V0
+    return mc
+end
+
+acceptance_ratio(mc::MonteCarloBarostatSpec) = mc.attempts == 0 ? NaN : mc.accepts / mc.attempts
+
+"""Pressure control applied on the device engine: `control` every `interval` steps."""
+struct DevicePressureControl{C<:PressureControl}
+    control::C
     interval::Int
 end
 
@@ -273,6 +404,18 @@ function attach_pressure_control!(st::SimulationState, control::StochasticCellRe
     return st
 end
 
+function attach_pressure_control!(st::SimulationState, control::MonteCarloBarostatSpec;
+                                  interval::Integer=control.frequency)
+    interval >= 1 || throw(ArgumentError("interval must be at least 1"))
+    _check_mc_barostat_state(st, control)
+    V0 = cell_volume(st)
+    control.dV_max_xy <= 0.0 && (control.dV_max_xy = control.max_dV_frac * V0)
+    control.dV_max_z <= 0.0 && (control.dV_max_z = control.max_dV_frac * V0)
+    st.pressure_control = DevicePressureControl(control, Int(interval))
+    invalidate_forces!(st)
+    return st
+end
+
 """
     detach_pressure_control!(st) -> st
 
@@ -290,6 +433,7 @@ end
 
 const _MC_RECORD = 1.0
 const _CR_RECORD = 2.0
+const _DMC_RECORD = 3.0
 
 """
     pressure_control_record(c) -> Vector{Float64}
@@ -319,5 +463,22 @@ function restore_pressure_control!(c::StochasticCellRescalingState, r::AbstractV
     reinterpret(UInt64, Float64(r[2])) == c.seed || throw(ArgumentError("barostat record seed does not match the descriptor"))
     c.events = Int(r[3])
     c.volume_change = Float64(r[4])
+    return c
+end
+
+pressure_control_record(c::MonteCarloBarostatSpec) =
+    Float64[_DMC_RECORD, reinterpret(Float64, c.seed), c.attempts, c.accepts, c.rejected_domain,
+            c.attempts_xy, c.accepts_xy, c.attempts_z, c.accepts_z,
+            c.batch_attempts_xy, c.batch_accepts_xy, c.batch_attempts_z, c.batch_accepts_z,
+            c.dV_max_xy, c.dV_max_z, c.volume_change, c.energy_change, c.pv_work]
+
+function restore_pressure_control!(c::MonteCarloBarostatSpec, r::AbstractVector{<:Real})
+    (length(r) == 18 && r[1] == _DMC_RECORD) || throw(ArgumentError("not a device Monte Carlo barostat record"))
+    reinterpret(UInt64, Float64(r[2])) == c.seed || throw(ArgumentError("barostat record seed does not match the descriptor"))
+    c.attempts, c.accepts, c.rejected_domain = Int(r[3]), Int(r[4]), Int(r[5])
+    c.attempts_xy, c.accepts_xy, c.attempts_z, c.accepts_z = Int(r[6]), Int(r[7]), Int(r[8]), Int(r[9])
+    c.batch_attempts_xy, c.batch_accepts_xy, c.batch_attempts_z, c.batch_accepts_z = Int(r[10]), Int(r[11]), Int(r[12]), Int(r[13])
+    c.dV_max_xy, c.dV_max_z = Float64(r[14]), Float64(r[15])
+    c.volume_change, c.energy_change, c.pv_work = Float64(r[16]), Float64(r[17]), Float64(r[18])
     return c
 end

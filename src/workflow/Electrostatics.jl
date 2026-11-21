@@ -30,9 +30,10 @@ reciprocal accuracy.
 
 Exceptions: `exclusions=:topology` excludes `Topology.exclusions` pairs (scale
 0); `exclude_bonded=true` also excludes bonded pairs; `scaled_pairs` lists
-`(i, j, scale)` triples (e.g. 1–4 scaling) and overrides the other two. Each
-exception removes or scales the pair's minimum-image interaction while its
-periodic images remain.
+`(i, j, coul_scale)` triples (LJ unchanged, `1.0`) or `(i, j, coul_scale, lj_scale)`
+4-tuples (per-pair 1–4 Coulomb and Lennard-Jones scaling, e.g. `(i, j, 1/1.2, 0.5)`
+for AMBER) and overrides the other two. Each exception removes or scales the
+pair's minimum-image interaction while its periodic images remain.
 
 `net_charge=:error` rejects charged systems; `:background` adds a uniform
 neutralising background (energy and virial, no force).
@@ -323,13 +324,16 @@ function electrostatics_spec(f::ESP, ::Type{T}=Float64) where {T<:AbstractFloat}
 end
 
 """
-    electrostatic_exceptions(system, force) -> Vector{Tuple{Int32,Int32,Float64}}
+    electrostatic_exceptions(system, force) -> Vector
 
 Exception list implied by a descriptor's `exclusions`, `exclude_bonded` and
-`scaled_pairs` for `system` (build-time particle ids).
+`scaled_pairs` for `system` (build-time particle ids). Returns `(i, j, coul_scale)`
+triples when no per-pair `lj_scale` is supplied, or `(i, j, coul_scale, lj_scale)`
+4-tuples when any `scaled_pairs` entry specifies a 4-tuple.
 """
 function electrostatic_exceptions(system::ParticleSystem, f::ElectrostaticsForce)
     scales = Dict{Tuple{Int32,Int32},Float64}()
+    lj_scales = Dict{Tuple{Int32,Int32},Float64}()
     key(i, j) = i < j ? (Int32(i), Int32(j)) : (Int32(j), Int32(i))
     excl = f.exclusions
     if excl === :topology
@@ -348,11 +352,22 @@ function electrostatic_exceptions(system::ParticleSystem, f::ElectrostaticsForce
             scales[key(i, j)] = 0.0
         end
     end
+    has_lj = false
     for item in f.scaled_pairs
-        length(item) == 3 || throw(ArgumentError("scaled_pairs entries must be (i, j, scale)."))
-        scales[key(item[1], item[2])] = Float64(item[3])
+        n = length(item)
+        n in (3, 4) || throw(ArgumentError("scaled_pairs entries must be (i, j, coul_scale) or (i, j, coul_scale, lj_scale)."))
+        k = key(item[1], item[2])
+        scales[k] = Float64(item[3])
+        if n == 4
+            lj_scales[k] = Float64(item[4])
+            has_lj = true
+        end
     end
-    return Tuple{Int32,Int32,Float64}[(k[1], k[2], s) for (k, s) in sort!(collect(scales); by=first)]
+    if !has_lj
+        return Tuple{Int32,Int32,Float64}[(k[1], k[2], s) for (k, s) in sort!(collect(scales); by=first)]
+    end
+    allkeys = sort!(collect(union(keys(scales), keys(lj_scales))))
+    return Tuple{Int32,Int32,Float64,Float64}[(k[1], k[2], get(scales, k, 1.0), get(lj_scales, k, 1.0)) for k in allkeys]
 end
 
 """
@@ -376,7 +391,13 @@ function electrostatics_from_settings(rec::AbstractVector{<:Real}, exceptions=()
     mesh = (Int(rec[9]), Int(rec[10]), Int(rec[11]))
     net = rec[13] == 1.0 ? :background : :error
     modifier = (length(rec) >= 15 && rec[15] == 1.0) ? :potential_shift : :none
-    pairs = Tuple{Int32,Int32,Float64}[(Int32(e[1]), Int32(e[2]), Float64(e[3])) for e in exceptions]
+    has_lj = any(e -> length(e) == 4, exceptions)
+    pairs = if has_lj
+        Tuple{Int32,Int32,Float64,Float64}[(Int32(e[1]), Int32(e[2]), Float64(e[3]),
+                                            length(e) == 4 ? Float64(e[4]) : 1.0) for e in exceptions]
+    else
+        Tuple{Int32,Int32,Float64}[(Int32(e[1]), Int32(e[2]), Float64(e[3])) for e in exceptions]
+    end
     common = (coulomb_prefactor=Float64(rec[3]), relative_permittivity=Float64(rec[4]),
               real_cutoff=Float64(rec[5]), mesh=mesh, net_charge=net, real_space_modifier=modifier,
               exclusions=:none, scaled_pairs=pairs)
@@ -408,9 +429,25 @@ function electrostatics_from_gsd(path::AbstractString; frame::Integer=-1)
     rec = read_gsd_log(path, "log/electrostatics/settings"; frame=frame)
     rec === nothing && return nothing
     exc = read_gsd_log(path, "log/electrostatics/exceptions"; frame=frame)
-    triples = exc === nothing ? () :
-              [(exc[3k - 2], exc[3k - 1], exc[3k]) for k in 1:(length(exc) ÷ 3)]
-    return electrostatics_from_settings(rec, triples)
+    lj_exc = read_gsd_log(path, "log/electrostatics/lj_exceptions"; frame=frame)
+    if lj_exc === nothing || isempty(lj_exc)
+        triples = exc === nothing ? () :
+                  [(exc[3k - 2], exc[3k - 1], exc[3k]) for k in 1:(length(exc) ÷ 3)]
+        return electrostatics_from_settings(rec, triples)
+    end
+    coul_map = Dict{Tuple{Int32,Int32},Float64}()
+    if exc !== nothing
+        for k in 1:(length(exc) ÷ 3)
+            coul_map[(Int32(exc[3k - 2]), Int32(exc[3k - 1]))] = Float64(exc[3k])
+        end
+    end
+    lj_map = Dict{Tuple{Int32,Int32},Float64}()
+    for k in 1:(length(lj_exc) ÷ 3)
+        lj_map[(Int32(lj_exc[3k - 2]), Int32(lj_exc[3k - 1]))] = Float64(lj_exc[3k])
+    end
+    allkeys = sort!(collect(union(keys(coul_map), keys(lj_map))))
+    quads = Tuple{Int32,Int32,Float64,Float64}[(k[1], k[2], get(coul_map, k, 1.0), get(lj_map, k, 1.0)) for k in allkeys]
+    return electrostatics_from_settings(rec, quads)
 end
 
 # -------------------------

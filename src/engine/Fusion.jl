@@ -217,7 +217,7 @@ end
 # Fused charged step (ELL, 15 Oct 2026): the pair force (no kick), the mesh transform, then
 # one kernel gathers the mesh force onto the pair force and kicks (`_gather_kick_kernel!`).
 function _gather_kick_kernel!(f::NTuple{3},Epot,r::NTuple{3},q,order,grid,box,K1::Int32,K2::Int32,K3::Int32,
-                              stencil,bg::T,::Val{E},kick,feats,dt::T) where {T,E}
+                              stencil,bg_v::Float64,::Val{E},kick,feats,dt::T) where {T,E}
     t,lane,i,qi,phi,gx,gy,gz,Lx,Ly,Lz=ES._gather_ad_lines_sums(r...,q,order,grid,box,K1,K2,K3,stencil)
     N=length(order)
     gx=ES._sum16(gx); gy=ES._sum16(gy); gz=ES._sum16(gz)
@@ -227,7 +227,10 @@ function _gather_kick_kernel!(f::NTuple{3},Epot,r::NTuple{3},q,order,grid,box,K1
         @inbounds begin
             a=(f[1][i]-qi*gx*(T(K1)/Lx),f[2][i]-qi*gy*(T(K2)/Ly),f[3][i]-qi*gz*(T(K3)/Lz))
             _tstore!(f,i,a)
-            E && (Epot[i]+=T(0.5)*qi*phi+bg*qi)
+            if E
+                bg=bg_v!=0.0 ? T(bg_v/(Float64(Lx)*Float64(Ly)*Float64(Lz))) : zero(T)
+                Epot[i]+=T(0.5)*qi*phi+bg*qi
+            end
             v,c,_,cs=kick
             if cs===nothing
                 _tkick!(v,i,kick_coef(feats,c,dt,c,i),a)
@@ -245,7 +248,7 @@ function _gather_kick_args(run,energy::Bool)
     m=run.mesh; s=m.solver; ws=s.ws; T=eltype(run.r[1])
     K1,K2,K3=Int32.(ws.mesh)
     kick=(run.v,(run.dt/T(2))/run.mass,run.neighbors.state,_fused_kick_csvr(run))
-    return (run.f,run.energy,run.r,m.q,m.order,ws.grid_flat,run.neighbors.geom,K1,K2,K3,s.stencil,s.bg,
+    return (run.f,run.energy,run.r,m.q,m.order,ws.grid_flat,run.neighbors.geom,K1,K2,K3,s.stencil,ES._bg_v(s),
         Val(energy),kick,run.fx,run.dt)
 end
 
@@ -255,7 +258,7 @@ function enqueue_gather_kick!(run;energy::Bool=false,launch::Bool=true)
     launch || return nothing
     k(state,_gather_kick_kernel!,a...;threads=128,blocks=cld(N*ES.MESH_LANES,128))
     energy && enqueue_fused_k_report!(run,cld(N*ES.MESH_LANES,128))
-    energy && ES._store_global_virial!(run.mesh.Vglobal,run.mesh.solver.ws.acc,run.mesh.solver.ubg)
+    energy && ES._store_global_virial!(run.mesh.Vglobal,run.mesh.solver,run.neighbors.geom)
     return nothing
 end
 

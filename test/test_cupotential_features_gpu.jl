@@ -137,6 +137,91 @@ end
     end
 end
 
+@testset "ClusterBackend split spread vs. gather order (SPREAD_STRIDE)" begin
+    rng = MersenneTwister(31)
+    n, a = 8, 0.5
+    L = (n * a, n * a, n * a)
+    N = n^3
+    R = zeros(3, N)
+    idx = 0
+    for ix in 0:n-1, iy in 0:n-1, iz in 0:n-1
+        idx += 1
+        R[:, idx] .= ((ix, iy, iz) .+ 0.5) .* a .- L[1] / 2 .+ 0.12a .* (rand(rng, 3) .- 0.5)
+    end
+    q = [isodd(i) ? 0.4 : -0.4 for i in 1:N]
+    rc = 0.9
+    P = 8
+    c1 = ParticleDynamics.Workflow.c2_esp_window_shape(1e-5, P, Float64)
+    mesh = (32, 32, 32)
+    DE = ParticleDynamics.DeviceEngine
+
+    function eval_cluster_spread(stride::Bool, ::Type{T}, with_disp::Bool) where {T}
+        old = DE.SPREAD_STRIDE[]
+        DE.SPREAD_STRIDE[] = stride
+        try
+            st = build_simulation(; N=N, box=L, nonbonded=:lj, epsilon=0.65, sigma=0.3166, cutoff=rc, skin=0.1,
+                                  cap=Int32(256), precision=T === Float64 ? :f64 : :f32, spatial_reorder=false,
+                                  use_neighborlist=false, nonbonded_backend=:cluster, charges=q, dt=1e-4)
+            copyto!(st.rx, T.(R[1, :])); copyto!(st.ry, T.(R[2, :])); copyto!(st.rz, T.(R[3, :]))
+            fill!(st.vx, zero(T)); fill!(st.vy, zero(T)); fill!(st.vz, zero(T))
+            attach_electrostatics!(st, ESP(coulomb_prefactor=138.935, real_cutoff=rc, tolerance=1e-5, continuity=:c2,
+                                           order=P, window_shape=c1, mesh=mesh))
+            if with_disp
+                attach_dispersion!(st, DispersionESP(real_cutoff=rc, tolerance=1e-5, order=P, window_shape=c1, mesh=mesh))
+                @test ES.dual_mesh_compatible(st.electrostatics, st.dispersion)
+            end
+            @test nonbonded_backend(st) === :cluster
+            SC.evaluate_forces_into_f!(st, true)
+            b = st.engine.run.cluster
+            @test b !== nothing
+            @test with_disp ? (b.dual !== nothing) : (b.dual === nothing)
+            if stride
+                @test b.spread_order !== b.order
+                @test sort(Array(b.spread_order)) == collect(Int32, 1:N)
+            else
+                @test b.spread_order === b.order
+            end
+            F = Float64.(vcat(Array(st.fx)', Array(st.fy)', Array(st.fz)'))
+            E = Float64(SC.total_potential_energy(st))
+            w = virial_tensor(st)
+            W = [Float64(w.xx), Float64(w.yy), Float64(w.zz), Float64(w.xy), Float64(w.xz), Float64(w.yz)]
+            # Exercise captured step graph (`cluster_step_parts`) and `_dispose!`
+            spec = SC.nve(st)
+            for k in 1:3
+                SC.step!(st, spec, T(1e-4); compute_energy=(k == 3))
+            end
+            DE.synchronize_state!(st)
+            b2 = st.engine.run.cluster
+            @test stride ? (b2.spread_order !== b2.order) : (b2.spread_order === b2.order)
+            Fs = Float64.(vcat(Array(st.fx)', Array(st.fy)', Array(st.fz)'))
+            Es = Float64(SC.total_potential_energy(st))
+            ws = virial_tensor(st)
+            Ws = [Float64(ws.xx), Float64(ws.yy), Float64(ws.zz), Float64(ws.xy), Float64(ws.xz), Float64(ws.yz)]
+            SC._drop_engine!(st.engine, st)
+            @test st.engine === nothing
+            return F, E, W, Fs, Es, Ws
+        finally
+            DE.SPREAD_STRIDE[] = old
+            GC.gc(); CUDA.reclaim()
+        end
+    end
+
+    for (label, with_disp) in (("single-mesh ESP(c2)", false), ("dual-mesh ESP(c2)+DispersionESP", true))
+        for (T, tol, step_tol) in ((Float64, 1e-13, 1e-12), (Float32, 1e-6, 5e-6))
+            @testset "$label ($T)" begin
+                F1, E1, W1, Fs1, Es1, Ws1 = eval_cluster_spread(true, T, with_disp)
+                F0, E0, W0, Fs0, Es0, Ws0 = eval_cluster_spread(false, T, with_disp)
+                @test relrms(F1, F0) < tol
+                @test abs(E1 - E0) / max(abs(E0), 1.0) < tol
+                @test maximum(abs, W1 .- W0) / max(norm(W0), 1.0) < tol
+                @test relrms(Fs1, Fs0) < step_tol
+                @test abs(Es1 - Es0) / max(abs(Es0), 1.0) < step_tol
+                @test maximum(abs, Ws1 .- Ws0) / max(norm(Ws0), 1.0) < step_tol
+            end
+        end
+    end
+end
+
 end # outer testset
 
 end # module

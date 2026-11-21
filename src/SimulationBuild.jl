@@ -382,7 +382,7 @@ function build_simulation(;N::Int,
                          charge, nothing, virial_global, virial_global_accum, false,
                          :ell, nothing, nothing,
                          nothing, nothing, nothing, :none, nothing, nothing,
-                         0.0, nothing, nothing, :float32)
+                         0.0, nothing, nothing, :float32, Tuple{Int32,Int32,Float64}[], nothing)
 
     if D == 2
         st.box2 = (T(box[1]), T(box[2]))

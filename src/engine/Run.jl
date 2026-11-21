@@ -247,7 +247,12 @@ end
 function enqueue_drift!(run::Run{T,G,L,D};csvr::Bool=true) where {T,G,L,D}
     ws=run.neighbors; N=length(run.r[1]); c=(run.dt/T(2))/run.mass
     th=run.thermostat
-    rw_fast_path(run) && (enqueue_rw_drift!(run;bath=csvr); return nothing)   # fused rigid-water drift
+    if rw_fast_path(run)
+        enqueue_rw_drift!(run;bath=csvr)   # fused rigid-water (+ optional solute) drift
+        cc=_cc_feature(run)
+        cc!==nothing && after_position!(run,cc)
+        return nothing
+    end
     th isa NHCData && _nhc_stage!(run,th) # NHC pre-stage (dt/2) before kick1
     if th isa BrownianData
         th.midpoint ? enqueue_bd_midpoint!(run,th) : enqueue_bd_step!(run,th)
@@ -328,6 +333,7 @@ function compile_integration!(run::Run{T,G,L,D}) where {T,G,L,D}
         @cuda launch=false NL._device_if_valid!(ws.state,_b2_kernel(th),_kick_args(run,th)...)
     end
     rw_fast_path(run) && (enqueue_rw_drift!(run;launch=false); enqueue_rw_kick!(run;launch=false);
+        enqueue_rw_kick!(run;launch=false,advance=true);
         run.thermostat isa CSVRData && enqueue_rw_bath!(run;launch=false))
     return nothing
 end
@@ -383,7 +389,8 @@ Per-particle data must be sorted with the particles (features register theirs);
 bonded runs are not sorted (topology indices are storage slots).
 """
 function capture_step(run::Run{T,G,L,D};conditional::Bool=true,energy::Bool=false,warm::Bool=true,
-                      event::Bool=false,virial::Bool=false,fast::Bool=false,high::Bool=MESH_PRIORITY[]) where {T,G,L,D}
+                      event::Bool=false,virial::Bool=false,fast::Bool=false,high::Bool=MESH_PRIORITY[],
+                      known::Symbol=:none) where {T,G,L,D}
     _host_forces(run) && error("Runs with host forces use capture_split_steps")
     # pressure events of fused ELL runs are unfused steps (rare: every `interval` steps)
     (run.fusion===nothing || event) || return capture_fused_step(run;conditional,energy)
@@ -404,7 +411,7 @@ function capture_step(run::Run{T,G,L,D};conditional::Bool=true,energy::Bool=fals
             fill!(run.cluster.eng.vtrace,0.0)
             CUDA.synchronize()
         end
-        cluster_step_graph(run,run.cluster;energy,event,virial,fast,high)
+        cluster_step_graph(run,run.cluster;energy,event,virial,fast,high,known)
     elseif conditional && !event && _ell_mesh_parallel(run)
         energy && run.barostat!==nothing && enqueue_virial_sample!(run,_baro_ctx(run);launch=false)
         CUDA.synchronize()
@@ -509,6 +516,10 @@ resume_graph(run,sections,k::Integer,suffix)=CUDA.instantiate(chained_conditiona
 capture_event_graph(run)=capture_step(run;conditional=true,energy=false,warm=false,event=true)
 """Graph of a plain step between scheduled steps of a host-scheduled run (`HOST_SCHEDULE`): no list decision."""
 capture_fast_graph(run;high::Bool=MESH_PRIORITY[])=capture_step(run;conditional=true,energy=false,warm=false,fast=true,high)
+"""Graph of a scheduled plain step of a host-scheduled run (`KNOWN_SCHEDULE`): the pruning pass without a
+conditional node (`known=:prune`; the rebuild stays conditional) or, on a build step, the rebuild and the
+pruning pass without conditional nodes (`known=:build`)."""
+capture_known_graph(run,known::Symbol)=capture_step(run;conditional=true,energy=false,warm=false,known)
 """Graph of the step before an event when no energies are requested: pairs in virial-trace mode."""
 capture_virial_graph(run)=capture_step(run;conditional=true,energy=false,warm=false,virial=true)
 

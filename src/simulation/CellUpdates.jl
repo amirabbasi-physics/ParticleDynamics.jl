@@ -111,8 +111,8 @@ geometry and an attached electrostatics solver are refreshed through
 unsupported cell throws before anything is modified.
 """
 function set_cell_and_positions!(st::SimulationState{T}, box) where {T<:AbstractFloat}
-    st.rigid_water === nothing ||
-        throw(ArgumentError("Atom-wise scaling would stretch rigid water; use set_cell_and_molecules!"))
+    (st.rigid_water === nothing && st.constraint_clusters === nothing) ||
+        throw(ArgumentError("Atom-wise scaling would stretch holonomic constraints; use set_cell_and_molecules!"))
     reason = cell_supported(st, box)
     reason === nothing || throw(DomainError(box, reason))
     _engine_boundary!(st.engine, st)   # device engine: earlier steps settle in the old cell first
@@ -168,10 +168,18 @@ end
 
 function _scale_molecules!(st, x, y, z, s, Lold, L, wrap::Bool)
     x === nothing && return nothing
-    ws = st.rigid_water.workspace; n = length(ws.atoms)
+    rw = st.rigid_water; cc = st.constraint_clusters
+    in_mol = (rw !== nothing && cc !== nothing) ? (rw.in_water .| cc.in_cluster) :
+             (rw !== nothing ? rw.in_water : cc.in_cluster)
     threads, blocks = _launch1d(length(x))
-    CUDA.@cuda threads=threads blocks=blocks _scale_free_kernel!(x, y, z, st.rigid_water.in_water, s, L, Val(wrap))
-    CUDA.@cuda threads=128 blocks=cld(n, 128) _scale_water_kernel!(x, y, z, ws.atoms, ws.inverse_masses, s, Lold, L, Val(wrap))
+    CUDA.@cuda threads=threads blocks=blocks _scale_free_kernel!(x, y, z, in_mol, s, L, Val(wrap))
+    if rw !== nothing
+        ws = rw.workspace; n = length(ws.atoms)
+        CUDA.@cuda threads=128 blocks=cld(n, 128) _scale_water_kernel!(x, y, z, ws.atoms, ws.inverse_masses, s, Lold, L, Val(wrap))
+    end
+    if cc !== nothing
+        ConstraintClusters.scale_clusters!(cc.workspace, x, y, z, s, Lold, L, wrap)
+    end
     return nothing
 end
 
@@ -188,7 +196,7 @@ Without rigid water this is `set_cell_and_positions!`. An unsupported cell
 throws before anything is modified.
 """
 function set_cell_and_molecules!(st::SimulationState{T}, box) where {T<:AbstractFloat}
-    st.rigid_water === nothing && return set_cell_and_positions!(st, box)
+    (st.rigid_water === nothing && st.constraint_clusters === nothing) && return set_cell_and_positions!(st, box)
     reason = cell_supported(st, box)
     reason === nothing || throw(DomainError(box, reason))
     _engine_boundary!(st.engine, st)   # device engine: earlier steps settle in the old cell first
@@ -203,9 +211,11 @@ function set_cell_and_molecules!(st::SimulationState{T}, box) where {T<:Abstract
 end
 
 # Cell change of a barostat event: molecular with rigid water, atom-wise otherwise.
-_set_cell_scaled!(st, box) = st.rigid_water === nothing ? set_cell_and_positions!(st, box) : set_cell_and_molecules!(st, box)
-"""Number of independently scaled units: particles, with each rigid water counted once."""
-scaled_units(st) = length(st.rx) - (st.rigid_water === nothing ? 0 : 2length(st.rigid_water.workspace.atoms))
+_set_cell_scaled!(st, box) = (st.rigid_water === nothing && st.constraint_clusters === nothing) ? set_cell_and_positions!(st, box) : set_cell_and_molecules!(st, box)
+"""Number of independently scaled units: particles, with each rigid water and constraint cluster counted once."""
+scaled_units(st) = length(st.rx) -
+    (st.rigid_water === nothing ? 0 : 2length(st.rigid_water.workspace.atoms)) -
+    (st.constraint_clusters === nothing ? 0 : st.constraint_clusters.workspace.n_reduced_units)
 
 # ---------------------------- trial transactions ----------------------------
 

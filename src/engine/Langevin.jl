@@ -50,7 +50,7 @@ end
 
 function _baoa_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVector{T}},
                        f::NTuple{D,<:CuDeviceVector{T}},gamma,noise,dq,dU,tags,state,
-                       seed::UInt64,dt::T,mass::T,box::NTuple{D,T},kick::T,fx) where {D,T}
+                       seed::UInt64,dt::T,mass::T,box,kick::T,fx) where {D,T}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(r[1]) && return nothing
     @inbounds begin
@@ -73,7 +73,7 @@ function _baoa_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVe
         _put!(v,i,map(T,v2))
         r0=_get(r,i)
         displace!(fx,i,map((a,b)->T(a)-b,x2,r0))
-        _put!(r,i,map((a,L)->_wrap(T(a),L),x2,box))
+        _put!(r,i,map((a,L)->_wrap(T(a),L),x2,Definitions.box_lengths(box,Val(D))))
     end
     return nothing
 end
@@ -86,7 +86,7 @@ end
 _split_baoa(run,th::LangevinData)=th.scheme!=LANGEVIN_GJF && any_half_drift_sample(run)
 
 function _ba_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVector{T}},
-                     f::NTuple{D,<:CuDeviceVector{T}},dU,dt::T,mass::T,box::NTuple{D,T},kick::T,fx) where {D,T}
+                     f::NTuple{D,<:CuDeviceVector{T}},dU,dt::T,mass::T,box,kick::T,fx) where {D,T}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(r[1]) && return nothing
     @inbounds begin
@@ -100,13 +100,13 @@ function _ba_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVect
         x=map((a,b)->Float64(a)+0.5dtA*b,r0,v1)                  # A1
         displace!(fx,i,map((a,b)->T(a)-b,x,r0))
         _put!(v,i,map(T,v1))
-        _put!(r,i,map((a,L)->_wrap(T(a),L),x,box))
+        _put!(r,i,map((a,L)->_wrap(T(a),L),x,Definitions.box_lengths(box,Val(D))))
     end
     return nothing
 end
 
 function _oa_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVector{T}},gamma,noise,dq,tags,state,
-                     seed::UInt64,dt::T,mass::T,box::NTuple{D,T},fx) where {D,T}
+                     seed::UInt64,dt::T,mass::T,box,fx) where {D,T}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(r[1]) && return nothing
     @inbounds begin
@@ -125,15 +125,15 @@ function _oa_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVect
         x2=map((a,b)->Float64(a)+0.5dtA*b,r0,v2)                 # A2
         displace!(fx,i,map((a,b)->T(a)-b,x2,r0))
         _put!(v,i,map(T,v2))
-        _put!(r,i,map((a,L)->_wrap(T(a),L),x2,box))
+        _put!(r,i,map((a,L)->_wrap(T(a),L),x2,Definitions.box_lengths(box,Val(D))))
     end
     return nothing
 end
 
-_ba_args(run,th::LangevinData)=(run.r,run.v,run.f,th.dU,run.dt,run.mass,run.neighbors.box,
+_ba_args(run,th::LangevinData)=(run.r,run.v,run.f,th.dU,run.dt,run.mass,run.neighbors.geom,
     th.scheme==LANGEVIN_BAOA ? 2*run.dt : run.dt,run.fx)
 _oa_args(run,th::LangevinData)=(run.r,run.v,th.gamma,th.noise,th.dq,th.tags,run.neighbors.state,th.seed,run.dt,run.mass,
-    run.neighbors.box,run.fx)
+    run.neighbors.geom,run.fx)
 function enqueue_ba!(run,th::LangevinData)
     s=run.neighbors.state; N=length(run.r[1])
     @cuda threads=256 blocks=cld(N,256) NL._device_if_valid!(s,_ba_kernel!,_ba_args(run,th)...)
@@ -164,7 +164,7 @@ end
 # GJF positions; saves the current force as the old force for the velocity update.
 function _gjf_pos_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVector{T}},
                           f::NTuple{D,<:CuDeviceVector{T}},f0::NTuple{D,<:CuDeviceVector{T}},gamma,noise,tags,
-                          state,seed::UInt64,dt::T,mass::T,box::NTuple{D,T},fx) where {D,T}
+                          state,seed::UInt64,dt::T,mass::T,box,fx) where {D,T}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(r[1]) && return nothing
     @inbounds begin
@@ -174,7 +174,7 @@ function _gjf_pos_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDevic
         β=noise_add(fx,map(z->s*z,philox_normals(T,Val(D),seed,step,id,UInt32(0))),T,Val(D),seed,step,id,i,true)
         fi=_get(f,i)
         dp=map((u,c,e)->b*dt*u+coef*(dt*c+e),_get(v,i),fi,β)
-        x=map((a,p,L)->_bd_wrap(a+p,L),_get(r,i),dp,box)
+        x=map((a,p,L)->_bd_wrap(a+p,L),_get(r,i),dp,Definitions.box_lengths(box,Val(D)))
         displace!(fx,i,dp)
         _put!(f0,i,fi); _put!(r,i,x)
     end
@@ -209,10 +209,10 @@ end
 
 function _drift_args(run,th::LangevinData)
     th.scheme==LANGEVIN_GJF && return (run.r,run.v,run.f,th.f0,th.gamma,th.noise,th.tags,run.neighbors.state,
-        th.seed,run.dt,run.mass,run.neighbors.box,run.fx)
+        th.seed,run.dt,run.mass,run.neighbors.geom,run.fx)
     kick=th.scheme==LANGEVIN_BAOA ? 2*run.dt : run.dt
     return (run.r,run.v,run.f,th.gamma,th.noise,th.dq,th.dU,th.tags,run.neighbors.state,th.seed,run.dt,run.mass,
-        run.neighbors.box,kick,run.fx)
+        run.neighbors.geom,kick,run.fx)
 end
 function _kick_args(run,th::LangevinData)
     th.scheme==LANGEVIN_GJF && return (run.v,th.f0,run.f,th.gamma,th.noise,th.dq,th.dU,th.Ekin,th.tags,

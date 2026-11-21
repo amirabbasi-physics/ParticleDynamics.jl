@@ -87,7 +87,8 @@ mutable struct ElectrostaticsSolver{T,KR,ST,W<:MeshWorkspace}
     kernel::KR
     stencil::ST
     ws::W
-    exceptions::Vector{Tuple{Int32,Int32,Float64}}   # stable particle ids
+    exceptions::Vector{Tuple{Int32,Int32,Float64}}   # stable particle ids (Coulomb)
+    lj_exceptions::Vector{Tuple{Int32,Int32,Float64}} # stable particle ids (optional per-pair LJ)
     exo::CuArray{Int32,1}
     exj::CuArray{Int32,1}
     exs::CuArray{T,1}
@@ -129,7 +130,8 @@ order; `exceptions` are normalised `(i, j, scale)` in stable ids and
 function ElectrostaticsSolver(spec::ElectrostaticsSpec, ::Type{T}, box::NTuple{3,<:Real},
                               charges::AbstractVector{<:Real},
                               exceptions::Vector{Tuple{Int32,Int32,Float64}},
-                              slot_of::AbstractVector{<:Integer}) where {T<:AbstractFloat}
+                              slot_of::AbstractVector{<:Integer};
+                              lj_exceptions::Vector{Tuple{Int32,Int32,Float64}}=Tuple{Int32,Int32,Float64}[]) where {T<:AbstractFloat}
     boxF = ntuple(d -> Float64(box[d]), 3)
     2 * spec.real_cutoff < minimum(boxF) ||
         throw(ArgumentError("real_cutoff=$(spec.real_cutoff) must be smaller than half the shortest box length $(minimum(boxF)) (minimum-image real space)."))
@@ -151,7 +153,7 @@ function ElectrostaticsSolver(spec::ElectrostaticsSpec, ::Type{T}, box::NTuple{3
         spec.real_space_modifier === :potential_shift ? T(cutoff_energy(spec.split, spec.real_cutoff)) : zero(T),
         background_coefficient(spec.split), 0.0, 0.0, zero(T), 0.0, boxF,
         device_pair_kernel(spec.split, T), stencil, ws,
-        exceptions, exo, exj, exs, CuArray(Int32.(1:N)))
+        exceptions, lj_exceptions, exo, exj, exs, CuArray(Int32.(1:N)))
     set_solver_charges!(solver, charges)
     refresh_geometry!(solver, boxF)
     return solver
@@ -176,10 +178,15 @@ function set_solver_charges!(s::ElectrostaticsSolver{T}, charges::AbstractVector
     return s
 end
 
+@inline _bg_v(s::ElectrostaticsSolver) =
+    s.spec.net_charge === :background ? (-Float64(s.C) * s.bgcoef * s.qtotal) : 0.0
+@inline _ubg_v(s::ElectrostaticsSolver) =
+    s.spec.net_charge === :background ? (-Float64(s.C) * s.bgcoef * (s.qtotal^2)) : 0.0
+
 function _refresh_background!(s::ElectrostaticsSolver{T}) where {T}
     V = prod(s.box)
     s.bg = s.spec.net_charge === :background ?
-           T(-Float64(s.C) * s.bgcoef * s.qtotal / V) : zero(T)
+           T(_bg_v(s) / V) : zero(T)
     s.ubg = background_energy(s)
     return s
 end
@@ -363,33 +370,44 @@ function mesh_gather!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, fx, fy, fz, Epo
     ws = s.ws
     K1, K2, K3 = Int32.(ws.mesh)
     Lb = geom === nothing ? T.(s.box) : geom
+    bg_v = _bg_v(s)
     if is_ik(s)
         pthreads, pblocks = _launch1d(length(rx), 128)
         ff = ws.field_flat::NTuple{3,CuArray{T,1}}
         @cuda threads=pthreads blocks=pblocks _gather_ik_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order,
-            ff[1], ff[2], ff[3], ws.grid_flat, Lb, K1, K2, K3, s.stencil, s.bg,
+            ff[1], ff[2], ff[3], ws.grid_flat, Lb, K1, K2, K3, s.stencil, bg_v,
             Val(compute_energy))
     else
         @cuda threads=128 blocks=cld(length(rx) * MESH_LANES, 128) _gather_ad_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz,
-            q, order, ws.grid_flat, Lb, K1, K2, K3, s.stencil, s.bg, Val(compute_energy), Val(set))
+            q, order, ws.grid_flat, Lb, K1, K2, K3, s.stencil, bg_v, Val(compute_energy), Val(set))
     end
-    compute_energy && _store_global_virial!(Vglobal, ws.acc, s.ubg)
+    compute_energy && _store_global_virial!(Vglobal, s, geom)
     return nothing
 end
 
 # Global virial = mesh tensor plus the uniform-background term, whose
-# configurational virial at fixed α is U_bg on the diagonal.
-function _store_global_virial_kernel!(Vg, acc, ubg::Float64)
+# configurational virial at fixed α is U_bg(V) = ubg_v / V on the diagonal.
+function _store_global_virial_kernel!(Vg, acc, geom, ubg_v::Float64)
     i = threadIdx().x
     if i <= 6
-        @inbounds Vg[i] = eltype(Vg)(acc[i + 1] + (i <= 3 ? ubg : 0.0))
+        ubg = 0.0
+        if i <= 3 && ubg_v != 0.0
+            L1, L2, L3 = map(Float64, Definitions.box_lengths(geom, Val(3)))
+            ubg = ubg_v / (L1 * L2 * L3)
+        end
+        @inbounds Vg[i] = eltype(Vg)(acc[i + 1] + ubg)
     end
     return
 end
 
-function _store_global_virial!(Vglobal, acc, ubg::Float64)
-    @cuda threads=6 blocks=1 _store_global_virial_kernel!(Vglobal, acc, ubg)
+function _store_global_virial!(Vglobal, acc, geom, ubg_v::Float64)
+    @cuda threads=6 blocks=1 _store_global_virial_kernel!(Vglobal, acc, geom, ubg_v)
     return nothing
+end
+
+function _store_global_virial!(Vglobal, s::ElectrostaticsSolver, geom)
+    Lb = geom === nothing ? s.box : geom
+    return _store_global_virial!(Vglobal, s.ws.acc, Lb, _ubg_v(s))
 end
 
 """
@@ -461,6 +479,19 @@ Flattened `(i, j, scale)` exception triples in stable particle ids.
 function exceptions_record(s::ElectrostaticsSolver)
     out = Float64[]
     for (i, j, sc) in s.exceptions
+        push!(out, i, j, sc)
+    end
+    return out
+end
+
+"""
+    lj_exceptions_record(solver) -> Vector{Float64}
+
+Flattened `(i, j, lj_scale)` Lennard-Jones exception triples in stable particle ids.
+"""
+function lj_exceptions_record(s::ElectrostaticsSolver)
+    out = Float64[]
+    for (i, j, sc) in s.lj_exceptions
         push!(out, i, j, sc)
     end
     return out

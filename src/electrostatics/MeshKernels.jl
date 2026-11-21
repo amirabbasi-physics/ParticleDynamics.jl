@@ -106,7 +106,7 @@ function _gather_ik_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order,
                             ex::CuDeviceVector{T}, ey::CuDeviceVector{T}, ez::CuDeviceVector{T},
                             pot::CuDeviceVector{T},
                             box::Union{NTuple{3,T},AbstractVector{T}}, K1::Int32, K2::Int32, K3::Int32,
-                            stencil::S, bg::T, ::Val{ENERGY}) where {T,S,ENERGY}
+                            stencil::S, bg_v::Float64, ::Val{ENERGY}) where {T,S,ENERGY}
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
     t = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     t > length(rx) && return
@@ -140,6 +140,7 @@ function _gather_ik_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order,
         fy[i] += qi * sy
         fz[i] += qi * sz
         if ENERGY
+            bg = bg_v != 0.0 ? T(bg_v / (Float64(Lx) * Float64(Ly) * Float64(Lz))) : zero(T)
             Epot[i] += T(0.5) * qi * phi + bg * qi
         end
     end
@@ -312,10 +313,11 @@ end
 
 function _gather_ad_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order, grid::CuDeviceVector{T},
                                   box::Union{NTuple{3,T},AbstractVector{T}}, K1::Int32, K2::Int32, K3::Int32,
-                                  stencil::S, bg::T, ::Val{ENERGY}, ::Val{SET}=Val(false)) where {T,S,ENERGY,SET}
+                                  stencil::S, bg_v::Float64, ::Val{ENERGY}, ::Val{SET}) where {T,S,ENERGY,SET}
     t, lane, i, qi, phi, gx, gy, gz, Lx, Ly, Lz = _gather_ad_lines_sums(rx, ry, rz, q, order, grid, box, K1, K2, K3, stencil)
     gx = _sum16(gx); gy = _sum16(gy); gz = _sum16(gz)
     ENERGY && (phi = _sum16(phi))
+    bg = (ENERGY && bg_v != 0.0) ? T(bg_v / (Float64(Lx) * Float64(Ly) * Float64(Lz))) : zero(T)
     # SET: the mesh force (and energy) replaces the slot, for every particle of `order`
     # (zero when uncharged); the pair scatter then adds to it
     @inbounds if SET && lane == Int32(0) && t <= length(order)

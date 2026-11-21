@@ -44,6 +44,13 @@ function attach_rigid_water!(st::SimulationState{T}, triples; oh::Real, hh::Real
     for t in triples, j in t
         in_water[j] = true
     end
+    if st.constraint_clusters !== nothing
+        in_c = Array(st.constraint_clusters.in_cluster)
+        for i in eachindex(in_water)
+            (in_water[i] && in_c[i]) &&
+                throw(ArgumentError("Rigid water atom $i overlaps an attached ConstraintCluster"))
+        end
+    end
     rigid = RigidWaterState(ws, CUDA.zeros(T, length(ws.atoms), 6), CUDA.zeros(T, length(ws.atoms), 6), CuVector{Bool}(in_water))
     RigidWaterConstraints.constrain_velocities!(ws, st.rx, st.ry, st.rz, st.vx, st.vy, st.vz, box)
     st.rigid_water = rigid
@@ -62,13 +69,16 @@ This helper does not infer COM removal from the initial velocity generator.
 function kinetic_dof(st::SimulationState; remove_com::Bool=false)
     st.freeze_mode == FREEZE_NONE || throw(ArgumentError("kinetic_dof requires all particles mobile"))
     d = _is_3d(st) ? 3 : 2
-    nc = st.rigid_water === nothing ? 0 : 3length(st.rigid_water.workspace.atoms)
+    nc = (st.rigid_water === nothing ? 0 : 3length(st.rigid_water.workspace.atoms)) +
+         (st.constraint_clusters === nothing ? 0 : st.constraint_clusters.workspace.n_constraints)
     return max(0, d * length(st.rx) - nc - (remove_com ? d : 0))
 end
 
 function _save_rigid_reference!(st)
-    st.rigid_water === nothing && return nothing
-    RigidWaterConstraints.save_reference!(st.rigid_water.workspace, st.rx, st.ry, st.rz)
+    if st.rigid_water !== nothing
+        RigidWaterConstraints.save_reference!(st.rigid_water.workspace, st.rx, st.ry, st.rz)
+    end
+    _save_cluster_reference!(st)
     return nothing
 end
 
@@ -92,9 +102,15 @@ velocities and forces. `accumulated=true` returns the sum collected by
 [`accumulate_virial!`](@ref) since the accumulators were last zeroed.
 """
 function constraint_virial_trace(st; accumulated::Bool=false)
-    st.rigid_water === nothing && return 0.0
-    v = _constraint_virial_buffer(st; accumulated)
-    return sum(c -> CUDA.mapreduce(Float64, +, view(v, :, c)), 1:3)
+    w = 0.0
+    if st.rigid_water !== nothing
+        v = _constraint_virial_buffer(st; accumulated)
+        w += sum(c -> CUDA.mapreduce(Float64, +, view(v, :, c)), 1:3)
+    end
+    if st.constraint_clusters !== nothing
+        w += _cluster_virial_trace(st; accumulated)
+    end
+    return w
 end
 
 # Molecular virial (rigid water): W_mol = W_atom − Σ_i (r_i − R_M)·F_i, with F the
@@ -130,17 +146,31 @@ virial.
 """
 function molecular_virial_trace(st)
     w = total_virial_trace(st)          # refreshes forces and virials at the current coordinates
-    st.rigid_water === nothing && return w
+    (st.rigid_water === nothing && st.constraint_clusters === nothing) && return w
     w -= constraint_virial_trace(st)
-    ws = st.rigid_water.workspace; n = length(ws.atoms)
-    out = CUDA.zeros(Float64, n)
-    CUDA.@cuda threads=128 blocks=cld(n, 128) _intramolecular_virial_kernel!(out, st.rx, st.ry, st.rz,
-        st.fx, st.fy, st.fz, ws.atoms, ws.inverse_masses, st.box3)
-    return w - Base.sum(out)
+    if st.rigid_water !== nothing
+        ws = st.rigid_water.workspace; n = length(ws.atoms)
+        out = CUDA.zeros(Float64, n)
+        CUDA.@cuda threads=128 blocks=cld(n, 128) _intramolecular_virial_kernel!(out, st.rx, st.ry, st.rz,
+            st.fx, st.fy, st.fz, ws.atoms, ws.inverse_masses, st.box3)
+        w -= Base.sum(out)
+    end
+    if st.constraint_clusters !== nothing
+        w -= _cluster_intramolecular_virial_trace(st)
+    end
+    return w
 end
 
 function _constraint_virial_components(st; accumulated::Bool=false)
-    st.rigid_water === nothing && return ntuple(_ -> 0.0, 6)
-    v = _constraint_virial_buffer(st; accumulated)
-    return ntuple(c -> CUDA.mapreduce(Float64, +, view(v, :, c)), 6)
+    comps = ntuple(_ -> 0.0, 6)
+    if st.rigid_water !== nothing
+        v = _constraint_virial_buffer(st; accumulated)
+        rw = ntuple(c -> CUDA.mapreduce(Float64, +, view(v, :, c)), 6)
+        comps = ntuple(c -> comps[c] + rw[c], 6)
+    end
+    if st.constraint_clusters !== nothing
+        cc = _cluster_virial_components(st; accumulated)
+        comps = ntuple(c -> comps[c] + cc[c], 6)
+    end
+    return comps
 end

@@ -95,6 +95,7 @@ between `switch_distance` (default `0.85·cutoff`) and `cutoff` (C², no force j
     neighborlist = nothing
     vdw_modifier::Symbol = :none
     switch_distance = nothing
+    scaled_pairs = ()
 end
 
 """
@@ -384,13 +385,18 @@ function _compile_nonbonded(system::ParticleSystem, force::LennardJones, ::Type{
         throw(ArgumentError("LennardJones switch_distance only applies to vdw_modifier=:force_switch or :potential_switch."))
     kwargs[:vdw_modifier] = modifier
     rsw === nothing || (kwargs[:vdw_switch_distance] = Float64(rsw))
-    modifier === :none && return kwargs, post, meta
-    # A supplied state (`state=`) is not rebuilt, so the post-build hook applies the modifier too.
+    sp = force.scaled_pairs
+    has_sp = !isempty(sp)
+    modifier === :none && !has_sp && return kwargs, post, meta
+    # A supplied state (`state=`) is not rebuilt, so the post-build hook applies modifier and scaled pairs.
     shifted_post = st -> begin
         post(st)
-        want = rsw === nothing ? nothing : Float64(rsw)
-        same = st.vdw_modifier === modifier && (want === nothing || st.vdw_switch_distance == want)
-        same || SimulationCore.set_vdw_modifier!(st, modifier; switch_distance=want)
+        if modifier !== :none
+            want = rsw === nothing ? nothing : Float64(rsw)
+            same = st.vdw_modifier === modifier && (want === nothing || st.vdw_switch_distance == want)
+            same || SimulationCore.set_vdw_modifier!(st, modifier; switch_distance=want)
+        end
+        has_sp && SimulationCore.set_lj_exceptions!(st, sp)
         st
     end
     return kwargs, shifted_post, meta

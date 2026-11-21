@@ -37,6 +37,7 @@ struct CSVRData{T,V<:CuArray{T,1}}
     kfull::CuArray{Float64,1}      # engine: per-bath K of the completed step (full step, reported)
     nfull::CuArray{Int32,1}
     interval::Int32                # coupling interval (steps): the Bussi update on steps ≡ 0 (mod interval)
+    all_bath1::Bool                # true when nbaths == 1 and every particle belongs to bath 1
 end
 
 nbaths(c::CSVRData)=length(c.target)

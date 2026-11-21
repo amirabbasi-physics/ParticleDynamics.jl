@@ -117,8 +117,8 @@ end
     flag_conditional_graph(sections, suffix; parallel=nothing, join=nothing) -> CuGraph
 
 Chain of `(prefix, flags, idx, body)` sections: each `prefix` runs, then `body`
-runs if and only if `flags[idx] != 0` on the device at that point; `suffix` (or
-`nothing`) follows the last section. Used by the cluster-pair backend,
+runs if and only if `flags[idx] != 0` on the device at that point (`flags = nothing`:
+always, as its own node after the prefix); `suffix` (or `nothing`) follows the last section. Used by the cluster-pair backend,
 whose step has two device decisions (rebuild, prune). `parallel` (a callable)
 is captured as a separate root node that runs concurrently with the whole
 chain, and `join` runs after both (the mesh transform overlaps the list
@@ -137,6 +137,12 @@ function flag_conditional_graph(sections,suffix;parallel=nothing,join=nothing,pa
         if body===nothing   # a section without a decision: its prefix only
             first=_add_child_graph!(graph,capture_graph(prefix),deps)
             push!(firsts,first); deps=CC.CUgraphNode[first]
+            continue
+        end
+        if flags===nothing  # a decision the host knows (host-scheduled steps): the body follows unconditionally
+            first=_add_child_graph!(graph,capture_graph(prefix),deps)
+            push!(firsts,first)
+            deps=CC.CUgraphNode[_add_child_graph!(graph,capture_graph(body),CC.CUgraphNode[first])]
             continue
         end
         handle=Ref{CC.CUgraphConditionalHandle}()

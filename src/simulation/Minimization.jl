@@ -426,7 +426,7 @@ function minimize!(st::SimulationState{T};
                    max_evaluations::Integer=20_000,
                    mobile=nothing,
                    velocities::Symbol=:zero) where {T<:AbstractFloat}
-    st.rigid_water === nothing || throw(ArgumentError("Constrained minimization is not implemented"))
+    (st.rigid_water === nothing && st.constraint_clusters === nothing) || throw(ArgumentError("Constrained minimization is not implemented"))
     force_tolerance > 0 && isfinite(force_tolerance) || throw(ArgumentError("force_tolerance must be positive"))
     max_displacement > 0 && isfinite(max_displacement) || throw(ArgumentError("max_displacement must be positive"))
     velocities in (:zero, :preserve) || throw(ArgumentError("velocities must be :zero or :preserve"))

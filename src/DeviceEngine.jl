@@ -17,6 +17,7 @@ import ..BondedForces
 import ..Definitions
 import ..ClusterPairs
 import ..RigidWaterConstraints
+import ..ConstraintClusters
 import ..Electrostatics
 const NL = NeighborLists
 const NB = NonBondedForces
@@ -40,6 +41,7 @@ include("engine/OUNoise.jl")
 include("engine/CollisionCounting.jl")
 include("engine/ExternalPotential.jl")
 include("engine/RigidWater.jl")
+include("engine/ConstraintClustersFeature.jl")
 include("engine/Langevin.jl")
 include("engine/CSVR.jl")
 include("engine/NHC.jl")
@@ -48,7 +50,7 @@ include("engine/Brownian.jl")
 # Order matters where hooks of several features run at the same point: after-force
 # launches follow the staged force order (bonds, typed bonded terms, freeze spring).
 const ENGINE_FEATURES=(UnwrapFeature,MassFeature,BondExclusionFeature,BondFeature,BondedTermsFeature,
-    FreezeFeature,OUFeature,CollisionFeature,ExternalPotentialFeature,RigidWaterFeature)
+    FreezeFeature,OUFeature,CollisionFeature,ExternalPotentialFeature,RigidWaterFeature,ConstraintClustersFeature)
 include("engine/WaterFastPath.jl")
 include("engine/ClusterBackend.jl")
 include("engine/Run.jl")

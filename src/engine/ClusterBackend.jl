@@ -21,7 +21,8 @@ struct ClusterBackend
     solver::Any     # ES.ElectrostaticsSolver or nothing
     q::Any          # charges, or nothing
     typ::Any        # type ids
-    order::Any      # mesh traversal order (copy of the cluster order; see cluster_step_parts)
+    order::Any      # mesh gather traversal order (copy of the cluster order; see cluster_step_parts)
+    spread_order::Any # mesh spread traversal order (coprime stride when grid fits L2, else `order`)
     Vglobal::Any    # mesh global virial (st.virial_global), or nothing
     barostat::Any   # DeviceCRescale (device-resident pressure control), or nothing
     dsolver::Any    # ES.DispersionSolver (1/r⁶ lattice dispersion), or nothing
@@ -34,11 +35,25 @@ end
 (`DUAL_MESH[]`, default on); otherwise they run one after the other."""
 const DUAL_MESH=Ref(true)
 
+function _mesh_grid_bytes(solver,dsolver,dual)
+    dual!==nothing && return 2*prod(dual.mesh)*sizeof(eltype(dual.grid2))
+    qb=solver===nothing ? 0 : prod(solver.ws.mesh)*sizeof(eltype(solver.ws.grid))
+    db=dsolver===nothing ? 0 : prod(dsolver.ws.mesh)*sizeof(eltype(dsolver.ws.grid))
+    return max(qb,db)
+end
+
 function ClusterBackend(eng,solver,q,typ,Vglobal;barostat=nothing,dsolver=nothing,dw=nothing)
     order=(solver===nothing && dsolver===nothing) ? nothing : copy(CP.mesh_order(eng))
     dual=(DUAL_MESH[] && solver!==nothing && dsolver!==nothing && q!==nothing &&
           ES.dual_mesh_compatible(solver,dsolver)) ? ES.get_dual_workspace(solver,dsolver) : nothing
-    return ClusterBackend(eng,solver,q,typ,order,Vglobal,barostat,dsolver,dw,dual)
+    spread_order=if order===nothing
+        nothing
+    else
+        gb=_mesh_grid_bytes(solver,dsolver,dual)
+        (SPREAD_STRIDE[] && length(order)>2 && gb<=SPREAD_STRIDE_BYTES) ?
+            CuArray(_spread_order(length(order),gb)) : order
+    end
+    return ClusterBackend(eng,solver,q,typ,order,spread_order,Vglobal,barostat,dsolver,dw,dual)
 end
 
 _has_mesh(b::ClusterBackend)=b.solver!==nothing || b.dsolver!==nothing
@@ -62,7 +77,7 @@ _gather_sets(b::ClusterBackend)=b.solver===nothing || ES.gather_sets(b.solver)
 # trace steps (barostat sampling without energies): the global virial from the solves' reductions
 function _store_trace_virial!(b::ClusterBackend;geom=nothing)
     b.dual===nothing || return ES._store_dual_global_virial!(b.Vglobal,b.dual,b.solver,b.dsolver,geom)
-    b.solver===nothing || ES._store_global_virial!(b.Vglobal,b.solver.ws.acc,b.solver.ubg)
+    b.solver===nothing || ES._store_global_virial!(b.Vglobal,b.solver,geom)
     b.dsolver===nothing || ES._update_dispersion_global_virial!(b.Vglobal,b.dsolver,geom;add=b.solver!==nothing)
     return nothing
 end
@@ -108,9 +123,9 @@ function cluster_forces!(run,b::ClusterBackend;energy::Bool=false)
     CP.enqueue_scatter!(eng,r...,b.q,run.f...,run.energy,run.virial,energy)
     if _has_mesh(b)
         order=CP.mesh_order(eng)
-        _mesh_transform!(b,r,energy,order;geom=run.neighbors.geom)
-        _mesh_gather!(b,r,run.f,run.energy,energy,order;geom=run.neighbors.geom)
         copyto!(b.order,order)
+        _mesh_transform!(b,r,energy,b.spread_order;geom=run.neighbors.geom)
+        _mesh_gather!(b,r,run.f,run.energy,energy,order;geom=run.neighbors.geom)
     end
     return nothing
 end
@@ -126,7 +141,7 @@ runs in sequence. With `resume = k` the step restarts at rebuild section `k` (ca
 recovery: the moves before it already ran) — a cluster section from its decision, an
 ELL section from its re-armed request."""
 function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0,event::Bool=false,virial::Bool=false,
-                            fast::Bool=false)
+                            fast::Bool=false,known::Symbol=:none)
     eng=b.eng; L=eng.list; ws=run.neighbors; r=run.r; th=run.thermostat
     heun=th isa BrownianData && th.midpoint
     # Collision counting keeps ELL contact rows in the control block: an ELL check
@@ -138,11 +153,17 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     hs=host_scheduled(run)
     fold=FOLD_TAIL[]
     (fast && !hs) && throw(ArgumentError("fast cluster steps need host-scheduled fixed list intervals"))
+    # known schedule (KNOWN_SCHEDULE): on a scheduled step the decision prunes (`:prune`), on a build step
+    # it also rebuilds (`:build`); those bodies run without conditional nodes. A `:prune` step keeps the
+    # rebuild conditional for host requests and non-finite motion.
+    known in (:none,:prune,:build) || throw(ArgumentError("known must be :none, :prune or :build"))
+    (known!==:none && !(hs && !fast && !event && !virial && resume==0 && !heun && !keep)) &&
+        throw(ArgumentError("known-schedule cluster steps need plain host-scheduled steps"))
     hstep=hs ? (ws.state,NL.DN_STEP) : nothing
     decide=() -> CP.enqueue_decide!(eng,r...;step=hstep)
     # fast path (W1 reduced the displacements): only the decision, except after a pressure
     # event (positions scaled after W1) and on recovery resumes, which re-measure
-    dstep=rw_fast_path(run) && !event ? () -> CP.enqueue_decide_only!(eng;step=hstep) : decide
+    dstep=rw_fast_path(run) && !event && _cc_feature(run)===nothing ? () -> CP.enqueue_decide_only!(eng;step=hstep) : decide
     fast && (dstep=() -> nothing)
     edecide=() -> decide_policy!(ws,r,Val(run.rebuild_policy))
     build(k)=() -> begin
@@ -167,16 +188,17 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
         CP.enqueue_pairs!(eng,e,Val(false);trace=virial)
         scattered && scatter(e)()
     end
-    # The mesh traverses its own copy of the cluster order (a rebuild may rewrite the
-    # order while the parallel mesh runs; any permutation gives the same result),
-    # refreshed after the final gather.
+    # The mesh gather traverses its own copy of the cluster order (a rebuild may rewrite
+    # the order while the parallel mesh runs; any permutation gives the same result),
+    # refreshed after the final gather. Spread uses `b.spread_order` (a fixed coprime
+    # stride when the grid fits L2 to reduce warp-level atomic contention, else `b.order`).
     geom=run.neighbors.geom   # the device box
     # the mesh virial of a trace step: the solve's energy/virial reduction, stored as the global virial
     gather(e::Bool;set::Bool=false)=() -> (_has_mesh(b) && begin
         _mesh_gather!(b,r,run.f,run.energy,e,b.order;geom,set)
         (virial && !e) && _store_trace_virial!(b;geom)
     end; nothing)
-    transform(e::Bool)=() -> _mesh_transform!(b,r,e || virial,b.order;geom)
+    transform(e::Bool)=() -> _mesh_transform!(b,r,e || virial,b.spread_order;geom)
     mesh(e::Bool;final::Bool=false)=!_has_mesh(b) ? nothing :
         (final && early) ? () -> (transform(e)(); gather(e;set=true)()) : transform(e)
     # Rebuild sections are numbered k = 1, 2, … in step order (marked on the device), so
@@ -186,13 +208,14 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     function rebuild!(prefix,kind)
         n=count(!iszero,marks)+1
         if kind===:cluster   # fast steps: the prefix alone (no decision, no conditional body)
-            push!(sections,(prefix,L.counts,CP.CL_BUILD,fast ? nothing : build(n))); push!(resumes,decide)
+            push!(sections,(prefix,known===:build ? nothing : L.counts,CP.CL_BUILD,fast ? nothing : build(n))); push!(resumes,decide)
         else
             push!(sections,(prefix,ws.state,NL.DN_REQUEST,ebuild(n))); push!(resumes,() -> nothing)
         end
         push!(marks,n)
     end
-    pruning!(prefix)=(push!(sections,(prefix,L.counts,CP.CL_PRUNE,fast ? nothing : prune)); push!(marks,0); push!(resumes,nothing))
+    pruning!(prefix)=(push!(sections,(prefix,known===:none ? L.counts : nothing,CP.CL_PRUNE,fast ? nothing : prune));
+        push!(marks,0); push!(resumes,nothing))
     # RW_BATH_SIDE: the rigid-water CSVR bath as a side branch beside the step's force work (not on
     # pressure-event steps, whose cell scaling follows the bath, nor in recovery graphs)
     sidebath=RW_BATH_SIDE[] && rw_fast_path(run) && th isa CSVRData && !event && !split && !keep && !heun && resume==0
@@ -279,8 +302,10 @@ host-scheduled runs with a mesh time both variants of the fast step graph on the
 paired runs: NVE 1.078×, NVT10 1.080×) and costs when the pair kernel is (10k water: 0.968×)."""
 const MESH_PRIORITY=Ref(false)
 const MESH_PRIORITY_TUNE=Ref(true)
-# no after-kick kernels: no features, or only the rigid-water fast path's (none outside energy steps)
-quiet_after_kick(run,energy::Bool)=all(f->f isa RigidWaterFeature && rw_fast_path(run) && !energy,run.features)
+# no after-kick kernels: no features, or only features without after-kick work
+# (Unwrap/Mass/Bond/BondedTerms have none; RigidWater has none on fast-path non-energy steps)
+quiet_after_kick(run,energy::Bool)=all(f->f isa RigidWaterFeature ? (rw_fast_path(run) && !energy) :
+    f isa Union{UnwrapFeature,MassFeature,BondFeature,BondedTermsFeature},run.features)
 
 """Run the mesh transform as a parallel graph node (default) or in sequence before the
 pair pass (diagnostics: `MESH_PARALLEL[] = false`)."""
@@ -304,9 +329,16 @@ force (`enqueue_rw_bath!`): only the final kick reads its scale. `false` keeps i
 10k water NPT, five paired runs: 1.02× faster."""
 const RW_BATH_SIDE=Ref(true)
 
+"""Host-scheduled plain steps whose list decision the host knows: on a scheduled step (`nstprune`) the
+pruning pass, on a build step (`nstlist`) the rebuild as well, run without conditional nodes
+(`known` in `cluster_step_parts`; graphs `e.prune` and `e.build`). Same kernels as the conditional step."""
+const KNOWN_SCHEDULE=Ref(true)
+"""Whether a scheduled launch at `device_step` of a host-scheduled run rebuilds the list."""
+build_step(run,device_step::Integer)=device_step%run.cluster.eng.list.nstlist==0
+
 function cluster_step_graph(run,b::ClusterBackend;energy::Bool,resume::Integer=0,event::Bool=false,virial::Bool=false,
-                            fast::Bool=false,high::Bool=MESH_PRIORITY[])
-    sections,suffix,parallel,join,after,side=cluster_step_parts(run,b;energy,resume,event,virial,fast)
+                            fast::Bool=false,high::Bool=MESH_PRIORITY[],known::Symbol=:none)
+    sections,suffix,parallel,join,after,side=cluster_step_parts(run,b;energy,resume,event,virial,fast,known)
     if parallel!==nothing && !MESH_PARALLEL[]
         mesh=parallel; pairs=suffix
         return NL.flag_conditional_graph(sections,() -> (mesh(); pairs());join,parallel_after=after,side)

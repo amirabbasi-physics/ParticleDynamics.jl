@@ -195,13 +195,17 @@ function lj_cluster_switch(::Type{T}, rsw::Real, rc::Real, modifier::Symbol) whe
 end
 
 # LJ kinds: 0 none, 1 type table in shared memory, 2 separable (per-atom
-# √c6, √c12, one cutoff), 3 type table read through the read-only cache.
+# √c6, √c12, one cutoff), 3 type table read through the read-only cache,
+# 4 per-particle mixed σ, 5 1D Lorentz–Berthelot type table in shared memory.
 const LJ_NONE = 0
 const LJ_TABLE_SHARED = 1
 const LJ_SEPARABLE = 2
 const LJ_TABLE_GLOBAL = 3
 const LJ_MIXED = 4   # per-particle σ: σij = (σi + σj)/2, rc = factor·σij, one ε
+const LJ_LB_SHARED = 5
 const MAX_SHARED_TABLE = 256
+const MAX_LB_TYPES = 256
+const LB_SHARED = Ref(true)
 
 """
     pair_force(r2, rinv, qq, c6, c12, lrc2, esh, excluded, coul, Val(LJK), Val(LJEXCL), Val(COUL), Val(E)[, disp, Val(DISP), c6m, ljsw])
@@ -331,4 +335,116 @@ function lj_type_table(sigma::AbstractMatrix, epsilon::AbstractMatrix, rcut::Abs
         v[(a - 1) * n + b] = (T(4e * s6), T(4e * s6^2), T(rc^2), T(esh))
     end
     return v
+end
+
+"""
+    detect_lb_table(sigma, epsilon, rcut; T=Float32, rtol=1e-6) -> Union{Nothing,Tuple{Vector{NTuple{2,T}},T}}
+
+Check whether an `ntypes × ntypes` Lennard-Jones pair matrix (`ntypes ≤ MAX_LB_TYPES`)
+obeys exact Lorentz–Berthelot mixing (`σ_ab = (σ_aa + σ_bb)/2`, `ε_ab = √(ε_aa ε_bb)`)
+with a single uniform cutoff `r_c` across all interacting (`ε_ab > 0`) pairs.
+
+Returns `(params, T(rc²))` where `params[a] = (T(σ_aa), T(√(4 ε_aa)))` (or `(0, 0)` when
+`ε_aa == 0`), or `nothing` if the matrices do not match exact Lorentz–Berthelot mixing.
+"""
+function detect_lb_table(sigma::AbstractMatrix, epsilon::AbstractMatrix, rcut::AbstractMatrix;
+                         T::Type=Float32, rtol::Real=1e-6)
+    n = size(sigma, 1)
+    (n > 0 && n <= MAX_LB_TYPES && size(sigma) == (n, n) && size(epsilon) == (n, n) && size(rcut) == (n, n)) ||
+        return nothing
+    sig_d = Vector{Float64}(undef, n)
+    eps_d = Vector{Float64}(undef, n)
+    @inbounds for a in 1:n
+        sa = Float64(sigma[a, a])
+        ea = Float64(epsilon[a, a])
+        (isfinite(sa) && isfinite(ea) && sa >= 0.0 && ea >= 0.0) || return nothing
+        sig_d[a] = sa
+        eps_d[a] = ea
+    end
+    rc_u = -1.0
+    @inbounds for a in 1:n, b in 1:n
+        eab = Float64(epsilon[a, b])
+        sab = Float64(sigma[a, b])
+        rab = Float64(rcut[a, b])
+        (isfinite(eab) && isfinite(sab) && isfinite(rab) && eab >= 0.0 && rab >= 0.0) || return nothing
+        if eps_d[a] == 0.0 || eps_d[b] == 0.0
+            eab == 0.0 || return nothing
+        else
+            e_exp = sqrt(eps_d[a] * eps_d[b])
+            s_exp = 0.5 * (sig_d[a] + sig_d[b])
+            isapprox(eab, e_exp; rtol=rtol, atol=1e-12) || return nothing
+            isapprox(sab, s_exp; rtol=rtol, atol=1e-12) || return nothing
+            if rc_u < 0.0
+                rc_u = rab
+            else
+                isapprox(rab, rc_u; rtol=rtol, atol=1e-12) || return nothing
+            end
+        end
+    end
+    rc_final = rc_u < 0.0 ? 0.0 : rc_u
+    params = Vector{NTuple{2,T}}(undef, n)
+    @inbounds for a in 1:n
+        params[a] = eps_d[a] == 0.0 ? (zero(T), zero(T)) : (T(sig_d[a]), T(sqrt(4.0 * eps_d[a])))
+    end
+    return params, T(rc_final^2)
+end
+
+# Fallback LB detection directly from a flat (c6, c12, rc², esh) table when raw (σ, ε, rc) matrices are absent.
+function _detect_lb_from_table(table, n::Int; T::Type=Float32, rtol::Real=(T === Float64 ? 1e-6 : 1e-4))
+    (n > 0 && n <= MAX_LB_TYPES && length(table) == n * n) || return nothing
+    sig_d = Vector{Float64}(undef, n)
+    eps_d = Vector{Float64}(undef, n)
+    @inbounds for a in 1:n
+        c6a, c12a, _, _ = table[(a - 1) * n + a]
+        c6f = Float64(c6a); c12f = Float64(c12a)
+        (isfinite(c6f) && isfinite(c12f) && c6f >= 0.0 && c12f >= 0.0) || return nothing
+        if c6f == 0.0 && c12f == 0.0
+            sig_d[a] = 0.0
+            eps_d[a] = 0.0
+        elseif c6f > 0.0 && c12f > 0.0
+            sig_d[a] = (c12f / c6f)^(1.0 / 6.0)
+            eps_d[a] = (c6f * c6f) / (4.0 * c12f)
+        else
+            return nothing
+        end
+    end
+    rc2_u = -1.0
+    any_shift = false
+    @inbounds for a in 1:n, b in 1:n
+        c6, c12, rc2, esh = table[(a - 1) * n + b]
+        c6f = Float64(c6); c12f = Float64(c12); rc2f = Float64(rc2); eshf = Float64(esh)
+        (isfinite(c6f) && isfinite(c12f) && isfinite(rc2f) && isfinite(eshf) && rc2f >= 0.0) || return nothing
+        if eps_d[a] == 0.0 || eps_d[b] == 0.0
+            (c6f == 0.0 && c12f == 0.0 && eshf == 0.0) || return nothing
+        else
+            sij = 0.5 * (sig_d[a] + sig_d[b])
+            s6 = sij^6
+            e4 = 4.0 * sqrt(eps_d[a] * eps_d[b])
+            c6_exp = e4 * s6
+            c12_exp = c6_exp * s6
+            isapprox(c6f, c6_exp; rtol=rtol, atol=1e-12) || return nothing
+            isapprox(c12f, c12_exp; rtol=rtol, atol=1e-12) || return nothing
+            if rc2_u < 0.0
+                rc2_u = rc2f
+            else
+                isapprox(rc2f, rc2_u; rtol=rtol, atol=1e-12) || return nothing
+            end
+            eshf != 0.0 && (any_shift = true)
+        end
+    end
+    rc2_final = rc2_u < 0.0 ? 0.0 : rc2_u
+    if any_shift
+        rc2_final > 0.0 || return nothing
+        irc6_f = 1.0 / rc2_final^3
+        @inbounds for a in 1:n, b in 1:n
+            c6, c12, _, esh = table[(a - 1) * n + b]
+            esh_exp = (Float64(c12) * irc6_f - Float64(c6)) * irc6_f
+            isapprox(Float64(esh), esh_exp; rtol=rtol, atol=1e-12) || return nothing
+        end
+    end
+    params = Vector{NTuple{2,T}}(undef, n)
+    @inbounds for a in 1:n
+        params[a] = eps_d[a] == 0.0 ? (zero(T), zero(T)) : (T(sig_d[a]), T(sqrt(4.0 * eps_d[a])))
+    end
+    return params, T(rc2_final), any_shift
 end

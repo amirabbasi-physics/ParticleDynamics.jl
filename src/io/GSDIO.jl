@@ -400,8 +400,9 @@ function write_gsd_frame!(h, st; diameter=nothing, mass=nothing, charge=nothing,
                           write_forces::Bool=false, write_unwrapped::Bool=false,
                           write_virial::Bool=false, sync_on_write::Bool=false,
                           logs=())
-    hasproperty(st, :rigid_water) && st.rigid_water !== nothing &&
-        throw(ArgumentError("GSD rigid-water constraint serialization is not implemented; refusing a frame that loses its constraints"))
+    ((hasproperty(st, :rigid_water) && st.rigid_water !== nothing) ||
+     (hasproperty(st, :constraint_clusters) && st.constraint_clusters !== nothing)) &&
+        throw(ArgumentError("GSD constraint serialization is not implemented; refusing a frame that loses its constraints"))
     T = eltype(st.rx)
     N = length(st.rx)
     tag = hasproperty(st, :tag) ? st.tag : nothing
@@ -483,6 +484,9 @@ function write_gsd_frame!(h, st; diameter=nothing, mass=nothing, charge=nothing,
         exc = Electrostatics.exceptions_record(st.electrostatics)
         isempty(exc) || GSDFiles.write_chunk_raw!(h.user, "log/electrostatics/exceptions"; type_code=UInt8(10),
                                                   N=length(exc) ÷ 3, M=3, data=exc)
+        ljexc = Electrostatics.lj_exceptions_record(st.electrostatics)
+        isempty(ljexc) || GSDFiles.write_chunk_raw!(h.user, "log/electrostatics/lj_exceptions"; type_code=UInt8(10),
+                                                    N=length(ljexc) ÷ 3, M=3, data=ljexc)
     end
     if hasproperty(st, :dispersion) && st.dispersion !== nothing
         drec = Electrostatics.dispersion_settings_record(st.dispersion)

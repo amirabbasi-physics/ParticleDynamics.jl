@@ -73,4 +73,46 @@ end
         end
     end
 end
+
+# Host-scheduled steps whose list decision the host knows (KNOWN_SCHEDULE) launch the same kernels
+# as the conditional step graph: identical trajectories (bitwise with Int64 fixed-point forces) and
+# the same rebuild/prune counts, also when a host rebuild request lands on a prune-only step.
+@testset verbose=true "Known-schedule cluster steps match conditional steps" begin
+    @testset "$T" for T in (Float32,Float64)
+        old = DE.KNOWN_SCHEDULE[]
+        runs = map((true,false)) do known
+            DE.KNOWN_SCHEDULE[] = known
+            st = fixture(T,:cluster,(8,2))
+            if T===Float32   # deterministic Int64 fixed-point slot forces; the backend is set up again after it
+                set_force_accumulation!(st,:fixed64)
+                set_nonbonded_backend!(st,:cluster;prune_buffer=0.1,list_intervals=(8,2))
+            end
+            sp = SC.nve(st)
+            SC.step!(st,sp,st.dt;compute_energy=false)
+            (st,sp)
+        end
+        DE.KNOWN_SCHEDULE[] = old
+        (A,spA),(B,spB) = runs
+        @test A.engine.prune !== nothing && A.engine.build !== nothing
+        @test B.engine.prune === nothing && B.engine.build === nothing
+        for step in 2:41
+            step == 19 && foreach(s -> CP.request_build!(s.cluster.list),(A,B))   # step 19: a prune-only step
+            energy = step % 7 == 0
+            SC.step!(A,spA,A.dt;compute_energy=energy); SC.step!(B,spB,B.dt;compute_energy=energy)
+        end
+        DE.synchronize_state!(A); DE.synchronize_state!(B)
+        ca = Array(A.cluster.list.counts); cb = Array(B.cluster.list.counts)
+        @test ca[CP.CL_NBUILD] == cb[CP.CL_NBUILD]
+        @test ca[CP.CL_NPRUNE] == cb[CP.CL_NPRUNE]
+        for name in (:rx,:ry,:rz,:vx,:vy,:vz,:fx,:fy,:fz)
+            x = Array(getfield(A,name)); y = Array(getfield(B,name))
+            @test all(isfinite,x)
+            if T===Float32
+                @test x == y
+            else
+                @test maximum(abs.(x.-y)) <= 1e-12 * max(maximum(abs.(y)),1.0)
+            end
+        end
+    end
+end
 end
