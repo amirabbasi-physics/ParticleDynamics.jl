@@ -399,7 +399,8 @@ _fingerprint(st,dt,spec)=(_spec_signature(spec),feature_signatures(st,spec),_fin
 _fingerprint(st,dt)=(map(a->a===nothing ? nothing : pointer(a),_particle_arrays(st)),
     map(a->a===nothing ? nothing : pointer(a),(st.sigma_particle,st.sigma_pair,st.epsilon_pair,st.rcut_pair)),
     (length(st.rx),_box(st),st.pair_lj,st.nb_kind,st.softrep,st.rcut_factor,st.vdw_modifier,st.vdw_switch_distance,
-     st.force_accumulation,st.mass,dt,st.reorder_interval,CP.LB_SHARED[],CP.INT32_SLOTS[]),
+     st.force_accumulation,st.mass,dt,st.reorder_interval,CP.LB_SHARED[],CP.INT32_SLOTS[],
+     Electrostatics.SPREAD_SMEM[]),
     _feature_signature(st))
 
 # Everything `engine_supported` inspects besides coefficients: attaching any of
@@ -1037,6 +1038,8 @@ function _dispose!(e::StateEngine)
         run.cluster.spread_order!==nothing && run.cluster.spread_order!==run.cluster.order &&
             CUDA.unsafe_free!(run.cluster.spread_order)
         run.cluster.order===nothing || CUDA.unsafe_free!(run.cluster.order)
+        run.cluster.perm===nothing || CUDA.unsafe_free!(run.cluster.perm)
+        run.cluster.nsup===nothing || CUDA.unsafe_free!(run.cluster.nsup)
     end
     e.plain=nothing; e.sampled=nothing; e.event=nothing; e.virial=nothing; e.fast=nothing; e.sort=nothing; e.tune=nothing
     e.prune=nothing; e.build=nothing

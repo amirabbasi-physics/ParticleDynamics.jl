@@ -261,7 +261,7 @@ end
 
 # Dynamic k = 0 per-particle factor `-zcoef * s6total / V(geom)` when device barostat scales `geom`
 function mesh_transform!(s::DispersionSolver{T}, rx, ry, rz, s6, compute_energy::Bool, order;
-                         geom=nothing, part::Symbol=:all) where {T}
+                         geom=nothing, part::Symbol=:all, perm=nothing, nsup=nothing) where {T}
     ws = s.ws
     K1, K2, K3 = Int32.(ws.mesh)
     Lb = geom === nothing ? T.(s.box) : geom
@@ -269,8 +269,16 @@ function mesh_transform!(s::DispersionSolver{T}, rx, ry, rz, s6, compute_energy:
     part === :fft && @goto transforms
     part === :clear && (fill!(ws.grid, zero(T)); return nothing)
     part === :spread_only || fill!(ws.grid, zero(T))
-    @cuda threads=128 blocks=cld(N * MESH_LANES, 128) _spread_lines_kernel!(ws.grid_flat, rx, ry, rz, s6, order, Lb,
-                                                                            K1, K2, K3, s.stencil, nothing)
+    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing
+        nsmax = length(perm) ÷ 64
+        if nsmax > 0
+            @cuda threads=SPREAD_SMEM_THREADS blocks=nsmax _spread_supercluster_kernel!(
+                ws.grid_flat, rx, ry, rz, s6, perm, nsup, Lb, K1, K2, K3, s.stencil, _spread_tile_cap(T))
+        end
+    else
+        @cuda threads=128 blocks=cld(N * MESH_LANES, 128) _spread_lines_kernel!(ws.grid_flat, rx, ry, rz, s6, order, Lb,
+                                                                                K1, K2, K3, s.stencil, nothing)
+    end
     (part === :spread || part === :spread_only) && return nothing
     @label transforms
     mul!(ws.spec, ws.plan_fwd, ws.grid)

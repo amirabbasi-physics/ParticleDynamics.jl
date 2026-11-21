@@ -16,13 +16,15 @@
 const CP = ClusterPairs
 const ES = Electrostatics
 
-struct ClusterBackend
+mutable struct ClusterBackend
     eng::Any        # CP.ClusterPairEngine (shared with the state: `st.cluster`)
     solver::Any     # ES.ElectrostaticsSolver or nothing
     q::Any          # charges, or nothing
     typ::Any        # type ids
     order::Any      # mesh gather traversal order (copy of the cluster order; see cluster_step_parts)
     spread_order::Any # mesh spread traversal order (coprime stride when grid fits L2, else `order`)
+    perm::Any       # snapshot of `eng.list.perm` for race-free parallel super-cluster SMEM spread
+    nsup::Any       # 1-element device snapshot of `eng.list.counts[CL_NS]`
     Vglobal::Any    # mesh global virial (st.virial_global), or nothing
     barostat::Any   # DeviceCRescale (device-resident pressure control), or nothing
     dsolver::Any    # ES.DispersionSolver (1/r⁶ lattice dispersion), or nothing
@@ -34,6 +36,8 @@ end
 """Fuse the Coulomb and dispersion meshes when both solvers use the same mesh and window
 (`DUAL_MESH[]`, default on); otherwise they run one after the other."""
 const DUAL_MESH=Ref(true)
+"""Super-cluster shared-memory tile spread (alias of `Electrostatics.SPREAD_SMEM`)."""
+const SPREAD_SMEM=ES.SPREAD_SMEM
 
 function _mesh_grid_bytes(solver,dsolver,dual)
     dual!==nothing && return 2*prod(dual.mesh)*sizeof(eltype(dual.grid2))
@@ -43,7 +47,10 @@ function _mesh_grid_bytes(solver,dsolver,dual)
 end
 
 function ClusterBackend(eng,solver,q,typ,Vglobal;barostat=nothing,dsolver=nothing,dw=nothing)
-    order=(solver===nothing && dsolver===nothing) ? nothing : copy(CP.mesh_order(eng))
+    meshed=solver!==nothing || dsolver!==nothing
+    order=meshed ? copy(CP.mesh_order(eng)) : nothing
+    perm=meshed ? copy(eng.list.perm) : nothing
+    nsup=meshed ? CUDA.zeros(Int32,1) : nothing
     dual=(DUAL_MESH[] && solver!==nothing && dsolver!==nothing && q!==nothing &&
           ES.dual_mesh_compatible(solver,dsolver)) ? ES.get_dual_workspace(solver,dsolver) : nothing
     spread_order=if order===nothing
@@ -53,16 +60,45 @@ function ClusterBackend(eng,solver,q,typ,Vglobal;barostat=nothing,dsolver=nothin
         (SPREAD_STRIDE[] && length(order)>2 && gb<=SPREAD_STRIDE_BYTES) ?
             CuArray(_spread_order(length(order),gb)) : order
     end
-    return ClusterBackend(eng,solver,q,typ,order,spread_order,Vglobal,barostat,dsolver,dw,dual)
+    return ClusterBackend(eng,solver,q,typ,order,spread_order,perm,nsup,Vglobal,barostat,dsolver,dw,dual)
 end
 
 _has_mesh(b::ClusterBackend)=b.solver!==nothing || b.dsolver!==nothing
+
+function _copy_mesh_perm_kernel!(dst_perm,src_perm,dst_nsup,counts)
+    i=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    @inbounds begin
+        i==Int32(1) && (dst_nsup[1]=counts[CP.CL_NS])
+        i<=length(dst_perm) && (dst_perm[i]=src_perm[i])
+    end
+    return nothing
+end
+function _kcopy_mesh_perm!(b::ClusterBackend)
+    L=b.eng.list
+    n=max(length(b.perm),1)
+    @cuda threads=256 blocks=cld(n,256) _copy_mesh_perm_kernel!(b.perm,L.perm,b.nsup,L.counts)
+    return nothing
+end
+function _sync_mesh_perm!(b::ClusterBackend)
+    _has_mesh(b) || return nothing
+    L=b.eng.list
+    if b.perm===nothing || length(b.perm)!=length(L.perm)
+        b.perm===nothing || CUDA.unsafe_free!(b.perm)
+        b.perm=copy(L.perm)
+    end
+    b.nsup===nothing && (b.nsup=CUDA.zeros(Int32,1))
+    _kcopy_mesh_perm!(b)
+    return nothing
+end
+
 # Mesh transforms (Coulomb, then dispersion) and gathers. With both meshes the dispersion gather adds
 # to the Coulomb one (`set` applies to the first gather only) and adds its virial to the global one.
 function _mesh_transform!(b::ClusterBackend,r,e::Bool,order;geom=nothing)
-    b.dual===nothing || return ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom)
-    b.solver===nothing || ES.mesh_transform!(b.solver,r...,b.q,e,order;geom)
-    b.dsolver===nothing || ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom)
+    perm=ES.SPREAD_SMEM[] ? b.perm : nothing
+    nsup=ES.SPREAD_SMEM[] ? b.nsup : nothing
+    b.dual===nothing || return ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom,perm,nsup)
+    b.solver===nothing || ES.mesh_transform!(b.solver,r...,b.q,e,order;geom,perm,nsup)
+    b.dsolver===nothing || ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom,perm,nsup)
     return nothing
 end
 function _mesh_gather!(b::ClusterBackend,r,f,energy,e::Bool,order;geom=nothing,set::Bool=false)
@@ -123,6 +159,7 @@ function cluster_forces!(run,b::ClusterBackend;energy::Bool=false)
     CP.enqueue_scatter!(eng,r...,b.q,run.f...,run.energy,run.virial,energy)
     if _has_mesh(b)
         order=CP.mesh_order(eng)
+        _sync_mesh_perm!(b)
         copyto!(b.order,order)
         _mesh_transform!(b,r,energy,b.spread_order;geom=run.neighbors.geom)
         _mesh_gather!(b,r,run.f,run.energy,energy,order;geom=run.neighbors.geom)
@@ -261,8 +298,11 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     end
     join=() -> begin
         early ? scatter(energy;add=true)() : gather(energy)()
-        # the mesh's copy of the cluster order changes only at a build: not on fast steps (FOLD_TAIL)
-        (!_has_mesh(b) || (fold && fast)) || CP.kcopy!(b.order,CP.mesh_order(eng))
+        # the mesh's copy of the cluster order/perm changes only at a build: not on fast steps (FOLD_TAIL)
+        if _has_mesh(b) && !(fold && fast)
+            CP.kcopy!(b.order,CP.mesh_order(eng))
+            ES.SPREAD_SMEM[] && _kcopy_mesh_perm!(b)
+        end
         features_after_force!(run;energy)
         energy && enqueue_virial_sample!(run,b)   # device pressure control: virial for the next event
         virial && !energy && enqueue_virial_trace_sample!(run,b)

@@ -310,7 +310,7 @@ short-range kernels.
 # :fft (transform, solve, inverse transform); the device engine overlaps the transforms with the
 # pair force and the clear with the list check.
 function mesh_transform!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, compute_energy::Bool, order;
-                         geom=nothing, part::Symbol=:all, xq=nothing) where {T}
+                         geom=nothing, part::Symbol=:all, xq=nothing, perm=nothing, nsup=nothing) where {T}
     ws = s.ws
     K1, K2, K3 = Int32.(ws.mesh)
     # the box: a device geometry vector (engine runs, graphs stay valid when it changes)
@@ -320,8 +320,16 @@ function mesh_transform!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, compute_ener
     part === :fft && @goto transforms
     part === :clear && (fill!(ws.grid, zero(T)); return nothing)
     part === :spread_only || fill!(ws.grid, zero(T))
-    @cuda threads=128 blocks=cld(N * MESH_LANES, 128) _spread_lines_kernel!(ws.grid_flat, rx, ry, rz, q, order, Lb,
-                                                                            K1, K2, K3, s.stencil, xq)
+    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing && xq === nothing
+        nsmax = length(perm) ÷ 64
+        if nsmax > 0
+            @cuda threads=SPREAD_SMEM_THREADS blocks=nsmax _spread_supercluster_kernel!(
+                ws.grid_flat, rx, ry, rz, q, perm, nsup, Lb, K1, K2, K3, s.stencil, _spread_tile_cap(T))
+        end
+    else
+        @cuda threads=128 blocks=cld(N * MESH_LANES, 128) _spread_lines_kernel!(ws.grid_flat, rx, ry, rz, q, order, Lb,
+                                                                                K1, K2, K3, s.stencil, xq)
+    end
     (part === :spread || part === :spread_only) && return nothing
     @label transforms
     mul!(ws.spec, ws.plan_fwd, ws.grid)

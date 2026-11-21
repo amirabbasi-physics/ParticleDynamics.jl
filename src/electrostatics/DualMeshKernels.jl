@@ -57,6 +57,9 @@ function get_dual_workspace(sq::ElectrostaticsSolver{T}, sd::DispersionSolver{T}
     return w::DualMeshWorkspace{T}
 end
 
+@inline _zoffsets(stride::Int32, k3::Int32, K3::Int32, ::Val{P}) where {P} =
+    ntuple(j -> stride * _wrap_node(k3 + Int32(j - 1), K3), Val(P))
+
 @inline _zspread_off!(grid, base, zoff::NTuple{P,Int32}, q12, w3::NTuple{P}) where {P} =
     (ntuple(j -> (Definitions.@red grid[base + zoff[j]] += q12 * w3[j]; nothing), Val(P)); nothing)
 
@@ -92,6 +95,187 @@ function _spread_dual_lines_kernel!(grid_q, grid_d, rx, ry, rz, q, s6, order,
                 n1 = _wrap_node(k1 + j1, K1); n2 = _wrap_node(k2 + j2, K2)
                 base = n1 + K1 * n2 + Int32(1)
                 wxy = wx * wy
+                qi != zero(T) && _zspread_off!(grid_q, base, zoff, qi * wxy, w3)
+                s6i != zero(T) && _zspread_off!(grid_d, base, zoff, s6i * wxy, w3)
+            end
+        end
+    end
+    return
+end
+
+function _spread_dual_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
+                                           perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
+                                           box, K1::Int32, K2::Int32, K3::Int32,
+                                           stencil::S, ::Val{CAP}) where {S,CAP}
+    @inbounds ns = nsup[1]
+    S_id = blockIdx().x
+    S_id > ns && return
+
+    T = eltype(rx)
+    P = _stencil_order(stencil)
+    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+
+    tid0 = threadIdx().x - Int32(1)
+    atom = tid0 >> Int32(2)
+    sub = tid0 & Int32(3)
+    warp_id = tid0 >> Int32(5)
+    lane = tid0 & Int32(31)
+
+    tile_q = CuStaticSharedArray(T, CAP)
+    tile_d = CuStaticSharedArray(T, CAP)
+    sref = CuStaticSharedArray(Int32, (3, 8))
+    sbb = CuStaticSharedArray(Int32, (6, 8))
+
+    slot = (S_id - Int32(1)) * Int32(64) + atom + Int32(1)
+    @inbounds i = perm[slot]
+    xi = zero(T); yi = zero(T); zi = zero(T); qi = zero(T); s6i = zero(T)
+    if i != Int32(0)
+        @inbounds begin
+            xi = rx[i]; yi = ry[i]; zi = rz[i]; qi = q[i]; s6i = s6[i]
+        end
+    end
+    active = (i != Int32(0)) & ((qi != zero(T)) | (s6i != zero(T)))
+
+    u1 = active ? _grid_coordinate(xi, Lx, K1) : zero(T)
+    u2 = active ? _grid_coordinate(yi, Ly, K2) : zero(T)
+    u3 = active ? _grid_coordinate(zi, Lz, K3) : zero(T)
+    b1 = active ? _wrap_node(_window_base(stencil, u1), K1) : Int32(0)
+    b2 = active ? _wrap_node(_window_base(stencil, u2), K2) : Int32(0)
+    b3 = active ? _wrap_node(_window_base(stencil, u3), K3) : Int32(0)
+
+    mask = vote_ballot_sync(0xffffffff, active & (sub == Int32(0)))
+    first_lane = Int32(trailing_zeros(mask))
+    src = ifelse(mask != UInt32(0), first_lane + Int32(1), Int32(1))
+    wb1 = shfl_sync(0xffffffff, b1, src)
+    wb2 = shfl_sync(0xffffffff, b2, src)
+    wb3 = shfl_sync(0xffffffff, b3, src)
+    if lane == Int32(0)
+        @inbounds begin
+            sref[1, warp_id + Int32(1)] = ifelse(mask != UInt32(0), wb1, Int32(-1))
+            sref[2, warp_id + Int32(1)] = wb2
+            sref[3, warp_id + Int32(1)] = wb3
+        end
+    end
+    sync_threads()
+
+    ref1 = Int32(-1); ref2 = Int32(0); ref3 = Int32(0)
+    @inbounds for w in Int32(1):Int32(8)
+        r1 = sref[1, w]
+        if (ref1 < Int32(0)) & (r1 >= Int32(0))
+            ref1 = r1; ref2 = sref[2, w]; ref3 = sref[3, w]
+        end
+    end
+    ref1 < Int32(0) && return
+
+    d1 = active ? _mic_idx(b1, ref1, K1) : Int32(0)
+    d2 = active ? _mic_idx(b2, ref2, K2) : Int32(0)
+    d3 = active ? _mic_idx(b3, ref3, K3) : Int32(0)
+
+    mn1 = d1; mx1 = d1; mn2 = d2; mx2 = d2; mn3 = d3; mx3 = d3
+    for off in (Int32(16), Int32(8), Int32(4))
+        mn1 = min(mn1, shfl_down_sync(0xffffffff, mn1, off))
+        mx1 = max(mx1, shfl_down_sync(0xffffffff, mx1, off))
+        mn2 = min(mn2, shfl_down_sync(0xffffffff, mn2, off))
+        mx2 = max(mx2, shfl_down_sync(0xffffffff, mx2, off))
+        mn3 = min(mn3, shfl_down_sync(0xffffffff, mn3, off))
+        mx3 = max(mx3, shfl_down_sync(0xffffffff, mx3, off))
+    end
+    if lane == Int32(0)
+        @inbounds begin
+            sbb[1, warp_id + Int32(1)] = mn1; sbb[2, warp_id + Int32(1)] = mx1
+            sbb[3, warp_id + Int32(1)] = mn2; sbb[4, warp_id + Int32(1)] = mx2
+            sbb[5, warp_id + Int32(1)] = mn3; sbb[6, warp_id + Int32(1)] = mx3
+        end
+    end
+    sync_threads()
+
+    @inbounds begin
+        dmin1 = sbb[1, 1]; dmax1 = sbb[2, 1]
+        dmin2 = sbb[3, 1]; dmax2 = sbb[4, 1]
+        dmin3 = sbb[5, 1]; dmax3 = sbb[6, 1]
+        for w in Int32(2):Int32(8)
+            dmin1 = min(dmin1, sbb[1, w]); dmax1 = max(dmax1, sbb[2, w])
+            dmin2 = min(dmin2, sbb[3, w]); dmax2 = max(dmax2, sbb[4, w])
+            dmin3 = min(dmin3, sbb[5, w]); dmax3 = max(dmax3, sbb[6, w])
+        end
+    end
+
+    nx = (dmax1 - dmin1) + Int32(P)
+    ny = (dmax2 - dmin2) + Int32(P)
+    nz = (dmax3 - dmin3) + Int32(P)
+    nvox64 = Int64(nx) * Int64(ny) * Int64(nz)
+    use_smem = (nx <= K1) & (ny <= K2) & (nz <= K3) & (nvox64 <= Int64(CAP))
+
+    if use_smem
+        nvox = Int32(nvox64)
+        idx = tid0 + Int32(1)
+        while idx <= nvox
+            @inbounds begin
+                tile_q[idx] = zero(T)
+                tile_d[idx] = zero(T)
+            end
+            idx += Int32(SPREAD_SMEM_THREADS)
+        end
+    end
+
+    w1, w2, w3 = _spread_weights4(stencil, u1, u2, u3, sub)
+
+    if use_smem
+        sync_threads()
+        nvox = Int32(nvox64)
+        nxy = nx * ny
+        lx = d1 - dmin1
+        ly = d2 - dmin2
+        lz = d3 - dmin3
+        for r in 0:cld(P * P, 4) - 1
+            l = sub + Int32(4 * r)
+            if active & (l < Int32(P * P))
+                j1 = l % Int32(P)
+                j2 = l ÷ Int32(P)
+                wxy = _tsel(w1, j1) * _tsel(w2, j2)
+                base = (lx + j1) + nx * ((ly + j2) + ny * lz) + Int32(1)
+                qi != zero(T) && _zspread_smem!(tile_q, base, nxy, qi * wxy, w3)
+                s6i != zero(T) && _zspread_smem!(tile_d, base, nxy, s6i * wxy, w3)
+            end
+        end
+        sync_threads()
+
+        ox = _wrap_node(ref1 + dmin1, K1)
+        oy = _wrap_node(ref2 + dmin2, K2)
+        oz = _wrap_node(ref3 + dmin3, K3)
+        k1k2_f = K1 * K2
+        idx0 = tid0
+        while idx0 < nvox
+            @inbounds begin
+                vq = tile_q[idx0 + Int32(1)]
+                vd = tile_d[idx0 + Int32(1)]
+            end
+            if (vq != zero(T)) | (vd != zero(T))
+                dz = idx0 ÷ nxy
+                rem = idx0 - dz * nxy
+                dy = rem ÷ nx
+                dx = rem - dy * nx
+                gx = ox + dx; gx = ifelse(gx >= K1, gx - K1, gx)
+                gy = oy + dy; gy = ifelse(gy >= K2, gy - K2, gy)
+                gz = oz + dz; gz = ifelse(gz >= K3, gz - K3, gz)
+                gidx = gx + K1 * gy + k1k2_f * gz + Int32(1)
+                vq != zero(T) && (Definitions.@red grid_q[gidx] += vq)
+                vd != zero(T) && (Definitions.@red grid_d[gidx] += vd)
+            end
+            idx0 += Int32(SPREAD_SMEM_THREADS)
+        end
+    else
+        k1k2_g = K1 * K2
+        zoff = _zoffsets(k1k2_g, b3, K3, Val(P))
+        for r in 0:cld(P * P, 4) - 1
+            l = sub + Int32(4 * r)
+            if active & (l < Int32(P * P))
+                j1 = l % Int32(P)
+                j2 = l ÷ Int32(P)
+                n1 = _wrap_node(b1 + j1, K1)
+                n2 = _wrap_node(b2 + j2, K2)
+                base = n1 + K1 * n2 + Int32(1)
+                wxy = _tsel(w1, j1) * _tsel(w2, j2)
                 qi != zero(T) && _zspread_off!(grid_q, base, zoff, qi * wxy, w3)
                 s6i != zero(T) && _zspread_off!(grid_d, base, zoff, s6i * wxy, w3)
             end
@@ -211,13 +395,23 @@ function _store_dual_global_virial_kernel!(Vg, acc, geom, ubg_v::Float64)
 end
 
 function dual_mesh_transform!(dw::DualMeshWorkspace{T}, sq::ElectrostaticsSolver{T}, sd::DispersionSolver{T},
-                              rx, ry, rz, q, s6, compute_energy::Bool, order; geom=nothing) where {T}
+                              rx, ry, rz, q, s6, compute_energy::Bool, order;
+                              geom=nothing, perm=nothing, nsup=nothing) where {T}
     K1, K2, K3 = Int32.(dw.mesh)
     Lb = geom === nothing ? T.(sq.box) : geom
     N = length(rx)
     fill!(dw.grid2, zero(T))
-    @cuda threads=128 blocks=cld(N * MESH_LANES, 128) _spread_dual_lines_kernel!(
-        dw.grid_q_flat, dw.grid_d_flat, rx, ry, rz, q, s6, order, Lb, K1, K2, K3, sq.stencil)
+    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing
+        nsmax = length(perm) ÷ 64
+        if nsmax > 0
+            @cuda threads=SPREAD_SMEM_THREADS blocks=nsmax _spread_dual_supercluster_kernel!(
+                dw.grid_q_flat, dw.grid_d_flat, rx, ry, rz, q, s6, perm, nsup,
+                Lb, K1, K2, K3, sq.stencil, _spread_dual_tile_cap(T))
+        end
+    else
+        @cuda threads=128 blocks=cld(N * MESH_LANES, 128) _spread_dual_lines_kernel!(
+            dw.grid_q_flat, dw.grid_d_flat, rx, ry, rz, q, s6, order, Lb, K1, K2, K3, sq.stencil)
+    end
     mul!(dw.spec2, dw.plan_fwd, dw.grid2)
     nmodes = Int32(length(sq.ws.G))
     compute_energy && fill!(dw.acc, 0.0)

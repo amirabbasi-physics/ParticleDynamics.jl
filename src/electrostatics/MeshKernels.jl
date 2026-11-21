@@ -276,6 +276,218 @@ function _spread_lines_kernel!(grid::CuDeviceVector{T}, rx, ry, rz, q, order,
     return
 end
 
+# =========================
+#   Super-cluster shared-memory tile spread (CP3b)
+# =========================
+# Accumulates all 64 slot atoms of one super-cluster into a tight periodic-aware
+# shared-memory tile using block-scoped relaxed atomics, then flushes each
+# non-zero voxel once to the global grid. Super-clusters whose tile exceeds the
+# static SMEM budget (or wraps a full box axis) fall back inline to direct
+# global relaxed atomics with zero host round-trips.
+const SPREAD_SMEM = Ref(true)
+const SPREAD_SMEM_THREADS = 256
+const SPREAD_TILE_CAP_F32 = 2197       # 13³ (8.6 KiB Float32)
+const SPREAD_TILE_CAP_F64 = 1331       # 11³ (10.4 KiB Float64)
+const SPREAD_DUAL_TILE_CAP_F32 = 1728  # 12³ × 2 (13.5 KiB Float32)
+const SPREAD_DUAL_TILE_CAP_F64 = 1000  # 10³ × 2 (15.6 KiB Float64)
+
+@inline _spread_tile_cap(::Type{Float32}) = Val(SPREAD_TILE_CAP_F32)
+@inline _spread_tile_cap(::Type{Float64}) = Val(SPREAD_TILE_CAP_F64)
+@inline _spread_dual_tile_cap(::Type{Float32}) = Val(SPREAD_DUAL_TILE_CAP_F32)
+@inline _spread_dual_tile_cap(::Type{Float64}) = Val(SPREAD_DUAL_TILE_CAP_F64)
+
+@inline function _mic_idx(b::Int32, ref::Int32, K::Int32)
+    d = b - ref
+    half = K >> Int32(1)
+    d = ifelse(d > half, d - K, d)
+    d = ifelse(d < -half, d + K, d)
+    return d
+end
+
+@inline function _spread_weights4(stencil, u1::T, u2::T, u3::T, sub::Int32) where {T}
+    P = _stencil_order(stencil)
+    u = ifelse(sub == Int32(0), u1, ifelse(sub == Int32(1), u2, u3))
+    _, w, _ = window_stencil(stencil, u)
+    w1 = ntuple(j -> shfl_sync(0xffffffff, w[j], Int32(1), 4), Val(P))
+    w2 = ntuple(j -> shfl_sync(0xffffffff, w[j], Int32(2), 4), Val(P))
+    w3 = ntuple(j -> shfl_sync(0xffffffff, w[j], Int32(3), 4), Val(P))
+    return w1, w2, w3
+end
+
+@inline _zspread_smem!(tile, base::Int32, stride::Int32, q12, w3::NTuple{P}) where {P} =
+    (ntuple(j -> (Definitions.@red tile[base + Int32(j - 1) * stride] += q12 * w3[j]; nothing), Val(P)); nothing)
+
+function _spread_supercluster_kernel!(grid, rx, ry, rz, q,
+                                      perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
+                                      box, K1::Int32, K2::Int32, K3::Int32,
+                                      stencil::S, ::Val{CAP}) where {S,CAP}
+    @inbounds ns = nsup[1]
+    S_id = blockIdx().x
+    S_id > ns && return
+
+    T = eltype(rx)
+    P = _stencil_order(stencil)
+    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+
+    tid0 = threadIdx().x - Int32(1)
+    atom = tid0 >> Int32(2)
+    sub = tid0 & Int32(3)
+    warp_id = tid0 >> Int32(5)
+    lane = tid0 & Int32(31)
+
+    tile = CuStaticSharedArray(T, CAP)
+    sref = CuStaticSharedArray(Int32, (3, 8))
+    sbb = CuStaticSharedArray(Int32, (6, 8))
+
+    slot = (S_id - Int32(1)) * Int32(64) + atom + Int32(1)
+    @inbounds i = perm[slot]
+    xi = zero(T); yi = zero(T); zi = zero(T); qi = zero(T)
+    if i != Int32(0)
+        @inbounds begin
+            xi = rx[i]; yi = ry[i]; zi = rz[i]; qi = q[i]
+        end
+    end
+    active = (i != Int32(0)) & (qi != zero(T))
+
+    u1 = active ? _grid_coordinate(xi, Lx, K1) : zero(T)
+    u2 = active ? _grid_coordinate(yi, Ly, K2) : zero(T)
+    u3 = active ? _grid_coordinate(zi, Lz, K3) : zero(T)
+    b1 = active ? _wrap_node(_window_base(stencil, u1), K1) : Int32(0)
+    b2 = active ? _wrap_node(_window_base(stencil, u2), K2) : Int32(0)
+    b3 = active ? _wrap_node(_window_base(stencil, u3), K3) : Int32(0)
+
+    # Pick a deterministic active reference atom across the 8 warps.
+    mask = vote_ballot_sync(0xffffffff, active & (sub == Int32(0)))
+    first_lane = Int32(trailing_zeros(mask))
+    src = ifelse(mask != UInt32(0), first_lane + Int32(1), Int32(1))
+    wb1 = shfl_sync(0xffffffff, b1, src)
+    wb2 = shfl_sync(0xffffffff, b2, src)
+    wb3 = shfl_sync(0xffffffff, b3, src)
+    if lane == Int32(0)
+        @inbounds begin
+            sref[1, warp_id + Int32(1)] = ifelse(mask != UInt32(0), wb1, Int32(-1))
+            sref[2, warp_id + Int32(1)] = wb2
+            sref[3, warp_id + Int32(1)] = wb3
+        end
+    end
+    sync_threads()
+
+    ref1 = Int32(-1); ref2 = Int32(0); ref3 = Int32(0)
+    @inbounds for w in Int32(1):Int32(8)
+        r1 = sref[1, w]
+        if (ref1 < Int32(0)) & (r1 >= Int32(0))
+            ref1 = r1; ref2 = sref[2, w]; ref3 = sref[3, w]
+        end
+    end
+    ref1 < Int32(0) && return
+
+    # Compute periodic-aware tight bounding box relative to (ref1, ref2, ref3).
+    d1 = active ? _mic_idx(b1, ref1, K1) : Int32(0)
+    d2 = active ? _mic_idx(b2, ref2, K2) : Int32(0)
+    d3 = active ? _mic_idx(b3, ref3, K3) : Int32(0)
+
+    mn1 = d1; mx1 = d1; mn2 = d2; mx2 = d2; mn3 = d3; mx3 = d3
+    for off in (Int32(16), Int32(8), Int32(4))
+        mn1 = min(mn1, shfl_down_sync(0xffffffff, mn1, off))
+        mx1 = max(mx1, shfl_down_sync(0xffffffff, mx1, off))
+        mn2 = min(mn2, shfl_down_sync(0xffffffff, mn2, off))
+        mx2 = max(mx2, shfl_down_sync(0xffffffff, mx2, off))
+        mn3 = min(mn3, shfl_down_sync(0xffffffff, mn3, off))
+        mx3 = max(mx3, shfl_down_sync(0xffffffff, mx3, off))
+    end
+    if lane == Int32(0)
+        @inbounds begin
+            sbb[1, warp_id + Int32(1)] = mn1; sbb[2, warp_id + Int32(1)] = mx1
+            sbb[3, warp_id + Int32(1)] = mn2; sbb[4, warp_id + Int32(1)] = mx2
+            sbb[5, warp_id + Int32(1)] = mn3; sbb[6, warp_id + Int32(1)] = mx3
+        end
+    end
+    sync_threads()
+
+    @inbounds begin
+        dmin1 = sbb[1, 1]; dmax1 = sbb[2, 1]
+        dmin2 = sbb[3, 1]; dmax2 = sbb[4, 1]
+        dmin3 = sbb[5, 1]; dmax3 = sbb[6, 1]
+        for w in Int32(2):Int32(8)
+            dmin1 = min(dmin1, sbb[1, w]); dmax1 = max(dmax1, sbb[2, w])
+            dmin2 = min(dmin2, sbb[3, w]); dmax2 = max(dmax2, sbb[4, w])
+            dmin3 = min(dmin3, sbb[5, w]); dmax3 = max(dmax3, sbb[6, w])
+        end
+    end
+
+    nx = (dmax1 - dmin1) + Int32(P)
+    ny = (dmax2 - dmin2) + Int32(P)
+    nz = (dmax3 - dmin3) + Int32(P)
+    nvox64 = Int64(nx) * Int64(ny) * Int64(nz)
+    use_smem = (nx <= K1) & (ny <= K2) & (nz <= K3) & (nvox64 <= Int64(CAP))
+
+    # Zero only the active tile region before evaluating weights so SMEM stores hide behind FP math.
+    if use_smem
+        nvox = Int32(nvox64)
+        idx = tid0 + Int32(1)
+        while idx <= nvox
+            @inbounds tile[idx] = zero(T)
+            idx += Int32(SPREAD_SMEM_THREADS)
+        end
+    end
+
+    w1, w2, w3 = _spread_weights4(stencil, u1, u2, u3, sub)
+
+    if use_smem
+        sync_threads()
+        nvox = Int32(nvox64)
+        nxy = nx * ny
+        lx = d1 - dmin1
+        ly = d2 - dmin2
+        lz = d3 - dmin3
+        for r in 0:cld(P * P, 4) - 1
+            l = sub + Int32(4 * r)
+            if active & (l < Int32(P * P))
+                j1 = l % Int32(P)
+                j2 = l ÷ Int32(P)
+                q12 = qi * _tsel(w1, j1) * _tsel(w2, j2)
+                base = (lx + j1) + nx * ((ly + j2) + ny * lz) + Int32(1)
+                _zspread_smem!(tile, base, nxy, q12, w3)
+            end
+        end
+        sync_threads()
+
+        ox = _wrap_node(ref1 + dmin1, K1)
+        oy = _wrap_node(ref2 + dmin2, K2)
+        oz = _wrap_node(ref3 + dmin3, K3)
+        k1k2 = K1 * K2
+        idx0 = tid0
+        while idx0 < nvox
+            @inbounds val = tile[idx0 + Int32(1)]
+            if val != zero(T)
+                dz = idx0 ÷ nxy
+                rem = idx0 - dz * nxy
+                dy = rem ÷ nx
+                dx = rem - dy * nx
+                gx = ox + dx; gx = ifelse(gx >= K1, gx - K1, gx)
+                gy = oy + dy; gy = ifelse(gy >= K2, gy - K2, gy)
+                gz = oz + dz; gz = ifelse(gz >= K3, gz - K3, gz)
+                gidx = gx + K1 * gy + k1k2 * gz + Int32(1)
+                Definitions.@red grid[gidx] += val
+            end
+            idx0 += Int32(SPREAD_SMEM_THREADS)
+        end
+    else
+        k1k2 = K1 * K2
+        for r in 0:cld(P * P, 4) - 1
+            l = sub + Int32(4 * r)
+            if active & (l < Int32(P * P))
+                j1 = l % Int32(P)
+                j2 = l ÷ Int32(P)
+                n1 = _wrap_node(b1 + j1, K1)
+                n2 = _wrap_node(b2 + j2, K2)
+                _zspread!(grid, n1 + K1 * n2 + Int32(1), k1k2, b3, K3, qi * _tsel(w1, j1) * _tsel(w2, j2), w3)
+            end
+        end
+    end
+    return
+end
+
 # Lane partial sums of one particle's gather (16-lane group): (t, lane, i, qi, phi, gx, gy, gz,
 # Lx, Ly, Lz); the caller reduces them over the group (`_sum16`). Shared by the gather kernel
 # and the device engine's fused gather + kick.
