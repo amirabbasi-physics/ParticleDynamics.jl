@@ -210,13 +210,14 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     build(k)=() -> begin
         NL.mark_section!(ws,k)
         CP.enqueue_build!(eng,r...)
+        CP._pack_static!(eng,b.q,b.typ)
         @cuda threads=1 blocks=1 _cluster_error_kernel!(ws.state,L.counts)
         features_after_rebuild!(run)
     end
     ebuild(k)=() -> (NL.mark_section!(ws,k); enqueue_rebuild!(run;reorder=false))
     pack(sample::Bool)=() -> begin
         sample && features_position_sample!(run)   # physical positions only (not the Heun midpoint)
-        CP._pack!(eng,r...,b.q,b.typ)
+        CP._pack_coords!(eng,r...,b.q)
     end
     prune=() -> CP.enqueue_prune!(eng,r...)
     # virial: a barostat sampling step accumulates only the virial trace Σ r·f of the
