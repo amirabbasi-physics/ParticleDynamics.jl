@@ -2,11 +2,12 @@
 # X-H4 star clusters + general chains/rings fallback; kernels in `ConstraintClusters`).
 # Runs inside captured CUDA graphs with zero host syncs, standalone or alongside
 # `RigidWaterFeature`:
-#   after_position! — SHAKE against saved reference, v += dx/dt, unwrapped update;
-#   after_kick!     — RATTLE velocity projection, save reference for next drift,
-#                     and on sampled steps (`energy=true`) write per-cluster
-#                     constraint virial rows onto each cluster's central atom slot
-#                     in `f.vclust`.
+#   after_position! — single-launch k∈{1,2,3} (+ optional k=4) SHAKE against saved
+#                     reference, v += dx/dt, unwrapped update, inline device error latch;
+#   after_kick!     — single-launch k∈{1,2,3} (+ optional k=4) RATTLE velocity projection
+#                     with fused reference save & inline error latch, and on sampled steps
+#                     (`energy=true`) per-cluster constraint virial rows onto each
+#                     cluster's central atom slot in `f.vclust`.
 
 const CC = ConstraintClusters
 
@@ -27,12 +28,14 @@ end
 function feature_signature(::Type{ConstraintClustersFeature}, st, spec)
     st.constraint_clusters === nothing && return nothing
     ws = st.constraint_clusters.workspace
-    return (pointer(ws.status), ws.stars.n, ws.general.n, ws.tolerance, ws.maxiter)
+    return (pointer(ws.status), ws.stars.n, ws.general.n, ws.tolerance, ws.maxiter, CC.CONSTRAINT_F64[])
 end
 
 device_part(f::ConstraintClustersFeature) = (vclust=f.vclust,)
 constrained_dof(f::ConstraintClustersFeature) = f.ws.n_constraints
 constrains_velocities(::ConstraintClustersFeature) = true
+
+@inline _cc_latch_cfg(run) = (run.neighbors.state, Int(NL.DN_ERROR), Int64(NL.DN_FEATURE_ERROR))
 
 function after_position!(run, f::ConstraintClustersFeature; midpoint::Bool=false, launch::Bool=true)
     midpoint && return nothing
@@ -41,55 +44,81 @@ function after_position!(run, f::ConstraintClustersFeature; midpoint::Bool=false
     box = _box3(run)
     ctrl = (ws.tolerance, ws.maxiter, Float64(run.dt))
     unw = Val(f.unwrap !== nothing)
+    f64 = Val(CC.CONSTRAINT_F64[] || eltype(run.r[1]) === Float64)
+    lcfg = _cc_latch_cfg(run)
     s = ws.stars
     if s.n > 0
-        args = (CC.star_topo(s), CC.star_dsq(s), CC.star_invm(s), CC.star_refs(s), ws.status,
-                run.r, run.v, u, box, ctrl, Val(true), unw)
-        _feature_launch!(run, CC._shake_star_kernel!, args, s.n; launch, threads=128)
+        topo = CC.star_topo(s); dsqs = CC.star_dsq(s); invm = CC.star_invm(s); refs = CC.star_refs(s)
+        n123 = s.k_offsets[4] - 1
+        if n123 > 0
+            args = (topo, dsqs, invm, refs, ws.status, run.r, run.v, u, box, ctrl, lcfg,
+                    Int32(n123), f64, Val(true), unw, Val(true))
+            _feature_launch!(run, CC._shake_star123_kernel!, args, n123; launch, threads=CC.STAR_THREADS)
+        end
+        s4, n4 = CC.star_range(s, 4)
+        if n4 > 0
+            args = (topo, dsqs, invm, refs, ws.status, run.r, run.v, u, box, ctrl, lcfg,
+                    Int32(s4), Int32(n4), f64, Val(true), unw, Val(true))
+            _feature_launch!(run, CC._shake_star4_kernel!, args, n4; launch, threads=CC.STAR_THREADS)
+        end
     end
     g = ws.general
     if g.n > 0
         args = (CC.gen_topo(g), CC.gen_bufs(g), ws.status, Int32(s.n),
                 run.r, run.v, u, box, ctrl, Val(true), unw)
         _feature_launch!(run, CC._shake_general_kernel!, args, g.n; launch, threads=128)
+        _latch_status!(run, f; launch)
     end
-    _latch_status!(run, f; launch)
     return nothing
 end
 
-function constrain_velocities!(run, f::ConstraintClustersFeature; launch::Bool=true)
+function _rattle_clusters!(run, f::ConstraintClustersFeature; save_ref::Bool, launch::Bool=true)
     ws = f.ws
     box = _box3(run)
+    lcfg = _cc_latch_cfg(run)
+    f64 = Val(CC.CONSTRAINT_F64[] || eltype(run.r[1]) === Float64)
     s = ws.stars
     if s.n > 0
-        args = (CC.star_topo(s), CC.star_invm(s), ws.status, run.r, run.v, box)
-        _feature_launch!(run, CC._rattle_star_kernel!, args, s.n; launch, threads=128)
+        topo = CC.star_topo(s); invm = CC.star_invm(s); refs = CC.star_refs(s)
+        sref = Val(save_ref)
+        n123 = s.k_offsets[4] - 1
+        if n123 > 0
+            args = (topo, invm, refs, ws.status, run.r, run.v, box, lcfg,
+                    Int32(n123), f64, sref, Val(true))
+            _feature_launch!(run, CC._rattle_star123_kernel!, args, n123; launch, threads=CC.STAR_THREADS)
+        end
+        s4, n4 = CC.star_range(s, 4)
+        if n4 > 0
+            args = (topo, invm, refs, ws.status, run.r, run.v, box, lcfg,
+                    Int32(s4), Int32(n4), f64, sref, Val(true))
+            _feature_launch!(run, CC._rattle_star4_kernel!, args, n4; launch, threads=CC.STAR_THREADS)
+        end
     end
     g = ws.general
     if g.n > 0
         args = (CC.gen_topo(g), CC.gen_bufs(g), ws.status, Int32(s.n),
                 run.r, run.v, box, ws.tolerance, ws.maxiter)
         _feature_launch!(run, CC._rattle_general_kernel!, args, g.n; launch, threads=128)
+        _latch_status!(run, f; launch)
+        if save_ref
+            _feature_launch!(run, CC._save_general_kernel!,
+                (CC.gen_refs(g), g.atoms, run.r), g.total_atoms; launch, threads=128)
+        end
     end
-    _latch_status!(run, f; launch)
     return nothing
 end
 
+function constrain_velocities!(run, f::ConstraintClustersFeature; launch::Bool=true)
+    return _rattle_clusters!(run, f; save_ref=false, launch)
+end
+
 function after_kick!(run, f::ConstraintClustersFeature; energy::Bool, launch::Bool=true)
+    launch && _RW_CC_SKIP_KICK[] && return nothing
     ws = f.ws
     box = _box3(run)
-    constrain_velocities!(run, f; launch)
-    s = ws.stars
-    if s.n > 0
-        _feature_launch!(run, CC._save_star_kernel!,
-            (CC.star_refs(s), CC.star_topo(s), run.r), s.n; launch, threads=128)
-    end
-    g = ws.general
-    if g.n > 0
-        _feature_launch!(run, CC._save_general_kernel!,
-            (CC.gen_refs(g), g.atoms, run.r), g.total_atoms; launch, threads=128)
-    end
+    _rattle_clusters!(run, f; save_ref=true, launch)
     if energy
+        s = ws.stars; g = ws.general
         if s.n > 0
             args = (f.vclust, CC.star_topo(s), CC.star_invm(s), ws.status,
                     run.r, run.v, run.f, box, Val(true))

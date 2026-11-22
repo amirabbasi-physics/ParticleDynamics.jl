@@ -302,6 +302,13 @@ struct SettleConsts
     rb::Float64
     half_mA::Float64
     half_mB::Float64
+    # Exact symmetric 3×3 RATTLE mass-metric inverse M = A⁻¹ for uniform rigid waters:
+    # λ1 = rm11*r1 + rm12*r2 + rm13*r3, λ2 = rm12*r1 + rm11*r2 + rm13*r3,
+    # λ3 = rm13*(r1 + r2) + rm33*r3.
+    rm11::Float64
+    rm12::Float64
+    rm13::Float64
+    rm33::Float64
 end
 
 function make_settle_consts(lengths2_f64::NTuple{3,Float64}, atoms::AbstractVector{NTuple{3,Int32}}, masses)
@@ -331,10 +338,73 @@ function make_settle_consts(lengths2_f64::NTuple{3,Float64}, atoms::AbstractVect
             ra = 2.0 * fB * h
             inv_ra = inv(ra)
             rb = fA * h
-            return SettleConsts(rc, inv_2rc, h, true, true, fA, fB, ra, inv_ra, rb, 0.5 * mO0, 0.5 * mH0)
+            wO = inv(mO0); wH = inv(mH0)
+            Loh2 = lengths2_f64[1]; Lhh2 = lengths2_f64[3]
+            p_r = (wO + wH) * Loh2
+            q_r = wO * (Loh2 - 0.5 * Lhh2)
+            s_r = 0.5 * wH * Lhh2
+            t_r = 2.0 * wH * Lhh2
+            Dsym = (p_r + q_r) * t_r - 2.0 * s_r * s_r
+            rm11 = 0.5 * (t_r / Dsym + inv(p_r - q_r))
+            rm12 = 0.5 * (t_r / Dsym - inv(p_r - q_r))
+            rm13 = -s_r / Dsym
+            rm33 = (p_r + q_r) / Dsym
+            return SettleConsts(rc, inv_2rc, h, true, true, fA, fB, ra, inv_ra, rb, 0.5 * mO0, 0.5 * mH0,
+                                rm11, rm12, rm13, rm33)
         end
     end
-    return SettleConsts(rc, inv_2rc, h, sym_geom, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    return SettleConsts(rc, inv_2rc, h, sym_geom, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                        0.0, 0.0, 0.0, 0.0)
+end
+
+"""
+    rattle_water_fast(positions, velocities, inverse_masses, sc)
+
+Exact rigid-water velocity projection using the precomputed symmetric 3×3
+mass-metric inverse stored in `sc::SettleConsts` when the water geometry and
+masses are uniform; falls back to general `rattle_water` otherwise.
+"""
+# Exact 53-bit IEEE Float64 rsqrt and inv seeded from Float32 hardware SFU + 2 Newton steps.
+# Pure Julia (identical on CPU and GPU); avoids ~30-op software FP64 div/sqrt on SM 86.
+@inline function _fast_rsqrt64(x::Float64)
+    y = Float64(inv(sqrt(Float32(x))))
+    h = 0.5 * x
+    y = y * muladd(-h, y * y, 1.5)
+    y = y * muladd(-h, y * y, 1.5)
+    return y
+end
+
+@inline function _fast_inv64(x::Float64)
+    y = Float64(inv(Float32(x)))
+    y = y * muladd(-x, y, 2.0)
+    y = y * muladd(-x, y, 2.0)
+    return y
+end
+
+@inline function _rattle_water_uniform(x::NTuple{3,SVector{3,T}}, v::NTuple{3,SVector{3,T}},
+                                       w::NTuple{3,T}, sc::SettleConsts) where {T}
+    d, dv = _edges(x), _edges(v)
+    r1 = -_dot3(d[1], dv[1])
+    r2 = -_dot3(d[2], dv[2])
+    r3 = -_dot3(d[3], dv[3])
+    m11 = T(sc.rm11); m12 = T(sc.rm12); m13 = T(sc.rm13); m33 = T(sc.rm33)
+    l1 = muladd(m11, r1, muladd(m12, r2, m13 * r3))
+    l2 = muladd(m12, r1, muladd(m11, r2, m13 * r3))
+    l3 = muladd(m13, r1 + r2, m33 * r3)
+    ok = isfinite(l1) & isfinite(l2) & isfinite(l3)
+    ok || return v, false
+    corr = _increments(d, w, SVector{3,T}(l1, l2, l3))
+    return (v[1] + corr[1], v[2] + corr[2], v[3] + corr[3]), true
+end
+
+@inline function rattle_water_fast(x::NTuple{3,SVector{3,T}}, v::NTuple{3,SVector{3,T}},
+                                   w::NTuple{3,T}, sc::SettleConsts, ::Val{UNIFORM}) where {T,UNIFORM}
+    return UNIFORM ? _rattle_water_uniform(x, v, w, sc) : rattle_water(x, v, w)
+end
+
+@inline function rattle_water_fast(x::NTuple{3,SVector{3,T}}, v::NTuple{3,SVector{3,T}},
+                                   w::NTuple{3,T}, sc::SettleConsts) where {T}
+    return (sc.symmetric_geom && sc.uniform_mass) ? _rattle_water_uniform(x, v, w, sc) : rattle_water(x, v, w)
 end
 
 @inline function settle_water_fast(old::NTuple{3,SVector{3,Float64}},
@@ -363,7 +433,7 @@ end
     zvec = _cross3(b0a, c0a)
     zn2 = _dot3(zvec, zvec)
     (isfinite(zn2) && zn2 > 1e-24) || return trial, false
-    ez = zvec * inv(sqrt(zn2))
+    ez = zvec * _fast_rsqrt64(zn2)
 
     d0 = fA * a1 + fB * (b1 + c1)
     a1p = a1 - d0
@@ -373,7 +443,7 @@ end
     xvec = _cross3(a1p, ez)
     xn2 = _dot3(xvec, xvec)
     (isfinite(xn2) && xn2 > 1e-24) || return trial, false
-    ex = xvec * inv(sqrt(xn2))
+    ex = xvec * _fast_rsqrt64(xn2)
     ey = _cross3(ez, ex)
 
     a0p = -fB * (b0a + c0a)
@@ -388,15 +458,15 @@ end
     XC1 = _dot3(c1p, ex); YC1 = _dot3(c1p, ey); ZC1 = _dot3(c1p, ez)
 
     sphi = ZA1 * inv_ra
-    cphi2 = 1.0 - sphi * sphi
+    cphi2 = muladd(-sphi, sphi, 1.0)
     (isfinite(cphi2) && cphi2 > 1e-12) || return trial, false
-    inv_cphi = inv(sqrt(cphi2))
+    inv_cphi = _fast_rsqrt64(cphi2)
     cphi = cphi2 * inv_cphi
 
     spsi = (ZB1 - ZC1) * inv_2rc * inv_cphi
-    cpsi2 = 1.0 - spsi * spsi
+    cpsi2 = muladd(-spsi, spsi, 1.0)
     (isfinite(cpsi2) && cpsi2 > 1e-12) || return trial, false
-    cpsi = sqrt(cpsi2)
+    cpsi = cpsi2 * _fast_rsqrt64(cpsi2)
 
     yA2 = ra * cphi
     xB2 = -rc * cpsi; yB2 = -rb * cphi - rc * spsi * sphi
@@ -406,11 +476,11 @@ end
     beta  = fA * (XA0 * yA2) + fB * (XB0 * yB2 - YB0 * xB2 + XC0 * yC2 - YC0 * xC2)
     gamma = fA * (XA0 * YA1) + fB * (XB0 * YB1 - YB0 * XB1 + XC0 * YC1 - YC0 * XC1)
 
-    D = alpha * alpha + beta * beta
-    S2 = D - gamma * gamma
+    D = muladd(alpha, alpha, beta * beta)
+    S2 = muladd(-gamma, gamma, D)
     (isfinite(D) && isfinite(S2) && D > 1e-24 && S2 >= 0.0) || return trial, false
-    S = sqrt(S2)
-    invD = inv(D)
+    S = S2 > 1e-30 ? (S2 * _fast_rsqrt64(S2)) : sqrt(S2)
+    invD = _fast_inv64(D)
     sth = (alpha * gamma - beta * S) * invD
     cth = (beta * gamma + alpha * S) * invD
 
@@ -592,4 +662,21 @@ end
     x, ok = settle_water_fast(old, trial, w, sc)
     ok && return x, true, Int32(0)
     return _shake_water_fallback(old, trial, w, lengths2, tolerance, maxiter)
+end
+
+@inline function constrain_water_uniform(old::NTuple{3,SVector{3,P}},
+                                         trial::NTuple{3,SVector{3,P}},
+                                         w::NTuple{3,P},
+                                         lengths2::NTuple{3,P},
+                                         sc::SettleConsts,
+                                         tolerance::P,
+                                         maxiter::Int32,
+                                         ::Val{UNIFORM}) where {P,UNIFORM}
+    if UNIFORM
+        x, ok = settle_water_fast(old, trial, w, sc)
+        return x, ok, Int32(0)
+    end
+    return P === Float64 ?
+        constrain_water_f64(old, trial, w, lengths2, sc, tolerance, maxiter) :
+        constrain_water_native(old, trial, w, lengths2, sc, tolerance, maxiter)
 end

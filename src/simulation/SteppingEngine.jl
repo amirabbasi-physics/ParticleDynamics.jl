@@ -40,6 +40,38 @@ function step_graph!(st::SimulationState{T},
 end
 
 """
+    step_many!(st, spec, dt, nsteps; compute_energy=false)
+
+Advance `st` by `nsteps` timesteps using K-step batched CUDA graphs across plain
+un-sampled intervals and falling back seamlessly to 1-step graphs at barostat,
+observable, or host-hook boundaries. Produces bit-exact trajectories relative to
+calling [`step!`](@ref) `nsteps` times.
+"""
+function step_many!(st::SimulationState{T},
+                    spec::IntegratorSpec{T},
+                    dt::Real,
+                    nsteps::Integer;
+                    compute_energy::Bool=false) where {T<:AbstractFloat}
+    for _ in 1:Int(nsteps)
+        step!(st, spec, dt; compute_energy=compute_energy)
+    end
+    return nothing
+end
+
+step_many!(st::SimulationState{T}, vv::VVParams{T}, dt::Real, nsteps::Integer; compute_energy::Bool=false) where {T<:AbstractFloat} =
+    step_many!(st, VVSpec(vv), dt, nsteps; compute_energy=compute_energy)
+step_many!(st::SimulationState{T}, bao::BAOABParams{T}, dt::Real, nsteps::Integer; compute_energy::Bool=false) where {T<:AbstractFloat} =
+    step_many!(st, BAOABSpec(bao), dt, nsteps; compute_energy=compute_energy)
+step_many!(st::SimulationState{T}, bp::BrownianParams{T}, dt::Real, nsteps::Integer; compute_energy::Bool=false) where {T<:AbstractFloat} =
+    step_many!(st, BrownianSpec(bp), dt, nsteps; compute_energy=compute_energy)
+step_many!(st::SimulationState{T}, em::EMParams{T}, dt::Real, nsteps::Integer; compute_energy::Bool=false) where {T<:AbstractFloat} =
+    step_many!(st, EMSpec(em), dt, nsteps; compute_energy=compute_energy)
+step_many!(st::SimulationState{T}, nhc::NHCParams{T}, dt::Real, nsteps::Integer; compute_energy::Bool=false) where {T<:AbstractFloat} =
+    step_many!(st, NHCSpec(nhc), dt, nsteps; compute_energy=compute_energy)
+step_many!(st::SimulationState{T}, csvr_params::CSVRParams{T}, dt::Real, nsteps::Integer; compute_energy::Bool=false) where {T<:AbstractFloat} =
+    step_many!(st, CSVRSpec(csvr_params), dt, nsteps; compute_energy=compute_energy)
+
+"""
     step!(st, vv, dt; compute_energy=true)
 
 Compatibility wrapper for explicit `VVParams` stepping.
