@@ -47,15 +47,62 @@ struct LangevinData{T,V<:CuArray{T,1},I,F}
     rrT::V                     # precomputed rr in T (empty for GJF)
     wconsts::WaterBaoabConsts  # uniform rigid-water scalar BAOAB parameters
     track_thermo::Bool         # false for baoab_fast (omits per-step dU/dq accumulation)
+    uniform_cr::Bool           # true when gamma, c, rr are uniform across all particles
+    g0::T                      # uniform scalar gamma (valid when uniform_cr)
+    c0::T                      # uniform scalar c = exp(-γ dt/m) in T (valid when uniform_cr)
+    rr0::T                     # uniform scalar rr = √((1-c²)/(2γ dt m)) in T (valid when uniform_cr)
+end
+function LangevinData(scheme::UInt8, f0, gamma::V, noise::V, dq::V, dU::V, Ekin::V, tags, seed::UInt64,
+                      c64::CuVector{Float64}, rr64::CuVector{Float64}, cT::V, rrT::V,
+                      wconsts::WaterBaoabConsts, track_thermo::Bool) where {T,V<:CuArray{T,1}}
+    if !isempty(c64) && !isempty(gamma)
+        cmin, cmax = extrema(c64)
+        rrmin, rrmax = extrema(rr64)
+        gmin, gmax = extrema(gamma)
+        uniform_cr = (cmin == cmax) && (rrmin == rrmax) && (gmin == gmax)
+        g0 = T(gmin); c0 = T(cmin); rr0 = T(rrmin)
+    else
+        uniform_cr = false
+        g0 = zero(T); c0 = zero(T); rr0 = zero(T)
+    end
+    return LangevinData{T,V,typeof(tags),typeof(f0)}(scheme, f0, gamma, noise, dq, dU, Ekin, tags, seed,
+                                                     c64, rr64, cT, rrT, wconsts, track_thermo,
+                                                     uniform_cr, g0, c0, rr0)
 end
 LangevinData(scheme::UInt8, f0, gamma::V, noise::V, dq::V, dU::V, Ekin::V, tags, seed::UInt64,
              c64::CuVector{Float64}, rr64::CuVector{Float64}, cT::V, rrT::V,
              wconsts::WaterBaoabConsts) where {T,V<:CuArray{T,1}} =
-    LangevinData{T,V,typeof(tags),typeof(f0)}(scheme, f0, gamma, noise, dq, dU, Ekin, tags, seed,
-                                              c64, rr64, cT, rrT, wconsts, true)
+    LangevinData(scheme, f0, gamma, noise, dq, dU, Ekin, tags, seed, c64, rr64, cT, rrT, wconsts, true)
 
 @inline _noise_id(tags::Nothing,i)=i
 @inline _noise_id(tags,i)=@inbounds tags[i]
+
+@inline _baoab_gamma(g::T,i) where {T}=g
+@inline _baoab_gamma(g::CuDeviceVector{T},i) where {T}=@inbounds g[i]
+
+@inline _baoab_cr(cr::Tuple{T,T},g::T,dt::T,mass::T,fx,i) where {T}=cr
+@inline _baoab_cr(cr::Tuple{<:CuDeviceVector{T},<:CuDeviceVector{T}},g::T,dt::T,mass::T,fx,i) where {T}=
+    (@inbounds cr[1][i],@inbounds cr[2][i])
+@inline function _baoab_cr(::Nothing,g::T,dt::T,mass::T,fx,i) where {T}
+    dtA=Float64(dt); mA=Float64(mass)
+    imA=inv_mass64(fx,mA,mass,i)
+    gA=Float64(g); gdt=gA*dtA
+    c64=exp(-gdt*imA)
+    rr64=(gdt>0.0 && imA>0.0) ? sqrt(max(1.0-c64*c64,0.0)*imA/(2.0*gdt)) : 0.0
+    return T(c64),T(rr64)
+end
+
+# Precomputed (c, rr) selection (host, outside stream capture):
+# - uniform (gamma, c, rr): pass scalars (zero global loads, immune to spatial sorting)
+# - non-uniform without spatial sorting: pass precomputed (cT, rrT) device arrays
+# - non-uniform with spatial sorting (cT/rrT are not permuted by OrderingWorkspace) or empty cT:
+#   pass `nothing` to compute from permuted gamma/inv_mass
+function _langevin_cr(run,th::LangevinData)
+    th.uniform_cr && return (th.c0,th.rr0)
+    (!isempty(th.cT) && run.ordering===nothing) && return (th.cT,th.rrT)
+    return nothing
+end
+_langevin_gamma(th::LangevinData)=th.uniform_cr ? th.g0 : th.gamma
 
 @inline _get(t::NTuple{D},i) where {D}=ntuple(d->@inbounds(t[d][i]),Val(D))
 @inline function _put!(t::NTuple{D},i,x) where {D}
@@ -69,31 +116,33 @@ end
 end
 
 function _baoa_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVector{T}},
-                       f::NTuple{D,<:CuDeviceVector{T}},gamma,noise,dq,dU,tags,state,
-                       seed::UInt64,dt::T,mass::T,box,kick::T,fx) where {D,T}
+                       f::NTuple{D,<:CuDeviceVector{T}},gamma,noise,cr,dq,dU,tags,state,
+                       seed::UInt64,dt::T,inv_dt::T,mass::T,box,kick::T,fx,::Val{TRACK}) where {D,T,TRACK}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(r[1]) && return nothing
     @inbounds begin
-        dtA=Float64(dt); mA=Float64(mass)
-        imA=inv_mass64(fx,mA,mass,i)
-        h=Float64(kick)*imA/2                                      # kick = dt (BAOAB) or 2dt (BAOA)
-        fi=map(Float64,_get(f,i))
-        v1=map((a,b)->a+h*b,map(Float64,_get(v,i)),fi)          # B1
-        dU[i]+=T(_dot(v1,fi))
-        x=map((a,b)->Float64(a)+0.5dtA*b,_get(r,i),v1)           # A1
-        g=Float64(gamma[i]); s=Float64(noise[i])
-        c=exp(-g*dtA*imA); rr=sqrt((1.0-c*c)*imA/(2.0*g*dtA))      # staged per-mass form
+        h=kick_coef(fx,(kick/T(2))/mass,kick,mass,i)               # kick = dt (BAOAB) or 2dt (BAOA)
+        fi=_get(f,i)
+        v1=map((a,b)->muladd(h,b,a),_get(v,i),fi)                  # B1
+        if TRACK
+            dU[i]+=_dot(v1,fi)
+        end
+        g=_baoab_gamma(gamma,i)
+        c,rr=_baoab_cr(cr,g,dt,mass,fx,i)
+        s=noise[i]
         step=UInt64(state[NL.DN_STEP]); id=_noise_id(tags,i)
-        xi=philox_normals(T,Val(D),seed,step,id,UInt32(0)) # state precision, as staged randn(T)
-        beta=map(Float64,noise_add(fx,map(z->T(s)*z,xi),T,Val(D),seed,step,id,i,true))
-        v2=map((a,b)->c*a+rr*b,v1,beta)                           # O
-        vbar=map((a,b)->0.5*(a+b),v1,v2)
-        dq[i]+=T(-g*_dot(vbar,vbar)+_dot(vbar,beta)/dtA)
-        x2=map((a,b)->a+0.5dtA*b,x,v2)                            # A2
-        _put!(v,i,map(T,v2))
+        xi=philox_normals(T,Val(D),seed,step,id,UInt32(0))         # state precision, as staged randn(T)
+        beta=noise_add(fx,map(z->s*z,xi),T,Val(D),seed,step,id,i,true)
+        v2=map((a,b)->muladd(c,a,rr*b),v1,beta)                    # O
+        vbar=map((a,b)->T(0.5)*(a+b),v1,v2)
+        if TRACK
+            dq[i]+=muladd(-g,_dot(vbar,vbar),_dot(vbar,beta)*inv_dt)
+        end
+        _put!(v,i,v2)
         r0=_get(r,i)
-        displace!(fx,i,map((a,b)->T(a)-b,x2,r0))
-        _put!(r,i,map((a,L)->_wrap(T(a),L),x2,Definitions.box_lengths(box,Val(D))))
+        x2=map((a,b)->muladd(dt,b,a),r0,vbar)                      # A1 + A2
+        displace!(fx,i,map((a,b)->a-b,x2,r0))
+        _put!(r,i,map((a,L)->_wrap(a,L),x2,Definitions.box_lengths(box,Val(D))))
     end
     return nothing
 end
@@ -106,54 +155,58 @@ end
 _split_baoa(run,th::LangevinData)=th.scheme!=LANGEVIN_GJF && any_half_drift_sample(run)
 
 function _ba_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVector{T}},
-                     f::NTuple{D,<:CuDeviceVector{T}},dU,dt::T,mass::T,box,kick::T,fx) where {D,T}
+                     f::NTuple{D,<:CuDeviceVector{T}},dU,dt::T,mass::T,box,kick::T,fx,::Val{TRACK}) where {D,T,TRACK}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(r[1]) && return nothing
     @inbounds begin
-        dtA=Float64(dt); mA=Float64(mass)
-        imA=inv_mass64(fx,mA,mass,i)
-        h=Float64(kick)*imA/2
-        fi=map(Float64,_get(f,i))
-        v1=map((a,b)->a+h*b,map(Float64,_get(v,i)),fi)          # B1
-        dU[i]+=T(_dot(v1,fi))
+        h=kick_coef(fx,(kick/T(2))/mass,kick,mass,i)
+        fi=_get(f,i)
+        v1=map((a,b)->muladd(h,b,a),_get(v,i),fi)                  # B1
+        if TRACK
+            dU[i]+=_dot(v1,fi)
+        end
         r0=_get(r,i)
-        x=map((a,b)->Float64(a)+0.5dtA*b,r0,v1)                  # A1
-        displace!(fx,i,map((a,b)->T(a)-b,x,r0))
-        _put!(v,i,map(T,v1))
-        _put!(r,i,map((a,L)->_wrap(T(a),L),x,Definitions.box_lengths(box,Val(D))))
+        half_dt=T(0.5)*dt
+        x=map((a,b)->muladd(half_dt,b,a),r0,v1)                    # A1
+        displace!(fx,i,map((a,b)->a-b,x,r0))
+        _put!(v,i,v1)
+        _put!(r,i,map((a,L)->_wrap(a,L),x,Definitions.box_lengths(box,Val(D))))
     end
     return nothing
 end
 
-function _oa_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVector{T}},gamma,noise,dq,tags,state,
-                     seed::UInt64,dt::T,mass::T,box,fx) where {D,T}
+function _oa_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVector{T}},gamma,noise,cr,dq,tags,state,
+                     seed::UInt64,dt::T,inv_dt::T,mass::T,box,fx,::Val{TRACK}) where {D,T,TRACK}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(r[1]) && return nothing
     @inbounds begin
-        dtA=Float64(dt); mA=Float64(mass)
-        imA=inv_mass64(fx,mA,mass,i)
-        v1=map(Float64,_get(v,i))
-        g=Float64(gamma[i]); s=Float64(noise[i])
-        c=exp(-g*dtA*imA); rr=sqrt((1.0-c*c)*imA/(2.0*g*dtA))
+        v1=_get(v,i)
+        g=_baoab_gamma(gamma,i)
+        c,rr=_baoab_cr(cr,g,dt,mass,fx,i)
+        s=noise[i]
         step=UInt64(state[NL.DN_STEP]); id=_noise_id(tags,i)
         xi=philox_normals(T,Val(D),seed,step,id,UInt32(0))
-        beta=map(Float64,noise_add(fx,map(z->T(s)*z,xi),T,Val(D),seed,step,id,i,true))
-        v2=map((a,b)->c*a+rr*b,v1,beta)                           # O
-        vbar=map((a,b)->0.5*(a+b),v1,v2)
-        dq[i]+=T(-g*_dot(vbar,vbar)+_dot(vbar,beta)/dtA)
+        beta=noise_add(fx,map(z->s*z,xi),T,Val(D),seed,step,id,i,true)
+        v2=map((a,b)->muladd(c,a,rr*b),v1,beta)                    # O
+        if TRACK
+            vbar=map((a,b)->T(0.5)*(a+b),v1,v2)
+            dq[i]+=muladd(-g,_dot(vbar,vbar),_dot(vbar,beta)*inv_dt)
+        end
         r0=_get(r,i)
-        x2=map((a,b)->Float64(a)+0.5dtA*b,r0,v2)                 # A2
-        displace!(fx,i,map((a,b)->T(a)-b,x2,r0))
-        _put!(v,i,map(T,v2))
-        _put!(r,i,map((a,L)->_wrap(T(a),L),x2,Definitions.box_lengths(box,Val(D))))
+        half_dt=T(0.5)*dt
+        x2=map((a,b)->muladd(half_dt,b,a),r0,v2)                   # A2
+        displace!(fx,i,map((a,b)->a-b,x2,r0))
+        _put!(v,i,v2)
+        _put!(r,i,map((a,L)->_wrap(a,L),x2,Definitions.box_lengths(box,Val(D))))
     end
     return nothing
 end
 
-_ba_args(run,th::LangevinData)=(run.r,run.v,run.f,th.dU,run.dt,run.mass,run.neighbors.geom,
-    th.scheme==LANGEVIN_BAOA ? 2*run.dt : run.dt,run.fx)
-_oa_args(run,th::LangevinData)=(run.r,run.v,th.gamma,th.noise,th.dq,th.tags,run.neighbors.state,th.seed,run.dt,run.mass,
-    run.neighbors.geom,run.fx)
+_ba_args(run,th::LangevinData)=(run.r,run.v,run.f,th.track_thermo ? th.dU : nothing,run.dt,run.mass,
+    run.neighbors.geom,th.scheme==LANGEVIN_BAOA ? 2*run.dt : run.dt,run.fx,Val(th.track_thermo))
+_oa_args(run,th::LangevinData)=(run.r,run.v,_langevin_gamma(th),th.noise,_langevin_cr(run,th),
+    th.track_thermo ? th.dq : nothing,th.tags,run.neighbors.state,th.seed,run.dt,inv(run.dt),
+    run.mass,run.neighbors.geom,run.fx,Val(th.track_thermo))
 function enqueue_ba!(run,th::LangevinData)
     s=run.neighbors.state; N=length(run.r[1])
     @cuda threads=256 blocks=cld(N,256) NL._device_if_valid!(s,_ba_kernel!,_ba_args(run,th)...)
@@ -166,17 +219,18 @@ function enqueue_oa!(run,th::LangevinData)
 end
 
 function _b2_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{T}},
-                     dU,Ekin,dt::T,mass::T,fx) where {D,T}
+                     dU,Ekin,dt::T,mass::T,fx,::Val{TRACK}) where {D,T,TRACK}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(v[1]) && return nothing
     @inbounds begin
-        dtA=Float64(dt); mA=Float64(mass)
-        h=half_kick64(fx,dtA,mA,mass,i)                            # dt = 0: BAOA power + refresh
-        fi=map(Float64,_get(f,i))
-        v1=map((a,b)->a+h*b,map(Float64,_get(v,i)),fi)
-        dU[i]+=T(_dot(v1,fi))
-        _put!(v,i,map(T,v1))
-        Ekin[i]=T(0.5)*mass_of(fx,mass,i)*T(_dot(v1,v1))
+        h=kick_coef(fx,(dt/T(2))/mass,dt,mass,i)                   # dt = 0: BAOA power + refresh
+        fi=_get(f,i)
+        v1=map((a,b)->muladd(h,b,a),_get(v,i),fi)
+        if TRACK
+            dU[i]+=_dot(v1,fi)
+        end
+        _put!(v,i,v1)
+        Ekin[i]=T(0.5)*mass_of(fx,mass,i)*_dot(v1,v1)
     end
     return nothing
 end
@@ -231,13 +285,17 @@ function _drift_args(run,th::LangevinData)
     th.scheme==LANGEVIN_GJF && return (run.r,run.v,run.f,th.f0,th.gamma,th.noise,th.tags,run.neighbors.state,
         th.seed,run.dt,run.mass,run.neighbors.geom,run.fx)
     kick=th.scheme==LANGEVIN_BAOA ? 2*run.dt : run.dt
-    return (run.r,run.v,run.f,th.gamma,th.noise,th.dq,th.dU,th.tags,run.neighbors.state,th.seed,run.dt,run.mass,
-        run.neighbors.geom,kick,run.fx)
+    track=th.track_thermo
+    return (run.r,run.v,run.f,_langevin_gamma(th),th.noise,_langevin_cr(run,th),
+        track ? th.dq : nothing,track ? th.dU : nothing,th.tags,run.neighbors.state,
+        th.seed,run.dt,inv(run.dt),run.mass,run.neighbors.geom,kick,run.fx,Val(track))
 end
 function _kick_args(run,th::LangevinData)
     th.scheme==LANGEVIN_GJF && return (run.v,th.f0,run.f,th.gamma,th.noise,th.dq,th.dU,th.Ekin,th.tags,
         run.neighbors.state,th.seed,run.dt,run.mass,run.fx)
-    return (run.v,run.f,th.dU,th.Ekin,th.scheme==LANGEVIN_BAOA ? zero(run.dt) : run.dt,run.mass,run.fx)
+    track=th.track_thermo
+    return (run.v,run.f,track ? th.dU : nothing,th.Ekin,th.scheme==LANGEVIN_BAOA ? zero(run.dt) : run.dt,
+        run.mass,run.fx,Val(track))
 end
 _drift_kernel(th::LangevinData)=th.scheme==LANGEVIN_GJF ? _gjf_pos_kernel! : _baoa_kernel!
 _b2_kernel(th::LangevinData)=th.scheme==LANGEVIN_GJF ? _gjf_vel_kernel! : _b2_kernel!
