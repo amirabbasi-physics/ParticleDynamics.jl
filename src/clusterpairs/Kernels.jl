@@ -43,9 +43,28 @@ const FIXED64_SCALE = Float32(1 << 30)
 const FIXED64_INV_SCALE = Float32(2.0^-30)
 const FIXED64_CLAMP = Float32(2.0^60)
 
+# Branchless NVPTX fixed-point conversion (`s = f * 2^30`, finite clamped to `±2^60`,
+# non-finite mapped to 0, rounded to nearest-even via `cvt.rni.s64.f32`).
+# Hex IEEE-754 Float32 literals: `0f4E800000` = 2^30, `0f5D800000` = +2^60, `0fDD800000` = -2^60.
 @inline function _to_fixed64(f::Float32)
-    s = f * FIXED64_SCALE
-    return isfinite(s) ? unsafe_trunc(Int64, round(clamp(s, -FIXED64_CLAMP, FIXED64_CLAMP))) : Int64(0)
+    return Base.llvmcall(("""
+    define i64 @entry(float %f) #0 {
+        %r = call i64 asm "
+            {
+            .reg .f32 %s, %c;
+            .reg .pred %p;
+            mul.f32 %s, \$1, 0f4E800000;
+            testp.finite.f32 %p, %s;
+            max.f32 %c, %s, 0fDD800000;
+            min.f32 %c, %c, 0f5D800000;
+            selp.f32 %c, %c, 0f00000000, %p;
+            cvt.rni.s64.f32 \$0, %c;
+            }
+        ", "=l,f"(float %f)
+        ret i64 %r
+    }
+    attributes #0 = { alwaysinline nounwind readnone }
+    """, "entry"), Int64, Tuple{Float32}, f)
 end
 
 @inline _acc_force(::AbstractMatrix{T}, v::T) where {T<:AbstractFloat} = v

@@ -18,6 +18,9 @@ mutable struct DualMeshWorkspace{T,G,S,PF,PB}
     plan_fwd::PF
     plan_bwd::PB
     acc::CuArray{Float64,1}           # 7-element combined energy + 6 virial accumulator
+    grid2_flat::CuArray{T,1}
+    spec2_flat::CuArray{Complex{T},1}
+    compact_fft::Union{Nothing,CompactFFTPlan}
 end
 
 function DualMeshWorkspace(::Type{T}, mesh::NTuple{3,Int}) where {T<:AbstractFloat}
@@ -36,7 +39,9 @@ function DualMeshWorkspace(::Type{T}, mesh::NTuple{3,Int}) where {T<:AbstractFlo
     plan_fwd = CUDA.CUFFT.plan_rfft(grid2, (1, 2, 3))
     plan_bwd = CUDA.CUFFT.plan_brfft(spec2, K1, (1, 2, 3))
     acc = CUDA.zeros(Float64, 7)
-    return DualMeshWorkspace(mesh, grid2, gq, gd, spec2, sq, sd, plan_fwd, plan_bwd, acc)
+    compact_fft = maybe_compact_fft_plan(T, mesh)
+    return DualMeshWorkspace(mesh, grid2, gq, gd, spec2, sq, sd, plan_fwd, plan_bwd, acc,
+                             gflat, sflat, compact_fft)
 end
 
 const _DUAL_WS_CACHE = WeakKeyDict{Any,Any}()
@@ -606,6 +611,11 @@ function dual_mesh_transform!(dw::DualMeshWorkspace{T}, sq::ElectrostaticsSolver
     else
         @cuda threads=128 blocks=cld(N * MESH_LANES, 128) _spread_dual_lines_kernel!(
             dw.grid_q_flat, dw.grid_d_flat, rx, ry, rz, q, s6, order, Lb, K1, K2, K3, sq.stencil)
+    end
+    if COMPACT_FFT[] && dw.compact_fft !== nothing
+        _compact_fft_solve_dual!(dw.compact_fft, dw.grid2_flat, dw.spec2_flat,
+                                 sq.ws.G, sq.ws.Vc, sd.ws.G, sd.ws.Vc, dw.acc, compute_energy)
+        return nothing
     end
     mul!(dw.spec2, dw.plan_fwd, dw.grid2)
     nmodes = Int32(length(sq.ws.G))

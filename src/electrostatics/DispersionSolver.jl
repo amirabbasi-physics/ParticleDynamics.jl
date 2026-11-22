@@ -281,6 +281,11 @@ function mesh_transform!(s::DispersionSolver{T}, rx, ry, rz, s6, compute_energy:
     end
     (part === :spread || part === :spread_only) && return nothing
     @label transforms
+    if COMPACT_FFT[] && ws.compact_fft !== nothing
+        _compact_fft_solve_single!(ws.compact_fft, ws.grid_flat, ws.spec_flat,
+                                   ws.G, ws.Vc, ws.acc, compute_energy)
+        return nothing
+    end
     mul!(ws.spec, ws.plan_fwd, ws.grid)
     nmodes = Int32(length(ws.G))
     compute_energy && fill!(ws.acc, 0.0)

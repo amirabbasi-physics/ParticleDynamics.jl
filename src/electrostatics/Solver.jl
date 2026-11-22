@@ -29,6 +29,7 @@ mutable struct MeshWorkspace{T,PF,PB}
     field_flat::Union{Nothing,NTuple{3,CuArray{T,1}}}
     scratch::Union{Nothing,CuArray{Complex{T},3}}
     scratch_flat::Union{Nothing,CuArray{Complex{T},1}}
+    compact_fft::Union{Nothing,CompactFFTPlan}
 end
 
 function MeshWorkspace(::Type{T}, mesh::NTuple{3,Int}, ik::Bool) where {T<:AbstractFloat}
@@ -60,8 +61,9 @@ function MeshWorkspace(::Type{T}, mesh::NTuple{3,Int}, ik::Bool) where {T<:Abstr
         scratch = CUDA.zeros(Complex{T}, K1h, K2, K3)
         scratch_flat = reshape(scratch, :)
     end
+    compact_fft = ik ? nothing : maybe_compact_fft_plan(T, mesh)
     return MeshWorkspace(mesh, grid, reshape(grid, :), spec, reshape(spec, :), G, Vc,
-                         plan_fwd, plan_bwd, acc, field, field_flat, scratch, scratch_flat)
+                         plan_fwd, plan_bwd, acc, field, field_flat, scratch, scratch_flat, compact_fft)
 end
 
 """
@@ -332,6 +334,11 @@ function mesh_transform!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, compute_ener
     end
     (part === :spread || part === :spread_only) && return nothing
     @label transforms
+    if !is_ik(s) && COMPACT_FFT[] && ws.compact_fft !== nothing
+        _compact_fft_solve_single!(ws.compact_fft, ws.grid_flat, ws.spec_flat,
+                                   ws.G, ws.Vc, ws.acc, compute_energy)
+        return nothing
+    end
     mul!(ws.spec, ws.plan_fwd, ws.grid)
     nmodes = Int32(length(ws.G))
     compute_energy && fill!(ws.acc, 0.0)
