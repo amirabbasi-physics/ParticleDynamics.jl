@@ -296,84 +296,10 @@ function _spread_dual_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
     return
 end
 
-@generated function _spread_dual_p4_tile!(tile_q, tile_d, base_a::Int32, dx_ab::Int32,
-                                          has_q::Bool, qa::T, qb::T, has_d::Bool, da::T, db::T,
-                                          w2::NTuple{4,T}, yoff::NTuple{4,Int32},
-                                          w3::NTuple{4,T}, zoff::NTuple{4,Int32}) where {T}
-    ex = Expr(:block, Expr(:meta, :inline))
-    for k3 in 1:4
-        push!(ex.args, :(bz = base_a + zoff[$k3]), :(w3k = w3[$k3]))
-        for k2 in 1:4
-            push!(ex.args,
-                  :(b23 = bz + yoff[$k2]),
-                  :(w23 = w2[$k2] * w3k),
-                  :(if has_q
-                        Definitions.@red tile_q[b23] += qa * w23
-                        Definitions.@red tile_q[b23 + dx_ab] += qb * w23
-                    end),
-                  :(if has_d
-                        Definitions.@red tile_d[b23] += da * w23
-                        Definitions.@red tile_d[b23 + dx_ab] += db * w23
-                    end))
-        end
-    end
-    push!(ex.args, :(return nothing))
-    return ex
-end
-
-@generated function _spread_dual_p4_tile_i32!(tile_q, tile_d, base_a::Int32, dx_ab::Int32,
-                                              has_q::Bool, qa::Float32, qb::Float32,
-                                              has_d::Bool, da::Float32, db::Float32,
-                                              w2::NTuple{4,Float32}, yoff::NTuple{4,Int32},
-                                              w3::NTuple{4,Float32}, zoff::NTuple{4,Int32})
-    ex = Expr(:block, Expr(:meta, :inline))
-    for k3 in 1:4
-        push!(ex.args, :(bz = base_a + zoff[$k3]), :(w3k = w3[$k3]))
-        for k2 in 1:4
-            push!(ex.args,
-                  :(b23 = bz + yoff[$k2]),
-                  :(w23 = w2[$k2] * w3k),
-                  :(if has_q
-                        Definitions.@red tile_q[b23] += _f32_to_i32_rn(qa * w23)
-                        Definitions.@red tile_q[b23 + dx_ab] += _f32_to_i32_rn(qb * w23)
-                    end),
-                  :(if has_d
-                        Definitions.@red tile_d[b23] += _f32_to_i32_rn(da * w23)
-                        Definitions.@red tile_d[b23 + dx_ab] += _f32_to_i32_rn(db * w23)
-                    end))
-        end
-    end
-    push!(ex.args, :(return nothing))
-    return ex
-end
-
-@generated function _spread_dual_p4_glob!(grid_q, grid_d, base_a::Int32, base_b::Int32,
-                                          has_q::Bool, qa::T, qb::T, has_d::Bool, da::T, db::T,
-                                          w2::NTuple{4,T}, yoff::NTuple{4,Int32},
-                                          w3::NTuple{4,T}, zoff::NTuple{4,Int32}) where {T}
-    ex = Expr(:block, Expr(:meta, :inline))
-    for k3 in 1:4
-        push!(ex.args, :(zk = zoff[$k3]), :(w3k = w3[$k3]))
-        for k2 in 1:4
-            push!(ex.args,
-                  :(yz = zk + yoff[$k2]),
-                  :(w23 = w2[$k2] * w3k),
-                  :(if has_q
-                        Definitions.@red grid_q[base_a + yz] += qa * w23
-                        Definitions.@red grid_q[base_b + yz] += qb * w23
-                    end),
-                  :(if has_d
-                        Definitions.@red grid_d[base_a + yz] += da * w23
-                        Definitions.@red grid_d[base_b + yz] += db * w23
-                    end))
-        end
-    end
-    push!(ex.args, :(return nothing))
-    return ex
-end
-
 # Specialized P = 4 dual-mesh super-cluster SMEM spread (128 threads/block = tpa2,
 # 32-way collision-free warp rotation across (sub, y_rot, z_rot)).
+# Splits charge and dispersion accumulation loops so sparse dispersion species
+# (e.g. water H atoms with s6 == 0) never serialize or predicate charge atomics.
 function _spread_dual_p4_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
                                               perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
                                               box, K1::Int32, K2::Int32, K3::Int32,
@@ -527,17 +453,29 @@ function _spread_dual_p4_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
             yoff = _rot4((Int32(0), nx, nx + nx, Int32(3) * nx), y_rot)
             zoff = _rot4((Int32(0), nxy, nxy + nxy, Int32(3) * nxy), z_rot)
             if T === Float32
-                scale_q = qmax > 0.0f0 ? (16777216.0f0 / qmax) : 0.0f0
-                scale_d = dmax > 0.0f0 ? (16777216.0f0 / dmax) : 0.0f0
-                _spread_dual_p4_tile_i32!(tile_q, tile_d, base_a, dx_ab,
-                    has_q, (qi * scale_q) * wx_a, (qi * scale_q) * wx_b,
-                    has_d, (s6i * scale_d) * wx_a, (s6i * scale_d) * wx_b,
-                    w2_r, yoff, w3_r, zoff)
+                if has_q
+                    scale_q = 16777216.0f0 / qmax
+                    _spread_p4_tile_i32!(tile_q, base_a, dx_ab,
+                        (qi * scale_q) * wx_a, (qi * scale_q) * wx_b,
+                        w2_r, yoff, w3_r, zoff)
+                end
+                if has_d
+                    scale_d = 16777216.0f0 / dmax
+                    _spread_p4_tile_i32!(tile_d, base_a, dx_ab,
+                        (s6i * scale_d) * wx_a, (s6i * scale_d) * wx_b,
+                        w2_r, yoff, w3_r, zoff)
+                end
             else
-                _spread_dual_p4_tile!(tile_q, tile_d, base_a, dx_ab,
-                    has_q, qi * wx_a, qi * wx_b,
-                    has_d, s6i * wx_a, s6i * wx_b,
-                    w2_r, yoff, w3_r, zoff)
+                if has_q
+                    _spread_p4_tile!(tile_q, base_a, dx_ab,
+                        qi * wx_a, qi * wx_b,
+                        w2_r, yoff, w3_r, zoff)
+                end
+                if has_d
+                    _spread_p4_tile!(tile_d, base_a, dx_ab,
+                        s6i * wx_a, s6i * wx_b,
+                        w2_r, yoff, w3_r, zoff)
+                end
             end
         end
         sync_threads()
@@ -582,9 +520,14 @@ function _spread_dual_p4_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
             base_b = _wrap_node(b1 + j1b, K1) + Int32(1)
             yoff = _rot4(_gather_offsets(K1, b2, K2, Val(4)), y_rot)
             zoff = _rot4(_gather_offsets(k1k2_g, b3, K3, Val(4)), z_rot)
-            _spread_dual_p4_glob!(grid_q, grid_d, base_a, base_b,
-                has_q, qi * wx_a, qi * wx_b, has_d, s6i * wx_a, s6i * wx_b,
-                w2_r, yoff, w3_r, zoff)
+            if has_q
+                _spread_p4_glob!(grid_q, base_a, base_b,
+                    qi * wx_a, qi * wx_b, w2_r, yoff, w3_r, zoff)
+            end
+            if has_d
+                _spread_p4_glob!(grid_d, base_a, base_b,
+                    s6i * wx_a, s6i * wx_b, w2_r, yoff, w3_r, zoff)
+            end
         end
     end
     return
