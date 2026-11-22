@@ -31,21 +31,41 @@ end
 
 # Block-level reduction of 7 Float64 partials into `acc[1:7]` with one atomic
 # per component per block. Every thread of the block must call it.
+# Explicitly unrolled (no closure, no runtime tuple indexing -> 0 B local spill).
 @inline function _block_accumulate7!(acc, vals::NTuple{7,Float64})
     shared = CuStaticSharedArray(Float64, (7, 32))
-    lane = (threadIdx().x - Int32(1)) % Int32(32) + Int32(1)
-    warp = (threadIdx().x - Int32(1)) ÷ Int32(32) + Int32(1)
-    nwarps = (blockDim().x + Int32(31)) ÷ Int32(32)
-    @inbounds for c in 1:7
-        s = _warp_sum(vals[c])
-        lane == Int32(1) && (shared[c, warp] = s)
+    tid0 = threadIdx().x - Int32(1)
+    lane = (tid0 & Int32(31)) + Int32(1)
+    warp = (tid0 >> Int32(5)) + Int32(1)
+    nwarps = (blockDim().x + Int32(31)) >> Int32(5)
+    s1 = _warp_sum(vals[1]); s2 = _warp_sum(vals[2]); s3 = _warp_sum(vals[3]); s4 = _warp_sum(vals[4])
+    s5 = _warp_sum(vals[5]); s6 = _warp_sum(vals[6]); s7 = _warp_sum(vals[7])
+    if lane == Int32(1)
+        @inbounds begin
+            shared[1, warp] = s1; shared[2, warp] = s2; shared[3, warp] = s3; shared[4, warp] = s4
+            shared[5, warp] = s5; shared[6, warp] = s6; shared[7, warp] = s7
+        end
     end
     sync_threads()
     if warp == Int32(1)
-        @inbounds for c in 1:7
-            s = lane <= nwarps ? shared[c, lane] : 0.0
-            s = _warp_sum(s)
-            lane == Int32(1) && Definitions.@red acc[c] += s
+        ok = lane <= nwarps
+        @inbounds begin
+            t1 = _warp_sum(ok ? shared[1, lane] : 0.0)
+            t2 = _warp_sum(ok ? shared[2, lane] : 0.0)
+            t3 = _warp_sum(ok ? shared[3, lane] : 0.0)
+            t4 = _warp_sum(ok ? shared[4, lane] : 0.0)
+            t5 = _warp_sum(ok ? shared[5, lane] : 0.0)
+            t6 = _warp_sum(ok ? shared[6, lane] : 0.0)
+            t7 = _warp_sum(ok ? shared[7, lane] : 0.0)
+        end
+        if lane == Int32(1)
+            Definitions.@red acc[1] += t1
+            Definitions.@red acc[2] += t2
+            Definitions.@red acc[3] += t3
+            Definitions.@red acc[4] += t4
+            Definitions.@red acc[5] += t5
+            Definitions.@red acc[6] += t6
+            Definitions.@red acc[7] += t7
         end
     end
     return nothing
@@ -976,14 +996,32 @@ const GATHER_DUAL_TILE_CAP_F64 = 1152  # 2 × 1152 × 8 = 18.0 KiB Float64
 @inline _gather_offsets(stride::Int32, b::Int32, K::Int32, ::Val{P}) where {P} =
     ntuple(j -> stride * _wrap_node(b + Int32(j - 1), K), Val(P))
 
-@inline function _xgather_smem(tile, base::Int32, w1::NTuple{P,T}, d1::NTuple{P,T}) where {P,T}
-    c = ntuple(j -> (@inbounds tile[base + Int32(j - 1)]), Val(P))
-    return sum(ntuple(j -> w1[j] * c[j], Val(P))), sum(ntuple(j -> d1[j] * c[j], Val(P)))
+@generated function _xgather_smem(tile, base::Int32, w1::NTuple{P,T}, d1::NTuple{P,T}) where {P,T}
+    ex = Expr(:block, Expr(:meta, :inline),
+              :(c1 = @inbounds tile[base]),
+              :(sx0 = w1[1] * c1), :(sxx = d1[1] * c1))
+    for j in 2:P
+        push!(ex.args,
+              :(cj = @inbounds tile[base + Int32($(j - 1))]),
+              :(sx0 = muladd(w1[$j], cj, sx0)),
+              :(sxx = muladd(d1[$j], cj, sxx)))
+    end
+    push!(ex.args, :(return sx0, sxx))
+    return ex
 end
 
-@inline function _xgather_glob(grid, yzbase::Int32, xoff::NTuple{P,Int32}, w1::NTuple{P,T}, d1::NTuple{P,T}) where {P,T}
-    c = ntuple(j -> (@inbounds grid[yzbase + xoff[j]]), Val(P))
-    return sum(ntuple(j -> w1[j] * c[j], Val(P))), sum(ntuple(j -> d1[j] * c[j], Val(P)))
+@generated function _xgather_glob(grid, yzbase::Int32, xoff::NTuple{P,Int32}, w1::NTuple{P,T}, d1::NTuple{P,T}) where {P,T}
+    ex = Expr(:block, Expr(:meta, :inline),
+              :(c1 = @inbounds grid[yzbase + xoff[1]]),
+              :(sx0 = w1[1] * c1), :(sxx = d1[1] * c1))
+    for j in 2:P
+        push!(ex.args,
+              :(cj = @inbounds grid[yzbase + xoff[$j]]),
+              :(sx0 = muladd(w1[$j], cj, sx0)),
+              :(sxx = muladd(d1[$j], cj, sxx)))
+    end
+    push!(ex.args, :(return sx0, sxx))
+    return ex
 end
 
 @generated function _gather3d_smem(tile, base0::Int32, nx::Int32, nxy::Int32,
