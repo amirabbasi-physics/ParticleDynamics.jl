@@ -121,6 +121,7 @@ using .TestUtils
         include("test_cupotential_features_gpu.jl")
         include("test_lattice_dispersion_gpu.jl")
         include("test_v080_features_gpu.jl")
+        include("test_compact_fft_gpu.jl")
         include("test_regressions.jl")
     end
 end
