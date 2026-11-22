@@ -322,11 +322,11 @@ function mesh_transform!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, compute_ener
     part === :fft && @goto transforms
     part === :clear && (fill!(ws.grid, zero(T)); return nothing)
     part === :spread_only || fill!(ws.grid, zero(T))
-    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing && xq === nothing && _smem_mesh_dense(N, K1, K2, K3, _stencil_order(s.stencil), _spread_tile_cap_int(T))
+    P = _stencil_order(s.stencil)
+    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing && xq === nothing && _smem_mesh_dense(N, K1, K2, K3, P, _spread_tile_cap_int(T, P))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
-            @cuda threads=SPREAD_SMEM_THREADS blocks=nsmax _spread_supercluster_kernel!(
-                ws.grid_flat, rx, ry, rz, q, perm, nsup, Lb, K1, K2, K3, s.stencil, _spread_tile_cap(T))
+            _launch_spread_supercluster!(ws.grid_flat, rx, ry, rz, q, perm, nsup, Lb, K1, K2, K3, s.stencil, nsmax)
         end
     else
         @cuda threads=128 blocks=cld(N * MESH_LANES, 128) _spread_lines_kernel!(ws.grid_flat, rx, ry, rz, q, order, Lb,

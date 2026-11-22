@@ -254,7 +254,8 @@ electrostatics_spec(f::ElectrostaticsForce, ::Type{<:AbstractFloat}) = electrost
 
 function c2_esp_order_for_tolerance(eps::Real)
     d = -log10(Float64(eps))
-    d <= 3.55 && return 5
+    d <= 3.55 && return 4
+    d <= 3.85 && return 5
     d <= 4.35 && return 6
     d <= 5.35 && return 7
     d <= 6.35 && return 8
@@ -308,11 +309,21 @@ function electrostatics_spec(f::ESP, ::Type{T}=Float64) where {T<:AbstractFloat}
             influence=f.influence === :optimal ? :esp : :esp_deconvolution, alias_order=f.alias_order,
             net_charge=f.net_charge, boundary=f.boundary, real_space_modifier=f.real_space_modifier)
     else
-        c = f.split_shape === nothing ? Electrostatics.generalized_prolate_shape_for_tolerance(eps, 2) : Float64(f.split_shape)
         P = f.order === nothing ? c2_esp_order_for_tolerance(eps) : Int(f.order)
+        c = if f.split_shape !== nothing
+            Float64(f.split_shape)
+        elseif P == 4
+            # At P = 4 the mesh oversamples the split bandlimit (u_Nyq = 1.52 u₀),
+            # attenuating the reciprocal tail beyond u_Nyq so a 5ε split keeps meshes
+            # compact while meeting the target force tolerance ε.
+            Electrostatics.generalized_prolate_shape_for_tolerance(min(5.0 * Float64(eps), 0.1), 2)
+        else
+            Electrostatics.generalized_prolate_shape_for_tolerance(eps, 2)
+        end
         c1 = f.window_shape === nothing ? c2_esp_window_shape(eps, P, T) : Float64(f.window_shape)
         u0 = Electrostatics.generalized_prolate_bandlimit(Electrostatics.GeneralizedProlateFunction(c, 2))
-        spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? pi * rc / u0 : f.mesh_spacing
+        u_mesh = P == 4 ? 1.52 * u0 : u0
+        spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? pi * rc / u_mesh : f.mesh_spacing
         return Electrostatics.ElectrostaticsSpec(; coulomb_prefactor=pref,
             relative_permittivity=f.relative_permittivity, real_cutoff=rc,
             split=Electrostatics.C2ProlateSplit(rc, c),
