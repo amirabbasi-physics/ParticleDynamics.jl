@@ -804,6 +804,7 @@ function _recover_capacity!(e::StateEngine,st,status)
         sections,suffix=step_plan(run)
         CUDA.launch(resume_graph(run,sections,section,suffix(sampled(flags[1]))))
     end
+    enqueue_csvr_draws_now!(run)
     for f in flags[2:end]
         g=f==4 ? e.sort : sampled(f) ? e.sampled : e.plain
         g isa SplitStep ? _launch_split!(g,e,st) : CUDA.launch(g)
@@ -1312,7 +1313,7 @@ function _select_batch_plan(e::StateEngine,avail::Int)
         end
         return nothing
     end
-    for K in (min(10,maxb),min(4,maxb))
+    for K in (min(20,maxb),min(10,maxb),min(4,maxb))
         if K>=2 && avail>=K
             return (:plain_batch,K),fill(:plain,K)
         end

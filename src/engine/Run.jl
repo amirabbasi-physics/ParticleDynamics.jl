@@ -93,6 +93,7 @@ function Run(r::NTuple{D,CuArray{T,1}},v::NTuple{D,CuArray{T,1}},box::NTuple{D,T
     end
     _host_forces(run) || enqueue_force!(run)   # host-force runs: the state's owner supplies forces
     features_at_boundary!(run)    # feature checks (e.g. FENE domain) report their own errors first
+    enqueue_csvr_draws_now!(run)
     NL.device_neighbor_status(nb) # constructor boundary; throws on invalid input
     return run
 end
@@ -370,6 +371,7 @@ end
 
 function enqueue_step!(run::Run;energy::Bool=false)
     if run.fusion!==nothing
+        enqueue_csvr_draws_now!(run)
         enqueue_fused_prefix!(run,UInt64(0),Val(false))
         enqueue_rebuild!(run)
         return fused_suffix!(run;energy)
@@ -672,11 +674,17 @@ function _append_ell_step!(graph::CUDA.CuGraph,deps,run)
         handle=Ref{CC.CUgraphConditionalHandle}()
         CC.cuGraphConditionalHandleCreate(handle,graph,graph.ctx,UInt32(0),CC.CU_GRAPH_COND_ASSIGN_DEFAULT)
         compile_fused_prefix!(run,UInt64(handle[]),Val(true))
+        has_fcsvr=_fused_csvr(run)!==nothing
+        has_fcsvr && enqueue_csvr_draws!(run;launch=false)
         CUDA.synchronize()
         first=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_fused_prefix!(run,UInt64(handle[]),Val(true))),cur)
         cond,body=NL._add_conditional_graph!(graph,handle[],first)
         NL._add_child_graph!(body,NL.capture_graph(() -> enqueue_rebuild!(run;reorder=!free)),CC.CUgraphNode[])
         fin=NL._add_child_graph!(graph,NL.capture_graph(() -> fused_suffix!(run;energy=false)),CC.CUgraphNode[cond])
+        if has_fcsvr
+            dr=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_csvr_draws!(run)),CC.CUgraphNode[first])
+            return CC.CUgraphNode[fin,dr]
+        end
         return CC.CUgraphNode[fin]
     else
         sections,suffix=step_plan(run;event=false)
@@ -708,6 +716,7 @@ function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=M
     compile_integration!(run)
     @cuda launch=false NL._device_neighbor_advance_kernel!(run.neighbors.state)
     CUDA.synchronize()
+    run.fusion!==nothing && enqueue_csvr_draws_now!(run)
     graph=CUDA.CuGraph()
     deps=NL.ConditionalCUDA.CUgraphNode[]
     if run.cluster!==nothing

@@ -270,6 +270,34 @@ end
     return nothing
 end
 
+# Precomputed-draws Bussi update for the N-particle fused prefix kernel: reads `(r1, r2)`
+# produced by the sibling `_csvr_draws_kernel!`, avoiding compiling the Philox/Marsaglia–Tsang
+# gamma loop into all N threads (keeps `_fused_prefix_kernel!` below the Ampere 64-reg cliff).
+@inline function _csvr_bath_update_precomputed!(b,kacc,nacc,target,tau,kinetic,exchange,scale,dof,state,
+                                                dt::Float64,dims::Float64,cdof,draws,interval::Int32)
+    @inbounds begin
+        step=UInt64(state[NL.DN_STEP])
+        coupled=interval==Int32(1) || step%UInt64(interval)==UInt64(0)
+        if !coupled
+            kacc[b]=0.0; nacc[b]=Int32(0); scale[b]=1.0
+            return nothing
+        end
+        Kold=kacc[b]; d=dims*Float64(nacc[b])-cdof[b]; dof[b]=d
+        kacc[b]=0.0; nacc[b]=Int32(0)
+        s=1.0; Knew=Kold
+        Tt=Float64(target[b]); τ=Float64(tau[b])
+        if d>0 && Kold>eps(Float32) && Tt>0 && τ>0
+            ndof=max(1,floor(Int,d+0.5))
+            Kbar=0.5*d*Tt; c1=exp(-(dt*Float64(interval))/τ); c2=(1-c1)*Kbar/(Kold*ndof)
+            r1=draws[1]; r2=draws[2]
+            s2=max(c1+c2*(r1*r1+r2)+2r1*sqrt(max(c1*c2,0.0)),0.0)
+            s=sqrt(s2); Knew=Kold*s2
+        end
+        kinetic[b]=Knew; exchange[b]+=Kold-Knew; scale[b]=s
+    end
+    return nothing
+end
+
 # Velocity and Ekin scaling per bath (NHC's chain scaling).
 function _csvr_scale_kernel!(v::NTuple{D,<:CuDeviceVector{T}},Ekin,bath_id,scale) where {D,T}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
