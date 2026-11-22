@@ -331,6 +331,7 @@ mutable struct StateEngine
     tune::Any          # mesh-priority choice of the fast graph (MeshTune), or nothing
     prune::Any         # scheduled plain step with its pruning pass unconditional (KNOWN_SCHEDULE), or nothing
     build::Any         # scheduled plain build step without conditional nodes (KNOWN_SCHEDULE), or nothing
+    mc_step::Any       # lightweight MC-energy step graph (kind 5: skips observables/virials), or nothing
     batches::Dict{Any,Any} # lazy K-step batched CUDA graph cache (cleared on recapture/dispose)
     build_pending::Bool    # pending cluster request_build! must not be skipped by :fast/:prune
 end
@@ -620,7 +621,7 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
     fp=evaluation ? _evaluation_fingerprint(st,dt) : _fingerprint(st,dt,spec)
     due=sortg===nothing ? 0 : status.step+run.ordering.interval
     return StateEngine(run,plain,sampled,fp,evaluation ? nothing : spec,s,0,status.step,false,Int8[],0,box,false,false,false,event,nothing,nothing,
-        sortg,due,nothing,nothing,nothing,Dict{Any,Any}(),false)
+        sortg,due,nothing,nothing,nothing,nothing,Dict{Any,Any}(),false)
 end
 """Cluster-pair runs: the cluster backend supplies pair (and mesh) forces; the ELL
 workspace is the control block. Its list is built only when a feature reads contact
@@ -692,7 +693,11 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
     CUDA.synchronize()
     plain,sampled=evaluation ? (nothing,nothing) : capture_graphs(run)
     event=(baro isa DeviceCRescale) ? capture_event_graph(run) : nothing
-    virial=(baro isa DeviceCRescale && virial_trace_ok(run)) ? capture_virial_graph(run) : nothing
+    virial=(!evaluation && baro isa DeviceCRescale) ?
+        (virial_trace_ok(run) ? capture_virial_graph(run) :
+         (_crescale_fast_virial_ok(run,st) ? capture_crescale_virial_graph(run) : nothing)) : nothing
+    mc_step=(!evaluation && baro isa DeviceMonteCarloBarostat && _mc_fast_graph_eligible(run,st)) ?
+        capture_mc_step_graph(run) : nothing
     status=NL.device_neighbor_status(run.neighbors)
     fp=evaluation ? _evaluation_fingerprint(st,dt) : _fingerprint(st,dt,spec)
     fast=(evaluation || !host_scheduled(run)) ? nothing : capture_fast_graph(run)
@@ -703,7 +708,7 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
     buildg=known ? capture_known_graph(run,:build) : nothing
     s=(;build_lanes=1,force_lanes=1,skin=Float64(eng.skin),fused=false,cell_sub=1)
     return StateEngine(run,plain,sampled,fp,evaluation ? nothing : spec,s,0,status.step,false,Int8[],0,box,false,false,false,event,virial,fast,
-        nothing,0,tune,pruneg,buildg,Dict{Any,Any}(),false)
+        nothing,0,tune,pruneg,buildg,mc_step,Dict{Any,Any}(),false)
 end
 
 _evaluation_fingerprint(st,dt)=(:evaluation,feature_signatures(st,SC.nve(st)),_fingerprint(st,dt)...)
@@ -731,9 +736,16 @@ end
 (`_recover_capacity!`), other latched errors throw here, and the device step
 counter must match the graph launches issued since capture."""
 function SC._engine_boundary!(e::StateEngine,st)
-    status=NL.device_neighbor_status(e.run.neighbors;check=false)
-    status.error==NL.DN_CAPACITY_ERROR &&
-        (e.run.cluster===nothing ? _recover_capacity!(e,st,status) : _recover_cluster!(e,st,status))
+    while true
+        status=NL.device_neighbor_status(e.run.neighbors;check=false)
+        if status.error==NL.DN_CAPACITY_ERROR
+            e.run.cluster===nothing ? _recover_capacity!(e,st,status) : _recover_cluster!(e,st,status)
+        elseif status.error==DN_MC_FALLBACK
+            _recover_mc_fallback!(e,st,status)
+        else
+            break
+        end
+    end
     features_at_boundary!(e.run)   # e.g. OU active_idx back to storage slots
     status=NL.device_neighbor_status(e.run.neighbors) # throws on latched errors
     status.step==e.device_step0+e.launched ||
@@ -815,6 +827,38 @@ function _recover_capacity!(e::StateEngine,st,status)
     return nothing
 end
 
+function _launch_mc_fast_async!(e::StateEngine)
+    bar=_baro_ctx(e.run).barostat::DeviceMonteCarloBarostat
+    g=bar.mc_fast_graph[]
+    if g===nothing
+        g=_capture_mc_fast_graph(e.run,bar)
+        bar.mc_fast_graph[]=g
+    end
+    CUDA.launch(g)
+    return nothing
+end
+
+function _replay_cluster_flags!(e::StateEngine,st,flags)
+    ws=e.run.neighbors
+    for f in flags
+        if f==5
+            CUDA.launch(e.mc_step)
+            _launch_mc_fast_async!(e)
+        elseif f==6
+            NL.device_neighbor_status(ws;check=false).error!=0 && break
+            CUDA.launch(e.sampled)
+            NL.device_neighbor_status(ws;check=false).error!=0 && break
+            _device_mc_barostat_fallback_core!(e,st;full_virial=true)
+            if e.stale
+                _recapture!(e); e.graph_box=st.box3; e.stale=false; e.stale_storage=false
+            end
+        else
+            CUDA.launch(f==3 ? e.virial : f==2 ? e.event : f==1 ? e.sampled : e.plain)
+        end
+    end
+    return nothing
+end
+
 """Cluster-pair capacity recovery: the outer list overflowed in the rebuild of the
 failed step (after its drift). Grow it from the required entries, recapture, redo
 that step from its decision (the drift already ran) and replay the skipped steps."""
@@ -823,7 +867,7 @@ function _recover_cluster!(e::StateEngine,st,status)
     lost=e.launched-(status.step-e.device_step0)
     1<=lost<=length(e.flags) ||
         error("Device engine capacity recovery: $lost skipped steps, $(length(e.flags)) recorded")
-    flags=e.flags[end-lost+1:end]; section=NL.section_of(ws)
+    flags=copy(e.flags[end-lost+1:end]); section=NL.section_of(ws)
     c=Array(L.counts)
     if c[CP.CL_ERR]==CP.CL_ERR_CAPACITY   # the cluster outer list overflowed
         old=L.necap; need=max(Int(status.required),Int(c[CP.CL_REQ]))
@@ -840,11 +884,49 @@ function _recover_cluster!(e::StateEngine,st,status)
         NL.rearm_capacity_rebuild!(ws)
     end
     # the failed step resumes at its rebuild section (a pressure event before it already ran)
-    CUDA.launch(CUDA.instantiate(cluster_step_graph(run,run.cluster;energy=flags[1]==1,virial=flags[1]==3,resume=section)))
-    for f in flags[2:end]
-        CUDA.launch(f==3 ? e.virial : f==2 ? e.event : f==1 ? e.sampled : e.plain)
+    if flags[1]==5 && e.mc_step!==nothing
+        CUDA.launch(capture_mc_step_graph(run;resume=section))
+        _launch_mc_fast_async!(e)
+    else
+        vtr_rec = flags[1]==3 && virial_trace_ok(run)
+        en_rec  = flags[1]==1 || flags[1]==6 || (flags[1]==3 && !vtr_rec)
+        CUDA.launch(CUDA.instantiate(cluster_step_graph(run,run.cluster;energy=en_rec,virial=vtr_rec,resume=section)))
+        if flags[1]==6 && NL.device_neighbor_status(ws;check=false).error==0
+            _device_mc_barostat_fallback_core!(e,st;full_virial=true)
+            if e.stale
+                _recapture!(e); e.graph_box=st.box3; e.stale=false; e.stale_storage=false
+            end
+        end
     end
+    _replay_cluster_flags!(e,st,view(flags,2:length(flags)))
     e.recoveries+=1
+    return nothing
+end
+
+"""Async MonteCarloBarostat fallback recovery: an async MC attempt hit a rare grid
+crossing (`need_grid`), large move (`|s-1| > max_dscale`), or domain reject and latched
+`DN_MC_FALLBACK`, pausing all subsequent integration steps. Clear the latch, restore exact
+forces/energies at the frozen state, run the host-assisted fallback attempt, recapture if
+storage changed, and replay any skipped steps."""
+function _recover_mc_fallback!(e::StateEngine,st,status)
+    run=e.run; ws=run.neighbors
+    lost=e.launched-(status.step-e.device_step0)
+    0<=lost<=length(e.flags) ||
+        error("Device engine MC fallback recovery: $lost skipped steps, $(length(e.flags)) recorded")
+    flags=lost>0 ? copy(e.flags[end-lost+1:end]) : Int8[]
+    control_valid!(ws)
+    sync_device_box!(e,st)
+    _refresh_baro_full_virial!(run)
+    old_necap=run.cluster===nothing ? 0 : run.cluster.eng.list.necap
+    enqueue_force!(run;energy=true)
+    if run.cluster!==nothing && run.cluster.eng.list.necap!=old_necap
+        e.stale_storage=true; e.stale=true
+    end
+    _device_mc_barostat_fallback_core!(e,st;full_virial=false)
+    if e.stale
+        _recapture!(e); e.graph_box=st.box3; e.stale=false; e.stale_storage=false
+    end
+    !isempty(flags) && _replay_cluster_flags!(e,st,flags)
     return nothing
 end
 
@@ -864,6 +946,7 @@ function SC._engine_evaluate!(e::StateEngine,st::SC.SimulationState,energy::Bool
     e.spec===nothing && !st.force_valid && _wrap_into_box!(st)   # evaluation-only: user edits
     try
         SC._engine_boundary!(e,st)    # earlier steps: device status, capacity recovery
+        energy && _has_barostat(run) && _refresh_baro_full_virial!(run)
         run.cluster===nothing && _list_needed(run) && _evaluation_list!(e)
         if _host_forces(run)
             e.host_call=true          # a provider must not evaluate through the state
@@ -1009,7 +1092,7 @@ end
 function _recapture!(e;warm::Bool=true)
     e.plain,e.sampled=capture_graphs(e.run;warm)
     e.event===nothing || (e.event=capture_event_graph(e.run))
-    e.virial===nothing || (e.virial=capture_virial_graph(e.run))
+    e.virial===nothing || (e.virial=virial_trace_ok(e.run) ? capture_virial_graph(e.run) : capture_crescale_virial_graph(e.run))
     e.fast===nothing || (e.fast=capture_fast_graph(e.run;high=_fast_high(e)))
     if e.tune!==nothing && !e.tune.decided   # restart the choice on the new graphs
         e.tune.alt=capture_fast_graph(e.run;high=true); e.tune.n=0; empty!(e.tune.samples)
@@ -1017,10 +1100,17 @@ function _recapture!(e;warm::Bool=true)
     e.sort===nothing || (e.sort=capture_sort_graph(e.run))
     e.prune===nothing || (e.prune=capture_known_graph(e.run,:prune))
     e.build===nothing || (e.build=capture_known_graph(e.run,:build))
+    e.mc_step===nothing || (e.mc_step=capture_mc_step_graph(e.run))
     empty!(e.batches)
     if _has_barostat(e.run)
         bar=_baro_ctx(e.run).barostat
-        bar isa DeviceMonteCarloBarostat && (bar.mc_fast_graph[]=nothing)
+        if bar isa DeviceMonteCarloBarostat
+            bar.mc_fast_graph[]=nothing
+            if bar.wlist_save[]!==nothing
+                foreach(CUDA.unsafe_free!,bar.wlist_save[])
+                bar.wlist_save[]=nothing
+            end
+        end
     end
     warm && (e.build_pending=false)
     return nothing
@@ -1117,10 +1207,16 @@ function _dispose!(e::StateEngine)
     empty!(e.batches)
     if _has_barostat(run)
         bar=_baro_ctx(run).barostat
-        bar isa DeviceMonteCarloBarostat && (bar.mc_fast_graph[]=nothing)
+        if bar isa DeviceMonteCarloBarostat
+            bar.mc_fast_graph[]=nothing
+            if bar.wlist_save[]!==nothing
+                foreach(CUDA.unsafe_free!,bar.wlist_save[])
+                bar.wlist_save[]=nothing
+            end
+        end
     end
     e.plain=nothing; e.sampled=nothing; e.event=nothing; e.virial=nothing; e.fast=nothing; e.sort=nothing; e.tune=nothing
-    e.prune=nothing; e.build=nothing
+    e.prune=nothing; e.build=nothing; e.mc_step=nothing
     return nothing
 end
 function _free_fields!(x)
@@ -1179,7 +1275,8 @@ function _engine_step!(st::SC.SimulationState{T},spec,dt::Real,compute_energy::B
     # (later launches are no-ops until then) and the recorded flags of a long run.
     length(e.flags)>=BOUNDARY_LAUNCHES && SC._engine_boundary!(e,st)
     kind=_launch_kind(st,e,compute_energy)
-    g=kind==3 ? e.virial : kind==2 ? e.event : kind==1 ? e.sampled : e.plain
+    compute_energy && _has_barostat(e.run) && _refresh_baro_full_virial!(e.run)
+    g=kind==5 ? e.mc_step : kind==6 ? e.sampled : kind==3 ? e.virial : kind==2 ? e.event : kind==1 ? e.sampled : e.plain
     # host-scheduled fixed intervals: plain steps between scheduled ones need no list decision
     (kind==0 && !e.build_pending && e.fast!==nothing && !scheduled_step(e.run,e.device_step0+e.launched)) && (g=e.fast)
     # host-scheduled known decisions: a scheduled plain step prunes, a build step also rebuilds
@@ -1198,13 +1295,13 @@ function _engine_step!(st::SC.SimulationState{T},spec,dt::Real,compute_energy::B
     push!(e.flags,kind)
     # Device steps end with forces (and, when sampled, energies) at the new positions.
     st.force_valid=true
-    st.energy_valid=kind==1
+    st.energy_valid=(kind==1 || kind==6)
     # an event step's graph computes no energies (the barostat read its virial a step
     # earlier); energies requested on it come from one evaluation at the new positions
     kind==2 && compute_energy && SC._engine_evaluate!(e,st,true,_tether_active(e.run))
     # device Monte Carlo barostat: attempt one volume move at completed step boundaries
     if _is_mc_barostat(st.pressure_control) && (st.step+1)%st.pressure_control.interval==0
-        device_mc_barostat_attempt!(e,st)
+        device_mc_barostat_attempt!(e,st;use_fast=(kind==Int8(5)))
     end
     all_after_step!(st)
     st.step+=1
@@ -1213,14 +1310,17 @@ function _engine_step!(st::SC.SimulationState{T},spec,dt::Real,compute_energy::B
 end
 
 """Graph of the next launch: 2 for a device C-rescale event (every `interval` steps of the
-host step counter), 1 for a sampled step (requested, the step before a C-rescale event whose
-end-of-step virial the event reads, or a device Monte Carlo barostat attempt step), 0 otherwise.
-Host bookkeeping only."""
+host step counter), 5 for a lightweight MC-energy step (skipping observables/virials),
+6 for a full sampled step followed by an MC attempt, 1 for a sampled step (requested or
+the step before a C-rescale event whose end-of-step virial the event reads), 3 for a
+virial-trace step before C-rescale, 0 otherwise. Host bookkeeping only."""
 function _launch_kind(st,e,compute_energy::Bool)
     pc=st.pressure_control
     pc===nothing && return Int8(compute_energy)
     if _is_mc_barostat(pc)
-        (st.step+1)%pc.interval==0 && return Int8(1)
+        if (st.step+1)%pc.interval==0
+            return (!compute_energy && e.mc_step!==nothing) ? Int8(5) : Int8(6)
+        end
         return Int8(compute_energy)
     end
     e.event===nothing && return Int8(compute_energy)

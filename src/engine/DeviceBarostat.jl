@@ -37,6 +37,19 @@ const _BARO_REF = 6      # 6:8 box lengths at the last host setup (grid validity
 const _BARO_LEN = 8
 const _BARO_STREAM = UInt32(0x50524553)   # Philox stream of the barostat ("PRES")
 const DN_BAROSTAT_ERROR = Int64(-31)      # latched: nonpositive volume or grid limit exceeded
+const DN_MC_FALLBACK = Int64(-32)         # latched: async MC fast path hit need_grid / large move / domain reject
+
+function _precompute_water_f23(::Type{T}, inverse_masses) where {T}
+    him = Array(inverse_masses)
+    out = Vector{NTuple{2,T}}(undef, length(him))
+    @inbounds for i in eachindex(him)
+        w = him[i]
+        m1 = 1.0 / Float64(w[1]); m2 = 1.0 / Float64(w[2]); m3 = 1.0 / Float64(w[3])
+        invM = 1.0 / (m1 + m2 + m3)
+        out[i] = (T(m2 * invM), T(m3 * invM))
+    end
+    return CuArray(out)
+end
 
 struct DeviceCRescale
     pressure::Float64
@@ -49,12 +62,14 @@ struct DeviceCRescale
     interval::Int
     buf::CuVector{Float64}
     waters::Any         # (atoms, inverse_masses) of the rigid waters, or nothing
+    water_f23::Any      # precomputed (m2/M, m3/M) per water in T, or nothing
     clusters::Any       # ConstraintClusters.ConstraintClusterWorkspace, or nothing
     in_water::Any       # per-particle mask of all rigid-water + cluster atoms, or nothing
+    has_free::Bool      # whether any atom is outside rigid waters and constraint clusters
     unwrap::Any         # unwrapped coordinates (tuple), or nothing
 end
 
-function DeviceCRescale(st, cr, interval::Integer, dt)
+function DeviceCRescale(st::SC.SimulationState{T}, cr, interval::Integer, dt) where {T}
     rw = st.rigid_water
     cc = st.constraint_clusters
     buf = CUDA.zeros(Float64, _BARO_LEN)
@@ -62,11 +77,14 @@ function DeviceCRescale(st, cr, interval::Integer, dt)
     copyto!(view(buf, _BARO_EVENTS:_BARO_EVENTS), Float64[cr.events])
     in_mol = (rw !== nothing && cc !== nothing) ? (rw.in_water .| cc.in_cluster) :
              (rw !== nothing ? rw.in_water : (cc !== nothing ? cc.in_cluster : nothing))
+    has_free = in_mol === nothing || !all(Array(in_mol))
+    wf23 = rw === nothing ? nothing : _precompute_water_f23(T, rw.workspace.inverse_masses)
     return DeviceCRescale(cr.pressure, cr.kT, cr.compressibility, cr.tau, Float64(interval) * Float64(dt), cr.seed,
         Float64(SC.scaled_units(st)), Int(interval), buf,
         rw === nothing ? nothing : (rw.workspace.atoms, rw.workspace.inverse_masses),
+        wf23,
         cc === nothing ? nothing : cc.workspace,
-        in_mol,
+        in_mol, has_free,
         st.rx_unwrap === nothing ? nothing : (st.rx_unwrap, st.ry_unwrap, st.rz_unwrap))
 end
 
@@ -86,7 +104,7 @@ function _baro_rows_kernel!(buf, virial, fx)
         end
     end
     w = _block_sum(w)
-    threadIdx().x == 1 && CUDA.@atomic buf[_BARO_W] += w
+    threadIdx().x == 1 && Definitions.@red buf[_BARO_W] += w
     return nothing
 end
 
@@ -109,7 +127,7 @@ function _baro_water_kernel!(buf, rx, ry, rz, fx, fy, fz, atoms, inverse_masses,
         end
     end
     acc = _block_sum(acc)
-    threadIdx().x == 1 && CUDA.@atomic buf[_BARO_W] -= acc
+    threadIdx().x == 1 && Definitions.@red buf[_BARO_W] -= acc
     return nothing
 end
 
@@ -271,24 +289,74 @@ function _baro_scale_free_kernel!(rx, ry, rz, in_water, buf, geom, ::Val{WRAP}) 
     return nothing
 end
 
-function _baro_scale_water_kernel!(rx, ry, rz, atoms, inverse_masses, buf, geom, ::Val{WRAP}) where {WRAP}
+function _baro_scale_water_kernel!(rx, ry, rz, atoms, water_f23, buf, geom, ::Val{WRAP}) where {WRAP}
     T = eltype(rx)
-    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    sc = CuStaticSharedArray(T, 16)
+    @inbounds if threadIdx().x == Int32(1)
+        s64 = buf[_BARO_S]
+        ds = T(s64 - 1.0)
+        L = Definitions.box_lengths(geom, Val(3))
+        Lx = L[1]; Ly = L[2]; Lz = L[3]
+        Lox64 = Float64(Lx) / s64; Loy64 = Float64(Ly) / s64; Loz64 = Float64(Lz) / s64
+        Lox = T(Lox64); Loy = T(Loy64); Loz = T(Loz64)
+        sc[1] = ds
+        sc[2] = Lox; sc[3] = Loy; sc[4] = Loz
+        sc[5] = Lx;  sc[6] = Ly;  sc[7] = Lz
+        sc[8] = T(Float64(Lx) - Lox64); sc[9] = T(Float64(Ly) - Loy64); sc[10] = T(Float64(Lz) - Loz64)
+        sc[11] = one(T) / Lox; sc[12] = one(T) / Loy; sc[13] = one(T) / Loz
+        sc[14] = one(T) / Lx;  sc[15] = one(T) / Ly;  sc[16] = one(T) / Lz
+    end
+    sync_threads()
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     i > length(atoms) && return nothing
     @inbounds begin
-        s = T(buf[_BARO_S]); L = Definitions.box_lengths(geom, Val(3)); Lold = map(x -> x / s, L)
-        ids = atoms[i]; w = inverse_masses[i]
-        raw = RWC._load_water(rx, ry, rz, ids)
-        # wrapped coordinates: the molecule made whole around its oxygen in the old box
-        x = WRAP ? RWC.local_water(raw, raw[1], Lold) : (raw[1] - raw[1], raw[2] - raw[1], raw[3] - raw[1])
-        m1 = one(T) / w[1]; m2 = one(T) / w[2]; m3 = one(T) / w[3]
-        com = raw[1] + (m1 * x[1] + m2 * x[2] + m3 * x[3]) / (m1 + m2 + m3)
-        d = (s - one(T)) * com
-        for k in 1:3
-            j = ids[k]; p = raw[1] + x[k] + d
-            rx[j] = WRAP ? _wrap(p[1], L[1]) : p[1]
-            ry[j] = WRAP ? _wrap(p[2], L[2]) : p[2]
-            rz[j] = WRAP ? _wrap(p[3], L[3]) : p[3]
+        ds = sc[1]
+        ids = atoms[i]; f2, f3 = water_f23[i]
+        i1 = ids[1]; i2 = ids[2]; i3 = ids[3]
+
+        # X
+        x1 = rx[i1]; x2 = rx[i2]; x3 = rx[i3]
+        if WRAP
+            Lold = sc[2]; Ln = sc[5]; dL = sc[8]; inv_o = sc[11]; inv_n = sc[14]
+            img2 = round((x1 - x2) * inv_o); img3 = round((x1 - x3) * inv_o)
+            dx2 = muladd(img2, Lold, x2 - x1); dx3 = muladd(img3, Lold, x3 - x1)
+            sh = ds * muladd(f2, dx2, muladd(f3, dx3, x1))
+            rx[i1] = _mc_wrap_T_fast(x1 + sh, Ln, inv_n)
+            rx[i2] = _mc_wrap_T_fast(x2 + muladd(-img2, dL, sh), Ln, inv_n)
+            rx[i3] = _mc_wrap_T_fast(x3 + muladd(-img3, dL, sh), Ln, inv_n)
+        else
+            sh = ds * muladd(f2, x2 - x1, muladd(f3, x3 - x1, x1))
+            rx[i1] = x1 + sh; rx[i2] = x2 + sh; rx[i3] = x3 + sh
+        end
+
+        # Y
+        y1 = ry[i1]; y2 = ry[i2]; y3 = ry[i3]
+        if WRAP
+            Lold = sc[3]; Ln = sc[6]; dL = sc[9]; inv_o = sc[12]; inv_n = sc[15]
+            img2 = round((y1 - y2) * inv_o); img3 = round((y1 - y3) * inv_o)
+            dy2 = muladd(img2, Lold, y2 - y1); dy3 = muladd(img3, Lold, y3 - y1)
+            sh = ds * muladd(f2, dy2, muladd(f3, dy3, y1))
+            ry[i1] = _mc_wrap_T_fast(y1 + sh, Ln, inv_n)
+            ry[i2] = _mc_wrap_T_fast(y2 + muladd(-img2, dL, sh), Ln, inv_n)
+            ry[i3] = _mc_wrap_T_fast(y3 + muladd(-img3, dL, sh), Ln, inv_n)
+        else
+            sh = ds * muladd(f2, y2 - y1, muladd(f3, y3 - y1, y1))
+            ry[i1] = y1 + sh; ry[i2] = y2 + sh; ry[i3] = y3 + sh
+        end
+
+        # Z
+        z1 = rz[i1]; z2 = rz[i2]; z3 = rz[i3]
+        if WRAP
+            Lold = sc[4]; Ln = sc[7]; dL = sc[10]; inv_o = sc[13]; inv_n = sc[16]
+            img2 = round((z1 - z2) * inv_o); img3 = round((z1 - z3) * inv_o)
+            dz2 = muladd(img2, Lold, z2 - z1); dz3 = muladd(img3, Lold, z3 - z1)
+            sh = ds * muladd(f2, dz2, muladd(f3, dz3, z1))
+            rz[i1] = _mc_wrap_T_fast(z1 + sh, Ln, inv_n)
+            rz[i2] = _mc_wrap_T_fast(z2 + muladd(-img2, dL, sh), Ln, inv_n)
+            rz[i3] = _mc_wrap_T_fast(z3 + muladd(-img3, dL, sh), Ln, inv_n)
+        else
+            sh = ds * muladd(f2, z2 - z1, muladd(f3, z3 - z1, z1))
+            rz[i1] = z1 + sh; rz[i2] = z2 + sh; rz[i3] = z3 + sh
         end
     end
     return nothing
@@ -451,6 +519,25 @@ function _baro_trace_kernel!(buf, vtr)
     return nothing
 end
 
+function _baro_zero_vtr_kernel!(vtr)
+    @inbounds vtr[1] = 0.0
+    return nothing
+end
+
+function _baro_vbond_rows_kernel!(buf, fx, N::Int32)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    w = 0.0
+    @inbounds begin
+        vb = _find(fx, Val(:vbond))
+        if vb !== nothing && i <= N
+            w = Float64(vb.vbond[i, 1]) + Float64(vb.vbond[i, 2]) + Float64(vb.vbond[i, 3])
+        end
+    end
+    w = _block_sum(w)
+    threadIdx().x == Int32(1) && Definitions.@red buf[_BARO_W] += w
+    return nothing
+end
+
 """Molecular virial from the pairs' virial trace of a trace step (no energies, no per-particle
 virial rows): Σ r·f of the pair kernels, minus the rigid waters' intramolecular term; the event
 adds the mesh's global virial. `launch=false` compiles only."""
@@ -464,6 +551,39 @@ function enqueue_virial_trace_sample!(run, b; launch::Bool=true)
         k2 = @cuda launch=false NL._device_if_valid!(state, _baro_water_kernel!, bar.buf, run.r..., run.f..., atoms, im, geom)
         launch && k2(state, _baro_water_kernel!, bar.buf, run.r..., run.f..., atoms, im, geom;
                      threads=256, blocks=cld(max(length(atoms), 1), 256))
+    end
+    return nothing
+end
+
+"""Full molecular virial sample using the fast `VTRACE` pair kernels (`E=false, trace=true`)
+plus bonded virial rows (`vbond`) and intramolecular rigid-water & constraint-cluster virials."""
+function enqueue_virial_trace_full_sample!(run, b; launch::Bool=true)
+    bar = b.barostat; bar isa DeviceCRescale || return nothing
+    ws = run.neighbors; geom = ws.geom; N = length(run.r[1]); state = ws.state; vtr = b.eng.vtrace
+    kw(k, args, n; threads=256) = (launch ? k(args...; threads, blocks=cld(max(n, 1), threads)) : nothing)
+    k0 = @cuda launch=false NL._device_if_valid!(state, _baro_trace_kernel!, bar.buf, vtr)
+    launch && k0(state, _baro_trace_kernel!, bar.buf, vtr; threads=1, blocks=1)
+    if _find(run.fx, Val(:vbond)) !== nothing
+        k1 = @cuda launch=false NL._device_if_valid!(state, _baro_vbond_rows_kernel!, bar.buf, run.fx, Int32(N))
+        kw(k1, (state, _baro_vbond_rows_kernel!, bar.buf, run.fx, Int32(N)), N)
+    end
+    if bar.waters !== nothing
+        atoms, im = bar.waters
+        k2 = @cuda launch=false NL._device_if_valid!(state, _baro_water_kernel!, bar.buf, run.r..., run.f..., atoms, im, geom)
+        kw(k2, (state, _baro_water_kernel!, bar.buf, run.r..., run.f..., atoms, im, geom), length(atoms))
+    end
+    if bar.clusters !== nothing
+        cws = bar.clusters; cs = cws.stars; cg = cws.general
+        if cs.n > 0
+            a2s = (state, _baro_star_cluster_kernel!, bar.buf, run.r, run.f, CC.star_topo(cs), CC.star_invm(cs), geom)
+            k2s = @cuda launch=false NL._device_if_valid!(a2s...)
+            kw(k2s, a2s, cs.n)
+        end
+        if cg.n > 0
+            a2g = (state, _baro_general_cluster_kernel!, bar.buf, run.r, run.f, CC.gen_topo(cg), CC.gen_bufs(cg), geom)
+            k2g = @cuda launch=false NL._device_if_valid!(a2g...)
+            kw(k2g, a2g, cg.n)
+        end
     end
     return nothing
 end
@@ -487,12 +607,14 @@ function enqueue_crescale!(run, b; launch::Bool=true)
                  bar.h, bar.units, bar.seed, CP.GEOMETRY_SHRINK; threads=1, blocks=1)
     for (coords, wrap) in ((run.r, Val(true)), (bar.unwrap, Val(false)))
         coords === nothing && continue
-        k4 = @cuda launch=false NL._device_if_valid!(state, _baro_scale_free_kernel!, coords..., bar.in_water, bar.buf, geom, wrap)
-        kw(k4, (state, _baro_scale_free_kernel!, coords..., bar.in_water, bar.buf, geom, wrap), N)
+        if bar.has_free
+            k4 = @cuda launch=false NL._device_if_valid!(state, _baro_scale_free_kernel!, coords..., bar.in_water, bar.buf, geom, wrap)
+            kw(k4, (state, _baro_scale_free_kernel!, coords..., bar.in_water, bar.buf, geom, wrap), N)
+        end
         if bar.waters !== nothing
-            atoms, im = bar.waters
-            k5 = @cuda launch=false NL._device_if_valid!(state, _baro_scale_water_kernel!, coords..., atoms, im, bar.buf, geom, wrap)
-            kw(k5, (state, _baro_scale_water_kernel!, coords..., atoms, im, bar.buf, geom, wrap), length(atoms))
+            atoms = bar.waters[1]
+            k5 = @cuda launch=false NL._device_if_valid!(state, _baro_scale_water_kernel!, coords..., atoms, bar.water_f23, bar.buf, geom, wrap)
+            kw(k5, (state, _baro_scale_water_kernel!, coords..., atoms, bar.water_f23, bar.buf, geom, wrap), length(atoms); threads=128)
         end
         if bar.clusters !== nothing
             cws = bar.clusters; cs = cws.stars; cg = cws.general
@@ -512,8 +634,8 @@ function enqueue_crescale!(run, b; launch::Bool=true)
         k6 = @cuda launch=false NL._device_if_valid!(state, _baro_invalidate_refs_kernel!, refs, run.r, bar.buf, geom)
         kw(k6, (state, _baro_invalidate_refs_kernel!, refs, run.r, bar.buf, geom), N)
     end
-    b.solver === nothing || ES.device_influence!(b.solver, geom; launch)
-    (hasproperty(b, :dsolver) && b.dsolver !== nothing) && ES.device_dispersion_influence!(b.dsolver, geom; launch)
+    b.solver === nothing || ES.device_influence!(b.solver, geom; launch, virial_mode=:trace)
+    (hasproperty(b, :dsolver) && b.dsolver !== nothing) && ES.device_dispersion_influence!(b.dsolver, geom; launch, virial_mode=:trace)
     return nothing
 end
 
@@ -550,6 +672,22 @@ _baro_ctx(run) = run.cluster !== nothing ? run.cluster :
      solver=run.mesh === nothing ? nothing : run.mesh.solver, dsolver=nothing, eng=nothing)
 _has_barostat(run) = (run.cluster !== nothing && run.cluster.barostat !== nothing) || run.barostat !== nothing
 
+"""Refresh full 6-component reciprocal virial coefficients at the current device box
+(needed only when full tensor observables or explicit host evaluations run after fast
+`:trace`/`:none` barostat refreshes)."""
+function _refresh_baro_full_virial!(run)
+    _has_barostat(run) || return nothing
+    geom = run.neighbors.geom
+    if run.cluster === nothing
+        run.mesh === nothing || ES.device_influence!(run.mesh.solver, geom; virial_mode=:full)
+        return nothing
+    end
+    b = run.cluster
+    b.solver === nothing || ES.device_influence!(b.solver, geom; virial_mode=:full)
+    b.dsolver === nothing || ES.device_dispersion_influence!(b.dsolver, geom; virial_mode=:full)
+    return nothing
+end
+
 """Host mirrors of the device box after device events (boundaries only: one small read)."""
 function sync_device_box!(e, st)
     _has_barostat(e.run) || return nothing
@@ -557,7 +695,10 @@ function sync_device_box!(e, st)
         g = Array(e.run.neighbors.geom); box = (g[1], g[2], g[3])
         box == st.box3 && return nothing
         st.box3 = box; e.run.neighbors.box = box; e.graph_box = box
-        e.run.mesh === nothing || (e.run.mesh.solver.box = Float64.(box); ES._refresh_background!(e.run.mesh.solver))
+        if e.run.mesh !== nothing
+            e.run.mesh.solver.box = Float64.(box); ES._refresh_background!(e.run.mesh.solver)
+            ES.device_influence!(e.run.mesh.solver, e.run.neighbors.geom; virial_mode=:full)
+        end
         return nothing
     end
     b = e.run.cluster
@@ -567,8 +708,14 @@ function sync_device_box!(e, st)
     st.box3 = box
     e.run.neighbors.box = box
     b.eng.list.box = box
-    b.solver === nothing || (b.solver.box = Float64.(box); ES._refresh_background!(b.solver))
-    b.dsolver === nothing || (b.dsolver.box = Float64.(box); ES._refresh_dispersion_zero_mode!(b.dsolver))
+    if b.solver !== nothing
+        b.solver.box = Float64.(box); ES._refresh_background!(b.solver)
+        ES.device_influence!(b.solver, e.run.neighbors.geom; virial_mode=:full)
+    end
+    if b.dsolver !== nothing
+        b.dsolver.box = Float64.(box); ES._refresh_dispersion_zero_mode!(b.dsolver)
+        ES.device_dispersion_influence!(b.dsolver, e.run.neighbors.geom; virial_mode=:full)
+    end
     e.graph_box = box   # the graphs read the device box: no recapture
     return nothing
 end
@@ -652,13 +799,15 @@ struct DeviceMonteCarloBarostat{T<:AbstractFloat}
     # Molecular grouping (4 disjoint buckets: free atoms, rigid waters, small bonded <=64, large bonded >64)
     free_idx::CuVector{Int32}
     waters::Any                          # (atoms, inverse_masses) or nothing
+    water_f23::Any                       # precomputed (m2/M, m3/M) per water in T, or nothing
     mol_off::CuVector{Int32}             # small bonded molecules (1 thread / mol)
     mol_atoms::CuVector{Int32}
     mol_parent::CuVector{Int32}
     mol_mass::CuVector{Float64}
-    whole_x::CuVector{Float64}
-    whole_y::CuVector{Float64}
-    whole_z::CuVector{Float64}
+    mol_mass_T::CuVector{T}
+    whole_x::CuVector{T}
+    whole_y::CuVector{T}
+    whole_z::CuVector{T}
     # Large bonded molecules (>64 atoms, e.g. proteins): Euler-tour SMEM scan (<=4096 atoms)
     # with automatic level-synchronous BFS fallback for giant molecules (>4096 atoms).
     lmol_atom_off::CuVector{Int32}       # length n_large + 1 (ranges into lmol_atoms)
@@ -672,12 +821,16 @@ struct DeviceMonteCarloBarostat{T<:AbstractFloat}
     lmol_tour_len::CuVector{Int32}       # 2*(M-1) per large molecule
     lmol_max_tour::Int                   # max tour length across large molecules
     lmol_mass::CuVector{Float64}
+    lmol_mass_T::CuVector{T}
+    lmol_invM::CuVector{T}               # precomputed 1 / M_tot per large molecule
     lwhole_x::CuVector{Float64}
     lwhole_y::CuVector{Float64}
     lwhole_z::CuVector{Float64}
-    # Device-resident fast MC CUDA graph cache & status flags ([1]=fast_ran, [2]=rejected)
+    # Device-resident fast MC CUDA graph cache, working-list save buffers & status flags
+    # ([1]=fast_ran, [2]=rejected, [3]=accepted)
     mc_flags::CuVector{Int32}
     mc_fast_graph::Base.RefValue{Any}
+    wlist_save::Base.RefValue{Any}
 end
 
 # Union-find helpers for building molecular connected components on host (once at setup)
@@ -696,16 +849,17 @@ function _uf_union!(parent::Vector{Int}, a::Int, b::Int)
     return true
 end
 
-function _build_mc_molecules(st::SC.SimulationState, scale::Symbol)
+function _build_mc_molecules(st::SC.SimulationState{T}, scale::Symbol) where {T}
     N = length(st.rx)
     masses = st.mass_particle === nothing ? fill(Float64(st.mass), N) : Float64.(Array(st.mass_particle))
     if scale === :atoms
         return (Float64(N), CuArray(Int32.(1:N)), nothing,
-                CuArray(Int32[1]), CuArray(Int32[]), CuArray(Int32[]), CuArray(Float64[]),
-                CUDA.zeros(Float64, 1), CUDA.zeros(Float64, 1), CUDA.zeros(Float64, 1),
+                CuArray(Int32[1]), CuArray(Int32[]), CuArray(Int32[]), CuArray(Float64[]), CuArray(T[]),
+                CUDA.zeros(T, 1), CUDA.zeros(T, 1), CUDA.zeros(T, 1),
                 CuArray(Int32[1]), CuArray(Int32[1]), CuArray(Int32[1]),
                 CuArray(Int32[]), CuArray(Int32[]), CuArray(Int32[]),
-                CuArray(Int32[]), CuArray(Int32[]), CuArray(Int32[]), 0, CuArray(Float64[]),
+                CuArray(Int32[]), CuArray(Int32[]), CuArray(Int32[]), 0,
+                CuArray(Float64[]), CuArray(T[]), CuArray(T[]),
                 CUDA.zeros(Float64, 1), CUDA.zeros(Float64, 1), CUDA.zeros(Float64, 1))
     end
     rw = st.rigid_water
@@ -933,12 +1087,23 @@ function _build_mc_molecules(st::SC.SimulationState, scale::Symbol)
     n_mol = Float64(length(free_vec) + n_waters + n_mol_bonded)
     nscratch = max(length(atoms_vec), 1)
     lnscratch = max(length(latoms_vec), 1)
+    nlarge = length(loff_vec) - 1
+    linvm_vec = Vector{T}(undef, nlarge)
+    for m in 1:nlarge
+        s0 = Int(loff_vec[m]); s1 = Int(loff_vec[m + 1]) - 1
+        mtot = 0.0
+        for k in s0:s1
+            mtot += lmass_vec[k]
+        end
+        linvm_vec[m] = T(1.0 / mtot)
+    end
     return (n_mol, CuArray(free_vec), waters,
-            CuArray(off_vec), CuArray(atoms_vec), CuArray(parent_vec), CuArray(mass_vec),
-            CUDA.zeros(Float64, nscratch), CUDA.zeros(Float64, nscratch), CUDA.zeros(Float64, nscratch),
+            CuArray(off_vec), CuArray(atoms_vec), CuArray(parent_vec), CuArray(mass_vec), CuArray(T.(mass_vec)),
+            CUDA.zeros(T, nscratch), CUDA.zeros(T, nscratch), CUDA.zeros(T, nscratch),
             CuArray(loff_vec), CuArray(llvl_ptr), CuArray(llvl_off),
             CuArray(latoms_vec), CuArray(lparent_vec), CuArray(lpatom_vec),
-            CuArray(lin_vec), CuArray(lout_vec), CuArray(ltour_len_vec), lmax_tour, CuArray(lmass_vec),
+            CuArray(lin_vec), CuArray(lout_vec), CuArray(ltour_len_vec), lmax_tour,
+            CuArray(lmass_vec), CuArray(T.(lmass_vec)), CuArray(linvm_vec),
             CUDA.zeros(Float64, lnscratch), CUDA.zeros(Float64, lnscratch), CUDA.zeros(Float64, lnscratch))
 end
 
@@ -989,17 +1154,20 @@ function DeviceMonteCarloBarostat(st::SC.SimulationState{T}, mc::SC.MonteCarloBa
     dG_save  = st.dispersion === nothing ? nothing : similar(st.dispersion.ws.G)
     dVc_save = st.dispersion === nothing ? nothing : similar(st.dispersion.ws.Vc)
 
-    n_mol, free_idx, waters, mol_off, mol_atoms, mol_parent, mol_mass, wx, wy, wz,
-        loff, llptr, lloff, latoms, lpar, lpatom, lin, lout, ltour_len, lmax_tour, lmass, lwx, lwy, lwz =
+    n_mol, free_idx, waters, mol_off, mol_atoms, mol_parent, mol_mass, mol_mass_T, wx, wy, wz,
+        loff, llptr, lloff, latoms, lpar, lpatom, lin, lout, ltour_len, lmax_tour,
+        lmass, lmass_T, linvm, lwx, lwy, lwz =
         _build_mc_molecules(st, mc.scale)
+    water_f23 = waters === nothing ? nothing : _precompute_water_f23(T, waters[2])
 
     return DeviceMonteCarloBarostat{T}(
         mc.pressure_xy, mc.pressure_z, mc.kT, mode_code, mc.seed, mc.tune, V0, n_mol,
         min_box_cutoff, check_grid, CuArray(hbuf), CUDA.zeros(Float64, nblocks),
         r_save, unwrap_save, f_save, Epot_save, Vglobal_save, G_save, Vc_save, dG_save, dVc_save, unwrap,
-        free_idx, waters, mol_off, mol_atoms, mol_parent, mol_mass, wx, wy, wz,
-        loff, llptr, lloff, latoms, lpar, lpatom, lin, lout, ltour_len, lmax_tour, lmass, lwx, lwy, lwz,
-        CUDA.zeros(Int32, 2), Ref{Any}(nothing),
+        free_idx, waters, water_f23, mol_off, mol_atoms, mol_parent, mol_mass, mol_mass_T, wx, wy, wz,
+        loff, llptr, lloff, latoms, lpar, lpatom, lin, lout, ltour_len, lmax_tour,
+        lmass, lmass_T, linvm, lwx, lwy, lwz,
+        CUDA.zeros(Int32, 3), Ref{Any}(nothing), Ref{Any}(nothing),
     )
 end
 
@@ -1035,6 +1203,75 @@ end
     return dx - L * round(dx * invL)
 end
 
+@inline function _mc_min_image_T(dx::T, L::T, invL::T) where {T}
+    return dx - L * round(dx * invL)
+end
+
+@inline function _mc_wrap_T_fast(x::T, L::T, invL::T) where {T}
+    w = x - L * floor(muladd(x, invL, T(0.5)))
+    h = T(0.5) * L
+    w = ifelse(w >= h, w - L, w)
+    w = ifelse(w < -h, w + L, w)
+    return clamp(w, -h, h)
+end
+
+@inline _block_sum_T(x::Float64) = _block_sum(x)
+@inline function _block_sum_T(x::Float32)
+    lane = (threadIdx().x - Int32(1)) & Int32(31)
+    wid = (threadIdx().x - Int32(1)) >> Int32(5)
+    for off in (Int32(16), Int32(8), Int32(4), Int32(2), Int32(1))
+        x += CUDA.shfl_down_sync(0xffffffff, x, off)
+    end
+    sh = CuStaticSharedArray(Float32, 32)
+    lane == Int32(0) && (@inbounds sh[wid + Int32(1)] = x)
+    sync_threads()
+    nw = (blockDim().x + Int32(31)) >> Int32(5)
+    x = (threadIdx().x <= nw) ? (@inbounds sh[threadIdx().x]) : 0.0f0
+    if wid == Int32(0)
+        for off in (Int32(16), Int32(8), Int32(4), Int32(2), Int32(1))
+            x += CUDA.shfl_down_sync(0xffffffff, x, off)
+        end
+    end
+    return x
+end
+
+# Feature-detected adapter for Stream 1's E_SCALAR (`Val(:scalar)` + `eng.E_scalar`).
+@inline _mc_use_scalar_energy(eng) = hasproperty(eng, :E_scalar)
+@inline _mc_has_bonded_energy(run) = any(
+    f -> !(f isa Union{UnwrapFeature,MassFeature,BondExclusionFeature,CollisionFeature,
+                       RigidWaterFeature,ConstraintClustersFeature,OUFeature}),
+    run.features)
+
+function _mc_enqueue_pairs_energy!(eng)
+    if _mc_use_scalar_energy(eng)
+        CP.enqueue_pairs!(eng, Val(:scalar), Val(false); trace=false)
+    else
+        CP.enqueue_pairs!(eng, true, Val(false))
+    end
+    return nothing
+end
+
+function _mc_enqueue_scatter_energy!(eng, rx, ry, rz, q, fx, fy, fz, Epot, V; add::Bool=false)
+    if _mc_use_scalar_energy(eng)
+        CP.enqueue_scatter!(eng, rx, ry, rz, q, fx, fy, fz, Epot, V, Val(:scalar); trace=false, add=add)
+    else
+        CP.enqueue_scatter!(eng, rx, ry, rz, q, fx, fy, fz, Epot, V, true; add=add)
+    end
+    return nothing
+end
+
+function _mc_mesh_energy_terms(cb)
+    ubg_q = cb.solver === nothing ? 0.0 : ES._ubg_v(cb.solver)
+    ubg_d = cb.dsolver === nothing ? 0.0 : -cb.dsolver.zcoef * (cb.dsolver.s6total^2)
+    ubg_v = ubg_q + ubg_d
+    if cb.dual !== nothing
+        return cb.dual.acc, nothing, ubg_v
+    end
+    acc_q = cb.solver === nothing ? nothing : cb.solver.ws.acc
+    acc_d = cb.dsolver === nothing ? nothing : cb.dsolver.ws.acc
+    return acc_q, acc_d, ubg_v
+end
+
 # Deterministic two-pass Float64 sum of per-particle energies (zero CUDA.@atomic)
 function _mc_sum_pass1_kernel!(scratch, Epot)
     i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
@@ -1061,11 +1298,140 @@ function _mc_sum_pass2_kernel!(buf, slot::Int32, scratch, n::Int32)
     return nothing
 end
 
+function _mc_sum_pass2_total_kernel!(buf, slot::Int32, scratch, n::Int32,
+                                     acc_q, acc_d, geom, ubg_v::Float64, e_scalar)
+    tid = threadIdx().x
+    s = 0.0
+    k = tid
+    @inbounds while k <= n
+        s += scratch[k]
+        k += blockDim().x
+    end
+    s = _block_sum(s)
+    @inbounds if tid == Int32(1)
+        acc_q !== nothing && (s += acc_q[1])
+        acc_d !== nothing && (s += acc_d[1])
+        if ubg_v != 0.0
+            L = Definitions.box_lengths(geom, Val(3))
+            s += ubg_v / (Float64(L[1]) * Float64(L[2]) * Float64(L[3]))
+        end
+        e_scalar !== nothing && (s += e_scalar[1])
+        buf[slot] = s
+    end
+    return nothing
+end
+
+function _mc_scalar_total_kernel!(buf, slot::Int32, acc_q, acc_d, geom, ubg_v::Float64, e_scalar)
+    @inbounds begin
+        s = e_scalar !== nothing ? e_scalar[1] : 0.0
+        acc_q !== nothing && (s += acc_q[1])
+        acc_d !== nothing && (s += acc_d[1])
+        if ubg_v != 0.0
+            L = Definitions.box_lengths(geom, Val(3))
+            s += ubg_v / (Float64(L[1]) * Float64(L[2]) * Float64(L[3]))
+        end
+        buf[slot] = s
+    end
+    return nothing
+end
+
+function _mc_zero_energy_kernel!(Epot)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i <= length(Epot) && (@inbounds Epot[i] = zero(eltype(Epot)))
+    return nothing
+end
+
 function _mc_reduce_energy!(buf, slot::Int32, scratch, Epot)
     N = length(Epot)
     nblocks = cld(max(N, 1), 256)
     @cuda threads=256 blocks=nblocks _mc_sum_pass1_kernel!(scratch, Epot)
     @cuda threads=256 blocks=1 _mc_sum_pass2_kernel!(buf, slot, scratch, Int32(nblocks))
+    return nothing
+end
+
+function _mc_reduce_total_energy!(buf, slot::Int32, scratch, run, cb, geom;
+                                  state=nothing, launch::Bool=true)
+    eng = cb.eng
+    use_scalar = _mc_use_scalar_energy(eng)
+    e_scalar = use_scalar ? eng.E_scalar : nothing
+    acc_q, acc_d, ubg_v = _mc_mesh_energy_terms(cb)
+    need_epot = !use_scalar || _mc_has_bonded_energy(run)
+    if !need_epot
+        if state === nothing
+            k = @cuda launch=false _mc_scalar_total_kernel!(buf, slot, acc_q, acc_d, geom, ubg_v, e_scalar)
+            launch && k(buf, slot, acc_q, acc_d, geom, ubg_v, e_scalar; threads=1, blocks=1)
+        else
+            k = @cuda launch=false NL._device_if_valid!(state, _mc_scalar_total_kernel!, buf, slot, acc_q, acc_d, geom, ubg_v, e_scalar)
+            launch && k(state, _mc_scalar_total_kernel!, buf, slot, acc_q, acc_d, geom, ubg_v, e_scalar; threads=1, blocks=1)
+        end
+        return nothing
+    end
+    N = length(run.energy)
+    nblocks = cld(max(N, 1), 256)
+    if state === nothing
+        k1 = @cuda launch=false _mc_sum_pass1_kernel!(scratch, run.energy)
+        k2 = @cuda launch=false _mc_sum_pass2_total_kernel!(buf, slot, scratch, Int32(nblocks), acc_q, acc_d, geom, ubg_v, e_scalar)
+        if launch
+            k1(scratch, run.energy; threads=256, blocks=nblocks)
+            k2(buf, slot, scratch, Int32(nblocks), acc_q, acc_d, geom, ubg_v, e_scalar; threads=256, blocks=1)
+        end
+    else
+        k1 = @cuda launch=false NL._device_if_valid!(state, _mc_sum_pass1_kernel!, scratch, run.energy)
+        k2 = @cuda launch=false NL._device_if_valid!(state, _mc_sum_pass2_total_kernel!, buf, slot, scratch, Int32(nblocks), acc_q, acc_d, geom, ubg_v, e_scalar)
+        if launch
+            k1(state, _mc_sum_pass1_kernel!, scratch, run.energy; threads=256, blocks=nblocks)
+            k2(state, _mc_sum_pass2_total_kernel!, buf, slot, scratch, Int32(nblocks), acc_q, acc_d, geom, ubg_v, e_scalar; threads=256, blocks=1)
+        end
+    end
+    return nothing
+end
+
+# Single-launch copy of active working cluster list `(sciw, cjw, m8w, xidw)` (avoids re-prune on MC reject)
+function _mc_copy_wlist_kernel!(dst_sci, dst_cj, dst_m8, dst_xid,
+                                src_sci, src_cj, src_m8, src_xid, counts)
+    tid = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    stride = blockDim().x * gridDim().x
+    @inbounds begin
+        ns = counts[CP.CL_NS]
+        ns_p1 = min(ns + Int32(1), Int32(length(src_sci)))
+        i = tid
+        while i <= ns_p1
+            dst_sci[i] = src_sci[i]
+            i += stride
+        end
+        nw = ns_p1 > Int32(0) ? min(src_sci[ns_p1], Int32(length(src_cj))) : Int32(0)
+        j = tid
+        while j <= nw
+            dst_cj[j] = src_cj[j]
+            dst_xid[j] = src_xid[j]
+            j2 = j + j
+            dst_m8[j2 - Int32(1)] = src_m8[j2 - Int32(1)]
+            dst_m8[j2] = src_m8[j2]
+            j += stride
+        end
+    end
+    return nothing
+end
+
+function _mc_ensure_wlist_save!(bar::DeviceMonteCarloBarostat, L)
+    ws = bar.wlist_save[]
+    nsci = length(L.sciw); ncj = length(L.cjw)
+    if ws !== nothing && length(ws[1]) == nsci && length(ws[2]) == ncj
+        return ws
+    end
+    if ws !== nothing
+        foreach(CUDA.unsafe_free!, ws)
+    end
+    ws = (similar(L.sciw), similar(L.cjw), similar(L.m8w), similar(L.xidw))
+    bar.wlist_save[] = ws
+    return ws
+end
+
+function _mc_copy_wlist!(dst, src, counts; launch::Bool=true)
+    n = max(length(src[2]), length(src[1]), 1)
+    blocks = min(cld(n, 256), 512)
+    k = @cuda launch=false _mc_copy_wlist_kernel!(dst..., src..., counts)
+    launch && k(dst..., src..., counts; threads=256, blocks=blocks)
     return nothing
 end
 
@@ -1199,21 +1565,21 @@ end
 
 # Fast graph-resident proposal kernel: sets mc_flags[1] = 1 and updates geom iff
 # state has no latched error, box is valid, grid is unchanged, and |s - 1| <= max_dscale.
-# Otherwise leaves geom untouched and sets mc_flags[1] = 0 so host runs the full fallback.
+# Otherwise leaves geom and buf untouched and latches DN_MC_FALLBACK into state[DN_ERROR]
+# so async execution pauses cleanly and recovers at the next host boundary.
 function _mc_propose_fast_kernel!(state, buf, mc_flags, geom, seed::UInt64, mode::Int32,
                                   min_box::Float64, shrink::Float64, check_grid::Bool,
                                   max_dscale::Float64)
     T = eltype(geom)
     @inbounds begin
         mc_flags[Int32(2)] = Int32(0)
+        mc_flags[Int32(3)] = Int32(0)
         if state[NL.DN_ERROR] != Int64(0)
             mc_flags[Int32(1)] = Int32(0)
             return nothing
         end
         L1 = Float64(geom[1]); L2 = Float64(geom[2]); L3 = Float64(geom[3])
-        buf[_MC_BOX_SAVE] = L1; buf[_MC_BOX_SAVE + Int32(1)] = L2; buf[_MC_BOX_SAVE + Int32(2)] = L3
         Vold = L1 * L2 * L3
-        buf[_MC_VOLD] = Vold
 
         k = unsafe_trunc(UInt64, buf[_MC_ATTEMPTS])
         w0, w1, w2, w3 = _philox_words(seed, k, Int32(0), _MC_STREAM)
@@ -1260,6 +1626,8 @@ function _mc_propose_fast_kernel!(state, buf, mc_flags, geom, seed::UInt64, mode
                      abs(s3 - 1.0) <= max_dscale
 
         if small_move
+            buf[_MC_BOX_SAVE] = L1; buf[_MC_BOX_SAVE + Int32(1)] = L2; buf[_MC_BOX_SAVE + Int32(2)] = L3
+            buf[_MC_VOLD] = Vold
             geom[1] = T1; geom[2] = T2; geom[3] = T3
             buf[_MC_SX] = s1; buf[_MC_SY] = s2; buf[_MC_SZ] = s3
             buf[_MC_VNEW] = Vnew
@@ -1269,69 +1637,126 @@ function _mc_propose_fast_kernel!(state, buf, mc_flags, geom, seed::UInt64, mode
             buf[_MC_NEED_GRID] = 0.0
             mc_flags[Int32(1)] = Int32(1)
         else
+            state[NL.DN_ERROR] = DN_MC_FALLBACK
+            state[NL.DN_VALID] = Int64(0)
             mc_flags[Int32(1)] = Int32(0)
         end
     end
     return nothing
 end
 
-# Molecular COM scaling kernels (anisotropic (sx, sy, sz) in Float64)
+# Molecular COM scaling kernels (native-T with full-precision delta ds = T(s - 1.0) and dL = T(Lnew - Lold))
 function _mc_scale_free_kernel!(rx, ry, rz, free_idx, buf, geom, ::Val{WRAP}) where {WRAP}
     T = eltype(rx)
     t = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     t > length(free_idx) && return nothing
     @inbounds begin
         i = free_idx[t]
-        sx = buf[_MC_SX]; sy = buf[_MC_SY]; sz = buf[_MC_SZ]
+        dsx = T(buf[_MC_SX] - 1.0); dsy = T(buf[_MC_SY] - 1.0); dsz = T(buf[_MC_SZ] - 1.0)
         L = Definitions.box_lengths(geom, Val(3))
-        Lx = Float64(L[1]); Ly = Float64(L[2]); Lz = Float64(L[3])
-        x = Float64(rx[i]) * sx; y = Float64(ry[i]) * sy; z = Float64(rz[i]) * sz
-        rx[i] = WRAP ? _mc_wrap_T(T, x, L[1]) : T(x)
-        ry[i] = WRAP ? _mc_wrap_T(T, y, L[2]) : T(y)
-        rz[i] = WRAP ? _mc_wrap_T(T, z, L[3]) : T(z)
+        xi = rx[i]; yi = ry[i]; zi = rz[i]
+        x = muladd(xi, dsx, xi); y = muladd(yi, dsy, yi); z = muladd(zi, dsz, zi)
+        if WRAP
+            rx[i] = _mc_wrap_T_fast(x, L[1], one(T) / L[1])
+            ry[i] = _mc_wrap_T_fast(y, L[2], one(T) / L[2])
+            rz[i] = _mc_wrap_T_fast(z, L[3], one(T) / L[3])
+        else
+            rx[i] = x; ry[i] = y; rz[i] = z
+        end
+    end
+    return nothing
+end
+
+@inline function _mc_load_water_scale_consts!(sc, buf, geom, ::Type{T}) where {T}
+    @inbounds if threadIdx().x == Int32(1)
+        sc[1] = T(buf[_MC_SX] - 1.0); sc[2] = T(buf[_MC_SY] - 1.0); sc[3] = T(buf[_MC_SZ] - 1.0)
+        Lox64 = buf[_MC_BOX_SAVE]; Loy64 = buf[_MC_BOX_SAVE + Int32(1)]; Loz64 = buf[_MC_BOX_SAVE + Int32(2)]
+        Lox = T(Lox64); Loy = T(Loy64); Loz = T(Loz64)
+        L = Definitions.box_lengths(geom, Val(3))
+        Lx = L[1]; Ly = L[2]; Lz = L[3]
+        sc[4] = Lox; sc[5] = Loy; sc[6] = Loz
+        sc[7] = Lx;  sc[8] = Ly;  sc[9] = Lz
+        sc[10] = T(Float64(Lx) - Lox64); sc[11] = T(Float64(Ly) - Loy64); sc[12] = T(Float64(Lz) - Loz64)
+        sc[13] = one(T) / Lox; sc[14] = one(T) / Loy; sc[15] = one(T) / Loz
+        sc[16] = one(T) / Lx;  sc[17] = one(T) / Ly;  sc[18] = one(T) / Lz
+    end
+    sync_threads()
+    return nothing
+end
+
+@inline function _mc_scale_water_body!(rx, ry, rz, i1::Int32, i2::Int32, i3::Int32,
+                                       f2::T, f3::T, sc, ::Val{WRAP}) where {T,WRAP}
+    @inbounds begin
+        # X
+        x1 = rx[i1]; x2 = rx[i2]; x3 = rx[i3]
+        if WRAP
+            ds = sc[1]; Lold = sc[4]; Ln = sc[7]; dL = sc[10]; inv_o = sc[13]; inv_n = sc[16]
+            img2 = round((x1 - x2) * inv_o); img3 = round((x1 - x3) * inv_o)
+            dx2 = muladd(img2, Lold, x2 - x1); dx3 = muladd(img3, Lold, x3 - x1)
+            sh = ds * muladd(f2, dx2, muladd(f3, dx3, x1))
+            rx[i1] = _mc_wrap_T_fast(x1 + sh, Ln, inv_n)
+            rx[i2] = _mc_wrap_T_fast(x2 + muladd(-img2, dL, sh), Ln, inv_n)
+            rx[i3] = _mc_wrap_T_fast(x3 + muladd(-img3, dL, sh), Ln, inv_n)
+        else
+            sh = sc[1] * muladd(f2, x2 - x1, muladd(f3, x3 - x1, x1))
+            rx[i1] = x1 + sh; rx[i2] = x2 + sh; rx[i3] = x3 + sh
+        end
+        # Y
+        y1 = ry[i1]; y2 = ry[i2]; y3 = ry[i3]
+        if WRAP
+            ds = sc[2]; Lold = sc[5]; Ln = sc[8]; dL = sc[11]; inv_o = sc[14]; inv_n = sc[17]
+            img2 = round((y1 - y2) * inv_o); img3 = round((y1 - y3) * inv_o)
+            dy2 = muladd(img2, Lold, y2 - y1); dy3 = muladd(img3, Lold, y3 - y1)
+            sh = ds * muladd(f2, dy2, muladd(f3, dy3, y1))
+            ry[i1] = _mc_wrap_T_fast(y1 + sh, Ln, inv_n)
+            ry[i2] = _mc_wrap_T_fast(y2 + muladd(-img2, dL, sh), Ln, inv_n)
+            ry[i3] = _mc_wrap_T_fast(y3 + muladd(-img3, dL, sh), Ln, inv_n)
+        else
+            sh = sc[2] * muladd(f2, y2 - y1, muladd(f3, y3 - y1, y1))
+            ry[i1] = y1 + sh; ry[i2] = y2 + sh; ry[i3] = y3 + sh
+        end
+        # Z
+        z1 = rz[i1]; z2 = rz[i2]; z3 = rz[i3]
+        if WRAP
+            ds = sc[3]; Lold = sc[6]; Ln = sc[9]; dL = sc[12]; inv_o = sc[15]; inv_n = sc[18]
+            img2 = round((z1 - z2) * inv_o); img3 = round((z1 - z3) * inv_o)
+            dz2 = muladd(img2, Lold, z2 - z1); dz3 = muladd(img3, Lold, z3 - z1)
+            sh = ds * muladd(f2, dz2, muladd(f3, dz3, z1))
+            rz[i1] = _mc_wrap_T_fast(z1 + sh, Ln, inv_n)
+            rz[i2] = _mc_wrap_T_fast(z2 + muladd(-img2, dL, sh), Ln, inv_n)
+            rz[i3] = _mc_wrap_T_fast(z3 + muladd(-img3, dL, sh), Ln, inv_n)
+        else
+            sh = sc[3] * muladd(f2, z2 - z1, muladd(f3, z3 - z1, z1))
+            rz[i1] = z1 + sh; rz[i2] = z2 + sh; rz[i3] = z3 + sh
+        end
     end
     return nothing
 end
 
 function _mc_scale_water_kernel!(rx, ry, rz, atoms, inverse_masses, buf, geom, ::Val{WRAP}) where {WRAP}
     T = eltype(rx)
+    sc = CuStaticSharedArray(T, 18)
+    _mc_load_water_scale_consts!(sc, buf, geom, T)
     i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     i > length(atoms) && return nothing
     @inbounds begin
-        sx = buf[_MC_SX]; sy = buf[_MC_SY]; sz = buf[_MC_SZ]
-        Lold_x = buf[_MC_BOX_SAVE]; Lold_y = buf[_MC_BOX_SAVE + Int32(1)]; Lold_z = buf[_MC_BOX_SAVE + Int32(2)]
-        L = Definitions.box_lengths(geom, Val(3))
-        Lx = Float64(L[1]); Ly = Float64(L[2]); Lz = Float64(L[3])
         ids = atoms[i]; w = inverse_masses[i]
-        i1 = ids[1]; i2 = ids[2]; i3 = ids[3]
-        x1 = Float64(rx[i1]); y1 = Float64(ry[i1]); z1 = Float64(rz[i1])
-        x2 = Float64(rx[i2]); y2 = Float64(ry[i2]); z2 = Float64(rz[i2])
-        x3 = Float64(rx[i3]); y3 = Float64(ry[i3]); z3 = Float64(rz[i3])
-        if WRAP
-            dx2 = _mc_min_image(x2 - x1, Lold_x); dy2 = _mc_min_image(y2 - y1, Lold_y); dz2 = _mc_min_image(z2 - z1, Lold_z)
-            dx3 = _mc_min_image(x3 - x1, Lold_x); dy3 = _mc_min_image(y3 - y1, Lold_y); dz3 = _mc_min_image(z3 - z1, Lold_z)
-        else
-            dx2 = x2 - x1; dy2 = y2 - y1; dz2 = z2 - z1
-            dx3 = x3 - x1; dy3 = y3 - y1; dz3 = z3 - z1
-        end
-        m1 = 1.0 / Float64(w[1]); m2 = 1.0 / Float64(w[2]); m3 = 1.0 / Float64(w[3])
-        invM = 1.0 / (m1 + m2 + m3)
-        comx = x1 + (m2 * dx2 + m3 * dx3) * invM
-        comy = y1 + (m2 * dy2 + m3 * dy3) * invM
-        comz = z1 + (m2 * dz2 + m3 * dz3) * invM
-        shx = (sx - 1.0) * comx; shy = (sy - 1.0) * comy; shz = (sz - 1.0) * comz
-        p1x = x1 + shx;       p1y = y1 + shy;       p1z = z1 + shz
-        p2x = x1 + dx2 + shx; p2y = y1 + dy2 + shy; p2z = z1 + dz2 + shz
-        p3x = x1 + dx3 + shx; p3y = y1 + dy3 + shy; p3z = z1 + dz3 + shz
-        if WRAP
-            rx[i1] = _mc_wrap_T(T, p1x, L[1]); ry[i1] = _mc_wrap_T(T, p1y, L[2]); rz[i1] = _mc_wrap_T(T, p1z, L[3])
-            rx[i2] = _mc_wrap_T(T, p2x, L[1]); ry[i2] = _mc_wrap_T(T, p2y, L[2]); rz[i2] = _mc_wrap_T(T, p2z, L[3])
-            rx[i3] = _mc_wrap_T(T, p3x, L[1]); ry[i3] = _mc_wrap_T(T, p3y, L[2]); rz[i3] = _mc_wrap_T(T, p3z, L[3])
-        else
-            rx[i1] = T(p1x); ry[i1] = T(p1y); rz[i1] = T(p1z)
-            rx[i2] = T(p2x); ry[i2] = T(p2y); rz[i2] = T(p2z)
-            rx[i3] = T(p3x); ry[i3] = T(p3y); rz[i3] = T(p3z)
-        end
+        p23 = w[2] * w[3]; p13 = w[1] * w[3]; p12 = w[1] * w[2]
+        invS = one(T) / (p23 + p13 + p12)
+        _mc_scale_water_body!(rx, ry, rz, ids[1], ids[2], ids[3], p13 * invS, p12 * invS, sc, Val(WRAP))
+    end
+    return nothing
+end
+
+function _mc_scale_water_fast_kernel!(rx, ry, rz, atoms, water_f23, buf, geom, ::Val{WRAP}) where {WRAP}
+    T = eltype(rx)
+    sc = CuStaticSharedArray(T, 18)
+    _mc_load_water_scale_consts!(sc, buf, geom, T)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i > length(atoms) && return nothing
+    @inbounds begin
+        ids = atoms[i]; f2, f3 = water_f23[i]
+        _mc_scale_water_body!(rx, ry, rz, ids[1], ids[2], ids[3], f2, f3, sc, Val(WRAP))
     end
     return nothing
 end
@@ -1344,42 +1769,43 @@ function _mc_scale_bonded_mol_kernel!(rx, ry, rz, mol_off, mol_atoms, mol_parent
     m > nmol && return nothing
     @inbounds begin
         s0 = mol_off[m]; s1 = mol_off[m + Int32(1)] - Int32(1)
-        sx = buf[_MC_SX]; sy = buf[_MC_SY]; sz = buf[_MC_SZ]
-        Lold_x = buf[_MC_BOX_SAVE]; Lold_y = buf[_MC_BOX_SAVE + Int32(1)]; Lold_z = buf[_MC_BOX_SAVE + Int32(2)]
+        dsx = T(buf[_MC_SX] - 1.0); dsy = T(buf[_MC_SY] - 1.0); dsz = T(buf[_MC_SZ] - 1.0)
+        Lold_x = T(buf[_MC_BOX_SAVE]); Lold_y = T(buf[_MC_BOX_SAVE + Int32(1)]); Lold_z = T(buf[_MC_BOX_SAVE + Int32(2)])
         L = Definitions.box_lengths(geom, Val(3))
-        Lx = Float64(L[1]); Ly = Float64(L[2]); Lz = Float64(L[3])
+        inv_ox = one(T) / Lold_x; inv_oy = one(T) / Lold_y; inv_oz = one(T) / Lold_z
+        inv_nx = one(T) / L[1];   inv_ny = one(T) / L[2];   inv_nz = one(T) / L[3]
 
-        # Pass 1: BFS unwrap along spanning tree in Lold and accumulate Float64 mass-weighted COM
-        M = 0.0; cx = 0.0; cy = 0.0; cz = 0.0
+        # Pass 1: BFS unwrap along spanning tree in Lold and accumulate mass-weighted COM in T
+        M = zero(T); cx = zero(T); cy = zero(T); cz = zero(T)
         for k in s0:s1
             idx = mol_atoms[k]
             p = mol_parent[k]
-            xk = Float64(rx[idx]); yk = Float64(ry[idx]); zk = Float64(rz[idx])
+            xk = rx[idx]; yk = ry[idx]; zk = rz[idx]
             if WRAP && p > Int32(0)
                 px = wx[p]; py = wy[p]; pz = wz[p]
-                xk = px + _mc_min_image(xk - px, Lold_x)
-                yk = py + _mc_min_image(yk - py, Lold_y)
-                zk = pz + _mc_min_image(zk - pz, Lold_z)
+                xk = px + _mc_min_image_T(xk - px, Lold_x, inv_ox)
+                yk = py + _mc_min_image_T(yk - py, Lold_y, inv_oy)
+                zk = pz + _mc_min_image_T(zk - pz, Lold_z, inv_oz)
             end
             wx[k] = xk; wy[k] = yk; wz[k] = zk
             mk = mol_mass[k]
-            M += mk; cx += mk * xk; cy += mk * yk; cz += mk * zk
+            M += mk; cx = muladd(mk, xk, cx); cy = muladd(mk, yk, cy); cz = muladd(mk, zk, cz)
         end
-        invM = 1.0 / M
-        shx = (sx - 1.0) * (cx * invM)
-        shy = (sy - 1.0) * (cy * invM)
-        shz = (sz - 1.0) * (cz * invM)
+        invM = one(T) / M
+        shx = dsx * (cx * invM)
+        shy = dsy * (cy * invM)
+        shz = dsz * (cz * invM)
 
         # Pass 2: rigid translation of every atom in molecule, then wrap into Lnew
         for k in s0:s1
             idx = mol_atoms[k]
             px = wx[k] + shx; py = wy[k] + shy; pz = wz[k] + shz
             if WRAP
-                rx[idx] = _mc_wrap_T(T, px, L[1])
-                ry[idx] = _mc_wrap_T(T, py, L[2])
-                rz[idx] = _mc_wrap_T(T, pz, L[3])
+                rx[idx] = _mc_wrap_T_fast(px, L[1], inv_nx)
+                ry[idx] = _mc_wrap_T_fast(py, L[2], inv_ny)
+                rz[idx] = _mc_wrap_T_fast(pz, L[3], inv_nz)
             else
-                rx[idx] = T(px); ry[idx] = T(py); rz[idx] = T(pz)
+                rx[idx] = px; ry[idx] = py; rz[idx] = pz
             end
         end
     end
@@ -1614,6 +2040,160 @@ function _mc_scale_large_euler_kernel!(rx, ry, rz, lmol_atom_off, lmol_atoms, lm
     return nothing
 end
 
+# Fast 3-axis parallel native-T Euler-tour molecular COM scaling:
+# blocks = (nlarge, 3), threads = 1024 — runs X, Y, Z concurrently on 3 SMs in native T
+# with shared uniform constants, zero-crossing PBC fast path (skips prefix sum when whole),
+# precomputed lmol_invM, root-relative COM, and full-precision delta shifts (< 2e-7 nm vs Float64).
+function _mc_scale_large_euler_fast_kernel!(rx, ry, rz, lmol_atom_off, lmol_atoms, lmol_patom,
+                                            lmol_in, lmol_out, lmol_tour_len, lmol_mass_T, lmol_invM,
+                                            buf, geom, ::Val{WRAP}) where {WRAP}
+    T = eltype(rx)
+    m = blockIdx().x
+    ax = blockIdx().y
+    tid = threadIdx().x
+    lane = ((tid - Int32(1)) & Int32(31)) + Int32(1)
+    warp = ((tid - Int32(1)) >> Int32(5)) + Int32(1)
+    s_tour  = CuStaticSharedArray(Int16, _MC_EULER_SMEM_CAP)
+    s_warp  = CuStaticSharedArray(Int32, 32)
+    s_c     = CuStaticSharedArray(T, 6)
+    s_sh    = CuStaticSharedArray(T, 1)
+    s_cross = CuStaticSharedArray(Int32, 1)
+    @inbounds begin
+        coord = ax == Int32(1) ? rx : (ax == Int32(2) ? ry : rz)
+        if tid == Int32(1)
+            L = Definitions.box_lengths(geom, Val(3))
+            L_new = ax == Int32(1) ? L[1] : (ax == Int32(2) ? L[2] : L[3])
+            L_old64 = ax == Int32(1) ? buf[_MC_BOX_SAVE] :
+                      (ax == Int32(2) ? buf[_MC_BOX_SAVE + Int32(1)] : buf[_MC_BOX_SAVE + Int32(2)])
+            scale64 = ax == Int32(1) ? buf[_MC_SX] : (ax == Int32(2) ? buf[_MC_SY] : buf[_MC_SZ])
+            L_old = T(L_old64)
+            s_c[1] = L_old
+            s_c[2] = one(T) / L_old
+            s_c[3] = L_new
+            s_c[4] = one(T) / L_new
+            s_c[5] = T(scale64 - 1.0)
+            s_c[6] = T(Float64(L_new) - L_old64)
+            s_cross[1] = Int32(0)
+        end
+        sync_threads()
+        L_old = s_c[1]; inv_old = s_c[2]; L_new = s_c[3]; inv_new = s_c[4]; ds = s_c[5]; dL = s_c[6]
+
+        s0 = lmol_atom_off[m]; s1 = lmol_atom_off[m + Int32(1)] - Int32(1)
+        tour_len = lmol_tour_len[m]
+        r_root = coord[lmol_atoms[s0]]
+
+        any_cross = false
+        if WRAP && tour_len > Int32(0)
+            local_cross = false
+            k = s0 + tid - Int32(1)
+            while k <= s1
+                pa = lmol_patom[k]
+                if pa > Int32(0)
+                    a = lmol_atoms[k]
+                    e = unsafe_trunc(Int16, round((coord[pa] - coord[a]) * inv_old))
+                    s_tour[lmol_in[k]] = e
+                    s_tour[lmol_out[k]] = -e
+                    local_cross |= (e != Int16(0))
+                end
+                k += blockDim().x
+            end
+            local_cross && (s_cross[1] = Int32(1))
+            sync_threads()
+            any_cross = s_cross[1] != Int32(0)
+
+            if any_cross
+                chunk = cld(tour_len, blockDim().x)
+                c0 = (tid - Int32(1)) * chunk + Int32(1)
+                c1 = min(tid * chunk, tour_len)
+                acc = Int32(0)
+                p = c0
+                while p <= c1
+                    acc += Int32(s_tour[p])
+                    s_tour[p] = Int16(acc)
+                    p += Int32(1)
+                end
+                val = acc
+                for d in (Int32(1), Int32(2), Int32(4), Int32(8), Int32(16))
+                    up = CUDA.shfl_up_sync(0xffffffff, val, d)
+                    lane > d && (val += up)
+                end
+                lane == Int32(32) && (s_warp[warp] = val)
+                sync_threads()
+                nwarps = (blockDim().x + Int32(31)) >> Int32(5)
+                if warp == Int32(1)
+                    wval = lane <= nwarps ? s_warp[lane] : Int32(0)
+                    for d in (Int32(1), Int32(2), Int32(4), Int32(8), Int32(16))
+                        up = CUDA.shfl_up_sync(0xffffffff, wval, d)
+                        lane > d && (wval += up)
+                    end
+                    lane <= nwarps && (s_warp[lane] = wval)
+                end
+                sync_threads()
+                wpref = warp > Int32(1) ? s_warp[warp - Int32(1)] : Int32(0)
+                pref = wpref + (val - acc)
+                if pref != Int32(0)
+                    p = c0
+                    while p <= c1
+                        s_tour[p] = Int16(Int32(s_tour[p]) + pref)
+                        p += Int32(1)
+                    end
+                end
+                sync_threads()
+            end
+        end
+
+        c_acc = zero(T)
+        k = s0 + tid - Int32(1)
+        if any_cross
+            while k <= s1
+                a = lmol_atoms[k]
+                img = lmol_in[k] > Int32(0) ? Int32(s_tour[lmol_in[k]]) : Int32(0)
+                uk_rel = muladd(L_old, T(img), coord[a]) - r_root
+                c_acc = muladd(lmol_mass_T[k], uk_rel, c_acc)
+                k += blockDim().x
+            end
+        else
+            while k <= s1
+                a = lmol_atoms[k]
+                c_acc = muladd(lmol_mass_T[k], coord[a] - r_root, c_acc)
+                k += blockDim().x
+            end
+        end
+        c_tot = _block_sum_T(c_acc)
+        if tid == Int32(1)
+            s_sh[1] = ds * muladd(c_tot, lmol_invM[m], r_root)
+        end
+        sync_threads()
+        sh = s_sh[1]
+
+        k = s0 + tid - Int32(1)
+        if WRAP
+            if any_cross
+                while k <= s1
+                    a = lmol_atoms[k]
+                    img = lmol_in[k] > Int32(0) ? Int32(s_tour[lmol_in[k]]) : Int32(0)
+                    pk = coord[a] + muladd(-T(img), dL, sh)
+                    coord[a] = _mc_wrap_T_fast(pk, L_new, inv_new)
+                    k += blockDim().x
+                end
+            else
+                while k <= s1
+                    a = lmol_atoms[k]
+                    coord[a] = _mc_wrap_T_fast(coord[a] + sh, L_new, inv_new)
+                    k += blockDim().x
+                end
+            end
+        else
+            while k <= s1
+                a = lmol_atoms[k]
+                coord[a] = coord[a] + sh
+                k += blockDim().x
+            end
+        end
+    end
+    return nothing
+end
+
 function _mc_scale_all!(run, bar::DeviceMonteCarloBarostat, geom)
     nfree = length(bar.free_idx)
     nbmol = length(bar.mol_off) - 1
@@ -1625,21 +2205,21 @@ function _mc_scale_all!(run, bar::DeviceMonteCarloBarostat, geom)
                 coords..., bar.free_idx, bar.buf, geom, wrap)
         end
         if bar.waters !== nothing
-            atoms, im = bar.waters
+            atoms = bar.waters[1]
             nw = length(atoms)
-            nw > 0 && @cuda threads=256 blocks=cld(nw, 256) _mc_scale_water_kernel!(
-                coords..., atoms, im, bar.buf, geom, wrap)
+            nw > 0 && @cuda threads=128 blocks=cld(nw, 128) _mc_scale_water_fast_kernel!(
+                coords..., atoms, bar.water_f23, bar.buf, geom, wrap)
         end
         if nbmol > 0
             @cuda threads=128 blocks=cld(nbmol, 128) _mc_scale_bonded_mol_kernel!(
-                coords..., bar.mol_off, bar.mol_atoms, bar.mol_parent, bar.mol_mass,
+                coords..., bar.mol_off, bar.mol_atoms, bar.mol_parent, bar.mol_mass_T,
                 bar.whole_x, bar.whole_y, bar.whole_z, bar.buf, geom, wrap)
         end
         if nlarge > 0
             if bar.lmol_max_tour <= _MC_EULER_SMEM_CAP
-                @cuda threads=256 blocks=nlarge _mc_scale_large_euler_kernel!(
+                @cuda threads=1024 blocks=(nlarge, 3) _mc_scale_large_euler_fast_kernel!(
                     coords..., bar.lmol_atom_off, bar.lmol_atoms, bar.lmol_parent_atom,
-                    bar.lmol_in, bar.lmol_out, bar.lmol_tour_len, bar.lmol_mass,
+                    bar.lmol_in, bar.lmol_out, bar.lmol_tour_len, bar.lmol_mass_T, bar.lmol_invM,
                     bar.buf, geom, wrap)
             else
                 @cuda threads=256 blocks=nlarge _mc_scale_large_mol_kernel!(
@@ -1759,6 +2339,7 @@ function _mc_decide_fast_kernel!(buf, mc_flags, P_xy::Float64, P_z::Float64, kT:
         buf[_MC_LAST_DH] = dH
         buf[_MC_ACCEPTED] = accept ? 1.0 : 0.0
         mc_flags[Int32(2)] = accept ? Int32(0) : Int32(1)
+        mc_flags[Int32(3)] = accept ? Int32(1) : Int32(0)
         if accept
             buf[_MC_ACCEPTS] += 1.0
             buf[_MC_DV_CUM] += dV
@@ -1814,7 +2395,9 @@ end
 
 _mc_fast_graph_eligible(run, st) = run.cluster !== nothing && !_host_forces(run) &&
     run.cluster.eng.list.nstlist > 0 &&
-    (st.rigid_water === nothing || rw_fast_path(run))
+    (st.rigid_water === nothing || rw_fast_path(run)) &&
+    !any(needs_neighbors, run.features) &&
+    !(run.thermostat isa BrownianData && run.thermostat.midpoint)
 
 function _mc_max_dscale(eng)
     r_out = Float64(eng.rmax) + Float64(eng.skin)
@@ -1823,52 +2406,340 @@ function _mc_max_dscale(eng)
     return clamp(0.4 * margin, 0.005, 0.025)
 end
 
-"""Capture one single conditional CUDA graph for a buffered fast-path MC barostat attempt:
-  prep (reduce U_old, save state, propose) -> cond(trial: scale, influence, prune, concurrent
-  pairs || mesh, scatter/gather, bonded, reduce U_new, decide) -> cond(reject: restore state,
-  influence, pack/prune)."""
+# Lightweight MC-energy step graph (step kind 5): runs a normal integration step computing
+# forces + total potential energy into `bar.buf[_MC_UOLD]` (via Stream 1's `E_SCALAR` when
+# available + `acc[1]` reciprocal mesh energy), while skipping `_observable_partial_kernel_`,
+# `_combine_virial!`, `_store_global_virial!`, per-atom mesh energy gather, and constraint virials.
+function _append_mc_energy_step!(graph::CUDA.CuGraph, deps, run, b;
+                                 resume::Integer=0, high::Bool=MESH_PRIORITY[])
+    CCm = NL.ConditionalCUDA
+    eng = b.eng; L = eng.list; ws = run.neighbors; r = run.r; th = run.thermostat
+    bar = b.barostat::DeviceMonteCarloBarostat
+    geom = ws.geom
+    hs = host_scheduled(run)
+    fold = FOLD_TAIL[]
+    early = GATHER_EARLY[] && _has_mesh(b) && _gather_sets(b)
+    sidebath = RW_BATH_SIDE[] && rw_fast_path(run) && th isa CSVRData && resume == 0
+    par_cc = _rw_cc_parallel(run, false, resume)
+    cc = par_cc ? _cc_feature(run) : nothing
+    hstep = hs ? (ws.state, NL.DN_STEP) : nothing
+    decide = () -> CP.enqueue_decide!(eng, r...; step=hstep)
+    dstep = rw_fast_path(run) && _cc_feature(run) === nothing ? () -> CP.enqueue_decide_only!(eng; step=hstep) : decide
+    build1 = () -> begin
+        NL.mark_section!(ws, 1)
+        CP.enqueue_build!(eng, r...)
+        CP._pack_static!(eng, b.q, b.typ)
+        @cuda threads=1 blocks=1 _cluster_error_kernel!(ws.state, L.counts)
+        features_after_rebuild!(run)
+    end
+    pack1 = () -> begin
+        features_position_sample!(run)
+        CP._pack_coords!(eng, r..., b.q)
+    end
+    prune1 = () -> CP.enqueue_prune!(eng, r...)
+
+    sections = Any[
+        (resume == 1 ? decide : (() -> (enqueue_drift!(run; csvr=!sidebath); dstep())), L.counts, CP.CL_BUILD, build1),
+        (pack1, L.counts, CP.CL_PRUNE, prune1),
+    ]
+    use_scalar = _mc_use_scalar_energy(eng)
+    need_zero_e = (use_scalar && _mc_has_bonded_energy(run)) || (!use_scalar && early)
+    nblk_e = cld(max(length(run.energy), 1), 256)
+    pairs_fn = () -> begin
+        if need_zero_e
+            @cuda threads=256 blocks=nblk_e NL._device_if_valid!(ws.state, _mc_zero_energy_kernel!, run.energy)
+        end
+        _mc_enqueue_pairs_energy!(eng)
+        early || _mc_enqueue_scatter_energy!(eng, r..., b.q, run.f..., run.energy, run.virial; add=false)
+    end
+    mesh_fn = !_has_mesh(b) ? nothing : () -> begin
+        _mesh_transform!(b, r, true, b.spread_order; geom)
+        early && _mesh_gather!(b, r, run.f, run.energy, false, b.order; geom, set=true)
+    end
+    side_fn = sidebath ? (() -> enqueue_rw_bath!(run)) : nothing
+    join_fn = () -> begin
+        if early
+            _mc_enqueue_scatter_energy!(eng, r..., b.q, run.f..., run.energy, run.virial; add=true)
+        elseif _has_mesh(b)
+            _mesh_gather!(b, r, run.f, run.energy, false, b.order; geom)
+        end
+        if _has_mesh(b)
+            CP.kcopy!(b.order, CP.mesh_order(eng))
+            (ES.SPREAD_SMEM[] || ES.GATHER_SMEM[]) && _kcopy_mesh_perm!(b)
+        end
+        features_after_force!(run; energy=true)
+        _mc_reduce_total_energy!(bar.buf, _MC_UOLD, bar.reduce_scratch, run, b, geom; state=ws.state)
+        folded = enqueue_kick!(run; advance=fold && quiet_after_kick(run, false),
+                               report=!csvr_lazy_report(run))
+        features_after_kick!(run; energy=false)
+        folded || NL.advance_device_neighbor_step!(ws)
+    end
+
+    if mesh_fn !== nothing && !MESH_PARALLEL[]
+        mfn = mesh_fn; pfn = pairs_fn
+        pairs_fn = () -> (mfn(); pfn())
+        mesh_fn = nothing
+    end
+
+    cur = CCm.CUgraphNode[deps...]
+    firsts = Vector{Vector{CCm.CUgraphNode}}()
+    for (si, (prefix, flags, idx, body)) in enumerate(sections)
+        if par_cc && si == 1 && resume == 0
+            nw = NL._add_child_graph!(graph, NL.capture_graph(() -> enqueue_rw_drift!(run; solute=false)), cur)
+            ns = NL._add_child_graph!(graph, NL.capture_graph(() -> (enqueue_rw_solute_drift!(run); after_position!(run, cc))), cur)
+            cur = CCm.CUgraphNode[nw, ns]
+        end
+        handle = Ref{CCm.CUgraphConditionalHandle}()
+        CCm.cuGraphConditionalHandleCreate(handle, graph, graph.ctx, UInt32(0), CCm.CU_GRAPH_COND_ASSIGN_DEFAULT)
+        CUDA.@cuda launch=false NL._device_set_flag_condition_kernel!(handle[], flags, Int32(idx))
+        CUDA.synchronize()
+        before = NL.capture_graph() do
+            if par_cc && si == 1 && resume == 0
+                _RW_CC_SKIP_DRIFT[] = true
+                try; prefix(); finally; _RW_CC_SKIP_DRIFT[] = false; end
+            else
+                prefix()
+            end
+            CUDA.@cuda threads=1 blocks=1 NL._device_set_flag_condition_kernel!(handle[], flags, Int32(idx))
+        end
+        first = NL._add_child_graph!(graph, before, cur)
+        push!(firsts, CCm.CUgraphNode[first])
+        conditional, bgraph = NL._add_conditional_graph!(graph, handle[], first)
+        NL._add_child_graph!(bgraph, NL.capture_graph(body), CCm.CUgraphNode[])
+        cur = CCm.CUgraphNode[conditional]
+    end
+
+    cur = CCm.CUgraphNode[NL._add_child_graph!(graph, NL.capture_graph(pairs_fn), cur)]
+    if mesh_fn !== nothing
+        push!(cur, NL._add_child_graph!(graph, NL.capture_graph(mesh_fn; high), firsts[1]))
+    end
+    if side_fn !== nothing
+        push!(cur, NL._add_child_graph!(graph, NL.capture_graph(side_fn), firsts[1]))
+    end
+    if par_cc
+        jpre = NL._add_child_graph!(graph, NL.capture_graph() do
+            _RW_CC_SKIP_KICK[] = true; _RW_WRITE_EKIN[] = false
+            try; join_fn(); finally; _RW_CC_SKIP_KICK[] = false; _RW_WRITE_EKIN[] = true; end
+        end, cur)
+        kw = NL._add_child_graph!(graph, NL.capture_graph(() -> enqueue_rw_kick!(run; advance=true, solute=false, write_ekin=false)), CCm.CUgraphNode[jpre])
+        ks = NL._add_child_graph!(graph, NL.capture_graph(() -> (enqueue_rw_solute_kick!(run; write_ekin=false); after_kick!(run, cc; energy=false))), CCm.CUgraphNode[jpre])
+        cur = CCm.CUgraphNode[kw, ks]
+    else
+        jnode = NL._add_child_graph!(graph, NL.capture_graph() do
+            _RW_WRITE_EKIN[] = false
+            try; join_fn(); finally; _RW_WRITE_EKIN[] = true; end
+        end, cur)
+        cur = CCm.CUgraphNode[jnode]
+    end
+    return cur
+end
+
+"""Capture the lightweight MC-energy step graph (kind 5) for buffered MonteCarloBarostat runs."""
+function capture_mc_step_graph(run; resume::Integer=0, high::Bool=MESH_PRIORITY[])
+    cb = run.cluster; bar = cb.barostat::DeviceMonteCarloBarostat
+    ws = run.neighbors; eng = cb.eng
+    compile_integration!(run)
+    @cuda launch=false NL._device_neighbor_advance_kernel!(ws.state)
+    _mc_reduce_total_energy!(bar.buf, _MC_UOLD, bar.reduce_scratch, run, cb, ws.geom; state=ws.state, launch=false)
+    use_scalar = _mc_use_scalar_energy(eng)
+    early = GATHER_EARLY[] && _has_mesh(cb) && _gather_sets(cb)
+    if (use_scalar && _mc_has_bonded_energy(run)) || (!use_scalar && early)
+        @cuda launch=false NL._device_if_valid!(ws.state, _mc_zero_energy_kernel!, run.energy)
+    end
+    if use_scalar
+        # Warm scalar pair/scatter specializations on scratch/non-mutating pass before capture
+        CP.enqueue_pairs!(eng, Val(:scalar), Val(false); trace=false)
+        f_tmp = (bar.f_save[1], bar.f_save[2], bar.f_save[3])
+        CP.enqueue_scatter!(eng, run.r..., cb.q, f_tmp..., bar.Epot_save, run.virial, Val(:scalar); trace=false, add=early)
+    end
+    CUDA.synchronize()
+    graph = CUDA.CuGraph()
+    _append_mc_energy_step!(graph, NL.ConditionalCUDA.CUgraphNode[], run, cb; resume, high)
+    return CUDA.instantiate(graph, high ? GRAPH_FLAGS() : 0)
+end
+
+"""Lightweight step-before-event virial graph for `DeviceCRescale` when `virial_trace_ok(run)`
+is false (e.g. bonded terms / ConstraintClusters / 1-4 corrections): runs the fast `VTRACE`
+pair + 1-4 correction kernels (`E=false, trace=true` -> `_cluster_pair_kernel_f32shift!`),
+bonded virials (`vbond`), reciprocal mesh virial trace, and molecular virial subtraction into
+`bar.buf[_BARO_W]`, while skipping `E=true` 6-component pair virials, `enqueue_observables!`,
+per-atom mesh energy gather, and constraint virials."""
+function capture_crescale_virial_graph(run; high::Bool=MESH_PRIORITY[])
+    CCm = NL.ConditionalCUDA
+    cb = run.cluster; eng = cb.eng; L = eng.list; ws = run.neighbors; r = run.r; th = run.thermostat
+    geom = ws.geom
+    early = GATHER_EARLY[] && _has_mesh(cb) && _gather_sets(cb)
+    compile_integration!(run)
+    @cuda launch=false NL._device_neighbor_advance_kernel!(ws.state)
+    @cuda launch=false _baro_zero_vtr_kernel!(eng.vtrace)
+    enqueue_virial_trace_full_sample!(run, cb; launch=false)
+    # Precompile trace=true pair & scatter specializations without mutating run.f or vtrace
+    CP.enqueue_pairs!(eng, false, Val(false); trace=true)
+    f_tmp = (similar(run.f[1]), similar(run.f[2]), similar(run.f[3]))
+    CP.enqueue_scatter!(eng, r..., cb.q, f_tmp..., run.energy, run.virial, false; trace=true, add=early)
+    CUDA.synchronize()
+    foreach(CUDA.unsafe_free!, f_tmp)
+    fill!(eng.vtrace, 0.0)
+
+    hs = host_scheduled(run)
+    fold = FOLD_TAIL[]
+    sidebath = RW_BATH_SIDE[] && rw_fast_path(run) && th isa CSVRData
+    par_cc = _rw_cc_parallel(run, false, 0)
+    cc = par_cc ? _cc_feature(run) : nothing
+    hstep = hs ? (ws.state, NL.DN_STEP) : nothing
+    decide = () -> CP.enqueue_decide!(eng, r...; step=hstep)
+    dstep = rw_fast_path(run) && _cc_feature(run) === nothing ? () -> CP.enqueue_decide_only!(eng; step=hstep) : decide
+    build1 = () -> begin
+        NL.mark_section!(ws, 1)
+        CP.enqueue_build!(eng, r...)
+        CP._pack_static!(eng, cb.q, cb.typ)
+        @cuda threads=1 blocks=1 _cluster_error_kernel!(ws.state, L.counts)
+        features_after_rebuild!(run)
+    end
+    pack1 = () -> begin
+        features_position_sample!(run)
+        CP._pack_coords!(eng, r..., cb.q)
+    end
+    prune1 = () -> CP.enqueue_prune!(eng, r...)
+    sections = Any[
+        (() -> (enqueue_drift!(run; csvr=!sidebath); dstep()), L.counts, CP.CL_BUILD, build1),
+        (pack1, L.counts, CP.CL_PRUNE, prune1),
+    ]
+    pairs_fn = () -> begin
+        @cuda threads=1 blocks=1 _baro_zero_vtr_kernel!(eng.vtrace)
+        CP.enqueue_pairs!(eng, false, Val(false); trace=true)
+        early || CP.enqueue_scatter!(eng, r..., cb.q, run.f..., run.energy, run.virial, false; trace=true, add=false)
+    end
+    mesh_fn = !_has_mesh(cb) ? nothing : () -> begin
+        _mesh_transform!(cb, r, true, cb.spread_order; geom)
+        early && _mesh_gather!(cb, r, run.f, run.energy, false, cb.order; geom, set=true)
+    end
+    side_fn = sidebath ? (() -> enqueue_rw_bath!(run)) : nothing
+    join_fn = () -> begin
+        if early
+            CP.enqueue_scatter!(eng, r..., cb.q, run.f..., run.energy, run.virial, false; trace=true, add=true)
+        elseif _has_mesh(cb)
+            _mesh_gather!(cb, r, run.f, run.energy, false, cb.order; geom)
+        end
+        if _has_mesh(cb)
+            _store_trace_virial!(cb; geom)
+            CP.kcopy!(cb.order, CP.mesh_order(eng))
+            (ES.SPREAD_SMEM[] || ES.GATHER_SMEM[]) && _kcopy_mesh_perm!(cb)
+        end
+        features_after_force!(run; energy=true)
+        enqueue_virial_trace_full_sample!(run, cb)
+        folded = enqueue_kick!(run; advance=fold && quiet_after_kick(run, false),
+                               report=!csvr_lazy_report(run))
+        features_after_kick!(run; energy=false)
+        folded || NL.advance_device_neighbor_step!(ws)
+    end
+    if mesh_fn !== nothing && !MESH_PARALLEL[]
+        mfn = mesh_fn; pfn = pairs_fn
+        pairs_fn = () -> (mfn(); pfn())
+        mesh_fn = nothing
+    end
+    graph = CUDA.CuGraph()
+    cur = CCm.CUgraphNode[]
+    firsts = Vector{Vector{CCm.CUgraphNode}}()
+    for (si, (prefix, flags, idx, body)) in enumerate(sections)
+        if par_cc && si == 1
+            nw = NL._add_child_graph!(graph, NL.capture_graph(() -> enqueue_rw_drift!(run; solute=false)), cur)
+            ns = NL._add_child_graph!(graph, NL.capture_graph(() -> (enqueue_rw_solute_drift!(run); after_position!(run, cc))), cur)
+            cur = CCm.CUgraphNode[nw, ns]
+        end
+        handle = Ref{CCm.CUgraphConditionalHandle}()
+        CCm.cuGraphConditionalHandleCreate(handle, graph, graph.ctx, UInt32(0), CCm.CU_GRAPH_COND_ASSIGN_DEFAULT)
+        CUDA.@cuda launch=false NL._device_set_flag_condition_kernel!(handle[], flags, Int32(idx))
+        CUDA.synchronize()
+        before = NL.capture_graph() do
+            if par_cc && si == 1
+                _RW_CC_SKIP_DRIFT[] = true
+                try; prefix(); finally; _RW_CC_SKIP_DRIFT[] = false; end
+            else
+                prefix()
+            end
+            CUDA.@cuda threads=1 blocks=1 NL._device_set_flag_condition_kernel!(handle[], flags, Int32(idx))
+        end
+        first = NL._add_child_graph!(graph, before, cur)
+        push!(firsts, CCm.CUgraphNode[first])
+        conditional, bgraph = NL._add_conditional_graph!(graph, handle[], first)
+        NL._add_child_graph!(bgraph, NL.capture_graph(body), CCm.CUgraphNode[])
+        cur = CCm.CUgraphNode[conditional]
+    end
+    cur = CCm.CUgraphNode[NL._add_child_graph!(graph, NL.capture_graph(pairs_fn), cur)]
+    mesh_fn !== nothing && push!(cur, NL._add_child_graph!(graph, NL.capture_graph(mesh_fn; high), firsts[1]))
+    side_fn !== nothing && push!(cur, NL._add_child_graph!(graph, NL.capture_graph(side_fn), firsts[1]))
+    if par_cc
+        jpre = NL._add_child_graph!(graph, NL.capture_graph() do
+            _RW_CC_SKIP_KICK[] = true; _RW_WRITE_EKIN[] = false
+            try; join_fn(); finally; _RW_CC_SKIP_KICK[] = false; _RW_WRITE_EKIN[] = true; end
+        end, cur)
+        NL._add_child_graph!(graph, NL.capture_graph(() -> enqueue_rw_kick!(run; advance=true, solute=false, write_ekin=false)), CCm.CUgraphNode[jpre])
+        NL._add_child_graph!(graph, NL.capture_graph(() -> (enqueue_rw_solute_kick!(run; write_ekin=false); after_kick!(run, cc; energy=false))), CCm.CUgraphNode[jpre])
+    else
+        NL._add_child_graph!(graph, NL.capture_graph() do
+            _RW_WRITE_EKIN[] = false
+            try; join_fn(); finally; _RW_WRITE_EKIN[] = true; end
+        end, cur)
+    end
+    return CUDA.instantiate(graph, high ? GRAPH_FLAGS() : 0)
+end
+
+_crescale_fast_virial_ok(run, st) = run.cluster !== nothing && !_host_forces(run) &&
+    (st.rigid_water === nothing || rw_fast_path(run)) &&
+    !any(needs_neighbors, run.features) &&
+    !(run.thermostat isa BrownianData && run.thermostat.midpoint)
+
+"""Capture one single zero-host-sync conditional CUDA graph for a buffered fast-path MC barostat attempt:
+  prep (propose fast -> latch DN_MC_FALLBACK on rare need_grid / large move)
+  -> cond(trial: [save+scale || influence(virial_mode=:none) || save working list] ->
+                 [pack+prune+pairs || mesh_transform+gather(energy=false)] ->
+                 scatter/gather + bonded + reduce U_new + decide)
+  -> cond(reject: restore geom/r/f/Epot/G/dG/working-list; zero re-pack, zero re-prune, zero Vc)
+  -> cond(accept: CC.save_reference!)."""
 function _capture_mc_fast_graph(run, bar::DeviceMonteCarloBarostat)
-    CC = NL.ConditionalCUDA
+    CCm = NL.ConditionalCUDA
     ws = run.neighbors; geom = ws.geom; N = length(run.r[1]); nblk = cld(max(N, 1), 256)
-    cb = run.cluster; eng = cb.eng; r = run.r
+    cb = run.cluster; eng = cb.eng; L = eng.list; r = run.r
     max_ds = _mc_max_dscale(eng)
     early = GATHER_EARLY[] && _has_mesh(cb) && _gather_sets(cb)
+    ccf = _cc_feature(run)
+    has_cc = ccf !== nothing
+    wsave = _mc_ensure_wlist_save!(bar, L)
+    wlive = (L.sciw, L.cjw, L.m8w, L.xidw)
+    use_scalar = _mc_use_scalar_energy(eng)
+    need_zero_e = (use_scalar && _mc_has_bonded_energy(run)) || (!use_scalar && early)
 
     # Compile all MC-specific kernels before capture
-    @cuda launch=false _mc_sum_pass1_kernel!(bar.reduce_scratch, run.energy)
-    @cuda launch=false _mc_sum_pass2_kernel!(bar.buf, _MC_UOLD, bar.reduce_scratch, Int32(nblk))
+    _mc_reduce_total_energy!(bar.buf, _MC_UNEW, bar.reduce_scratch, run, cb, geom; launch=false)
+    need_zero_e && (@cuda launch=false _mc_zero_energy_kernel!(run.energy))
     @cuda launch=false _mc_save_state_kernel!(bar.r_save..., bar.f_save..., bar.Epot_save, run.r..., run.f..., run.energy)
     bar.unwrap !== nothing && (@cuda launch=false _mc_copy3_kernel!(bar.unwrap_save..., bar.unwrap...))
-    (bar.Vglobal_save !== nothing && cb.Vglobal !== nothing) && (@cuda launch=false _mc_copy_vglobal_kernel!(bar.Vglobal_save, cb.Vglobal))
-    (cb.solver !== nothing && bar.G_save !== nothing) && begin
-        @cuda launch=false _mc_copy_vec_kernel!(bar.G_save, cb.solver.ws.G)
-        @cuda launch=false _mc_copy_vec_kernel!(bar.Vc_save, cb.solver.ws.Vc)
-    end
-    (cb.dsolver !== nothing && bar.dG_save !== nothing) && begin
-        @cuda launch=false _mc_copy_vec_kernel!(bar.dG_save, cb.dsolver.ws.G)
-        @cuda launch=false _mc_copy_vec_kernel!(bar.dVc_save, cb.dsolver.ws.Vc)
-    end
+    (cb.solver !== nothing && bar.G_save !== nothing) && (@cuda launch=false _mc_copy_vec_kernel!(bar.G_save, cb.solver.ws.G))
+    (cb.dsolver !== nothing && bar.dG_save !== nothing) && (@cuda launch=false _mc_copy_vec_kernel!(bar.dG_save, cb.dsolver.ws.G))
+    _mc_copy_wlist!(wsave, wlive, L.counts; launch=false)
     @cuda launch=false _mc_propose_fast_kernel!(ws.state, bar.buf, bar.mc_flags, geom, bar.seed, bar.mode,
                                                bar.min_box_cutoff, CP.GEOMETRY_SHRINK, bar.check_grid, max_ds)
     @cuda launch=false _mc_decide_fast_kernel!(bar.buf, bar.mc_flags, bar.pressure_xy, bar.pressure_z,
                                                bar.kT, bar.n_mol, bar.V0, bar.tune)
     @cuda launch=false _mc_restore_geom_kernel!(geom, bar.buf)
-    cb.solver === nothing || ES.device_influence!(cb.solver, geom; launch=false)
-    cb.dsolver === nothing || ES.device_dispersion_influence!(cb.dsolver, geom; launch=false)
+    cb.solver === nothing || ES.device_influence!(cb.solver, geom; launch=false, virial_mode=:none)
+    cb.dsolver === nothing || ES.device_dispersion_influence!(cb.dsolver, geom; launch=false, virial_mode=:none)
     for (coords, wrap) in ((run.r, Val(true)), (bar.unwrap, Val(false)))
         coords === nothing && continue
         length(bar.free_idx) > 0 && (@cuda launch=false _mc_scale_free_kernel!(coords..., bar.free_idx, bar.buf, geom, wrap))
         if bar.waters !== nothing && length(bar.waters[1]) > 0
-            @cuda launch=false _mc_scale_water_kernel!(coords..., bar.waters[1], bar.waters[2], bar.buf, geom, wrap)
+            @cuda launch=false _mc_scale_water_fast_kernel!(coords..., bar.waters[1], bar.water_f23, bar.buf, geom, wrap)
         end
         length(bar.mol_off) > 1 && (@cuda launch=false _mc_scale_bonded_mol_kernel!(
-            coords..., bar.mol_off, bar.mol_atoms, bar.mol_parent, bar.mol_mass,
+            coords..., bar.mol_off, bar.mol_atoms, bar.mol_parent, bar.mol_mass_T,
             bar.whole_x, bar.whole_y, bar.whole_z, bar.buf, geom, wrap))
         if length(bar.lmol_atom_off) > 1
             if bar.lmol_max_tour <= _MC_EULER_SMEM_CAP
-                @cuda launch=false _mc_scale_large_euler_kernel!(
+                @cuda launch=false _mc_scale_large_euler_fast_kernel!(
                     coords..., bar.lmol_atom_off, bar.lmol_atoms, bar.lmol_parent_atom,
-                    bar.lmol_in, bar.lmol_out, bar.lmol_tour_len, bar.lmol_mass, bar.buf, geom, wrap)
+                    bar.lmol_in, bar.lmol_out, bar.lmol_tour_len, bar.lmol_mass_T, bar.lmol_invM,
+                    bar.buf, geom, wrap)
             else
                 @cuda launch=false _mc_scale_large_mol_kernel!(
                     coords..., bar.lmol_atom_off, bar.lmol_lvl_ptr, bar.lmol_lvl_off,
@@ -1877,140 +2748,214 @@ function _capture_mc_fast_graph(run, bar::DeviceMonteCarloBarostat)
             end
         end
     end
+    if has_cc
+        cws = ccf.ws
+        cws.stars.n > 0 && (@cuda launch=false CC._save_star_kernel!(CC.star_refs(cws.stars), CC.star_topo(cws.stars), run.r))
+        cws.general.n > 0 && (@cuda launch=false CC._save_general_kernel!(CC.gen_refs(cws.general), cws.general.atoms, run.r))
+    end
 
     graph = CUDA.CuGraph()
-    h_trial = Ref{CC.CUgraphConditionalHandle}()
-    h_reject = Ref{CC.CUgraphConditionalHandle}()
-    CC.cuGraphConditionalHandleCreate(h_trial, graph, graph.ctx, UInt32(0), CC.CU_GRAPH_COND_ASSIGN_DEFAULT)
-    CC.cuGraphConditionalHandleCreate(h_reject, graph, graph.ctx, UInt32(0), CC.CU_GRAPH_COND_ASSIGN_DEFAULT)
+    h_trial = Ref{CCm.CUgraphConditionalHandle}()
+    h_reject = Ref{CCm.CUgraphConditionalHandle}()
+    CCm.cuGraphConditionalHandleCreate(h_trial, graph, graph.ctx, UInt32(0), CCm.CU_GRAPH_COND_ASSIGN_DEFAULT)
+    CCm.cuGraphConditionalHandleCreate(h_reject, graph, graph.ctx, UInt32(0), CCm.CU_GRAPH_COND_ASSIGN_DEFAULT)
     @cuda launch=false NL._device_set_flag_condition_kernel!(h_trial[], bar.mc_flags, Int32(1))
     @cuda launch=false NL._device_set_flag_condition_kernel!(h_reject[], bar.mc_flags, Int32(2))
+    h_accept = Ref{CCm.CUgraphConditionalHandle}()
+    if has_cc
+        CCm.cuGraphConditionalHandleCreate(h_accept, graph, graph.ctx, UInt32(0), CCm.CU_GRAPH_COND_ASSIGN_DEFAULT)
+        @cuda launch=false NL._device_set_flag_condition_kernel!(h_accept[], bar.mc_flags, Int32(3))
+    end
     CUDA.synchronize()
 
-    # Node 1: prep (reduce U_old, save state, propose fast, set h_trial)
+    # Node 1: propose fast (zero state mutation on error/fallback; latches DN_MC_FALLBACK if !small_move)
     n_prep = NL._add_child_graph!(graph, NL.capture_graph() do
-        _mc_reduce_energy!(bar.buf, _MC_UOLD, bar.reduce_scratch, run.energy)
-        @cuda threads=256 blocks=nblk _mc_save_state_kernel!(
-            bar.r_save..., bar.f_save..., bar.Epot_save, run.r..., run.f..., run.energy)
-        bar.unwrap !== nothing && (@cuda threads=256 blocks=nblk _mc_copy3_kernel!(bar.unwrap_save..., bar.unwrap...))
-        (bar.Vglobal_save !== nothing && cb.Vglobal !== nothing) && (@cuda threads=6 blocks=1 _mc_copy_vglobal_kernel!(bar.Vglobal_save, cb.Vglobal))
         @cuda threads=1 blocks=1 _mc_propose_fast_kernel!(
             ws.state, bar.buf, bar.mc_flags, geom, bar.seed, bar.mode,
             bar.min_box_cutoff, CP.GEOMETRY_SHRINK, bar.check_grid, max_ds)
         @cuda threads=1 blocks=1 NL._device_set_flag_condition_kernel!(h_trial[], bar.mc_flags, Int32(1))
-    end, CC.CUgraphNode[])
+    end, CCm.CUgraphNode[])
 
-    # Conditional Node 1: trial evaluation (concurrent pairs || mesh) + Metropolis decide
+    # Conditional Node 1: trial evaluation with full DAG parallelism
     cond_trial, body_trial = NL._add_conditional_graph!(graph, h_trial[], n_prep)
-    n_tpre = NL._add_child_graph!(body_trial, NL.capture_graph() do
-        if cb.solver !== nothing && bar.G_save !== nothing
-            _mc_copy_vec!(bar.G_save, cb.solver.ws.G)
-            _mc_copy_vec!(bar.Vc_save, cb.solver.ws.Vc)
-        end
-        if cb.dsolver !== nothing && bar.dG_save !== nothing
-            _mc_copy_vec!(bar.dG_save, cb.dsolver.ws.G)
-            _mc_copy_vec!(bar.dVc_save, cb.dsolver.ws.Vc)
-        end
-        _mc_scale_all!(run, bar, geom)
-        cb.solver === nothing || ES.device_influence!(cb.solver, geom)
-        cb.dsolver === nothing || ES.device_dispersion_influence!(cb.dsolver, geom)
-        CP._pack!(eng, r..., cb.q, cb.typ)
-        CP.enqueue_prune!(eng, r...; mark=false)
-    end, CC.CUgraphNode[])
+    n_save = NL._add_child_graph!(body_trial, NL.capture_graph() do
+        @cuda threads=256 blocks=nblk _mc_save_state_kernel!(
+            bar.r_save..., bar.f_save..., bar.Epot_save, run.r..., run.f..., run.energy)
+        bar.unwrap !== nothing && (@cuda threads=256 blocks=nblk _mc_copy3_kernel!(bar.unwrap_save..., bar.unwrap...))
+    end, CCm.CUgraphNode[])
+
+    # Disjoint molecular buckets scale concurrently after n_save
+    scale_deps = CCm.CUgraphNode[]
+    nfree = length(bar.free_idx); nbmol = length(bar.mol_off) - 1; nlarge = length(bar.lmol_atom_off) - 1
+    nw_atoms = bar.waters === nothing ? 0 : length(bar.waters[1])
+    if nfree > 0
+        push!(scale_deps, NL._add_child_graph!(body_trial, NL.capture_graph() do
+            for (coords, wrap) in ((run.r, Val(true)), (bar.unwrap, Val(false)))
+                coords === nothing && continue
+                @cuda threads=256 blocks=cld(nfree, 256) _mc_scale_free_kernel!(coords..., bar.free_idx, bar.buf, geom, wrap)
+            end
+        end, CCm.CUgraphNode[n_save]))
+    end
+    if nw_atoms > 0
+        push!(scale_deps, NL._add_child_graph!(body_trial, NL.capture_graph() do
+            atoms = bar.waters[1]
+            for (coords, wrap) in ((run.r, Val(true)), (bar.unwrap, Val(false)))
+                coords === nothing && continue
+                @cuda threads=128 blocks=cld(nw_atoms, 128) _mc_scale_water_fast_kernel!(
+                    coords..., atoms, bar.water_f23, bar.buf, geom, wrap)
+            end
+        end, CCm.CUgraphNode[n_save]))
+    end
+    if nbmol > 0
+        push!(scale_deps, NL._add_child_graph!(body_trial, NL.capture_graph() do
+            for (coords, wrap) in ((run.r, Val(true)), (bar.unwrap, Val(false)))
+                coords === nothing && continue
+                @cuda threads=128 blocks=cld(nbmol, 128) _mc_scale_bonded_mol_kernel!(
+                    coords..., bar.mol_off, bar.mol_atoms, bar.mol_parent, bar.mol_mass_T,
+                    bar.whole_x, bar.whole_y, bar.whole_z, bar.buf, geom, wrap)
+            end
+        end, CCm.CUgraphNode[n_save]))
+    end
+    if nlarge > 0
+        push!(scale_deps, NL._add_child_graph!(body_trial, NL.capture_graph() do
+            for (coords, wrap) in ((run.r, Val(true)), (bar.unwrap, Val(false)))
+                coords === nothing && continue
+                if bar.lmol_max_tour <= _MC_EULER_SMEM_CAP
+                    @cuda threads=1024 blocks=(nlarge, 3) _mc_scale_large_euler_fast_kernel!(
+                        coords..., bar.lmol_atom_off, bar.lmol_atoms, bar.lmol_parent_atom,
+                        bar.lmol_in, bar.lmol_out, bar.lmol_tour_len, bar.lmol_mass_T, bar.lmol_invM,
+                        bar.buf, geom, wrap)
+                else
+                    @cuda threads=256 blocks=nlarge _mc_scale_large_mol_kernel!(
+                        coords..., bar.lmol_atom_off, bar.lmol_lvl_ptr, bar.lmol_lvl_off,
+                        bar.lmol_atoms, bar.lmol_parent, bar.lmol_mass,
+                        bar.lwhole_x, bar.lwhole_y, bar.lwhole_z, bar.buf, geom, wrap)
+                end
+            end
+        end, CCm.CUgraphNode[n_save]))
+    end
+    isempty(scale_deps) && push!(scale_deps, n_save)
+
+    n_wsave = NL._add_child_graph!(body_trial, NL.capture_graph() do
+        _mc_copy_wlist!(wsave, wlive, L.counts)
+    end, CCm.CUgraphNode[])
 
     n_pairs = NL._add_child_graph!(body_trial, NL.capture_graph() do
-        CP.enqueue_pairs!(eng, true, Val(false))
-        early || CP.enqueue_scatter!(eng, r..., cb.q, run.f..., run.energy, run.virial, true)
-    end, CC.CUgraphNode[n_tpre])
+        need_zero_e && (@cuda threads=256 blocks=nblk _mc_zero_energy_kernel!(run.energy))
+        CP._pack_coords!(eng, r..., cb.q)
+        CP.enqueue_prune!(eng, r...; mark=false)
+        _mc_enqueue_pairs_energy!(eng)
+        early || _mc_enqueue_scatter_energy!(eng, r..., cb.q, run.f..., run.energy, run.virial; add=false)
+    end, CCm.CUgraphNode[scale_deps..., n_wsave])
 
-    tdeps = CC.CUgraphNode[n_pairs]
+    tdeps = CCm.CUgraphNode[n_pairs]
     if _has_mesh(cb)
+        infl_deps = CCm.CUgraphNode[]
+        if cb.solver !== nothing
+            push!(infl_deps, NL._add_child_graph!(body_trial, NL.capture_graph() do
+                bar.G_save !== nothing && _mc_copy_vec!(bar.G_save, cb.solver.ws.G)
+                ES.device_influence!(cb.solver, geom; virial_mode=:none)
+            end, CCm.CUgraphNode[]))
+        end
+        if cb.dsolver !== nothing
+            push!(infl_deps, NL._add_child_graph!(body_trial, NL.capture_graph() do
+                bar.dG_save !== nothing && _mc_copy_vec!(bar.dG_save, cb.dsolver.ws.G)
+                ES.device_dispersion_influence!(cb.dsolver, geom; virial_mode=:none)
+            end, CCm.CUgraphNode[]))
+        end
         n_mesh = NL._add_child_graph!(body_trial, NL.capture_graph() do
             _mesh_transform!(cb, r, true, cb.spread_order; geom)
-            early && _mesh_gather!(cb, r, run.f, run.energy, true, cb.order; geom, set=true)
-        end, CC.CUgraphNode[n_tpre])
+            early && _mesh_gather!(cb, r, run.f, run.energy, false, cb.order; geom, set=true)
+        end, CCm.CUgraphNode[scale_deps..., infl_deps...])
         push!(tdeps, n_mesh)
     end
 
     NL._add_child_graph!(body_trial, NL.capture_graph() do
         if early
-            CP.enqueue_scatter!(eng, r..., cb.q, run.f..., run.energy, run.virial, true; add=true)
+            _mc_enqueue_scatter_energy!(eng, r..., cb.q, run.f..., run.energy, run.virial; add=true)
         elseif _has_mesh(cb)
-            _mesh_gather!(cb, r, run.f, run.energy, true, cb.order; geom)
+            _mesh_gather!(cb, r, run.f, run.energy, false, cb.order; geom)
         end
         features_after_force!(run; energy=true)
-        _mc_reduce_energy!(bar.buf, _MC_UNEW, bar.reduce_scratch, run.energy)
+        _mc_reduce_total_energy!(bar.buf, _MC_UNEW, bar.reduce_scratch, run, cb, geom)
         @cuda threads=1 blocks=1 _mc_decide_fast_kernel!(
             bar.buf, bar.mc_flags, bar.pressure_xy, bar.pressure_z, bar.kT, bar.n_mol, bar.V0, bar.tune)
     end, tdeps)
 
-    # Node 2: set h_reject from mc_flags[2]
-    n_setrej = NL._add_child_graph!(graph, NL.capture_graph() do
+    # Node 2: set h_reject (and h_accept if ConstraintClusters present)
+    n_setpost = NL._add_child_graph!(graph, NL.capture_graph() do
         @cuda threads=1 blocks=1 NL._device_set_flag_condition_kernel!(h_reject[], bar.mc_flags, Int32(2))
-    end, CC.CUgraphNode[cond_trial])
+        has_cc && (@cuda threads=1 blocks=1 NL._device_set_flag_condition_kernel!(h_accept[], bar.mc_flags, Int32(3)))
+    end, CCm.CUgraphNode[cond_trial])
 
-    # Conditional Node 2: reject restore (O(1) D2D copies + re-pack/re-prune)
-    _, body_rej = NL._add_conditional_graph!(graph, h_reject[], n_setrej)
+    # Conditional Node 2: reject restore (O(1) D2D copies + working list restore; zero re-pack/re-prune)
+    _, body_rej = NL._add_conditional_graph!(graph, h_reject[], n_setpost)
     NL._add_child_graph!(body_rej, NL.capture_graph() do
         @cuda threads=1 blocks=1 _mc_restore_geom_kernel!(geom, bar.buf)
         @cuda threads=256 blocks=nblk _mc_save_state_kernel!(
             run.r..., run.f..., run.energy, bar.r_save..., bar.f_save..., bar.Epot_save)
         bar.unwrap !== nothing && (@cuda threads=256 blocks=nblk _mc_copy3_kernel!(bar.unwrap..., bar.unwrap_save...))
-        (bar.Vglobal_save !== nothing && cb.Vglobal !== nothing) && (@cuda threads=6 blocks=1 _mc_copy_vglobal_kernel!(cb.Vglobal, bar.Vglobal_save))
         if cb.solver !== nothing && bar.G_save !== nothing
             _mc_copy_vec!(cb.solver.ws.G, bar.G_save)
-            _mc_copy_vec!(cb.solver.ws.Vc, bar.Vc_save)
         elseif cb.solver !== nothing
-            ES.device_influence!(cb.solver, geom)
+            ES.device_influence!(cb.solver, geom; virial_mode=:none)
         end
         if cb.dsolver !== nothing && bar.dG_save !== nothing
             _mc_copy_vec!(cb.dsolver.ws.G, bar.dG_save)
-            _mc_copy_vec!(cb.dsolver.ws.Vc, bar.dVc_save)
         elseif cb.dsolver !== nothing
-            ES.device_dispersion_influence!(cb.dsolver, geom)
+            ES.device_dispersion_influence!(cb.dsolver, geom; virial_mode=:none)
         end
-        CP._pack!(eng, r..., cb.q, cb.typ)
-        CP.enqueue_prune!(eng, r...; mark=false)
-    end, CC.CUgraphNode[])
+        _mc_copy_wlist!(wlive, wsave, L.counts)
+    end, CCm.CUgraphNode[])
+
+    # Conditional Node 3: accept reference refresh for ConstraintClusters (zero host sync!)
+    if has_cc
+        _, body_acc = NL._add_conditional_graph!(graph, h_accept[], n_setpost)
+        NL._add_child_graph!(body_acc, NL.capture_graph() do
+            CC.save_reference!(ccf.ws, run.r...)
+        end, CCm.CUgraphNode[])
+    end
 
     return CUDA.instantiate(graph)
 end
 
-"""Execute one device-resident Monte Carlo barostat attempt at a completed step boundary."""
-function device_mc_barostat_attempt!(e, st)
+"""Execute one device-resident Monte Carlo barostat attempt at a completed step boundary.
+When `use_fast=true` and eligible, launches the async conditional CUDA graph with zero host
+synchronization (rare grid-crossings / large moves latch `DN_MC_FALLBACK` and recover cleanly
+at the next host boundary)."""
+function device_mc_barostat_attempt!(e, st; use_fast::Bool=true)
     run = e.run
     b = _baro_ctx(run)
     bar = b.barostat
     bar isa DeviceMonteCarloBarostat || return false
-    ws = run.neighbors; geom = ws.geom; N = length(run.r[1])
 
-    # Fast single-graph device-resident path (buffered cluster runs): runs prep, concurrent
-    # pairs||mesh trial evaluation, Metropolis decision, and conditional reject restore in one
-    # CUDA graph launch, syncing only 8 bytes to detect rare need_grid / large-move / error cases.
-    if _mc_fast_graph_eligible(run, st)
+    if use_fast && _mc_fast_graph_eligible(run, st)
         g = bar.mc_fast_graph[]
         if g === nothing
             g = _capture_mc_fast_graph(run, bar)
             bar.mc_fast_graph[] = g
         end
         CUDA.launch(g)
-        f = Array(bar.mc_flags)
-        if f[1] != Int32(0)
-            if f[2] == Int32(0)
-                st.constraint_clusters !== nothing && CC.save_reference!(st.constraint_clusters.workspace, run.r...)
-                run.sample_hook !== nothing && run.sample_hook()
-            end
-            st.force_valid = true
-            st.energy_valid = true
-            e.moved = false
-            return f[2] == Int32(0)
-        end
+        st.force_valid = true
+        st.energy_valid = false
+        e.moved = false
+        return false
     end
 
-    # Fallback path: handles need_grid, large moves (|s-1| > max_dscale), domain reject,
-    # latched errors, ELL backend, host forces, or sample_hook.
     SC._engine_boundary!(e, st)
+    return _device_mc_barostat_fallback_core!(e, st; full_virial=!use_fast)
+end
+
+"""Host-assisted fallback MC barostat attempt at an already-synchronized step boundary.
+Handles `need_grid`, large moves (`|s - 1| > max_dscale`), domain rejects, ELL backend,
+host forces, and explicit `compute_energy=true` MC steps."""
+function _device_mc_barostat_fallback_core!(e, st; full_virial::Bool=true)
+    run = e.run
+    b = _baro_ctx(run)
+    bar = b.barostat::DeviceMonteCarloBarostat
+    ws = run.neighbors; geom = ws.geom; N = length(run.r[1])
     old_box = st.box3
+    vmode = full_virial ? :full : :none
 
     # 1. Deterministic Float64 reduction of U_old = Σ Epot (atomic-free)
     _mc_reduce_energy!(bar.buf, _MC_UOLD, bar.reduce_scratch, run.energy)
@@ -2022,7 +2967,7 @@ function device_mc_barostat_attempt!(e, st)
     if bar.unwrap !== nothing
         @cuda threads=256 blocks=nblk _mc_copy3_kernel!(bar.unwrap_save..., bar.unwrap...)
     end
-    if bar.Vglobal_save !== nothing && b.Vglobal !== nothing
+    if full_virial && bar.Vglobal_save !== nothing && b.Vglobal !== nothing
         @cuda threads=6 blocks=1 _mc_copy_vglobal_kernel!(bar.Vglobal_save, b.Vglobal)
     end
 
@@ -2052,43 +2997,38 @@ function device_mc_barostat_attempt!(e, st)
         if run.cluster !== nothing
             realloc = CP.setup!(run.cluster.eng, trial_box)
             copyto!(view(bar.buf, Int(_MC_REF):Int(_MC_REF + 2)), Float64.(collect(trial_box)))
-            if realloc
-                e.stale_storage = true; e.stale = true
-            end
+            e.stale = true
+            realloc && (e.stale_storage = true)
         elseif _list_needed(run)
             realloc = NL.set_device_box!(ws, trial_box, run.r)
             copyto!(view(bar.buf, Int(_MC_REF):Int(_MC_REF + 2)), Float64.(collect(trial_box)))
-            if realloc
-                e.stale_storage = true; e.stale = true
-            end
+            e.stale = true
+            realloc && (e.stale_storage = true)
         end
     end
 
     # 5. Save mesh influence arrays (O(1) D2D copy for fast reject), scale molecules & refresh influence
     if b.solver !== nothing && bar.G_save !== nothing
         copyto!(bar.G_save, b.solver.ws.G)
-        copyto!(bar.Vc_save, b.solver.ws.Vc)
+        full_virial && copyto!(bar.Vc_save, b.solver.ws.Vc)
     end
     if b.dsolver !== nothing && bar.dG_save !== nothing
         copyto!(bar.dG_save, b.dsolver.ws.G)
-        copyto!(bar.dVc_save, b.dsolver.ws.Vc)
+        full_virial && copyto!(bar.dVc_save, b.dsolver.ws.Vc)
     end
     _mc_scale_all!(run, bar, geom)
-    b.solver === nothing || ES.device_influence!(b.solver, geom)
-    b.dsolver === nothing || ES.device_dispersion_influence!(b.dsolver, geom)
+    b.solver === nothing || ES.device_influence!(b.solver, geom; virial_mode=vmode)
+    b.dsolver === nothing || ES.device_dispersion_influence!(b.dsolver, geom; virial_mode=vmode)
 
     # 6. Evaluate trial energy U_new = U(r_new, box_new) on GPU
     ws.box = trial_box
     old_necap = run.cluster === nothing ? 0 : run.cluster.eng.list.necap
-    # Buffered fixed-interval cluster list with small volume move (<= 0.5% linear scale):
-    # keep the outer (rc + skin) list intact and re-prune at the trial box, avoiding two full
-    # outer-list rebuilds per rejected MC attempt.
     fast_buffered = run.cluster !== nothing && !_host_forces(run) &&
                     run.cluster.eng.list.nstlist > 0 && !need_grid &&
                     abs(sx - 1.0) <= 0.005 && abs(sy - 1.0) <= 0.005 && abs(sz - 1.0) <= 0.005
     if fast_buffered
         cb = run.cluster; eng = cb.eng; r = run.r
-        CP._pack!(eng, r..., cb.q, cb.typ)
+        CP._pack_coords!(eng, r..., cb.q)
         CP.enqueue_prune!(eng, r...; mark=false)
         CP.enqueue_pairs!(eng, true, Val(false))
         CP.enqueue_scatter!(eng, r..., cb.q, run.f..., run.energy, run.virial, true)
@@ -2136,36 +3076,34 @@ function device_mc_barostat_attempt!(e, st)
     accepted = Array(view(bar.buf, Int(_MC_ACCEPTED):Int(_MC_ACCEPTED)))[1] != 0.0
 
     if accepted
-        # Accepted: (r, unwrap, f, Epot, Vglobal, geom) already hold exact new state!
         if st.rigid_water !== nothing
             RWC.save_reference!(st.rigid_water.workspace, run.r...)
         end
         if st.constraint_clusters !== nothing
             CC.save_reference!(st.constraint_clusters.workspace, run.r...)
         end
-        run.sample_hook !== nothing && run.sample_hook()
+        full_virial && run.sample_hook !== nothing && run.sample_hook()
     else
-        # Rejected: restore exact pre-trial state on GPU (O(1) D2D copies, no _influence_alias_kernel_)
         @cuda threads=1 blocks=1 _mc_restore_geom_kernel!(geom, bar.buf)
         @cuda threads=256 blocks=nblk _mc_save_state_kernel!(
             run.r..., run.f..., run.energy, bar.r_save..., bar.f_save..., bar.Epot_save)
         if bar.unwrap !== nothing
             @cuda threads=256 blocks=nblk _mc_copy3_kernel!(bar.unwrap..., bar.unwrap_save...)
         end
-        if bar.Vglobal_save !== nothing && b.Vglobal !== nothing
+        if full_virial && bar.Vglobal_save !== nothing && b.Vglobal !== nothing
             @cuda threads=6 blocks=1 _mc_copy_vglobal_kernel!(b.Vglobal, bar.Vglobal_save)
         end
         if b.solver !== nothing && bar.G_save !== nothing
             copyto!(b.solver.ws.G, bar.G_save)
-            copyto!(b.solver.ws.Vc, bar.Vc_save)
+            full_virial && copyto!(b.solver.ws.Vc, bar.Vc_save)
         elseif b.solver !== nothing
-            ES.device_influence!(b.solver, geom)
+            ES.device_influence!(b.solver, geom; virial_mode=vmode)
         end
         if b.dsolver !== nothing && bar.dG_save !== nothing
             copyto!(b.dsolver.ws.G, bar.dG_save)
-            copyto!(b.dsolver.ws.Vc, bar.dVc_save)
+            full_virial && copyto!(b.dsolver.ws.Vc, bar.dVc_save)
         elseif b.dsolver !== nothing
-            ES.device_dispersion_influence!(b.dsolver, geom)
+            ES.device_dispersion_influence!(b.dsolver, geom; virial_mode=vmode)
         end
 
         if _host_forces(run)
@@ -2176,15 +3114,12 @@ function device_mc_barostat_attempt!(e, st)
             run.cluster.eng.list.box = old_box
         end
 
-        # Restore neighbor list validity at (r_old, L_old)
         if run.cluster !== nothing
             L = run.cluster.eng.list
             if fast_buffered
-                # Outer list was untouched; only re-pack & re-prune working list at (r_old, old_box)
-                CP._pack!(run.cluster.eng, run.r..., run.cluster.q, run.cluster.typ)
+                CP._pack_coords!(run.cluster.eng, run.r..., run.cluster.q)
                 CP.enqueue_prune!(run.cluster.eng, run.r...; mark=false)
             elseif L.nstlist > 0
-                # Buffered fixed-interval list: rebuild immediately so e.fast sees valid pairs
                 CP.enqueue_build!(run.cluster.eng, run.r...)
                 while CP.ensure_capacity!(L)
                     CP.enqueue_build!(run.cluster.eng, run.r...)
@@ -2196,6 +3131,7 @@ function device_mc_barostat_attempt!(e, st)
                 CP.enqueue_prune!(run.cluster.eng, run.r...; mark=true)
                 if _has_mesh(run.cluster)
                     copyto!(run.cluster.order, CP.mesh_order(run.cluster.eng))
+                    _sync_mesh_perm!(run.cluster)
                 end
             else
                 CP.request_build!(L)
@@ -2209,7 +3145,7 @@ function device_mc_barostat_attempt!(e, st)
     end
 
     st.force_valid = true
-    st.energy_valid = true
+    st.energy_valid = full_virial
     e.moved = false
     _sync_pressure_control!(e, st)
     return accepted
