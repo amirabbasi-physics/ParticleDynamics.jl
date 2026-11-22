@@ -156,11 +156,24 @@ end
 
 Explicit `mesh`, or FFT-friendly dimensions from `mesh_spacing`.
 """
+# Above the 64-point compact SMEM FFT ceiling, cuFFT's R2C/C2R transform falls back to slow
+# multi-pass pack/postprocess kernels on odd sizes (e.g. 75 = 3×5²); prefer even smooth sizes.
+function _resolve_mesh_dim(n::Integer, P::Integer)
+    m = max(fft_friendly(n), Int(P))
+    if m > 64 && isodd(m)
+        m = fft_friendly(m + 1)
+        while isodd(m)
+            m = fft_friendly(m + 1)
+        end
+    end
+    return m
+end
+
 function resolve_mesh(spec::ElectrostaticsSpec, box::NTuple{3,<:Real})
     spec.mesh === nothing || return spec.mesh
     h = spec.mesh_spacing::Float64
     P = window_order(spec.window)
-    return ntuple(d -> max(fft_friendly(ceil(Int, box[d] / h - 1e-9)), P), 3)
+    return ntuple(d -> _resolve_mesh_dim(ceil(Int, box[d] / h - 1e-9), P), 3)
 end
 
 """

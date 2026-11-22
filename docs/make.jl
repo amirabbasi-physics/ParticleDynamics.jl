@@ -43,6 +43,6 @@ makedocs(
 if get(ENV, "CI", "false") == "true"
     deploydocs(
         repo="github.com/amirabbasi-physics/ParticleDynamics.jl",
-        devbranch="master",
+        devbranch="main",
     )
 end

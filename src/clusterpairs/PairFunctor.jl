@@ -58,16 +58,62 @@ function _chebyshev_to_monomial(c::AbstractVector{<:Real})
     return m
 end
 
+# Infer splitting tolerance from the radial split so Float32 force polynomials
+# stay >= 500x finer than the splitting error without unnecessary Horner terms.
+_split_tolerance(sp::ES.GaussianSplit, ::Any, rc::Float64) = ES._host_erfc(sp.alpha * rc)
+_split_tolerance(::ES.ProlateSplit, src::ES.ProlateCorrection, ::Float64) =
+    abs(src.pf(1.0)) / ES.prolate_l2_norm(src.pf)
+_split_tolerance(::ES.C2ProlateSplit, src::ES.ProlateCorrection, ::Float64) =
+    ES.generalized_prolate_sidelobe(src.pf)[1] / 0.30
+function _dispersion_split_tolerance(sp::ES.GaussianDispersionSplit, rc::Float64)
+    z = (sp.beta * rc)^2
+    return exp(-z) * (1.0 + z + 0.5 * z * z)
+end
+_split_tolerance(::ES.AbstractSplit, ::Any, ::Float64) = 5e-5
+_dispersion_split_tolerance(sp::ES.C2ProlateDispersionSplit, ::Float64) =
+    ES.generalized_prolate_sidelobe(sp.pf)[1] / 0.30
+_dispersion_split_tolerance(::ES.AbstractDispersionSplit, ::Float64) = 5e-5
+
+@inline _float32_poly_tol(split_tol::Float64) = clamp(split_tol / 500.0, 1e-7, 1e-6)
+
+# Minimum-degree monomial fit on [-1, 1] achieving relative error <= tol in both
+# Float64 Chebyshev evaluation and Float32 Horner evaluation (falls back to
+# `nothing` when degree > max_degree).
+function _fit_float32_monomial(f, tol::Float64; max_degree::Int=19)
+    check = [cos(pi * (k + 0.25) / 1024) for k in 0:1023]
+    fcheck = f.(check)
+    scale = max(maximum(abs, fcheck), floatmin(Float64))
+    thresh64 = tol * scale
+    thresh32 = max(tol, 3e-7) * scale
+    for deg in 2:max_degree
+        c = ES.chebyshev_fit(f, deg)
+        err64 = 0.0
+        @inbounds for i in eachindex(check)
+            e = abs(ES.chebyshev_eval(c, check[i]) - fcheck[i])
+            e > err64 && (err64 = e)
+        end
+        err64 <= thresh64 || continue
+        m = _chebyshev_to_monomial(c)
+        mt = Tuple(Float32.(m))
+        err32 = 0.0
+        @inbounds for i in eachindex(check)
+            e = abs(Float64(horner(mt, Float32(check[i]))) - fcheck[i])
+            e > err32 && (err32 = e)
+        end
+        err32 <= thresh32 && return m
+    end
+    return nothing
+end
+
 """
     coulomb_polynomial(split, C; T=Float32, cutoff=nothing, eshift=0, tol=nothing, energy_tol=nothing)
 
 Fit the long-range correction of an Ewald or prolate `split` on
 `[0, cutoff²]` (the split's own cutoff for prolates). Tolerances are relative
-to the largest value of each function. The Float32 defaults (`1e-7` for the
-force polynomial, `1e-8` for the energy polynomial, which only energy
-evaluations use) keep the pair force within ~1e-6 of `1/r³`, below the
-resolution of the summed Float32 forces; Float64 uses `1e-13` (Gaussian) and
-`1e-11` (prolate).
+to the largest value of each function. The Float32 force polynomial uses tolerance-aware fitting
+`clamp(split_tol / 500, 1e-7, 1e-6)` (keeping polynomial error ≥ 500× finer
+than the splitting error and pair forces within ~1–2e-6), while the energy
+polynomial uses `1e-8`; Float64 uses `1e-13` (Gaussian) and `1e-11` (prolate).
 """
 function coulomb_polynomial(split::ES.AbstractSplit, C::Real; T::Type=Float32, cutoff=nothing,
                             eshift::Real=0.0, tol=nothing, energy_tol=nothing)
@@ -75,15 +121,27 @@ function coulomb_polynomial(split::ES.AbstractSplit, C::Real; T::Type=Float32, c
     # evaluated by quadrature to ~1e-12, so its fit stops at 1e-11
     is_prolate = split isa ES.AnyProlateSplit
     f64tol = is_prolate ? 1e-11 : 1e-13
-    ftol = tol === nothing ? (T === Float64 ? f64tol : 1e-7) : Float64(tol)
-    etol = energy_tol === nothing ? (T === Float64 ? f64tol : 1e-8) : Float64(energy_tol)
     rc = cutoff === nothing ? (is_prolate ? split.cutoff : throw(ArgumentError("cutoff required"))) :
          Float64(cutoff)
     rc2 = rc^2
     s_of(x) = (x + 1.0) * rc2 / 2
     src = is_prolate ? ES.ProlateCorrection(split) : split
-    ce = ES.chebyshev_fit_adaptive(x -> -ES.long_range_correction(src, s_of(x))[1]; tol=etol)
-    cf = ES.chebyshev_fit_adaptive(x -> ES.long_range_correction(src, s_of(x))[2]; tol=ftol)
+    ftol = tol === nothing ? (T === Float64 ? f64tol : _float32_poly_tol(_split_tolerance(split, src, rc))) :
+           Float64(tol)
+    etol = energy_tol === nothing ? (T === Float64 ? f64tol : 1e-8) : Float64(energy_tol)
+    fe(x) = -ES.long_range_correction(src, s_of(x))[1]
+    ff(x) = ES.long_range_correction(src, s_of(x))[2]
+    if T === Float32
+        me = _fit_float32_monomial(fe, etol)
+        mf = _fit_float32_monomial(ff, ftol)
+        if me !== nothing && mf !== nothing
+            return CoulombPolynomial{Float32,length(me),length(mf),true}(
+                Float32(C), Float32(rc2), Float32(2 / rc2), Float32(eshift), true,
+                Tuple(Float32.(me)), Tuple(Float32.(mf)))
+        end
+    end
+    ce = ES.chebyshev_fit_adaptive(fe; tol=etol)
+    cf = ES.chebyshev_fit_adaptive(ff; tol=ftol)
     mono = T === Float32 && max(length(ce), length(cf)) <= 20
     pe = mono ? _chebyshev_to_monomial(ce) : ce
     pf = mono ? _chebyshev_to_monomial(cf) : cf
@@ -177,21 +235,34 @@ no_dispersion(::Type{T}) where {T} =
     dispersion_polynomial(split; T=Float32, cutoff=nothing, lb_switch_fraction=0.85, tol=nothing, energy_tol=nothing)
 
 Fit `Φ₆` and `−(1/r)dΦ₆/dr` of a dispersion split on `[0, r_c²]` (relative tolerances as
-[`coulomb_polynomial`](@ref): 1e-7/1e-8 in Float32, 1e-11 in Float64). Non-geometric
+[`coulomb_polynomial`](@ref): tolerance-aware `clamp(split_tol / 500, 1e-7, 1e-6)` for
+forces and `1e-8` for energies in Float32, `1e-11` in Float64). Non-geometric
 (Lorentz–Berthelot) residual `−(c6 − s6ᵢs6ⱼ)/r⁶` is C²-switched to zero on `[r_sw, r_c]`.
 """
 function dispersion_polynomial(split::ES.AbstractDispersionSplit; T::Type=Float32, cutoff=nothing,
                                lb_switch_fraction::Real=0.85, tol=nothing, energy_tol=nothing)
-    ftol = tol === nothing ? (T === Float64 ? 1e-11 : 1e-7) : Float64(tol)
-    etol = energy_tol === nothing ? (T === Float64 ? 1e-11 : 1e-8) : Float64(energy_tol)
     rc = cutoff === nothing ? (split isa ES.C2ProlateDispersionSplit ? split.cutoff :
                                throw(ArgumentError("cutoff required for a Gaussian dispersion split"))) : Float64(cutoff)
+    ftol = tol === nothing ? (T === Float64 ? 1e-11 : _float32_poly_tol(_dispersion_split_tolerance(split, rc))) :
+           Float64(tol)
+    etol = energy_tol === nothing ? (T === Float64 ? 1e-11 : 1e-8) : Float64(energy_tol)
     rc2 = rc^2
     rsw = Float64(lb_switch_fraction) * rc
     inv_dw = 1.0 / max(rc - rsw, 1e-12)
     s_of(x) = (x + 1.0) * rc2 / 2
-    ce = ES.chebyshev_fit_adaptive(x -> ES.dispersion_long_range_correction(split, s_of(x))[1]; tol=etol)
-    cf = ES.chebyshev_fit_adaptive(x -> ES.dispersion_long_range_correction(split, s_of(x))[2]; tol=ftol)
+    fe(x) = ES.dispersion_long_range_correction(split, s_of(x))[1]
+    ff(x) = ES.dispersion_long_range_correction(split, s_of(x))[2]
+    if T === Float32
+        me = _fit_float32_monomial(fe, etol)
+        mf = _fit_float32_monomial(ff, ftol)
+        if me !== nothing && mf !== nothing
+            return DispersionPolynomial{Float32,length(me),length(mf),true}(
+                Float32(rc2), Float32(2 / rc2), Float32(rsw), Float32(inv_dw), true,
+                Tuple(Float32.(me)), Tuple(Float32.(mf)))
+        end
+    end
+    ce = ES.chebyshev_fit_adaptive(fe; tol=etol)
+    cf = ES.chebyshev_fit_adaptive(ff; tol=ftol)
     mono = T === Float32 && max(length(ce), length(cf)) <= 20
     pe = mono ? _chebyshev_to_monomial(ce) : ce
     pf = mono ? _chebyshev_to_monomial(cf) : cf
@@ -301,28 +372,32 @@ end
             inr6 = SAME_RC ? inr_c : (r2 < disp.rc2)
             x6 = SAME_RC ? muladd(r2, coul.sx, -one(T)) : muladd(r2, disp.sx, -one(T))
             x_shared = x6
-            pf6 = poly_eval(disp, disp.pf, x6, Val(FAST))
-            ir8 = ir6 * rinv2
-            f12 = PREFOLD_LJ12 ? (c12 * ir6 * ir8) : (T(12) * c12 * ir6 * ir8)
-            f += ifelse(use, f12, zero(T))
-            f += ifelse(exl, ifelse(inr6, c6m * pf6, T(6) * c6m * ir8),
-                        ifelse(inr6, -c6m * (T(6) * ir8 - pf6), zero(T)))
-            if E
-                pe6 = poly_eval(disp, disp.pe, x6, Val(FAST))
-                e += ifelse(use, c12 * ir6 * ir6 - esh, zero(T))
-                e += ifelse(exl, ifelse(inr6, c6m * pe6, c6m * ir6), ifelse(inr6, -c6m * (ir6 - pe6), zero(T)))
-            end
-            if LJK != LJ_SEPARABLE
-                dc6 = c6 - c6m
-                t = clamp((r2 * rinv - disp.rsw) * disp.inv_dw, zero(T), one(T))
-                t2 = t * t
-                sw = one(T) + (t2 * t) * muladd(t, muladd(T(-6), t, T(15)), T(-10))
-                om = one(T) - t
-                dsw = T(-30) * t2 * om * om * disp.inv_dw
-                u0_dc = -dc6 * ir6
-                f0_dc = -T(6) * dc6 * ir8
-                f += ifelse(use & inr6, sw * f0_dc - (dsw * rinv) * u0_dc, zero(T))
-                E && (e += ifelse(use & inr6, sw * u0_dc, zero(T)))
+            if (c6m != zero(T)) | (c12 != zero(T)) | (c6 != zero(T))
+                pf6 = poly_eval(disp, disp.pf, x6, Val(FAST))
+                ir8 = ir6 * rinv2
+                f12 = PREFOLD_LJ12 ? (c12 * ir6 * ir8) : (T(12) * c12 * ir6 * ir8)
+                f += ifelse(use, f12, zero(T))
+                f += ifelse(exl, ifelse(inr6, c6m * pf6, T(6) * c6m * ir8),
+                            ifelse(inr6, -c6m * (T(6) * ir8 - pf6), zero(T)))
+                if E
+                    pe6 = poly_eval(disp, disp.pe, x6, Val(FAST))
+                    e += ifelse(use, c12 * ir6 * ir6 - esh, zero(T))
+                    e += ifelse(exl, ifelse(inr6, c6m * pe6, c6m * ir6), ifelse(inr6, -c6m * (ir6 - pe6), zero(T)))
+                end
+                if LJK != LJ_SEPARABLE
+                    dc6 = c6 - c6m
+                    if dc6 != zero(T)
+                        t = clamp((r2 * rinv - disp.rsw) * disp.inv_dw, zero(T), one(T))
+                        t2 = t * t
+                        sw = one(T) + (t2 * t) * muladd(t, muladd(T(-6), t, T(15)), T(-10))
+                        om = one(T) - t
+                        dsw = T(-30) * t2 * om * om * disp.inv_dw
+                        u0_dc = -dc6 * ir6
+                        f0_dc = -T(6) * dc6 * ir8
+                        f += ifelse(use & inr6, sw * f0_dc - (dsw * rinv) * u0_dc, zero(T))
+                        E && (e += ifelse(use & inr6, sw * u0_dc, zero(T)))
+                    end
+                end
             end
         elseif VDWMOD == 1
             r = r2 * rinv
@@ -382,6 +457,80 @@ end
         end
     end
     return f, e
+end
+
+# Streamlined force-only pair functor for non-excluded (`!hasx`) pairs inside the
+# maximum cutoff: eliminates exclusion predicates, mesh-exclusion selects, and
+# energy/virial bookkeeping from the unrolled fast path while supporting every
+# LJ model, VDWMOD switch, lattice dispersion split, and Coulomb polynomial.
+@inline function pair_force_plain(r2::T, rinv::T, qi::T, qj::T, c6::T, c12::T, lrc2::T,
+                                  coul::CoulombPolynomial{T}, ::Val{LJK}, ::Val{COUL},
+                                  disp::DispersionPolynomial{T}, ::Val{DISP},
+                                  c6m::T, ljsw::LJClusterSwitch{T,VDWMOD},
+                                  ::Val{PREFOLD_C}, ::Val{PREFOLD_LJ6}, ::Val{PREFOLD_LJ12},
+                                  ::Val{SAME_RC}, ::Val{FAST}) where {T,LJK,COUL,DISP,VDWMOD,PREFOLD_C,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC,FAST}
+    f = zero(T)
+    rinv2 = rinv * rinv
+    rinv3 = (COUL && FAST && LJK != LJ_NONE) ? (rinv * rinv2) : zero(T)
+    if LJK != LJ_NONE
+        ir6 = (COUL && FAST) ? (rinv3 * rinv3) : (rinv2 * rinv2 * rinv2)
+        if DISP
+            if (c6m != zero(T)) | (c12 != zero(T)) | (c6 != zero(T))
+                x6 = SAME_RC ? muladd(r2, coul.sx, -one(T)) : muladd(r2, disp.sx, -one(T))
+                pf6 = poly_eval(disp, disp.pf, x6, Val(FAST))
+                ir8 = ir6 * rinv2
+                f12 = PREFOLD_LJ12 ? (c12 * ir6 * ir8) : (T(12) * c12 * ir6 * ir8)
+                f = SAME_RC ? muladd(f12, one(T), -c6m * muladd(T(6), ir8, -pf6)) :
+                    (ifelse(r2 < lrc2, f12, zero(T)) + ifelse(r2 < disp.rc2, -c6m * muladd(T(6), ir8, -pf6), zero(T)))
+                if LJK != LJ_SEPARABLE
+                    dc6 = c6 - c6m
+                    if dc6 != zero(T)
+                        t = clamp((r2 * rinv - disp.rsw) * disp.inv_dw, zero(T), one(T))
+                        t2 = t * t
+                        sw = one(T) + (t2 * t) * muladd(t, muladd(T(-6), t, T(15)), T(-10))
+                        om = one(T) - t
+                        dsw = T(-30) * t2 * om * om * disp.inv_dw
+                        fdc = sw * (-T(6) * dc6 * ir8) - (dsw * rinv) * (-dc6 * ir6)
+                        f += (SAME_RC ? fdc : ifelse((r2 < lrc2) & (r2 < disp.rc2), fdc, zero(T)))
+                    end
+                end
+            end
+        elseif VDWMOD == 1
+            r = r2 * rinv
+            xs = max(r - ljsw.rsw, zero(T))
+            xs2 = xs * xs; xs3 = xs2 * xs
+            f0 = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
+                 (muladd(c12, ir6, -c6) * ir6 * rinv2) :
+                 ((T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2)
+            df = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
+                 (c12 * muladd(ljsw.B12, xs3, ljsw.A12 * xs2) - c6 * muladd(ljsw.B6, xs3, ljsw.A6 * xs2)) :
+                 (c12 * T(12) * muladd(ljsw.B12, xs3, ljsw.A12 * xs2) - c6 * T(6) * muladd(ljsw.B6, xs3, ljsw.A6 * xs2))
+            flj = f0 - df * rinv
+            f = SAME_RC ? flj : ifelse(r2 < lrc2, flj, zero(T))
+        elseif VDWMOD == 2
+            t = clamp((r2 * rinv - ljsw.rsw) * ljsw.inv_d, zero(T), one(T))
+            t2 = t * t
+            sw = one(T) + (t2 * t) * muladd(t, muladd(T(-6), t, T(15)), T(-10))
+            om = one(T) - t
+            dsw = T(-30) * t2 * om * om * ljsw.inv_d
+            flj = sw * ((T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2) - (dsw * rinv) * ((c12 * ir6 - c6) * ir6)
+            f = SAME_RC ? flj : ifelse(r2 < lrc2, flj, zero(T))
+        else
+            flj = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
+                  (muladd(c12, ir6, -c6) * ir6 * rinv2) :
+                  ((T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2)
+            f = SAME_RC ? flj : ifelse(r2 < lrc2, flj, zero(T))
+        end
+    end
+    if COUL
+        x = muladd(r2, coul.sx, -one(T))
+        pf = poly_eval(coul, coul.pf, x, Val(FAST))
+        r3 = (FAST && LJK != LJ_NONE) ? rinv3 : (rinv * rinv2)
+        fx = SAME_RC ? (r3 - pf) : ifelse(r2 < coul.rc2, r3 - pf, zero(T))
+        cq = PREFOLD_C ? (qi * qj) : (coul.C * (qi * qj))
+        f = muladd(cq, fx, f)
+    end
+    return f
 end
 
 """

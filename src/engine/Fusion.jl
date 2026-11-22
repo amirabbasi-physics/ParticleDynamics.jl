@@ -148,9 +148,9 @@ function _fused_prefix_kernel!(state,handle::UInt64,rx,ry,rz,vx,vy,vz,fx,fy,fz,
                 diagnostic && (state[NL.DN_REASON]=NL.DN_REASON_DISPLACEMENT)
             end
             _set_condition(handle,NL._device_rebuild_requested(state),Val(SET))
-            if csvr!==nothing   # every block's K is in: the Bussi update (bath 1)
-                kacc,nacc,target,tau,kinetic,exchange,scale,dof,seed,dtA,cdof,_,dr,iv=csvr
-                _csvr_bath_update!(1,kacc,nacc,target,tau,kinetic,exchange,scale,dof,state,seed,dtA,3.0,cdof,dr,iv)
+            if csvr!==nothing   # every block's K is in: the Bussi update (bath 1, precomputed draws)
+                kacc,nacc,target,tau,kinetic,exchange,scale,dof,_,dtA,cdof,_,dr,iv=csvr
+                _csvr_bath_update_precomputed!(1,kacc,nacc,target,tau,kinetic,exchange,scale,dof,state,dtA,3.0,cdof,dr,iv)
                 @inbounds dr[5]=Float64(state[NL.DN_STEP]+1)   # the side kernel draws for the next step
             end
         end
@@ -173,6 +173,25 @@ end
 enqueue_csvr_draws!(run;launch::Bool=true)=(th=run.thermostat; o=run.fusion;
     k=@cuda launch=false _csvr_draws_kernel!(o.draws,th.seed,th.cdof,length(run.r[1]));
     launch && k(o.draws,th.seed,th.cdof,length(run.r[1]);threads=1,blocks=1); nothing)
+
+# Seed the current step's Bussi draws (at run construction, non-graph steps, or after replay).
+function _csvr_draws_now_kernel!(dr,state,seed::UInt64,cdof,n::Int)
+    @inbounds begin
+        step=UInt64(state[NL.DN_STEP]); ndof=max(1,floor(Int,3.0*n-cdof[1]+0.5))
+        if dr[3]!=Float64(step) || dr[4]!=Float64(ndof)
+            r1,r2=_csvr_draws(seed,step,1,ndof)
+            dr[1]=r1; dr[2]=r2; dr[3]=Float64(step); dr[4]=Float64(ndof)
+        end
+    end
+    return nothing
+end
+function enqueue_csvr_draws_now!(run;launch::Bool=true)
+    (run.fusion===nothing || _fused_csvr(run)===nothing) && return nothing
+    th=run.thermostat; o=run.fusion
+    k=@cuda launch=false _csvr_draws_now_kernel!(o.draws,run.neighbors.state,th.seed,th.cdof,length(run.r[1]))
+    launch && k(o.draws,run.neighbors.state,th.seed,th.cdof,length(run.r[1]);threads=1,blocks=1)
+    return nothing
+end
 
 # charged (mesh) runs: CSVR in its own branch (`fused_mesh_graph`), not in the prefix
 _fused_csvr(run)=(run.thermostat isa CSVRData && run.mesh===nothing) ? (th=run.thermostat; T=eltype(run.r[1]);
@@ -383,8 +402,10 @@ function capture_fused_step(run;conditional::Bool=true,energy::Bool=false,sort::
         return CUDA.instantiate(fused_conditional_graph(run;energy,sort),GRAPH_FLAGS())
     end
     compile_fused_prefix!(run,UInt64(0),Val(false))
+    enqueue_csvr_draws_now!(run;launch=false)
     CUDA.synchronize()
     graph=NL.capture_graph() do
+        enqueue_csvr_draws_now!(run)
         enqueue_fused_prefix!(run,UInt64(0),Val(false))
         enqueue_rebuild!(run)
         fused_suffix!(run;energy)

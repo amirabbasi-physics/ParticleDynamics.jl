@@ -71,7 +71,7 @@ function resolve_mesh(spec::DispersionSpec, box::NTuple{3,<:Real})
     spec.mesh === nothing || return spec.mesh
     h = spec.mesh_spacing::Float64
     P = window_order(spec.window)
-    return ntuple(d -> max(fft_friendly(ceil(Int, box[d] / h - 1e-9)), P), 3)
+    return ntuple(d -> _resolve_mesh_dim(ceil(Int, box[d] / h - 1e-9), P), 3)
 end
 
 mutable struct DispersionSolver{T,ST,W<:MeshWorkspace}
@@ -269,11 +269,11 @@ function mesh_transform!(s::DispersionSolver{T}, rx, ry, rz, s6, compute_energy:
     part === :fft && @goto transforms
     part === :clear && (fill!(ws.grid, zero(T)); return nothing)
     part === :spread_only || fill!(ws.grid, zero(T))
-    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing && _smem_mesh_dense(N, K1, K2, K3, _stencil_order(s.stencil), _spread_tile_cap_int(T))
+    P = _stencil_order(s.stencil)
+    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing && _smem_mesh_dense(N, K1, K2, K3, P, _spread_tile_cap_int(T, P))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
-            @cuda threads=SPREAD_SMEM_THREADS blocks=nsmax _spread_supercluster_kernel!(
-                ws.grid_flat, rx, ry, rz, s6, perm, nsup, Lb, K1, K2, K3, s.stencil, _spread_tile_cap(T))
+            _launch_spread_supercluster!(ws.grid_flat, rx, ry, rz, s6, perm, nsup, Lb, K1, K2, K3, s.stencil, nsmax)
         end
     else
         @cuda threads=128 blocks=cld(N * MESH_LANES, 128) _spread_lines_kernel!(ws.grid_flat, rx, ry, rz, s6, order, Lb,
@@ -281,6 +281,11 @@ function mesh_transform!(s::DispersionSolver{T}, rx, ry, rz, s6, compute_energy:
     end
     (part === :spread || part === :spread_only) && return nothing
     @label transforms
+    if COMPACT_FFT[] && ws.compact_fft !== nothing
+        _compact_fft_solve_single!(ws.compact_fft, ws.grid_flat, ws.spec_flat,
+                                   ws.G, ws.Vc, ws.acc, compute_energy)
+        return nothing
+    end
     mul!(ws.spec, ws.plan_fwd, ws.grid)
     nmodes = Int32(length(ws.G))
     compute_energy && fill!(ws.acc, 0.0)

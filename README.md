@@ -8,7 +8,7 @@
 [![CI](https://github.com/amirabbasi-physics/ParticleDynamics.jl/actions/workflows/ci-cpu.yml/badge.svg)](https://github.com/amirabbasi-physics/ParticleDynamics.jl/actions/workflows/ci-cpu.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-`ParticleDynamics` is a GPU-native Julia package for particle-based simulations with CUDA, including native GPU long-range electrostatics (smooth PME, PPPM and Ewald summation with prolates) and integrations for MACE and Orb machine-learned interatomic potentials. It provides a high-level workflow API for building a particle system, attaching forces and methods, sampling observables, writing outputs, and running simulations without hand-written timestep loops. Every step runs on a device-resident CUDA-graph engine.
+`ParticleDynamics` is a GPU-native Julia package for particle-based simulations with CUDA, including native GPU long-range electrostatics (smooth PME, PPPM and Ewald summation with prolates, with native shared-memory 3D FFTs on compact meshes) and integrations for MACE and Orb machine-learned interatomic potentials. It provides a high-level workflow API for building a particle system, attaching forces and methods, sampling observables, writing outputs, and running simulations without hand-written timestep loops. Every step runs on a device-resident CUDA-graph engine with automatic K-step graph batching across un-sampled intervals (`step_many!` / `run!`).
 
 Beyond pair fluids and bead-spring polymers it covers typed bonded terms
 (bonds, angles, dihedrals, impropers), per-pair 1–4 LJ and Coulomb scaling,
@@ -21,7 +21,7 @@ semiisotropic / z Monte Carlo barostat and non-neutral stochastic cell rescaling
 
 ## Version
 
-The current version is **0.8.0**.
+The current version is **0.9.0**.
 For changes, see the [changelog](CHANGELOG.md),
 [integrator manual](docs/src/manual/integrators.md), and
 [force manual](docs/src/manual/forces.md).

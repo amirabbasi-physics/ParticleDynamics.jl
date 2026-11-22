@@ -67,8 +67,10 @@ even in mixed solute + water systems.
 
 For solute bonds involving hydrogen (`X–H`, `X–H₂`, `X–H₃`, `X–H₄`, plus general
 fallback clusters), `ConstraintClusters` partitions the constraint graph into
-independent analytical register-resident `Float64` clusters and provides
-hydrogen mass repartitioning (HMR) helpers for `4 fs` production timesteps:
+independent analytical register-resident `Float64` clusters evaluated in fused
+single-launch kernels that overlap concurrently with rigid-water integration
+inside CUDA graphs, and provides hydrogen mass repartitioning (HMR) helpers
+for `4 fs` production timesteps:
 
 ```julia
 h_cons, remaining_bonds = ConstraintClusters.extract_hbond_constraints(
@@ -119,9 +121,10 @@ coordinates with the cell and leave velocities unchanged. Both barostats run ful
 non-neutral charged systems under `StochasticCellRescaling`, where the uniform
 background energy `U_bg(V)` and virial `W_bg(V)` refresh dynamically on the
 device with zero graph recaptures). `MonteCarloBarostat` supports
-`:isotropic`, `:semiisotropic`, and `:z` coupling with BFS spanning-tree
-molecular center-of-mass scaling (`scale=:molecules`) to preserve rigid waters
-and `ConstraintClusters` exactly. Long-range electrostatics and lattice
+`:isotropic`, `:semiisotropic`, and `:z` coupling with parallel O(1)-pass
+shared-memory Euler-tour molecular center-of-mass scaling (`scale=:molecules`,
+with automatic level-BFS fallback for molecules larger than 4,096 atoms) to
+preserve rigid waters and `ConstraintClusters` exactly. Long-range electrostatics and lattice
 dispersion follow the cell: the mesh influence function, reciprocal virial, and
 background term update automatically at every cell change.
 Monte Carlo moves use a log-volume proposal with the `(N+1)` Jacobian;

@@ -42,7 +42,19 @@ end
     @test abs(fprime(1 - 2e-5)) < 1e-4                     # force derivative → 0 (C²)
 
     cw = ES.generalized_prolate_shape_for_tolerance(5e-5, 3)
-    for P in (6, 7, 8)
+    @test ES.max_c2_prolate_order(7.5) >= 4
+    @test ES.c2_window_resolved(4, 7.5, Float32) && ES.c2_window_resolved(4, 7.5, Float64)
+    w4 = ES.C2ProlateWindow(4, 7.5)
+    st4 = ES.device_stencil(w4, Float64)
+    @test st4 isa ES.ProlatePolyStencil{4,Float64,8,2}
+    for u in (0.17, 0.5, 3.83)
+        k0, wt, dw = ES.window_stencil(st4, u)
+        k0w, wtw = ES.window_weights(st4, u)
+        @test k0 == k0w && all(isapprox.(wt, wtw; atol=1e-15))
+        @test isapprox(sum(wt), 1.0; atol=1e-14)
+        @test isapprox(sum(dw), 0.0; atol=1e-13)
+    end
+    for P in (4, 6, 7, 8)
         P <= ES.max_c2_prolate_order(cw) || continue
         win = ES.C2ProlateWindow(P, cw)
         st = ES.device_stencil(win, Float64)
@@ -217,6 +229,71 @@ end
                 @test relrms(Fs1, Fs0) < step_tol
                 @test abs(Es1 - Es0) / max(abs(Es0), 1.0) < step_tol
                 @test maximum(abs, Ws1 .- Ws0) / max(norm(Ws0), 1.0) < step_tol
+            end
+        end
+    end
+end
+
+@testset "P = 4 C² prolate SMEM vs strided parity (single & dual)" begin
+    rng = MersenneTwister(41)
+    n, a = 8, 0.48
+    L = (n * a, n * a, n * a)
+    N = n^3
+    R = zeros(3, N)
+    idx = 0
+    for ix in 0:n-1, iy in 0:n-1, iz in 0:n-1
+        idx += 1
+        R[:, idx] .= ((ix, iy, iz) .+ 0.5) .* a .- L[1] / 2 .+ 0.14a .* (rand(rng, 3) .- 0.5)
+    end
+    q0 = [i % 7 == 0 ? 0.0 : (isodd(i) ? 0.5 : -0.5) for i in 1:N]
+    q0 .-= sum(q0) / N
+    rc = 0.85
+    mesh = (24, 24, 24)
+
+    function eval_p4(smem::Bool, ::Type{T}, with_disp::Bool, energy::Bool) where {T}
+        old_sp = ES.SPREAD_SMEM[]; old_ga = ES.GATHER_SMEM[]
+        ES.SPREAD_SMEM[] = smem; ES.GATHER_SMEM[] = smem
+        qT = T.(q0)
+        qs = sum(Float64, qT)
+        i0 = findfirst(!iszero, qT)
+        i0 !== nothing && (qT[i0] = T(Float64(qT[i0]) - qs))
+        try
+            st = build_simulation(; N=N, box=L, nonbonded=:lj, epsilon=0.65, sigma=0.3166, cutoff=rc, skin=0.12,
+                                  cap=Int32(256), precision=T === Float64 ? :f64 : :f32, spatial_reorder=false,
+                                  use_neighborlist=false, nonbonded_backend=:cluster, charges=qT, dt=1e-4)
+            copyto!(st.rx, T.(R[1, :])); copyto!(st.ry, T.(R[2, :])); copyto!(st.rz, T.(R[3, :]))
+            ef = ESP(coulomb_prefactor=138.935, real_cutoff=rc, tolerance=5e-4, continuity=:c2, mesh=mesh)
+            sp = electrostatics_spec(ef, T)
+            @test sp.window.order == 4
+            attach_electrostatics!(st, sp)
+            if with_disp
+                df = DispersionESP(real_cutoff=rc, tolerance=1e-3, mesh=mesh,
+                                   order=sp.window.order, window_shape=sp.window.shape)
+                attach_dispersion!(st, dispersion_spec(df, T))
+                @test ES.dual_mesh_compatible(st.electrostatics, st.dispersion)
+            end
+            SC.evaluate_forces_into_f!(st, energy)
+            F = Float64.(vcat(Array(st.fx)', Array(st.fy)', Array(st.fz)'))
+            E = energy ? Float64(SC.total_potential_energy(st)) : 0.0
+            w = virial_tensor(st)
+            W = energy ? [Float64(w.xx), Float64(w.yy), Float64(w.zz), Float64(w.xy), Float64(w.xz), Float64(w.yz)] : zeros(6)
+            return F, E, W
+        finally
+            ES.SPREAD_SMEM[] = old_sp; ES.GATHER_SMEM[] = old_ga
+            GC.gc(); CUDA.reclaim()
+        end
+    end
+
+    for (lbl, with_disp) in (("single P=4", false), ("dual P=4", true)),
+        (T, tol) in ((Float64, 1e-13), (Float32, 2e-6)),
+        energy in (false, true)
+        @testset "$lbl ($T, E=$energy)" begin
+            F1, E1, W1 = eval_p4(true, T, with_disp, energy)
+            F0, E0, W0 = eval_p4(false, T, with_disp, energy)
+            @test relrms(F1, F0) < tol
+            if energy
+                @test abs(E1 - E0) / max(abs(E0), 1.0) < tol
+                @test maximum(abs, W1 .- W0) / max(norm(W0), 1.0) < tol
             end
         end
     end
