@@ -30,12 +30,17 @@ using ..Definitions: periodic_delta, force_coordinate
 using ..Electrostatics
 const ES = Electrostatics
 
-export ClusterPairEngine, CoulombPolynomial, coulomb_polynomial, coulomb_reaction_field,
-       DispersionPolynomial, dispersion_polynomial
+export ClusterPairEngine, CellMatrixEngine, CELL_MATRIX, CL_ERR_BAND_CROSS,
+       CoulombPolynomial, coulomb_polynomial, coulomb_reaction_field,
+       DispersionPolynomial, dispersion_polynomial,
+       enqueue_prepare!, enqueue_pairs!, enqueue_unsort_scatter!, enqueue_exclusions!
 
 include("clusterpairs/PairFunctor.jl")
 include("clusterpairs/List.jl")
 include("clusterpairs/Kernels.jl")
+include("clusterpairs/CellMatrix.jl")
+include("clusterpairs/CellMatrixKernels.jl")
+include("clusterpairs/CellMatrixExclusions.jl")
 include("clusterpairs/Engine.jl")
 
 end # module ClusterPairs
