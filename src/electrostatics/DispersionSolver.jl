@@ -71,7 +71,7 @@ function resolve_mesh(spec::DispersionSpec, box::NTuple{3,<:Real})
     spec.mesh === nothing || return spec.mesh
     h = spec.mesh_spacing::Float64
     P = window_order(spec.window)
-    return ntuple(d -> max(fft_friendly(ceil(Int, box[d] / h - 1e-9)), P), 3)
+    return ntuple(d -> _resolve_mesh_dim(ceil(Int, box[d] / h - 1e-9), P), 3)
 end
 
 mutable struct DispersionSolver{T,ST,W<:MeshWorkspace}
@@ -269,11 +269,11 @@ function mesh_transform!(s::DispersionSolver{T}, rx, ry, rz, s6, compute_energy:
     part === :fft && @goto transforms
     part === :clear && (fill!(ws.grid, zero(T)); return nothing)
     part === :spread_only || fill!(ws.grid, zero(T))
-    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing && _smem_mesh_dense(N, K1, K2, K3, _stencil_order(s.stencil), _spread_tile_cap_int(T))
+    P = _stencil_order(s.stencil)
+    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing && _smem_mesh_dense(N, K1, K2, K3, P, _spread_tile_cap_int(T, P))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
-            @cuda threads=SPREAD_SMEM_THREADS blocks=nsmax _spread_supercluster_kernel!(
-                ws.grid_flat, rx, ry, rz, s6, perm, nsup, Lb, K1, K2, K3, s.stencil, _spread_tile_cap(T))
+            _launch_spread_supercluster!(ws.grid_flat, rx, ry, rz, s6, perm, nsup, Lb, K1, K2, K3, s.stencil, nsmax)
         end
     else
         @cuda threads=128 blocks=cld(N * MESH_LANES, 128) _spread_lines_kernel!(ws.grid_flat, rx, ry, rz, s6, order, Lb,
