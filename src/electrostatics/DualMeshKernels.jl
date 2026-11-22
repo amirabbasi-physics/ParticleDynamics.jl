@@ -1131,7 +1131,8 @@ end
 
 function dual_mesh_transform!(dw::DualMeshWorkspace{T}, sq::ElectrostaticsSolver{T}, sd::DispersionSolver{T},
                               rx, ry, rz, q, s6, compute_energy::Bool, order;
-                              geom=nothing, perm=nothing, nsup=nothing) where {T}
+                              geom=nothing, perm=nothing, nsup=nothing,
+                              virial::Bool=compute_energy) where {T}
     K1, K2, K3 = Int32.(dw.mesh)
     Lb = geom === nothing ? T.(sq.box) : geom
     N = length(rx)
@@ -1156,7 +1157,7 @@ function dual_mesh_transform!(dw::DualMeshWorkspace{T}, sq::ElectrostaticsSolver
     end
     if COMPACT_FFT[] && dw.compact_fft !== nothing
         _compact_fft_solve_dual!(dw.compact_fft, dw.grid2_flat, dw.spec2_flat,
-                                 sq.ws.G, sq.ws.Vc, sd.ws.G, sd.ws.Vc, dw.acc, compute_energy)
+                                 sq.ws.G, sq.ws.Vc, sd.ws.G, sd.ws.Vc, dw.acc, compute_energy; virial)
         return nothing
     end
     mul!(dw.spec2, dw.plan_fwd, dw.grid2)

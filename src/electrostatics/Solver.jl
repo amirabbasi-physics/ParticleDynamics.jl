@@ -313,7 +313,8 @@ short-range kernels.
 # :fft (transform, solve, inverse transform); the device engine overlaps the transforms with the
 # pair force and the clear with the list check.
 function mesh_transform!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, compute_energy::Bool, order;
-                         geom=nothing, part::Symbol=:all, xq=nothing, perm=nothing, nsup=nothing) where {T}
+                         geom=nothing, part::Symbol=:all, xq=nothing, perm=nothing, nsup=nothing,
+                         virial::Bool=compute_energy) where {T}
     ws = s.ws
     K1, K2, K3 = Int32.(ws.mesh)
     # the box: a device geometry vector (engine runs, graphs stay valid when it changes)
@@ -337,7 +338,7 @@ function mesh_transform!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, compute_ener
     @label transforms
     if !is_ik(s) && COMPACT_FFT[] && ws.compact_fft !== nothing
         _compact_fft_solve_single!(ws.compact_fft, ws.grid_flat, ws.spec_flat,
-                                   ws.G, ws.Vc, ws.acc, compute_energy)
+                                   ws.G, ws.Vc, ws.acc, compute_energy; virial)
         return nothing
     end
     mul!(ws.spec, ws.plan_fwd, ws.grid)

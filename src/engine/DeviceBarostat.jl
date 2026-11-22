@@ -2453,7 +2453,7 @@ function _append_mc_energy_step!(graph::CUDA.CuGraph, deps, run, b;
         early || _mc_enqueue_scatter_energy!(eng, r..., b.q, run.f..., run.energy, run.virial; add=false)
     end
     mesh_fn = !_has_mesh(b) ? nothing : () -> begin
-        _mesh_transform!(b, r, true, b.spread_order; geom)
+        _mesh_transform!(b, r, true, b.spread_order; geom, virial=false)
         early && _mesh_gather!(b, r, run.f, run.energy, false, b.order; geom, set=true)
     end
     side_fn = sidebath ? (() -> enqueue_rw_bath!(run)) : nothing
@@ -2864,7 +2864,7 @@ function _capture_mc_fast_graph(run, bar::DeviceMonteCarloBarostat)
             end, CCm.CUgraphNode[]))
         end
         n_mesh = NL._add_child_graph!(body_trial, NL.capture_graph() do
-            _mesh_transform!(cb, r, true, cb.spread_order; geom)
+            _mesh_transform!(cb, r, true, cb.spread_order; geom, virial=false)
             early && _mesh_gather!(cb, r, run.f, run.energy, false, cb.order; geom, set=true)
         end, CCm.CUgraphNode[scale_deps..., infl_deps...])
         push!(tdeps, n_mesh)
@@ -3033,7 +3033,7 @@ function _device_mc_barostat_fallback_core!(e, st; full_virial::Bool=true)
         CP.enqueue_pairs!(eng, true, Val(false))
         CP.enqueue_scatter!(eng, r..., cb.q, run.f..., run.energy, run.virial, true)
         if _has_mesh(cb)
-            _mesh_transform!(cb, r, true, cb.spread_order; geom=ws.geom)
+            _mesh_transform!(cb, r, true, cb.spread_order; geom=ws.geom, virial=full_virial)
             _mesh_gather!(cb, r, run.f, run.energy, true, cb.order; geom=ws.geom)
         end
         features_after_force!(run; energy=true)

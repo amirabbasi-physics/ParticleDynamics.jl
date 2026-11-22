@@ -202,12 +202,12 @@ end
 
 # Mesh transforms (Coulomb, then dispersion) and gathers. With both meshes the dispersion gather adds
 # to the Coulomb one (`set` applies to the first gather only) and adds its virial to the global one.
-function _mesh_transform!(b::ClusterBackend,r,e::Bool,order;geom=nothing)
+function _mesh_transform!(b::ClusterBackend,r,e::Bool,order;geom=nothing,virial::Bool=e)
     perm=ES.SPREAD_SMEM[] ? b.perm : nothing
     nsup=ES.SPREAD_SMEM[] ? b.nsup : nothing
-    b.dual===nothing || return ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom,perm,nsup)
-    b.solver===nothing || ES.mesh_transform!(b.solver,r...,b.q,e,order;geom,perm,nsup)
-    b.dsolver===nothing || ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom,perm,nsup)
+    b.dual===nothing || return ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom,perm,nsup,virial)
+    b.solver===nothing || ES.mesh_transform!(b.solver,r...,b.q,e,order;geom,perm,nsup,virial)
+    b.dsolver===nothing || ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom,perm,nsup,virial)
     return nothing
 end
 function _mesh_gather!(b::ClusterBackend,r,f,energy,e::Bool,order;geom=nothing,set::Bool=false)
