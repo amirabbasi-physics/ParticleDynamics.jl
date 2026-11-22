@@ -423,22 +423,53 @@ function run!(sim, stage::Stage)
         sim.lowlevel_integrator = local_spec
         _maybe_print_stage_banner(stage, local_dt)
         write_initial_frames!(sim)
-        for _ in 1:stage.steps
-            next_step = st.step + 1
-            compute_energy = _stage_compute_energy(sim, stage, next_step)
-            step!(st, local_spec, local_dt; compute_energy=compute_energy)
-            sim.metadata[:workflow_time] = _workflow_time(sim) + local_dt
-            executed += 1
-            _barostat_event!(sim, st)
+        bctx = get(sim.metadata, :barostat_context, nothing)
+        host_baro = bctx !== nothing
+        wctxs = _writer_contexts(sim)
+        max_chunk = isfinite(stage.max_seconds) ? 100 : stage.steps
+        while executed < stage.steps
+            rem = stage.steps - executed
+            plain_chunk = 0
+            if stage.compute_energy !== true
+                lim = min(rem, max_chunk)
+                base_step = st.step
+                while plain_chunk < lim
+                    s = base_step + plain_chunk + 1
+                    hit = host_baro && (s % bctx.interval == 0)
+                    if !hit
+                        for ctx in wctxs
+                            if schedule_matches(ctx.schedule, s)
+                                hit = true
+                                break
+                            end
+                        end
+                    end
+                    hit && break
+                    plain_chunk += 1
+                end
+            end
 
-            output_status = write_scheduled_outputs!(sim, st.step)
-            output_status.interval_consumed && _reset_interval_buffers!(sim)
-            if output_status.wrote_any
-                interval_elapsed_s = (time_ns() - last_report_ns) / 1.0e9
-                interval_steps = st.step - last_report_step
-                _maybe_print_stage_interval(stage, executed, stage.steps, interval_steps, interval_elapsed_s)
-                last_report_ns = time_ns()
-                last_report_step = st.step
+            if plain_chunk >= 2
+                SimulationCore.step_many!(st, local_spec, local_dt, plain_chunk; compute_energy=false)
+                sim.metadata[:workflow_time] = _workflow_time(sim) + plain_chunk * local_dt
+                executed += plain_chunk
+            else
+                next_step = st.step + 1
+                compute_energy = _stage_compute_energy(sim, stage, next_step)
+                step!(st, local_spec, local_dt; compute_energy=compute_energy)
+                sim.metadata[:workflow_time] = _workflow_time(sim) + local_dt
+                executed += 1
+                _barostat_event!(sim, st)
+
+                output_status = write_scheduled_outputs!(sim, st.step)
+                output_status.interval_consumed && _reset_interval_buffers!(sim)
+                if output_status.wrote_any
+                    interval_elapsed_s = (time_ns() - last_report_ns) / 1.0e9
+                    interval_steps = st.step - last_report_step
+                    _maybe_print_stage_interval(stage, executed, stage.steps, interval_steps, interval_elapsed_s)
+                    last_report_ns = time_ns()
+                    last_report_step = st.step
+                end
             end
 
             if (time_ns() - t0_ns) / 1.0e9 >= stage.max_seconds

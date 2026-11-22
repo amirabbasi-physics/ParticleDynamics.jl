@@ -23,15 +23,21 @@ using StaticArrays
 import ..Definitions
 
 # ==============================================================================
-# Allocation-free Float64 local algebra (CPU and CUDA device)
+# Allocation-free local algebra (parametric precision P ∈ {Float32, Float64}; CPU & CUDA)
 # ==============================================================================
 
-@inline function _dot3(a::SVector{3,Float64}, b::SVector{3,Float64})
-    return a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+"""Use Float64 internal arithmetic for ConstraintClusters even when state buffers
+are Float32. Default `false` uses native `T` (`Float32` in local origin-centered
+coordinates ~0.1 nm where 1 ULP ≈ 6e-9 nm, 40× finer than Float32 global coordinate
+storage; `Float64` states always run in Float64)."""
+const CONSTRAINT_F64 = Ref(false)
+
+@inline function _dot3(a::SVector{3,P}, b::SVector{3,P}) where {P<:AbstractFloat}
+    return muladd(a[1], b[1], muladd(a[2], b[2], a[3] * b[3]))
 end
 
-@inline function _cross3(a::SVector{3,Float64}, b::SVector{3,Float64})
-    return SVector{3,Float64}(
+@inline function _cross3(a::SVector{3,P}, b::SVector{3,P}) where {P<:AbstractFloat}
+    return SVector{3,P}(
         a[2] * b[3] - a[3] * b[2],
         a[3] * b[1] - a[1] * b[3],
         a[1] * b[2] - a[2] * b[1],
@@ -42,6 +48,10 @@ end
     return dx - round(dx / L) * L
 end
 
+@inline function _mic_inv(dx::P, L::P, invL::P) where {P<:AbstractFloat}
+    return dx - round(dx * invL) * L
+end
+
 @inline function _mic3(v::SVector{3,Float64}, box::NTuple{3,Float64})
     return SVector{3,Float64}(
         _mic64(v[1], box[1]),
@@ -50,42 +60,84 @@ end
     )
 end
 
+@inline function _mic3_inv(v::SVector{3,P}, box::NTuple{3,P}, inv_box::NTuple{3,P}) where {P<:AbstractFloat}
+    return SVector{3,P}(
+        _mic_inv(v[1], box[1], inv_box[1]),
+        _mic_inv(v[2], box[2], inv_box[2]),
+        _mic_inv(v[3], box[3], inv_box[3]),
+    )
+end
+
+@inline function _load_inv_box(L::NTuple{3,P}) where {P<:AbstractFloat}
+    sinv = CuStaticSharedArray(P, 3)
+    tid = threadIdx().x
+    @inbounds if blockDim().x >= Int32(3)
+        tid == Int32(1) && (sinv[1] = inv(L[1]))
+        tid == Int32(2) && (sinv[2] = inv(L[2]))
+        tid == Int32(3) && (sinv[3] = inv(L[3]))
+    elseif tid == Int32(1)
+        sinv[1] = inv(L[1]); sinv[2] = inv(L[2]); sinv[3] = inv(L[3])
+    end
+    sync_threads()
+    return @inbounds (sinv[1], sinv[2], sinv[3])
+end
+
+@inline function _cc_latch!(latch_cfg)
+    state, err_idx, err_code = latch_cfg
+    @inbounds state[err_idx] == Int64(0) && (state[err_idx] = err_code)
+    return nothing
+end
+
 @inline function _load3(rx::AbstractVector{T}, ry::AbstractVector{T}, rz::AbstractVector{T}, j::Int32) where {T}
     return SVector{3,Float64}(Float64(rx[j]), Float64(ry[j]), Float64(rz[j]))
 end
 
-@inline function _solve2(a11::Float64, a12::Float64, a21::Float64, a22::Float64,
-                         r1::Float64, r2::Float64)
+@inline function _load3p(::Type{P}, rx::AbstractVector{T}, ry::AbstractVector{T}, rz::AbstractVector{T}, j::Int32) where {P<:AbstractFloat,T}
+    return SVector{3,P}(P(rx[j]), P(ry[j]), P(rz[j]))
+end
+
+@inline function _det_well_conditioned(det::Float64, scale2::Float64)
+    return isfinite(det) && isfinite(scale2) &&
+           ((scale2 > 1e-250 && scale2 < 1e250) ? (det * det > 1e-28 * scale2) : (abs(det) > 1e-14 * sqrt(scale2)))
+end
+
+@inline function _det_well_conditioned(det::Float32, scale2::Float32)
+    return isfinite(det) && isfinite(scale2) &&
+           ((scale2 > 1f-30 && scale2 < 1f30) ? (det * det > 1f-12 * scale2) : (abs(det) > 1f-6 * sqrt(scale2)))
+end
+
+@inline function _solve2(a11::P, a12::P, a21::P, a22::P,
+                         r1::P, r2::P) where {P<:AbstractFloat}
     det = a11 * a22 - a12 * a21
-    scale = sqrt((a11 * a11 + a12 * a12) * (a21 * a21 + a22 * a22))
-    ok = isfinite(det) && isfinite(scale) && abs(det) > 1e-14 * scale
-    ok || return 0.0, 0.0, false
-    invdet = 1.0 / det
+    scale2 = (a11 * a11 + a12 * a12) * (a21 * a21 + a22 * a22)
+    ok = _det_well_conditioned(det, scale2)
+    ok || return zero(P), zero(P), false
+    invdet = inv(det)
     x1 = (a22 * r1 - a12 * r2) * invdet
     x2 = (a11 * r2 - a21 * r1) * invdet
     return x1, x2, isfinite(x1) && isfinite(x2)
 end
 
-@inline function _solve3(r1::SVector{3,Float64}, r2::SVector{3,Float64},
-                         r3::SVector{3,Float64}, rhs::SVector{3,Float64})
-    c1 = SVector{3,Float64}(r1[1], r2[1], r3[1])
-    c2 = SVector{3,Float64}(r1[2], r2[2], r3[2])
-    c3 = SVector{3,Float64}(r1[3], r2[3], r3[3])
+@inline function _solve3(r1::SVector{3,P}, r2::SVector{3,P},
+                         r3::SVector{3,P}, rhs::SVector{3,P}) where {P<:AbstractFloat}
+    c1 = SVector{3,P}(r1[1], r2[1], r3[1])
+    c2 = SVector{3,P}(r1[2], r2[2], r3[2])
+    c3 = SVector{3,P}(r1[3], r2[3], r3[3])
     c23 = _cross3(c2, c3)
     det = _dot3(c1, c23)
-    scale = sqrt(_dot3(r1, r1) * _dot3(r2, r2) * _dot3(r3, r3))
-    ok = isfinite(det) && isfinite(scale) && abs(det) > 1e-14 * scale
-    ok || return SVector{3,Float64}(0.0, 0.0, 0.0), false
-    invdet = 1.0 / det
+    scale2 = _dot3(r1, r1) * _dot3(r2, r2) * _dot3(r3, r3)
+    ok = _det_well_conditioned(det, scale2)
+    ok || return SVector{3,P}(zero(P), zero(P), zero(P)), false
+    invdet = inv(det)
     x1 = _dot3(rhs, c23) * invdet
     x2 = _dot3(rhs, _cross3(c3, c1)) * invdet
     x3 = _dot3(rhs, _cross3(c1, c2)) * invdet
-    return SVector{3,Float64}(x1, x2, x3), isfinite(x1) && isfinite(x2) && isfinite(x3)
+    return SVector{3,P}(x1, x2, x3), isfinite(x1) && isfinite(x2) && isfinite(x3)
 end
 
-@inline function _solve4(r1::SVector{4,Float64}, r2::SVector{4,Float64},
-                         r3::SVector{4,Float64}, r4::SVector{4,Float64},
-                         rhs::SVector{4,Float64})
+@inline function _solve4(r1::SVector{4,P}, r2::SVector{4,P},
+                         r3::SVector{4,P}, r4::SVector{4,P},
+                         rhs::SVector{4,P}) where {P<:AbstractFloat}
     s0 = r1[1] * r2[2] - r2[1] * r1[2]
     s1 = r1[1] * r2[3] - r2[1] * r1[3]
     s2 = r1[1] * r2[4] - r2[1] * r1[4]
@@ -105,11 +157,11 @@ end
     n2 = r2[1]*r2[1] + r2[2]*r2[2] + r2[3]*r2[3] + r2[4]*r2[4]
     n3 = r3[1]*r3[1] + r3[2]*r3[2] + r3[3]*r3[3] + r3[4]*r3[4]
     n4 = r4[1]*r4[1] + r4[2]*r4[2] + r4[3]*r4[3] + r4[4]*r4[4]
-    scale = sqrt(n1 * n2 * n3 * n4)
-    ok = isfinite(det) && isfinite(scale) && abs(det) > 1e-14 * scale
-    ok || return SVector{4,Float64}(0.0, 0.0, 0.0, 0.0), false
+    scale2 = n1 * n2 * n3 * n4
+    ok = _det_well_conditioned(det, scale2)
+    ok || return SVector{4,P}(zero(P), zero(P), zero(P), zero(P)), false
 
-    invdet = 1.0 / det
+    invdet = inv(det)
     x1 = (( r2[2]*c5 - r2[3]*c4 + r2[4]*c3) * rhs[1] +
           (-r1[2]*c5 + r1[3]*c4 - r1[4]*c3) * rhs[2] +
           ( r4[2]*s5 - r4[3]*s4 + r4[4]*s3) * rhs[3] +
@@ -126,23 +178,23 @@ end
           ( r1[1]*c3 - r1[2]*c1 + r1[3]*c0) * rhs[2] +
           (-r4[1]*s3 + r4[2]*s1 - r4[3]*s0) * rhs[3] +
           ( r3[1]*s3 - r3[2]*s1 + r3[3]*s0) * rhs[4]) * invdet
-    return SVector{4,Float64}(x1, x2, x3, x4),
+    return SVector{4,P}(x1, x2, x3, x4),
            isfinite(x1) && isfinite(x2) && isfinite(x3) && isfinite(x4)
 end
 
 # ------------------------------------------------------------------------------
-# Star cluster SHAKE solvers (k = 1, 2, 3, 4) in Float64
+# Star cluster SHAKE solvers (k = 1, 2, 3, 4) in parametric precision P
 # ------------------------------------------------------------------------------
 
-@inline function shake_star1(b1::SVector{3,Float64},
-                             tc::SVector{3,Float64}, th1::SVector{3,Float64},
-                             wc::Float64, w1::Float64, d1_sq::Float64)
+@inline function shake_star1(b1::SVector{3,P},
+                             tc::SVector{3,P}, th1::SVector{3,P},
+                             wc::P, w1::P, d1_sq::P) where {P<:AbstractFloat}
     d0 = tc - th1
     a = _dot3(b1, b1)
     p = _dot3(d0, b1)
     q = _dot3(d0, d0) - d1_sq
     disc = p * p - a * q
-    if !(isfinite(disc) && disc >= 0.0 && p > 0.0 && a > 0.0)
+    if !(isfinite(disc) && disc >= zero(P) && p > zero(P) && a > zero(P))
         return tc, th1, false
     end
     s = -q / (p + sqrt(disc))
@@ -153,21 +205,22 @@ end
     return xc, xh1, true
 end
 
-@inline function shake_star2(b1::SVector{3,Float64}, b2::SVector{3,Float64},
-                             tc::SVector{3,Float64}, th1::SVector{3,Float64}, th2::SVector{3,Float64},
-                             wc::Float64, w1::Float64, w2::Float64,
-                             d1_sq::Float64, d2_sq::Float64,
-                             tol::Float64, maxiter::Int32)
+@inline function shake_star2(b1::SVector{3,P}, b2::SVector{3,P},
+                             tc::SVector{3,P}, th1::SVector{3,P}, th2::SVector{3,P},
+                             wc::P, w1::P, w2::P,
+                             d1_sq::P, d2_sq::P,
+                             tol::P, maxiter::Int32) where {P<:AbstractFloat}
     xc = tc; xh1 = th1; xh2 = th2
+    t1 = tol * d1_sq; t2 = tol * d2_sq
     for it in Int32(0):maxiter
         d1 = xc - xh1; d2 = xc - xh2
         r1_sq = _dot3(d1, d1); r2_sq = _dot3(d2, d2)
-        err = max(abs(r1_sq / d1_sq - 1.0), abs(r2_sq / d2_sq - 1.0))
-        isfinite(err) || return tc, th1, th2, false
-        err <= tol && return xc, xh1, xh2, true
+        e1 = abs(r1_sq - d1_sq); e2 = abs(r2_sq - d2_sq)
+        (isfinite(e1) & isfinite(e2)) || return tc, th1, th2, false
+        (e1 <= t1 && e2 <= t2) && return xc, xh1, xh2, true
         it == maxiter && break
-        rhs1 = 0.5 * (d1_sq - r1_sq)
-        rhs2 = 0.5 * (d2_sq - r2_sq)
+        rhs1 = P(0.5) * (d1_sq - r1_sq)
+        rhs2 = P(0.5) * (d2_sq - r2_sq)
         a11 = (wc + w1) * _dot3(d1, b1); a12 = wc * _dot3(d1, b2)
         a21 = wc * _dot3(d2, b1);        a22 = (wc + w2) * _dot3(d2, b2)
         lam1, lam2, ok = _solve2(a11, a12, a21, a22, rhs1, rhs2)
@@ -179,24 +232,25 @@ end
     return tc, th1, th2, false
 end
 
-@inline function shake_star3(b1::SVector{3,Float64}, b2::SVector{3,Float64}, b3::SVector{3,Float64},
-                             tc::SVector{3,Float64}, th1::SVector{3,Float64},
-                             th2::SVector{3,Float64}, th3::SVector{3,Float64},
-                             wc::Float64, w1::Float64, w2::Float64, w3::Float64,
-                             d1_sq::Float64, d2_sq::Float64, d3_sq::Float64,
-                             tol::Float64, maxiter::Int32)
+@inline function shake_star3(b1::SVector{3,P}, b2::SVector{3,P}, b3::SVector{3,P},
+                             tc::SVector{3,P}, th1::SVector{3,P},
+                             th2::SVector{3,P}, th3::SVector{3,P},
+                             wc::P, w1::P, w2::P, w3::P,
+                             d1_sq::P, d2_sq::P, d3_sq::P,
+                             tol::P, maxiter::Int32) where {P<:AbstractFloat}
     xc = tc; xh1 = th1; xh2 = th2; xh3 = th3
+    t1 = tol * d1_sq; t2 = tol * d2_sq; t3 = tol * d3_sq
     for it in Int32(0):maxiter
         d1 = xc - xh1; d2 = xc - xh2; d3 = xc - xh3
         r1_sq = _dot3(d1, d1); r2_sq = _dot3(d2, d2); r3_sq = _dot3(d3, d3)
-        err = max(max(abs(r1_sq / d1_sq - 1.0), abs(r2_sq / d2_sq - 1.0)), abs(r3_sq / d3_sq - 1.0))
-        isfinite(err) || return tc, th1, th2, th3, false
-        err <= tol && return xc, xh1, xh2, xh3, true
+        e1 = abs(r1_sq - d1_sq); e2 = abs(r2_sq - d2_sq); e3 = abs(r3_sq - d3_sq)
+        (isfinite(e1) & isfinite(e2) & isfinite(e3)) || return tc, th1, th2, th3, false
+        (e1 <= t1 && e2 <= t2 && e3 <= t3) && return xc, xh1, xh2, xh3, true
         it == maxiter && break
-        rhs = SVector{3,Float64}(0.5 * (d1_sq - r1_sq), 0.5 * (d2_sq - r2_sq), 0.5 * (d3_sq - r3_sq))
-        row1 = SVector{3,Float64}((wc + w1) * _dot3(d1, b1), wc * _dot3(d1, b2), wc * _dot3(d1, b3))
-        row2 = SVector{3,Float64}(wc * _dot3(d2, b1), (wc + w2) * _dot3(d2, b2), wc * _dot3(d2, b3))
-        row3 = SVector{3,Float64}(wc * _dot3(d3, b1), wc * _dot3(d3, b2), (wc + w3) * _dot3(d3, b3))
+        rhs = SVector{3,P}(P(0.5) * (d1_sq - r1_sq), P(0.5) * (d2_sq - r2_sq), P(0.5) * (d3_sq - r3_sq))
+        row1 = SVector{3,P}((wc + w1) * _dot3(d1, b1), wc * _dot3(d1, b2), wc * _dot3(d1, b3))
+        row2 = SVector{3,P}(wc * _dot3(d2, b1), (wc + w2) * _dot3(d2, b2), wc * _dot3(d2, b3))
+        row3 = SVector{3,P}(wc * _dot3(d3, b1), wc * _dot3(d3, b2), (wc + w3) * _dot3(d3, b3))
         lam, ok = _solve3(row1, row2, row3, rhs)
         ok || return tc, th1, th2, th3, false
         xc  = xc  + wc * (lam[1] * b1 + lam[2] * b2 + lam[3] * b3)
@@ -207,28 +261,29 @@ end
     return tc, th1, th2, th3, false
 end
 
-@inline function shake_star4(b1::SVector{3,Float64}, b2::SVector{3,Float64},
-                             b3::SVector{3,Float64}, b4::SVector{3,Float64},
-                             tc::SVector{3,Float64}, th1::SVector{3,Float64},
-                             th2::SVector{3,Float64}, th3::SVector{3,Float64}, th4::SVector{3,Float64},
-                             wc::Float64, w1::Float64, w2::Float64, w3::Float64, w4::Float64,
-                             d1_sq::Float64, d2_sq::Float64, d3_sq::Float64, d4_sq::Float64,
-                             tol::Float64, maxiter::Int32)
+@inline function shake_star4(b1::SVector{3,P}, b2::SVector{3,P},
+                             b3::SVector{3,P}, b4::SVector{3,P},
+                             tc::SVector{3,P}, th1::SVector{3,P},
+                             th2::SVector{3,P}, th3::SVector{3,P}, th4::SVector{3,P},
+                             wc::P, w1::P, w2::P, w3::P, w4::P,
+                             d1_sq::P, d2_sq::P, d3_sq::P, d4_sq::P,
+                             tol::P, maxiter::Int32) where {P<:AbstractFloat}
     xc = tc; xh1 = th1; xh2 = th2; xh3 = th3; xh4 = th4
+    t1 = tol * d1_sq; t2 = tol * d2_sq; t3 = tol * d3_sq; t4 = tol * d4_sq
     for it in Int32(0):maxiter
         d1 = xc - xh1; d2 = xc - xh2; d3 = xc - xh3; d4 = xc - xh4
         r1_sq = _dot3(d1, d1); r2_sq = _dot3(d2, d2); r3_sq = _dot3(d3, d3); r4_sq = _dot3(d4, d4)
-        err = max(max(abs(r1_sq / d1_sq - 1.0), abs(r2_sq / d2_sq - 1.0)),
-                  max(abs(r3_sq / d3_sq - 1.0), abs(r4_sq / d4_sq - 1.0)))
-        isfinite(err) || return tc, th1, th2, th3, th4, false
-        err <= tol && return xc, xh1, xh2, xh3, xh4, true
+        e1 = abs(r1_sq - d1_sq); e2 = abs(r2_sq - d2_sq)
+        e3 = abs(r3_sq - d3_sq); e4 = abs(r4_sq - d4_sq)
+        (isfinite(e1) & isfinite(e2) & isfinite(e3) & isfinite(e4)) || return tc, th1, th2, th3, th4, false
+        (e1 <= t1 && e2 <= t2 && e3 <= t3 && e4 <= t4) && return xc, xh1, xh2, xh3, xh4, true
         it == maxiter && break
-        rhs = SVector{4,Float64}(0.5 * (d1_sq - r1_sq), 0.5 * (d2_sq - r2_sq),
-                                 0.5 * (d3_sq - r3_sq), 0.5 * (d4_sq - r4_sq))
-        row1 = SVector{4,Float64}((wc + w1) * _dot3(d1, b1), wc * _dot3(d1, b2), wc * _dot3(d1, b3), wc * _dot3(d1, b4))
-        row2 = SVector{4,Float64}(wc * _dot3(d2, b1), (wc + w2) * _dot3(d2, b2), wc * _dot3(d2, b3), wc * _dot3(d2, b4))
-        row3 = SVector{4,Float64}(wc * _dot3(d3, b1), wc * _dot3(d3, b2), (wc + w3) * _dot3(d3, b3), wc * _dot3(d3, b4))
-        row4 = SVector{4,Float64}(wc * _dot3(d4, b1), wc * _dot3(d4, b2), wc * _dot3(d4, b3), (wc + w4) * _dot3(d4, b4))
+        rhs = SVector{4,P}(P(0.5) * (d1_sq - r1_sq), P(0.5) * (d2_sq - r2_sq),
+                           P(0.5) * (d3_sq - r3_sq), P(0.5) * (d4_sq - r4_sq))
+        row1 = SVector{4,P}((wc + w1) * _dot3(d1, b1), wc * _dot3(d1, b2), wc * _dot3(d1, b3), wc * _dot3(d1, b4))
+        row2 = SVector{4,P}(wc * _dot3(d2, b1), (wc + w2) * _dot3(d2, b2), wc * _dot3(d2, b3), wc * _dot3(d2, b4))
+        row3 = SVector{4,P}(wc * _dot3(d3, b1), wc * _dot3(d3, b2), (wc + w3) * _dot3(d3, b3), wc * _dot3(d3, b4))
+        row4 = SVector{4,P}(wc * _dot3(d4, b1), wc * _dot3(d4, b2), wc * _dot3(d4, b3), (wc + w4) * _dot3(d4, b4))
         lam, ok = _solve4(row1, row2, row3, row4, rhs)
         ok || return tc, th1, th2, th3, th4, false
         xc  = xc  + wc * (lam[1] * b1 + lam[2] * b2 + lam[3] * b3 + lam[4] * b4)
@@ -241,14 +296,14 @@ end
 end
 
 # ------------------------------------------------------------------------------
-# Star cluster RATTLE solvers (k = 1, 2, 3, 4) in Float64 (exact 1-shot)
+# Star cluster RATTLE solvers (k = 1, 2, 3, 4) in parametric precision P (exact 1-shot)
 # ------------------------------------------------------------------------------
 
-@inline function rattle_star1(d1::SVector{3,Float64},
-                              vc::SVector{3,Float64}, vh1::SVector{3,Float64},
-                              wc::Float64, w1::Float64)
+@inline function rattle_star1(d1::SVector{3,P},
+                              vc::SVector{3,P}, vh1::SVector{3,P},
+                              wc::P, w1::P) where {P<:AbstractFloat}
     denom = (wc + w1) * _dot3(d1, d1)
-    if !(isfinite(denom) && denom > 0.0)
+    if !(isfinite(denom) && denom > zero(P))
         return vc, vh1, false
     end
     mu1 = -_dot3(d1, vc - vh1) / denom
@@ -256,9 +311,9 @@ end
     return vc + (wc * mu1) * d1, vh1 - (w1 * mu1) * d1, true
 end
 
-@inline function rattle_star2(d1::SVector{3,Float64}, d2::SVector{3,Float64},
-                              vc::SVector{3,Float64}, vh1::SVector{3,Float64}, vh2::SVector{3,Float64},
-                              wc::Float64, w1::Float64, w2::Float64)
+@inline function rattle_star2(d1::SVector{3,P}, d2::SVector{3,P},
+                              vc::SVector{3,P}, vh1::SVector{3,P}, vh2::SVector{3,P},
+                              wc::P, w1::P, w2::P) where {P<:AbstractFloat}
     d12 = _dot3(d1, d2)
     a11 = (wc + w1) * _dot3(d1, d1); a12 = wc * d12
     a22 = (wc + w2) * _dot3(d2, d2)
@@ -269,15 +324,15 @@ end
            vh2 - (w2 * mu2) * d2, true
 end
 
-@inline function rattle_star3(d1::SVector{3,Float64}, d2::SVector{3,Float64}, d3::SVector{3,Float64},
-                              vc::SVector{3,Float64}, vh1::SVector{3,Float64},
-                              vh2::SVector{3,Float64}, vh3::SVector{3,Float64},
-                              wc::Float64, w1::Float64, w2::Float64, w3::Float64)
+@inline function rattle_star3(d1::SVector{3,P}, d2::SVector{3,P}, d3::SVector{3,P},
+                              vc::SVector{3,P}, vh1::SVector{3,P},
+                              vh2::SVector{3,P}, vh3::SVector{3,P},
+                              wc::P, w1::P, w2::P, w3::P) where {P<:AbstractFloat}
     d12 = _dot3(d1, d2); d13 = _dot3(d1, d3); d23 = _dot3(d2, d3)
-    row1 = SVector{3,Float64}((wc + w1) * _dot3(d1, d1), wc * d12, wc * d13)
-    row2 = SVector{3,Float64}(wc * d12, (wc + w2) * _dot3(d2, d2), wc * d23)
-    row3 = SVector{3,Float64}(wc * d13, wc * d23, (wc + w3) * _dot3(d3, d3))
-    rhs = SVector{3,Float64}(-_dot3(d1, vc - vh1), -_dot3(d2, vc - vh2), -_dot3(d3, vc - vh3))
+    row1 = SVector{3,P}((wc + w1) * _dot3(d1, d1), wc * d12, wc * d13)
+    row2 = SVector{3,P}(wc * d12, (wc + w2) * _dot3(d2, d2), wc * d23)
+    row3 = SVector{3,P}(wc * d13, wc * d23, (wc + w3) * _dot3(d3, d3))
+    rhs = SVector{3,P}(-_dot3(d1, vc - vh1), -_dot3(d2, vc - vh2), -_dot3(d3, vc - vh3))
     mu, ok = _solve3(row1, row2, row3, rhs)
     ok || return vc, vh1, vh2, vh3, false
     return vc + wc * (mu[1] * d1 + mu[2] * d2 + mu[3] * d3),
@@ -286,19 +341,19 @@ end
            vh3 - (w3 * mu[3]) * d3, true
 end
 
-@inline function rattle_star4(d1::SVector{3,Float64}, d2::SVector{3,Float64},
-                              d3::SVector{3,Float64}, d4::SVector{3,Float64},
-                              vc::SVector{3,Float64}, vh1::SVector{3,Float64},
-                              vh2::SVector{3,Float64}, vh3::SVector{3,Float64}, vh4::SVector{3,Float64},
-                              wc::Float64, w1::Float64, w2::Float64, w3::Float64, w4::Float64)
+@inline function rattle_star4(d1::SVector{3,P}, d2::SVector{3,P},
+                              d3::SVector{3,P}, d4::SVector{3,P},
+                              vc::SVector{3,P}, vh1::SVector{3,P},
+                              vh2::SVector{3,P}, vh3::SVector{3,P}, vh4::SVector{3,P},
+                              wc::P, w1::P, w2::P, w3::P, w4::P) where {P<:AbstractFloat}
     d12 = _dot3(d1, d2); d13 = _dot3(d1, d3); d14 = _dot3(d1, d4)
     d23 = _dot3(d2, d3); d24 = _dot3(d2, d4); d34 = _dot3(d3, d4)
-    row1 = SVector{4,Float64}((wc + w1) * _dot3(d1, d1), wc * d12, wc * d13, wc * d14)
-    row2 = SVector{4,Float64}(wc * d12, (wc + w2) * _dot3(d2, d2), wc * d23, wc * d24)
-    row3 = SVector{4,Float64}(wc * d13, wc * d23, (wc + w3) * _dot3(d3, d3), wc * d34)
-    row4 = SVector{4,Float64}(wc * d14, wc * d24, wc * d34, (wc + w4) * _dot3(d4, d4))
-    rhs = SVector{4,Float64}(-_dot3(d1, vc - vh1), -_dot3(d2, vc - vh2),
-                             -_dot3(d3, vc - vh3), -_dot3(d4, vc - vh4))
+    row1 = SVector{4,P}((wc + w1) * _dot3(d1, d1), wc * d12, wc * d13, wc * d14)
+    row2 = SVector{4,P}(wc * d12, (wc + w2) * _dot3(d2, d2), wc * d23, wc * d24)
+    row3 = SVector{4,P}(wc * d13, wc * d23, (wc + w3) * _dot3(d3, d3), wc * d34)
+    row4 = SVector{4,P}(wc * d14, wc * d24, wc * d34, (wc + w4) * _dot3(d4, d4))
+    rhs = SVector{4,P}(-_dot3(d1, vc - vh1), -_dot3(d2, vc - vh2),
+                       -_dot3(d3, vc - vh3), -_dot3(d4, vc - vh4))
     mu, ok = _solve4(row1, row2, row3, row4, rhs)
     ok || return vc, vh1, vh2, vh3, vh4, false
     return vc + wc * (mu[1] * d1 + mu[2] * d2 + mu[3] * d3 + mu[4] * d4),
@@ -587,6 +642,7 @@ end
 
 struct StarClusterData
     n::Int
+    k_offsets::NTuple{5,Int}   # start index (1-based) for k=1,2,3,4 and n+1
     c_idx::CuVector{Int32}
     h1::CuVector{Int32}
     h2::CuVector{Int32}
@@ -633,10 +689,13 @@ struct GeneralClusterData
 end
 
 # Compact tuple views keeping every kernel well under Julia's 32-arg varargs limit.
+const STAR_THREADS = 32   # 1 warp/block: saturates SMs for ~1k-4k solute star clusters
+
 star_topo(s::StarClusterData)  = (s.c_idx, s.h1, s.h2, s.h3, s.h4, s.k_bonds)
 star_dsq(s::StarClusterData)   = (s.d1_sq, s.d2_sq, s.d3_sq, s.d4_sq)
 star_invm(s::StarClusterData)  = (s.inv_mc, s.inv_mh1, s.inv_mh2, s.inv_mh3, s.inv_mh4)
 star_refs(s::StarClusterData)  = (s.ref_x, s.ref_y, s.ref_z)
+star_range(s::StarClusterData, k::Int) = (s.k_offsets[k], s.k_offsets[k + 1] - s.k_offsets[k])
 
 gen_topo(g::GeneralClusterData) = (g.atom_off, g.atom_len, g.edge_off, g.edge_len,
                                    g.atoms, g.parent, g.inv_mass, g.e1, g.e2, g.d_sq)
@@ -687,8 +746,17 @@ function _build_star_data(stars::Vector{HostStarCluster})
         inv_mh1[i] = s.inv_mh[1]; inv_mh2[i] = s.inv_mh[2]
         inv_mh3[i] = s.inv_mh[3]; inv_mh4[i] = s.inv_mh[4]
     end
+    c1 = 0; c2 = 0; c3 = 0; c4 = 0
+    for s in stars
+        if s.k == Int32(1); c1 += 1
+        elseif s.k == Int32(2); c2 += 1
+        elseif s.k == Int32(3); c3 += 1
+        else; c4 += 1
+        end
+    end
+    k_offsets = (1, 1 + c1, 1 + c1 + c2, 1 + c1 + c2 + c3, 1 + n)
     return StarClusterData(
-        n, CuArray(c_idx), CuArray(h1), CuArray(h2), CuArray(h3), CuArray(h4), CuArray(k_bonds),
+        n, k_offsets, CuArray(c_idx), CuArray(h1), CuArray(h2), CuArray(h3), CuArray(h4), CuArray(k_bonds),
         CuArray(d1_sq), CuArray(d2_sq), CuArray(d3_sq), CuArray(d4_sq),
         CuArray(inv_mc), CuArray(inv_mh1), CuArray(inv_mh2), CuArray(inv_mh3), CuArray(inv_mh4),
         CUDA.zeros(Float64, m, 5), CUDA.zeros(Float64, m, 5), CUDA.zeros(Float64, m, 5),
@@ -817,6 +885,298 @@ end
             ryu[j] = T(Float64(ryu[j]) + dx[2])
             rzu[j] = T(Float64(rzu[j]) + dx[3])
         end
+    end
+    return nothing
+end
+
+@inline function _write_star_atom_inv!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu,
+                                       j::Int32, oc::SVector{3,P},
+                                       xnew::SVector{3,P}, trial::SVector{3,P},
+                                       LP::NTuple{3,P}, invLP::NTuple{3,P}, inv_h::P,
+                                       ::Val{UPDATE_V}, ::Val{UNWRAP}) where {P<:AbstractFloat,UPDATE_V,UNWRAP}
+    T = eltype(rx)
+    dx = xnew - trial
+    p = _mic3_inv(oc + xnew, LP, invLP)
+    @inbounds begin
+        rx[j] = T(p[1]); ry[j] = T(p[2]); rz[j] = T(p[3])
+        if UPDATE_V
+            vx[j] = T(P(vx[j]) + dx[1] * inv_h)
+            vy[j] = T(P(vy[j]) + dx[2] * inv_h)
+            vz[j] = T(P(vz[j]) + dx[3] * inv_h)
+        end
+        if UNWRAP
+            rxu[j] = T(P(rxu[j]) + dx[1])
+            ryu[j] = T(P(ryu[j]) + dx[2])
+            rzu[j] = T(P(rzu[j]) + dx[3])
+        end
+    end
+    return nothing
+end
+
+# Single-launch SHAKE kernel for sorted k ∈ {1, 2, 3} star clusters (zero k=4 register
+# overhead, near-100% warp homogeneity since stars are sorted by k, block-shared invL,
+# native precision P = F64 ? Float64 : eltype(rx), inline device error latch).
+function _shake_star123_kernel!(topo, dsqs, invm, refs, status, r, v, u, box,
+                                ctrl::Tuple{Float64,Int32,Float64}, latch_cfg,
+                                count::Int32,
+                                ::Val{F64}, ::Val{UPDATE_V}, ::Val{UNWRAP}, ::Val{LATCH}) where {F64,UPDATE_V,UNWRAP,LATCH}
+    c_idx, h1, h2, h3, _, k_bonds = topo
+    d1_sq, d2_sq, d3_sq, _ = dsqs
+    inv_mc, inv_mh1, inv_mh2, inv_mh3, _ = invm
+    ref_x, ref_y, ref_z = refs
+    rx, ry, rz = r; vx, vy, vz = v; rxu, ryu, rzu = u
+    P = F64 ? Float64 : eltype(rx)
+    tol64, maxiter, h64 = ctrl
+    tol = P === Float32 ? max(Float32(tol64), 8.0f0 * eps(Float32)) : P(tol64)
+    L = Definitions.box_lengths(box, Val(3))
+    LP = (P(L[1]), P(L[2]), P(L[3]))
+    invLP = _load_inv_box(LP)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i > count && return nothing
+    inv_h = UPDATE_V ? P(1.0 / h64) : zero(P)
+    @inbounds begin
+        ic = c_idx[i]; k = k_bonds[i]; wc = P(inv_mc[i])
+        oc = SVector{3,P}(P(ref_x[i, 1]), P(ref_y[i, 1]), P(ref_z[i, 1]))
+        tc = _mic3_inv(_load3p(P, rx, ry, rz, ic) - oc, LP, invLP)
+        if k == Int32(1)
+            j1 = h1[i]
+            r1_old = SVector{3,P}(P(ref_x[i, 2]), P(ref_y[i, 2]), P(ref_z[i, 2]))
+            oh1 = _mic3_inv(r1_old - oc, LP, invLP)
+            th1 = oh1 + _mic3_inv(_load3p(P, rx, ry, rz, j1) - r1_old, LP, invLP)
+            xc, xh1, ok = shake_star1(-oh1, tc, th1, wc, P(inv_mh1[i]), P(d1_sq[i]))
+            status[i] = ok ? Int32(0) : Int32(1)
+            if !ok
+                LATCH && _cc_latch!(latch_cfg)
+                return nothing
+            end
+            _write_star_atom_inv!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, ic, oc, xc,  tc,  LP, invLP, inv_h, Val(UPDATE_V), Val(UNWRAP))
+            _write_star_atom_inv!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j1, oc, xh1, th1, LP, invLP, inv_h, Val(UPDATE_V), Val(UNWRAP))
+        elseif k == Int32(2)
+            j1 = h1[i]; j2 = h2[i]
+            r1_old = SVector{3,P}(P(ref_x[i, 2]), P(ref_y[i, 2]), P(ref_z[i, 2]))
+            r2_old = SVector{3,P}(P(ref_x[i, 3]), P(ref_y[i, 3]), P(ref_z[i, 3]))
+            oh1 = _mic3_inv(r1_old - oc, LP, invLP); oh2 = _mic3_inv(r2_old - oc, LP, invLP)
+            th1 = oh1 + _mic3_inv(_load3p(P, rx, ry, rz, j1) - r1_old, LP, invLP)
+            th2 = oh2 + _mic3_inv(_load3p(P, rx, ry, rz, j2) - r2_old, LP, invLP)
+            xc, xh1, xh2, ok = shake_star2(-oh1, -oh2, tc, th1, th2,
+                                           wc, P(inv_mh1[i]), P(inv_mh2[i]), P(d1_sq[i]), P(d2_sq[i]), tol, maxiter)
+            status[i] = ok ? Int32(0) : Int32(1)
+            if !ok
+                LATCH && _cc_latch!(latch_cfg)
+                return nothing
+            end
+            _write_star_atom_inv!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, ic, oc, xc,  tc,  LP, invLP, inv_h, Val(UPDATE_V), Val(UNWRAP))
+            _write_star_atom_inv!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j1, oc, xh1, th1, LP, invLP, inv_h, Val(UPDATE_V), Val(UNWRAP))
+            _write_star_atom_inv!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j2, oc, xh2, th2, LP, invLP, inv_h, Val(UPDATE_V), Val(UNWRAP))
+        else
+            j1 = h1[i]; j2 = h2[i]; j3 = h3[i]
+            r1_old = SVector{3,P}(P(ref_x[i, 2]), P(ref_y[i, 2]), P(ref_z[i, 2]))
+            r2_old = SVector{3,P}(P(ref_x[i, 3]), P(ref_y[i, 3]), P(ref_z[i, 3]))
+            r3_old = SVector{3,P}(P(ref_x[i, 4]), P(ref_y[i, 4]), P(ref_z[i, 4]))
+            oh1 = _mic3_inv(r1_old - oc, LP, invLP); oh2 = _mic3_inv(r2_old - oc, LP, invLP); oh3 = _mic3_inv(r3_old - oc, LP, invLP)
+            th1 = oh1 + _mic3_inv(_load3p(P, rx, ry, rz, j1) - r1_old, LP, invLP)
+            th2 = oh2 + _mic3_inv(_load3p(P, rx, ry, rz, j2) - r2_old, LP, invLP)
+            th3 = oh3 + _mic3_inv(_load3p(P, rx, ry, rz, j3) - r3_old, LP, invLP)
+            xc, xh1, xh2, xh3, ok = shake_star3(-oh1, -oh2, -oh3, tc, th1, th2, th3,
+                                                wc, P(inv_mh1[i]), P(inv_mh2[i]), P(inv_mh3[i]),
+                                                P(d1_sq[i]), P(d2_sq[i]), P(d3_sq[i]), tol, maxiter)
+            status[i] = ok ? Int32(0) : Int32(1)
+            if !ok
+                LATCH && _cc_latch!(latch_cfg)
+                return nothing
+            end
+            _write_star_atom_inv!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, ic, oc, xc,  tc,  LP, invLP, inv_h, Val(UPDATE_V), Val(UNWRAP))
+            _write_star_atom_inv!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j1, oc, xh1, th1, LP, invLP, inv_h, Val(UPDATE_V), Val(UNWRAP))
+            _write_star_atom_inv!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j2, oc, xh2, th2, LP, invLP, inv_h, Val(UPDATE_V), Val(UNWRAP))
+            _write_star_atom_inv!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j3, oc, xh3, th3, LP, invLP, inv_h, Val(UPDATE_V), Val(UNWRAP))
+        end
+    end
+    return nothing
+end
+
+# Dedicated k = 4 SHAKE kernel (launched only when k = 4 clusters exist).
+function _shake_star4_kernel!(topo, dsqs, invm, refs, status, r, v, u, box,
+                              ctrl::Tuple{Float64,Int32,Float64}, latch_cfg,
+                              start_idx::Int32, count::Int32,
+                              ::Val{F64}, ::Val{UPDATE_V}, ::Val{UNWRAP}, ::Val{LATCH}) where {F64,UPDATE_V,UNWRAP,LATCH}
+    c_idx, h1, h2, h3, h4, _ = topo
+    d1_sq, d2_sq, d3_sq, d4_sq = dsqs
+    inv_mc, inv_mh1, inv_mh2, inv_mh3, inv_mh4 = invm
+    ref_x, ref_y, ref_z = refs
+    rx, ry, rz = r; vx, vy, vz = v; rxu, ryu, rzu = u
+    P = F64 ? Float64 : eltype(rx)
+    tol64, maxiter, h64 = ctrl
+    tol = P === Float32 ? max(Float32(tol64), 8.0f0 * eps(Float32)) : P(tol64)
+    L = Definitions.box_lengths(box, Val(3))
+    LP = (P(L[1]), P(L[2]), P(L[3]))
+    invLP = _load_inv_box(LP)
+    t = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    t > count && return nothing
+    i = start_idx + t - Int32(1)
+    inv_h = UPDATE_V ? P(1.0 / h64) : zero(P)
+    @inbounds begin
+        ic = c_idx[i]; wc = P(inv_mc[i])
+        oc = SVector{3,P}(P(ref_x[i, 1]), P(ref_y[i, 1]), P(ref_z[i, 1]))
+        tc = _mic3_inv(_load3p(P, rx, ry, rz, ic) - oc, LP, invLP)
+        j1 = h1[i]; j2 = h2[i]; j3 = h3[i]; j4 = h4[i]
+        r1_old = SVector{3,P}(P(ref_x[i, 2]), P(ref_y[i, 2]), P(ref_z[i, 2]))
+        r2_old = SVector{3,P}(P(ref_x[i, 3]), P(ref_y[i, 3]), P(ref_z[i, 3]))
+        r3_old = SVector{3,P}(P(ref_x[i, 4]), P(ref_y[i, 4]), P(ref_z[i, 4]))
+        r4_old = SVector{3,P}(P(ref_x[i, 5]), P(ref_y[i, 5]), P(ref_z[i, 5]))
+        oh1 = _mic3_inv(r1_old - oc, LP, invLP); oh2 = _mic3_inv(r2_old - oc, LP, invLP)
+        oh3 = _mic3_inv(r3_old - oc, LP, invLP); oh4 = _mic3_inv(r4_old - oc, LP, invLP)
+        th1 = oh1 + _mic3_inv(_load3p(P, rx, ry, rz, j1) - r1_old, LP, invLP)
+        th2 = oh2 + _mic3_inv(_load3p(P, rx, ry, rz, j2) - r2_old, LP, invLP)
+        th3 = oh3 + _mic3_inv(_load3p(P, rx, ry, rz, j3) - r3_old, LP, invLP)
+        th4 = oh4 + _mic3_inv(_load3p(P, rx, ry, rz, j4) - r4_old, LP, invLP)
+        xc, xh1, xh2, xh3, xh4, ok = shake_star4(-oh1, -oh2, -oh3, -oh4, tc, th1, th2, th3, th4,
+                                                 wc, P(inv_mh1[i]), P(inv_mh2[i]), P(inv_mh3[i]), P(inv_mh4[i]),
+                                                 P(d1_sq[i]), P(d2_sq[i]), P(d3_sq[i]), P(d4_sq[i]), tol, maxiter)
+        status[i] = ok ? Int32(0) : Int32(1)
+        if !ok
+            LATCH && _cc_latch!(latch_cfg)
+            return nothing
+        end
+        _write_star_atom_inv!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, ic, oc, xc,  tc,  LP, invLP, inv_h, Val(UPDATE_V), Val(UNWRAP))
+        _write_star_atom_inv!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j1, oc, xh1, th1, LP, invLP, inv_h, Val(UPDATE_V), Val(UNWRAP))
+        _write_star_atom_inv!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j2, oc, xh2, th2, LP, invLP, inv_h, Val(UPDATE_V), Val(UNWRAP))
+        _write_star_atom_inv!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j3, oc, xh3, th3, LP, invLP, inv_h, Val(UPDATE_V), Val(UNWRAP))
+        _write_star_atom_inv!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j4, oc, xh4, th4, LP, invLP, inv_h, Val(UPDATE_V), Val(UNWRAP))
+    end
+    return nothing
+end
+
+# Single-launch RATTLE kernel for sorted k ∈ {1, 2, 3} with fused reference save & inline latch.
+function _rattle_star123_kernel!(topo, invm, refs, status, r, v, box, latch_cfg,
+                                 count::Int32,
+                                 ::Val{F64}, ::Val{SAVE_REF}, ::Val{LATCH}) where {F64,SAVE_REF,LATCH}
+    c_idx, h1, h2, h3, _, k_bonds = topo
+    inv_mc, inv_mh1, inv_mh2, inv_mh3, _ = invm
+    ref_x, ref_y, ref_z = refs
+    rx, ry, rz = r; vx, vy, vz = v
+    T = eltype(vx)
+    P = F64 ? Float64 : T
+    L = Definitions.box_lengths(box, Val(3))
+    LP = (P(L[1]), P(L[2]), P(L[3]))
+    invLP = _load_inv_box(LP)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i > count && return nothing
+    @inbounds begin
+        ic = c_idx[i]; k = k_bonds[i]; wc = P(inv_mc[i])
+        rc = _load3p(P, rx, ry, rz, ic)
+        vc = _load3p(P, vx, vy, vz, ic)
+        if SAVE_REF
+            ref_x[i, 1] = Float64(rc[1]); ref_y[i, 1] = Float64(rc[2]); ref_z[i, 1] = Float64(rc[3])
+        end
+        if k == Int32(1)
+            j1 = h1[i]
+            r1 = _load3p(P, rx, ry, rz, j1)
+            if SAVE_REF
+                ref_x[i, 2] = Float64(r1[1]); ref_y[i, 2] = Float64(r1[2]); ref_z[i, 2] = Float64(r1[3])
+            end
+            d1 = _mic3_inv(rc - r1, LP, invLP)
+            vh1 = _load3p(P, vx, vy, vz, j1)
+            vc_n, vh1_n, ok = rattle_star1(d1, vc, vh1, wc, P(inv_mh1[i]))
+            status[i] = ok ? Int32(0) : Int32(2)
+            if !ok
+                LATCH && _cc_latch!(latch_cfg)
+                return nothing
+            end
+            vx[ic] = T(vc_n[1]);  vy[ic] = T(vc_n[2]);  vz[ic] = T(vc_n[3])
+            vx[j1] = T(vh1_n[1]); vy[j1] = T(vh1_n[2]); vz[j1] = T(vh1_n[3])
+        elseif k == Int32(2)
+            j1 = h1[i]; j2 = h2[i]
+            r1 = _load3p(P, rx, ry, rz, j1); r2 = _load3p(P, rx, ry, rz, j2)
+            if SAVE_REF
+                ref_x[i, 2] = Float64(r1[1]); ref_y[i, 2] = Float64(r1[2]); ref_z[i, 2] = Float64(r1[3])
+                ref_x[i, 3] = Float64(r2[1]); ref_y[i, 3] = Float64(r2[2]); ref_z[i, 3] = Float64(r2[3])
+            end
+            d1 = _mic3_inv(rc - r1, LP, invLP)
+            d2 = _mic3_inv(rc - r2, LP, invLP)
+            vh1 = _load3p(P, vx, vy, vz, j1); vh2 = _load3p(P, vx, vy, vz, j2)
+            vc_n, vh1_n, vh2_n, ok = rattle_star2(d1, d2, vc, vh1, vh2, wc, P(inv_mh1[i]), P(inv_mh2[i]))
+            status[i] = ok ? Int32(0) : Int32(2)
+            if !ok
+                LATCH && _cc_latch!(latch_cfg)
+                return nothing
+            end
+            vx[ic] = T(vc_n[1]);  vy[ic] = T(vc_n[2]);  vz[ic] = T(vc_n[3])
+            vx[j1] = T(vh1_n[1]); vy[j1] = T(vh1_n[2]); vz[j1] = T(vh1_n[3])
+            vx[j2] = T(vh2_n[1]); vy[j2] = T(vh2_n[2]); vz[j2] = T(vh2_n[3])
+        else
+            j1 = h1[i]; j2 = h2[i]; j3 = h3[i]
+            r1 = _load3p(P, rx, ry, rz, j1); r2 = _load3p(P, rx, ry, rz, j2); r3 = _load3p(P, rx, ry, rz, j3)
+            if SAVE_REF
+                ref_x[i, 2] = Float64(r1[1]); ref_y[i, 2] = Float64(r1[2]); ref_z[i, 2] = Float64(r1[3])
+                ref_x[i, 3] = Float64(r2[1]); ref_y[i, 3] = Float64(r2[2]); ref_z[i, 3] = Float64(r2[3])
+                ref_x[i, 4] = Float64(r3[1]); ref_y[i, 4] = Float64(r3[2]); ref_z[i, 4] = Float64(r3[3])
+            end
+            d1 = _mic3_inv(rc - r1, LP, invLP)
+            d2 = _mic3_inv(rc - r2, LP, invLP)
+            d3 = _mic3_inv(rc - r3, LP, invLP)
+            vh1 = _load3p(P, vx, vy, vz, j1); vh2 = _load3p(P, vx, vy, vz, j2); vh3 = _load3p(P, vx, vy, vz, j3)
+            vc_n, vh1_n, vh2_n, vh3_n, ok = rattle_star3(d1, d2, d3, vc, vh1, vh2, vh3,
+                                                         wc, P(inv_mh1[i]), P(inv_mh2[i]), P(inv_mh3[i]))
+            status[i] = ok ? Int32(0) : Int32(2)
+            if !ok
+                LATCH && _cc_latch!(latch_cfg)
+                return nothing
+            end
+            vx[ic] = T(vc_n[1]);  vy[ic] = T(vc_n[2]);  vz[ic] = T(vc_n[3])
+            vx[j1] = T(vh1_n[1]); vy[j1] = T(vh1_n[2]); vz[j1] = T(vh1_n[3])
+            vx[j2] = T(vh2_n[1]); vy[j2] = T(vh2_n[2]); vz[j2] = T(vh2_n[3])
+            vx[j3] = T(vh3_n[1]); vy[j3] = T(vh3_n[2]); vz[j3] = T(vh3_n[3])
+        end
+    end
+    return nothing
+end
+
+# Dedicated k = 4 RATTLE kernel (launched only when k = 4 clusters exist).
+function _rattle_star4_kernel!(topo, invm, refs, status, r, v, box, latch_cfg,
+                               start_idx::Int32, count::Int32,
+                               ::Val{F64}, ::Val{SAVE_REF}, ::Val{LATCH}) where {F64,SAVE_REF,LATCH}
+    c_idx, h1, h2, h3, h4, _ = topo
+    inv_mc, inv_mh1, inv_mh2, inv_mh3, inv_mh4 = invm
+    ref_x, ref_y, ref_z = refs
+    rx, ry, rz = r; vx, vy, vz = v
+    T = eltype(vx)
+    P = F64 ? Float64 : T
+    L = Definitions.box_lengths(box, Val(3))
+    LP = (P(L[1]), P(L[2]), P(L[3]))
+    invLP = _load_inv_box(LP)
+    t = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    t > count && return nothing
+    i = start_idx + t - Int32(1)
+    @inbounds begin
+        ic = c_idx[i]; wc = P(inv_mc[i])
+        rc = _load3p(P, rx, ry, rz, ic)
+        vc = _load3p(P, vx, vy, vz, ic)
+        j1 = h1[i]; j2 = h2[i]; j3 = h3[i]; j4 = h4[i]
+        r1 = _load3p(P, rx, ry, rz, j1); r2 = _load3p(P, rx, ry, rz, j2)
+        r3 = _load3p(P, rx, ry, rz, j3); r4 = _load3p(P, rx, ry, rz, j4)
+        if SAVE_REF
+            ref_x[i, 1] = Float64(rc[1]); ref_y[i, 1] = Float64(rc[2]); ref_z[i, 1] = Float64(rc[3])
+            ref_x[i, 2] = Float64(r1[1]); ref_y[i, 2] = Float64(r1[2]); ref_z[i, 2] = Float64(r1[3])
+            ref_x[i, 3] = Float64(r2[1]); ref_y[i, 3] = Float64(r2[2]); ref_z[i, 3] = Float64(r2[3])
+            ref_x[i, 4] = Float64(r3[1]); ref_y[i, 4] = Float64(r3[2]); ref_z[i, 4] = Float64(r3[3])
+            ref_x[i, 5] = Float64(r4[1]); ref_y[i, 5] = Float64(r4[2]); ref_z[i, 5] = Float64(r4[3])
+        end
+        d1 = _mic3_inv(rc - r1, LP, invLP); d2 = _mic3_inv(rc - r2, LP, invLP)
+        d3 = _mic3_inv(rc - r3, LP, invLP); d4 = _mic3_inv(rc - r4, LP, invLP)
+        vh1 = _load3p(P, vx, vy, vz, j1); vh2 = _load3p(P, vx, vy, vz, j2)
+        vh3 = _load3p(P, vx, vy, vz, j3); vh4 = _load3p(P, vx, vy, vz, j4)
+        vc_n, vh1_n, vh2_n, vh3_n, vh4_n, ok = rattle_star4(d1, d2, d3, d4, vc, vh1, vh2, vh3, vh4,
+                                                            wc, P(inv_mh1[i]), P(inv_mh2[i]), P(inv_mh3[i]), P(inv_mh4[i]))
+        status[i] = ok ? Int32(0) : Int32(2)
+        if !ok
+            LATCH && _cc_latch!(latch_cfg)
+            return nothing
+        end
+        vx[ic] = T(vc_n[1]);  vy[ic] = T(vc_n[2]);  vz[ic] = T(vc_n[3])
+        vx[j1] = T(vh1_n[1]); vy[j1] = T(vh1_n[2]); vz[j1] = T(vh1_n[3])
+        vx[j2] = T(vh2_n[1]); vy[j2] = T(vh2_n[2]); vz[j2] = T(vh2_n[3])
+        vx[j3] = T(vh3_n[1]); vy[j3] = T(vh3_n[2]); vz[j3] = T(vh3_n[3])
+        vx[j4] = T(vh4_n[1]); vy[j4] = T(vh4_n[2]); vz[j4] = T(vh4_n[3])
     end
     return nothing
 end
@@ -1583,9 +1943,20 @@ function project_positions!(ws::ConstraintClusterWorkspace{T}, rx, ry, rz, box;
     ctrl = (ws.tolerance, ws.maxiter, 1.0)
     s = ws.stars
     if s.n > 0
-        @cuda threads=128 blocks=cld(s.n, 128) _shake_star_kernel!(
-            star_topo(s), star_dsq(s), star_invm(s), star_refs(s), ws.status,
-            r, r, u, L, ctrl, Val(false), Val(unwrapped !== nothing))
+        topo = star_topo(s); dsqs = star_dsq(s); invm = star_invm(s); refs = star_refs(s)
+        unw = Val(unwrapped !== nothing); f64 = Val(CONSTRAINT_F64[] || T === Float64)
+        n123 = s.k_offsets[4] - 1
+        if n123 > 0
+            @cuda threads=STAR_THREADS blocks=cld(n123, STAR_THREADS) _shake_star123_kernel!(
+                topo, dsqs, invm, refs, ws.status, r, r, u, L, ctrl, nothing,
+                Int32(n123), f64, Val(false), unw, Val(false))
+        end
+        s4, n4 = star_range(s, 4)
+        if n4 > 0
+            @cuda threads=STAR_THREADS blocks=cld(n4, STAR_THREADS) _shake_star4_kernel!(
+                topo, dsqs, invm, refs, ws.status, r, r, u, L, ctrl, nothing,
+                Int32(s4), Int32(n4), f64, Val(false), unw, Val(false))
+        end
     end
     g = ws.general
     if g.n > 0
@@ -1612,9 +1983,20 @@ function constrain_positions!(ws::ConstraintClusterWorkspace{T}, rx, ry, rz, vx,
     ctrl = (ws.tolerance, ws.maxiter, h64)
     s = ws.stars
     if s.n > 0
-        @cuda threads=128 blocks=cld(s.n, 128) _shake_star_kernel!(
-            star_topo(s), star_dsq(s), star_invm(s), star_refs(s), ws.status,
-            r, v, u, L, ctrl, Val(true), Val(unwrapped !== nothing))
+        topo = star_topo(s); dsqs = star_dsq(s); invm = star_invm(s); refs = star_refs(s)
+        unw = Val(unwrapped !== nothing); f64 = Val(CONSTRAINT_F64[] || T === Float64)
+        n123 = s.k_offsets[4] - 1
+        if n123 > 0
+            @cuda threads=STAR_THREADS blocks=cld(n123, STAR_THREADS) _shake_star123_kernel!(
+                topo, dsqs, invm, refs, ws.status, r, v, u, L, ctrl, nothing,
+                Int32(n123), f64, Val(true), unw, Val(false))
+        end
+        s4, n4 = star_range(s, 4)
+        if n4 > 0
+            @cuda threads=STAR_THREADS blocks=cld(n4, STAR_THREADS) _shake_star4_kernel!(
+                topo, dsqs, invm, refs, ws.status, r, v, u, L, ctrl, nothing,
+                Int32(s4), Int32(n4), f64, Val(true), unw, Val(false))
+        end
     end
     g = ws.general
     if g.n > 0
@@ -1633,8 +2015,20 @@ function constrain_velocities!(ws::ConstraintClusterWorkspace{T}, rx, ry, rz, vx
     r = (rx, ry, rz); v = (vx, vy, vz)
     s = ws.stars
     if s.n > 0
-        @cuda threads=128 blocks=cld(s.n, 128) _rattle_star_kernel!(
-            star_topo(s), star_invm(s), ws.status, r, v, L)
+        topo = star_topo(s); invm = star_invm(s); refs = star_refs(s)
+        f64 = Val(CONSTRAINT_F64[] || T === Float64)
+        n123 = s.k_offsets[4] - 1
+        if n123 > 0
+            @cuda threads=STAR_THREADS blocks=cld(n123, STAR_THREADS) _rattle_star123_kernel!(
+                topo, invm, refs, ws.status, r, v, L, nothing,
+                Int32(n123), f64, Val(false), Val(false))
+        end
+        s4, n4 = star_range(s, 4)
+        if n4 > 0
+            @cuda threads=STAR_THREADS blocks=cld(n4, STAR_THREADS) _rattle_star4_kernel!(
+                topo, invm, refs, ws.status, r, v, L, nothing,
+                Int32(s4), Int32(n4), f64, Val(false), Val(false))
+        end
     end
     g = ws.general
     if g.n > 0

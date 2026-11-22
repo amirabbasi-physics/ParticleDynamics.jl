@@ -245,6 +245,7 @@ function traversal_status(run::Run{T,G,L}) where {T,G,L}
 end
 
 function enqueue_drift!(run::Run{T,G,L,D};csvr::Bool=true) where {T,G,L,D}
+    _RW_CC_SKIP_DRIFT[] && return nothing
     ws=run.neighbors; N=length(run.r[1]); c=(run.dt/T(2))/run.mass
     th=run.thermostat
     if rw_fast_path(run)
@@ -276,6 +277,7 @@ end
 # `advance`: the kick's last kernel also advances the device step counter (`FOLD_TAIL`) where
 # it can; returns whether it did (otherwise the caller launches the advance kernel).
 function enqueue_kick!(run::Run{T,G,L,D};advance::Bool=false,report::Bool=true) where {T,G,L,D}
+    _RW_CC_SKIP_KICK[] && return true
     ws=run.neighbors; N=length(run.r[1]); c=(run.dt/T(2))/run.mass
     th=run.thermostat
     w=advance ? NL._device_if_valid_advance! : NL._device_if_valid!
@@ -332,9 +334,19 @@ function compile_integration!(run::Run{T,G,L,D}) where {T,G,L,D}
         @cuda launch=false NL._device_if_valid!(ws.state,_drift_kernel(th),_drift_args(run,th)...)
         @cuda launch=false NL._device_if_valid!(ws.state,_b2_kernel(th),_kick_args(run,th)...)
     end
-    rw_fast_path(run) && (enqueue_rw_drift!(run;launch=false); enqueue_rw_kick!(run;launch=false);
-        enqueue_rw_kick!(run;launch=false,advance=true);
-        run.thermostat isa CSVRData && enqueue_rw_bath!(run;launch=false))
+    if rw_fast_path(run)
+        enqueue_rw_drift!(run;launch=false)
+        enqueue_rw_kick!(run;launch=false,write_ekin=true)
+        enqueue_rw_kick!(run;launch=false,write_ekin=false)
+        enqueue_rw_kick!(run;launch=false,advance=true,write_ekin=false)
+        if _cc_feature(run)!==nothing
+            enqueue_rw_drift!(run;launch=false,solute=false)
+            enqueue_rw_solute_drift!(run;launch=false)
+            enqueue_rw_kick!(run;launch=false,advance=true,solute=false,write_ekin=false)
+            enqueue_rw_solute_kick!(run;launch=false,write_ekin=false)
+        end
+        run.thermostat isa CSVRData && enqueue_rw_bath!(run;launch=false)
+    end
     return nothing
 end
 
@@ -411,7 +423,7 @@ function capture_step(run::Run{T,G,L,D};conditional::Bool=true,energy::Bool=fals
             fill!(run.cluster.eng.vtrace,0.0)
             CUDA.synchronize()
         end
-        cluster_step_graph(run,run.cluster;energy,event,virial,fast,high,known)
+        _cluster_step_graph_v2(run,run.cluster;energy,event,virial,fast,high,known)
     elseif conditional && !event && _ell_mesh_parallel(run)
         energy && run.barostat!==nothing && enqueue_virial_sample!(run,_baro_ctx(run);launch=false)
         CUDA.synchronize()
@@ -510,6 +522,209 @@ end
 a capacity overflow) and runs the remaining sections and `suffix` (`nothing`: none)."""
 resume_graph(run,sections,k::Integer,suffix)=CUDA.instantiate(chained_conditional_graph(
     [(() -> nothing,sections[k][2]),sections[k+1:end]...],suffix,run.neighbors.state))
+
+"""Overlap rigid-water drift/kick concurrently with solute + ConstraintClusters SHAKE/RATTLE
+on sibling CUDA graph branches (100% disjoint atom sets; zero stream-capture deadlock)."""
+const RW_CC_PARALLEL=Ref(true)
+
+_rw_cc_parallel(run,event::Bool,resume::Integer)=RW_CC_PARALLEL[] && rw_fast_path(run) &&
+    _cc_feature(run)!==nothing && !event && resume==0 && !any(needs_neighbors,run.features) &&
+    !(run.thermostat isa BrownianData && run.thermostat.midpoint) && !(run.thermostat isa CSVRData)
+
+# Append one cluster step onto an existing root `graph` starting after `deps`, returning the
+# terminal dependency node(s) of the step. Supports concurrent WaterFastPath || (Solute+CC)
+# and multi-step K-step batching while reusing `cluster_step_parts` directly (zero duplication).
+function _append_cluster_step!(graph::CUDA.CuGraph,deps,run,b;energy::Bool=false,resume::Integer=0,
+                               event::Bool=false,virial::Bool=false,fast::Bool=false,
+                               high::Bool=MESH_PRIORITY[],known::Symbol=:none)
+    CC=NL.ConditionalCUDA
+    sections,suffix,parallel,join,after,side=cluster_step_parts(run,b;energy,resume,event,virial,fast,known)
+    if parallel!==nothing && !MESH_PARALLEL[]
+        mesh=parallel; pairs=suffix
+        suffix=() -> (mesh(); pairs())
+        parallel=nothing
+    end
+    par_cc=_rw_cc_parallel(run,event,resume)
+    cc=par_cc ? _cc_feature(run) : nothing
+    cur=CC.CUgraphNode[deps...]
+    firsts=Vector{Vector{CC.CUgraphNode}}()
+
+    for (si,(prefix,flags,idx,body)) in enumerate(sections)
+        if par_cc && si==1
+            nw=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_rw_drift!(run;solute=false)),cur)
+            ns=NL._add_child_graph!(graph,NL.capture_graph(() -> (enqueue_rw_solute_drift!(run); after_position!(run,cc))),cur)
+            cur=CC.CUgraphNode[nw,ns]
+            if body===nothing && fast
+                push!(firsts,cur)
+                continue
+            end
+        end
+        if body===nothing
+            first=NL._add_child_graph!(graph,NL.capture_graph() do
+                if par_cc && si==1
+                    _RW_CC_SKIP_DRIFT[]=true
+                    try; prefix(); finally; _RW_CC_SKIP_DRIFT[]=false; end
+                else
+                    prefix()
+                end
+            end,cur)
+            push!(firsts,CC.CUgraphNode[first]); cur=CC.CUgraphNode[first]
+            continue
+        end
+        if flags===nothing
+            first=NL._add_child_graph!(graph,NL.capture_graph() do
+                if par_cc && si==1
+                    _RW_CC_SKIP_DRIFT[]=true
+                    try; prefix(); finally; _RW_CC_SKIP_DRIFT[]=false; end
+                else
+                    prefix()
+                end
+            end,cur)
+            push!(firsts,CC.CUgraphNode[first])
+            cur=CC.CUgraphNode[NL._add_child_graph!(graph,NL.capture_graph(body),CC.CUgraphNode[first])]
+            continue
+        end
+        handle=Ref{CC.CUgraphConditionalHandle}()
+        CC.cuGraphConditionalHandleCreate(handle,graph,graph.ctx,UInt32(0),CC.CU_GRAPH_COND_ASSIGN_DEFAULT)
+        CUDA.@cuda launch=false NL._device_set_flag_condition_kernel!(handle[],flags,Int32(idx))
+        CUDA.synchronize()
+        before=NL.capture_graph() do
+            if par_cc && si==1
+                _RW_CC_SKIP_DRIFT[]=true
+                try; prefix(); finally; _RW_CC_SKIP_DRIFT[]=false; end
+            else
+                prefix()
+            end
+            CUDA.@cuda threads=1 blocks=1 NL._device_set_flag_condition_kernel!(handle[],flags,Int32(idx))
+        end
+        first=NL._add_child_graph!(graph,before,cur)
+        push!(firsts,CC.CUgraphNode[first])
+        conditional,bgraph=NL._add_conditional_graph!(graph,handle[],first)
+        NL._add_child_graph!(bgraph,NL.capture_graph(body),CC.CUgraphNode[])
+        cur=CC.CUgraphNode[conditional]
+    end
+
+    suffix===nothing || (cur=CC.CUgraphNode[NL._add_child_graph!(graph,NL.capture_graph(suffix),cur)])
+    if parallel!==nothing
+        pdeps=after>0 ? firsts[after] : CC.CUgraphNode[deps...]
+        push!(cur,NL._add_child_graph!(graph,NL.capture_graph(parallel;high),pdeps))
+    end
+    if side!==nothing
+        sdeps=after>0 ? firsts[after] : CC.CUgraphNode[deps...]
+        push!(cur,NL._add_child_graph!(graph,NL.capture_graph(side),sdeps))
+    end
+    if join!==nothing
+        if par_cc && !energy
+            jpre=NL._add_child_graph!(graph,NL.capture_graph() do
+                _RW_CC_SKIP_KICK[]=true; _RW_WRITE_EKIN[]=false
+                try; join(); finally; _RW_CC_SKIP_KICK[]=false; _RW_WRITE_EKIN[]=true; end
+            end,cur)
+            kw=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_rw_kick!(run;advance=true,solute=false,write_ekin=false)),CC.CUgraphNode[jpre])
+            ks=NL._add_child_graph!(graph,NL.capture_graph(() -> (enqueue_rw_solute_kick!(run;write_ekin=false); after_kick!(run,cc;energy=false))),CC.CUgraphNode[jpre])
+            cur=CC.CUgraphNode[kw,ks]
+        else
+            jnode=NL._add_child_graph!(graph,NL.capture_graph() do
+                _RW_WRITE_EKIN[]=energy
+                try; join(); finally; _RW_WRITE_EKIN[]=true; end
+            end,cur)
+            cur=CC.CUgraphNode[jnode]
+        end
+    end
+    return cur
+end
+
+function _cluster_step_graph_v2(run,b;energy::Bool=false,resume::Integer=0,event::Bool=false,virial::Bool=false,
+                                fast::Bool=false,high::Bool=MESH_PRIORITY[],known::Symbol=:none)
+    graph=CUDA.CuGraph()
+    _append_cluster_step!(graph,NL.ConditionalCUDA.CUgraphNode[],run,b;energy,resume,event,virial,fast,high,known)
+    return graph
+end
+
+# Append one plain non-host-force ELL step onto `graph` starting after `deps`.
+function _append_ell_step!(graph::CUDA.CuGraph,deps,run)
+    CC=NL.ConditionalCUDA; ws=run.neighbors
+    cur=CC.CUgraphNode[deps...]
+    if _ell_mesh_parallel(run)
+        m=run.mesh; th=run.thermostat
+        handle=Ref{CC.CUgraphConditionalHandle}()
+        CC.cuGraphConditionalHandleCreate(handle,graph,graph.ctx,UInt32(0),CC.CU_GRAPH_COND_ASSIGN_DEFAULT)
+        CUDA.@cuda launch=false NL._device_set_rebuild_condition_kernel!(handle[],ws.state)
+        CUDA.synchronize()
+        before=NL.capture_graph() do
+            enqueue_drift!(run;csvr=false); decide_policy!(ws,run.r,Val(run.rebuild_policy))
+            CUDA.@cuda threads=1 blocks=1 NL._device_set_rebuild_condition_kernel!(handle[],ws.state)
+        end
+        first=NL._add_child_graph!(graph,before,cur)
+        cond,body=NL._add_conditional_graph!(graph,handle[],first)
+        NL._add_child_graph!(body,NL.capture_graph(() -> enqueue_rebuild!(run)),CC.CUgraphNode[])
+        cdeps=CC.CUgraphNode[cond]
+        pairs=NL._add_child_graph!(graph,NL.capture_graph(() -> (features_position_sample!(run);
+            _enqueue_pair_force!(run;energy=false))),cdeps)
+        mesh=NL._add_child_graph!(graph,NL.capture_graph(() -> ES.mesh_transform!(m.solver,run.r...,m.q,false,m.order;
+            geom=ws.geom)),CC.CUgraphNode[pairs])
+        joins=CC.CUgraphNode[mesh]
+        th isa CSVRData && push!(joins,NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_csvr_half!(run,th)),cdeps))
+        fin=NL._add_child_graph!(graph,NL.capture_graph(() -> (ES.mesh_gather!(m.solver,run.r...,m.q,run.f...,run.energy,
+            m.Vglobal,false,m.order;geom=ws.geom); features_after_force!(run;energy=false); _finish_after_force!(run;energy=false))),joins)
+        return CC.CUgraphNode[fin]
+    elseif run.fusion!==nothing
+        free=host_sorted(run)
+        handle=Ref{CC.CUgraphConditionalHandle}()
+        CC.cuGraphConditionalHandleCreate(handle,graph,graph.ctx,UInt32(0),CC.CU_GRAPH_COND_ASSIGN_DEFAULT)
+        compile_fused_prefix!(run,UInt64(handle[]),Val(true))
+        CUDA.synchronize()
+        first=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_fused_prefix!(run,UInt64(handle[]),Val(true))),cur)
+        cond,body=NL._add_conditional_graph!(graph,handle[],first)
+        NL._add_child_graph!(body,NL.capture_graph(() -> enqueue_rebuild!(run;reorder=!free)),CC.CUgraphNode[])
+        fin=NL._add_child_graph!(graph,NL.capture_graph(() -> fused_suffix!(run;energy=false)),CC.CUgraphNode[cond])
+        return CC.CUgraphNode[fin]
+    else
+        sections,suffix=step_plan(run;event=false)
+        for (prefix,rebuild) in sections
+            handle=Ref{CC.CUgraphConditionalHandle}()
+            CC.cuGraphConditionalHandleCreate(handle,graph,graph.ctx,UInt32(0),CC.CU_GRAPH_COND_ASSIGN_DEFAULT)
+            CUDA.@cuda launch=false NL._device_set_rebuild_condition_kernel!(handle[],ws.state)
+            CUDA.synchronize()
+            before=NL.capture_graph() do
+                prefix()
+                CUDA.@cuda threads=1 blocks=1 NL._device_set_rebuild_condition_kernel!(handle[],ws.state)
+            end
+            first=NL._add_child_graph!(graph,before,cur)
+            cond,body=NL._add_conditional_graph!(graph,handle[],first)
+            NL._add_child_graph!(body,NL.capture_graph(rebuild),CC.CUgraphNode[])
+            cur=CC.CUgraphNode[cond]
+        end
+        fin=NL._add_child_graph!(graph,NL.capture_graph(suffix(false)),cur)
+        return CC.CUgraphNode[fin]
+    end
+end
+
+"""Capture a single CUDA graph executing `length(kinds)` consecutive plain steps without host
+intervention (`kinds` entries in `(:fast, :prune, :build, :plain)` for cluster runs or `:plain`
+for ELL runs). Every step's nodes and conditional handles live directly on the root `CuGraph`."""
+function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=MESH_PRIORITY[])
+    _host_forces(run) && throw(ArgumentError("Host-force runs cannot use batched CUDA graphs"))
+    isempty(kinds) && throw(ArgumentError("Batch must contain at least one step"))
+    compile_integration!(run)
+    @cuda launch=false NL._device_neighbor_advance_kernel!(run.neighbors.state)
+    CUDA.synchronize()
+    graph=CUDA.CuGraph()
+    deps=NL.ConditionalCUDA.CUgraphNode[]
+    if run.cluster!==nothing
+        b=run.cluster
+        for kind in kinds
+            fast=(kind===:fast)
+            known=(kind===:prune || kind===:build) ? kind : :none
+            deps=_append_cluster_step!(graph,deps,run,b;energy=false,resume=0,event=false,virial=false,fast,high,known)
+        end
+    else
+        for kind in kinds
+            kind===:plain || throw(ArgumentError("ELL batch graphs support only :plain steps; got $kind"))
+            deps=_append_ell_step!(graph,deps,run)
+        end
+    end
+    return CUDA.instantiate(graph,(run.cluster!==nothing && high) ? GRAPH_FLAGS() : 0)
+end
 
 """Graph of a step with a device pressure event: the event after the move; no energies
 (the virial it reads comes from the step before)."""

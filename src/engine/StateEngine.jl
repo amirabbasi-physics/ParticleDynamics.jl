@@ -331,7 +331,14 @@ mutable struct StateEngine
     tune::Any          # mesh-priority choice of the fast graph (MeshTune), or nothing
     prune::Any         # scheduled plain step with its pruning pass unconditional (KNOWN_SCHEDULE), or nothing
     build::Any         # scheduled plain build step without conditional nodes (KNOWN_SCHEDULE), or nothing
+    batches::Dict{Any,Any} # lazy K-step batched CUDA graph cache (cleared on recapture/dispose)
+    build_pending::Bool    # pending cluster request_build! must not be skipped by :fast/:prune
 end
+
+"""Enable K-step unconditional batched CUDA graphs inside `step_many!` / `Workflow.run!`."""
+const BATCH_GRAPH=Ref(true)
+"""Maximum steps captured into one batched CUDA graph (caps capture latency & memory)."""
+const MAX_BATCH_STEPS=Ref(20)
 
 """Choice of the fast step graph's mesh priority (`MESH_PRIORITY_TUNE`): after `MESH_TUNE_WARM`
 fast launches, `MESH_TUNE_ROUNDS` pairs of `MESH_TUNE_BLOCK`-launch blocks alternate the
@@ -400,7 +407,8 @@ _fingerprint(st,dt)=(map(a->a===nothing ? nothing : pointer(a),_particle_arrays(
     map(a->a===nothing ? nothing : pointer(a),(st.sigma_particle,st.sigma_pair,st.epsilon_pair,st.rcut_pair)),
     (length(st.rx),_box(st),st.pair_lj,st.nb_kind,st.softrep,st.rcut_factor,st.vdw_modifier,st.vdw_switch_distance,
      st.force_accumulation,st.mass,dt,st.reorder_interval,CP.LB_SHARED[],CP.INT32_SLOTS[],
-     CP.FAST_PAIR_BODY[],CP.CP4E_OPT[],CP.FAST_PRUNE[],CP.FAST_SEARCH[],Electrostatics.SPREAD_SMEM[],Electrostatics.GATHER_SMEM[]),
+     CP.FAST_PAIR_BODY[],CP.CP4E_OPT[],CP.FAST_PRUNE[],CP.FAST_SEARCH[],Electrostatics.SPREAD_SMEM[],Electrostatics.GATHER_SMEM[],
+     RWC.SETTLE_F64[],CC.CONSTRAINT_F64[],RW_CC_PARALLEL[]),
     _feature_signature(st))
 
 # Everything `engine_supported` inspects besides coefficients: attaching any of
@@ -469,9 +477,54 @@ _thermostat(st,spec::BrownianFamily)=BrownianData(spec isa SC.BrownianSpec,spec.
 _scheme(::Union{SC.BAOABSpec,SC.GSMSpec})=LANGEVIN_BAOAB
 _scheme(::SC.BAOASpec)=LANGEVIN_BAOA
 _scheme(::SC.VVSpec)=LANGEVIN_GJF
-_thermostat(st,spec::LangevinSpec)=LangevinData(_scheme(spec),spec isa SC.VVSpec ? _old_forces(st) : nothing,
-    spec.params.gamma,spec.params.noise_scale,st.dq,st.dU,st.Ekin,
-    st.tag,rand(UInt64)) # seed from the host RNG: `Random.seed!` makes runs reproducible
+_thermostat(st,spec,dt)=_thermostat(st,spec)
+function _thermostat(st::SC.SimulationState{T},spec::LangevinSpec,dt::T) where {T}
+    sch=_scheme(spec)
+    N=length(st.rx)
+    if sch==LANGEVIN_GJF
+        c64=CuVector{Float64}(undef,0); rr64=CuVector{Float64}(undef,0)
+        cT=CuVector{T}(undef,0); rrT=CuVector{T}(undef,0)
+        wc=WaterBaoabConsts()
+    else
+        dt64=Float64(dt)
+        g_h=Array(spec.params.gamma); s_h=Array(spec.params.noise_scale)
+        im_h=st.inv_mass_particle===nothing ? fill(inv(T(st.mass)),N) : Array(st.inv_mass_particle)
+        c64_h=Vector{Float64}(undef,N); rr64_h=Vector{Float64}(undef,N)
+        @inbounds for i in 1:N
+            g64=Float64(g_h[i]); im64=Float64(im_h[i])
+            gdt=g64*dt64
+            ci=exp(-gdt*im64)
+            rri=(gdt>0.0 && im64>0.0) ? sqrt(max(1.0-ci*ci,0.0)*im64/(2.0*gdt)) : 0.0
+            c64_h[i]=ci; rr64_h[i]=rri
+        end
+        wc=WaterBaoabConsts()
+        if st.rigid_water!==nothing
+            wat=Array(st.rigid_water.workspace.atoms)
+            if !isempty(wat)
+                o0,h10,h20=wat[1]
+                gO=Float64(g_h[o0]); sO=Float64(s_h[o0]); cO=c64_h[o0]; rrO=rr64_h[o0]
+                gH=Float64(g_h[h10]); sH=Float64(s_h[h10]); cH=c64_h[h10]; rrH=rr64_h[h10]
+                unif=(Float64(g_h[h20])==gH && Float64(s_h[h20])==sH && c64_h[h20]==cH && rr64_h[h20]==rrH)
+                if unif
+                    @inbounds for (o,h1,h2) in wat
+                        if Float64(g_h[o])!=gO || Float64(s_h[o])!=sO || c64_h[o]!=cO || rr64_h[o]!=rrO ||
+                           Float64(g_h[h1])!=gH || Float64(s_h[h1])!=sH || c64_h[h1]!=cH || rr64_h[h1]!=rrH ||
+                           Float64(g_h[h2])!=gH || Float64(s_h[h2])!=sH || c64_h[h2]!=cH || rr64_h[h2]!=rrH
+                            unif=false; break
+                        end
+                    end
+                end
+                unif && (wc=WaterBaoabConsts(true,gO,sO,cO,rrO,gH,sH,cH,rrH))
+            end
+        end
+        c64=CuArray(c64_h); rr64=CuArray(rr64_h)
+        cT=T===Float64 ? c64 : CuArray(T.(c64_h))
+        rrT=T===Float64 ? rr64 : CuArray(T.(rr64_h))
+    end
+    return LangevinData(sch,spec isa SC.VVSpec ? _old_forces(st) : nothing,
+        spec.params.gamma,spec.params.noise_scale,st.dq,st.dU,st.Ekin,
+        st.tag,rand(UInt64),c64,rr64,cT,rrT,wc) # seed from the host RNG: `Random.seed!` makes runs reproducible
+end
 
 """Capture an engine for `st`. With `evaluation=true` the engine only evaluates
 forces outside `step!`: no graphs, no fusion and no spatial sorting (callers such as
@@ -485,7 +538,7 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
     evaluation && (s=merge(s,(;fused=false)))
     isnan(ENGINE_SKIN[]) || (s=merge(s,(;skin=ENGINE_SKIN[])))
     CELL_SUB[]>0 && (s=merge(s,(;cell_sub=CELL_SUB[])))
-    thermostat=_thermostat(st,spec)
+    thermostat=_thermostat(st,spec,dt)
     features=make_features(st,spec)  # Features.jl registry (unwrap, masses, freeze, OU, …)
     host=any(host_forces,features)   # forces from the host between graph segments
     # single-bath CSVR fuses too (its half-step K in the prefix, the scaled kick in the force kernel)
@@ -565,7 +618,7 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
     fp=evaluation ? _evaluation_fingerprint(st,dt) : _fingerprint(st,dt,spec)
     due=sortg===nothing ? 0 : status.step+run.ordering.interval
     return StateEngine(run,plain,sampled,fp,evaluation ? nothing : spec,s,0,status.step,false,Int8[],0,box,false,false,false,event,nothing,nothing,
-        sortg,due,nothing,nothing,nothing)
+        sortg,due,nothing,nothing,nothing,Dict{Any,Any}(),false)
 end
 """Cluster-pair runs: the cluster backend supplies pair (and mesh) forces; the ELL
 workspace is the control block. Its list is built only when a feature reads contact
@@ -589,7 +642,7 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
     meshed=st.electrostatics!==nothing || st.dispersion!==nothing
     backend=ClusterBackend(eng,st.electrostatics,st.charge,st.typeid,meshed ? st.virial_global : nothing;
         barostat=baro,dsolver=st.dispersion,dw=st.dispersion===nothing ? nothing : SC.dispersion_weights(st))
-    thermostat=_thermostat(st,spec)
+    thermostat=_thermostat(st,spec,dt)
     features=make_features(st,spec)
     spec_real=thermostat isa Union{LangevinData,BrownianData} ? (thermostat.gamma,thermostat.noise) : ()
     spec_int=thermostat isa CSVRData ? (thermostat.bath_id,) :
@@ -648,7 +701,7 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
     buildg=known ? capture_known_graph(run,:build) : nothing
     s=(;build_lanes=1,force_lanes=1,skin=Float64(eng.skin),fused=false,cell_sub=1)
     return StateEngine(run,plain,sampled,fp,evaluation ? nothing : spec,s,0,status.step,false,Int8[],0,box,false,false,false,event,virial,fast,
-        nothing,0,tune,pruneg,buildg)
+        nothing,0,tune,pruneg,buildg,Dict{Any,Any}(),false)
 end
 
 _evaluation_fingerprint(st,dt)=(:evaluation,feature_signatures(st,SC.nve(st)),_fingerprint(st,dt)...)
@@ -686,6 +739,7 @@ function SC._engine_boundary!(e::StateEngine,st)
     # Ordinary cluster steps may leave bath totals lazy; public observations and
     # state hand-offs must see the completed-step K, including after recovery.
     csvr_lazy_report(e.run) && !st.energy_valid && enqueue_csvr_report!(e.run,e.run.thermostat)
+    !st.energy_valid && refresh_rw_ekin!(e.run)
     empty!(e.flags)
     _sync_pressure_control!(e,st)
     return nothing
@@ -818,6 +872,7 @@ function SC._engine_evaluate!(e::StateEngine,st::SC.SimulationState,energy::Bool
             features_after_force!(run;energy)
         else
             enqueue_force!(run;energy)
+            run.cluster!==nothing && (e.build_pending=false)
             energy && run.sample_hook!==nothing && run.sample_hook()
         end
         SC._engine_boundary!(e,st)    # device checks (e.g. the FENE domain) throw here, as staged
@@ -920,6 +975,7 @@ function SC._engine_set_box!(e::StateEngine,st,box)
         SC._engine_boundary!(e,st)    # earlier steps settle first (recovery replays them in the old box)
         if e.run.cluster!==nothing   # cluster list geometry; the control block keeps the volume
             realloc=CP.setup!(e.run.cluster.eng,box)
+            e.build_pending=true
             bar=e.run.cluster.barostat   # device pressure control: grid reference = this setup
             if bar isa DeviceCRescale
                 copyto!(view(bar.buf,_BARO_REF:_BARO_REF+2),Float64.(collect(box)))
@@ -958,6 +1014,12 @@ function _recapture!(e;warm::Bool=true)
     e.sort===nothing || (e.sort=capture_sort_graph(e.run))
     e.prune===nothing || (e.prune=capture_known_graph(e.run,:prune))
     e.build===nothing || (e.build=capture_known_graph(e.run,:build))
+    empty!(e.batches)
+    if _has_barostat(e.run)
+        bar=_baro_ctx(e.run).barostat
+        bar isa DeviceMonteCarloBarostat && (bar.mc_fast_graph[]=nothing)
+    end
+    warm && (e.build_pending=false)
     return nothing
 end
 
@@ -1009,6 +1071,7 @@ function tighten_cluster_capacity!(st)
     need=Int(Array(L.counts)[CP.CL_NE])
     CP._alloc_entries!(L,max(1,need÷2)); CP.request_build!(L)
     _recapture!(e;warm=false)   # no eager build: the graph overflows
+    e.build_pending=true
     return st
 end
 
@@ -1034,12 +1097,24 @@ function _dispose!(e::StateEngine)
     for x in (run.neighbors,run.neighbors.list,run.traversal,run.observables,run.fusion)
         x===nothing || _free_fields!(x)
     end
+    if run.thermostat isa LangevinData
+        th=run.thermostat
+        isempty(th.c64) || CUDA.unsafe_free!(th.c64)
+        isempty(th.rr64) || CUDA.unsafe_free!(th.rr64)
+        (th.cT!==th.c64 && !isempty(th.cT)) && CUDA.unsafe_free!(th.cT)
+        (th.rrT!==th.rr64 && !isempty(th.rrT)) && CUDA.unsafe_free!(th.rrT)
+    end
     if run.cluster!==nothing
         run.cluster.spread_order!==nothing && run.cluster.spread_order!==run.cluster.order &&
             CUDA.unsafe_free!(run.cluster.spread_order)
         run.cluster.order===nothing || CUDA.unsafe_free!(run.cluster.order)
         run.cluster.perm===nothing || CUDA.unsafe_free!(run.cluster.perm)
         run.cluster.nsup===nothing || CUDA.unsafe_free!(run.cluster.nsup)
+    end
+    empty!(e.batches)
+    if _has_barostat(run)
+        bar=_baro_ctx(run).barostat
+        bar isa DeviceMonteCarloBarostat && (bar.mc_fast_graph[]=nothing)
     end
     e.plain=nothing; e.sampled=nothing; e.event=nothing; e.virial=nothing; e.fast=nothing; e.sort=nothing; e.tune=nothing
     e.prune=nothing; e.build=nothing
@@ -1103,9 +1178,9 @@ function _engine_step!(st::SC.SimulationState{T},spec,dt::Real,compute_energy::B
     kind=_launch_kind(st,e,compute_energy)
     g=kind==3 ? e.virial : kind==2 ? e.event : kind==1 ? e.sampled : e.plain
     # host-scheduled fixed intervals: plain steps between scheduled ones need no list decision
-    (kind==0 && e.fast!==nothing && !scheduled_step(e.run,e.device_step0+e.launched)) && (g=e.fast)
+    (kind==0 && !e.build_pending && e.fast!==nothing && !scheduled_step(e.run,e.device_step0+e.launched)) && (g=e.fast)
     # host-scheduled known decisions: a scheduled plain step prunes, a build step also rebuilds
-    (kind==0 && g===e.plain && e.prune!==nothing) && (g=build_step(e.run,e.device_step0+e.launched) ? e.build : e.prune)
+    (kind==0 && !e.build_pending && g===e.plain && e.prune!==nothing) && (g=build_step(e.run,e.device_step0+e.launched) ? e.build : e.prune)
     # host-scheduled sorting: a plain step at or past the due step is the sort step (flag 4)
     if kind==0 && e.sort!==nothing && e.device_step0+e.launched>=e.sort_due
         g=e.sort; kind=Int8(4); e.sort_due=e.device_step0+e.launched+e.run.ordering.interval
@@ -1116,6 +1191,7 @@ function _engine_step!(st::SC.SimulationState{T},spec,dt::Real,compute_energy::B
         g isa SplitStep ? _launch_split!(g,e,st) : CUDA.launch(g)
     end
     e.launched+=1; e.moved=false
+    e.build_pending && g!==e.fast && (e.build_pending=false)
     push!(e.flags,kind)
     # Device steps end with forces (and, when sampled, energies) at the new positions.
     st.force_valid=true
@@ -1175,6 +1251,145 @@ end
 
 SC.step_graph!(st::SC.SimulationState{T},spec::Union{SC.NVESpec{T},SC.BAOABSpec{T},SC.GSMSpec{T},SC.BAOASpec{T},SC.VVSpec{T},SC.CSVRSpec{T},SC.NHCSpec{T},SC.BrownianSpec{T},SC.EMSpec{T}},dt::Real;compute_energy::Bool=true) where {T<:AbstractFloat}=
     SC.step!(st,spec,dt;compute_energy)
+
+# Maximum consecutive plain (kind==0, no barostat event/virial/MC, no freeze expiry, no sort due)
+# steps starting at `st.step` within `limit`.
+function _plain_batch_limit(st,e::StateEngine,limit::Int)
+    cap=min(limit,BOUNDARY_LAUNCHES-length(e.flags))
+    cap<=0 && return 0
+    if st.freeze_mode!=SC.FREEZE_NONE && st.freeze_until_step!==nothing && st.step<st.freeze_until_step
+        cap=min(cap,st.freeze_until_step-st.step)
+    end
+    if e.sort!==nothing
+        dstep=e.device_step0+e.launched
+        cap=min(cap,max(0,e.sort_due-dstep))
+    end
+    pc=st.pressure_control
+    if pc!==nothing && (_is_mc_barostat(pc) || e.event!==nothing)
+        iv=pc.interval
+        r=(st.step+1)%iv
+        to_ev=r==0 ? 0 : (iv-r)
+        if _is_mc_barostat(pc)
+            cap=min(cap,to_ev)
+        else
+            cap=min(cap,max(0,to_ev-1))
+        end
+    end
+    return cap
+end
+
+# Choose canonical batch `(key, kinds)` of length K in 2..avail for the current device step.
+# Uses a tiny bounded set of reusable graphs (<= 6 graphs total for any schedule/barostat interval).
+function _select_batch_plan(e::StateEngine,avail::Int)
+    avail<2 && return nothing
+    maxb=max(2,MAX_BATCH_STEPS[])
+    run=e.run
+    if run.cluster!==nothing && e.fast!==nothing
+        L=run.cluster.eng.list
+        nl=L.nstlist; np=L.nstprune
+        dstep=e.device_step0+e.launched
+        pl=dstep%nl; pp=dstep%np
+        known=e.prune!==nothing
+        pending=e.build_pending
+        if pl==0 && nl<=maxb && avail>=nl
+            kinds=Symbol[k==0 ? (known ? :build : :plain) :
+                         (k%np==0 ? (known ? :prune : :plain) : :fast) for k in 0:(nl-1)]
+            return (:list_cycle,nl,np,known),kinds
+        end
+        if pp==0 && np>=2 && np<=maxb && avail>=np
+            first_k=pl==0 ? (known ? :build : :plain) : ((known && !pending) ? :prune : :plain)
+            kinds=Symbol[first_k,fill(:fast,np-1)...]
+            return (:prune_cycle,first_k,np),kinds
+        end
+        if pp>0
+            kf=min(avail,np-pp,maxb)
+            if kf>=2
+                if pending
+                    return (:pending_fast,kf),Symbol[:plain,fill(:fast,kf-1)...]
+                end
+                return (:fast_only,kf),fill(:fast,kf)
+            end
+        end
+        return nothing
+    end
+    for K in (min(10,maxb),min(4,maxb))
+        if K>=2 && avail>=K
+            return (:plain_batch,K),fill(:plain,K)
+        end
+    end
+    return nothing
+end
+
+function _engine_step_many!(st::SC.SimulationState{T},spec,dt::Real,nsteps::Int,compute_energy::Bool) where {T<:AbstractFloat}
+    nsteps<=0 && return nothing
+    if nsteps==1 || compute_energy || !BATCH_GRAPH[]
+        for _ in 1:nsteps
+            _engine_step!(st,spec,dt,compute_energy)
+        end
+        return nothing
+    end
+    dtT=T(dt)
+    isfinite(dtT) && dtT>zero(T) || throw(ArgumentError("dt must be finite and positive"))
+    done=0
+    if !(st.engine isa StateEngine) || !st.force_valid || st.engine.stale ||
+       st.engine.fingerprint!=_fingerprint(st,dtT,spec)
+        _engine_step!(st,spec,dt,false)
+        done+=1
+        done>=nsteps && return nothing
+    end
+    e=st.engine
+    if e.plain isa SplitStep
+        while done<nsteps
+            _engine_step!(st,spec,dt,false)
+            done+=1
+        end
+        return nothing
+    end
+    while done<nsteps
+        e=st.engine
+        if !(e isa StateEngine) || !st.force_valid || e.stale ||
+           e.fingerprint!=_fingerprint(st,dtT,spec) ||
+           (e.tune!==nothing && !e.tune.decided)
+            _engine_step!(st,spec,dt,false)
+            done+=1
+            continue
+        end
+        length(e.flags)>=BOUNDARY_LAUNCHES && SC._engine_boundary!(e,st)
+        avail=_plain_batch_limit(st,e,nsteps-done)
+        plan=avail>=2 ? _select_batch_plan(e,avail) : nothing
+        if plan===nothing
+            _engine_step!(st,spec,dt,false)
+            done+=1
+            continue
+        end
+        key,kinds=plan
+        K=length(kinds)
+        g=get(e.batches,key,nothing)
+        if g===nothing
+            g=capture_batch_steps(e.run,kinds;high=_fast_high(e))
+            e.batches[key]=g
+        end
+        CUDA.launch(g)
+        e.launched+=K; e.moved=false
+        e.build_pending && kinds[1]!==:fast && (e.build_pending=false)
+        nold=length(e.flags); resize!(e.flags,nold+K)
+        @inbounds for j in (nold+1):(nold+K)
+            e.flags[j]=Int8(0)
+        end
+        st.force_valid=true
+        st.energy_valid=false
+        all_after_step!(st)
+        st.step+=K
+        st.last_integrator=SC.integrator_id(spec)
+        done+=K
+    end
+    return nothing
+end
+
+SC.step_many!(st::SC.SimulationState{T},spec::SC.NVESpec{T},dt::Real,nsteps::Integer;compute_energy::Bool=false) where {T<:AbstractFloat}=
+    _engine_step_many!(st,spec,dt,Int(nsteps),compute_energy)
+SC.step_many!(st::SC.SimulationState{T},spec::Union{SC.BAOABSpec{T},SC.GSMSpec{T},SC.BAOASpec{T},SC.VVSpec{T},SC.CSVRSpec{T},SC.NHCSpec{T},SC.BrownianSpec{T},SC.EMSpec{T}},dt::Real,nsteps::Integer;compute_energy::Bool=false) where {T<:AbstractFloat}=
+    _engine_step_many!(st,spec,dt,Int(nsteps),compute_energy)
 
 """Explicit host boundary for a state advanced by the device engine (no-op otherwise)."""
 synchronize_state!(st::SC.SimulationState)=(SC._engine_boundary!(st.engine,st); st)

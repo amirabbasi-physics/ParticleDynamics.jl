@@ -22,6 +22,15 @@ const LANGEVIN_BAOAB=UInt8(1) # also GSM
 const LANGEVIN_BAOA=UInt8(2)
 const LANGEVIN_GJF=UInt8(3)
 
+# Scalar water BAOAB constants when every rigid water shares identical O and H
+# friction/noise/mass parameters (eliminates per-atom gamma/noise/c/rr global loads).
+struct WaterBaoabConsts
+    uniform::Bool
+    gO::Float64; sO::Float64; cO::Float64; rrO::Float64
+    gH::Float64; sH::Float64; cH::Float64; rrH::Float64
+end
+WaterBaoabConsts() = WaterBaoabConsts(false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
 struct LangevinData{T,V<:CuArray{T,1},I,F}
     scheme::UInt8
     f0::F           # GJF: the state's old-force slots (NTuple); otherwise nothing
@@ -32,6 +41,11 @@ struct LangevinData{T,V<:CuArray{T,1},I,F}
     Ekin::V
     tags::I         # Int32 particle ids (SimulationState.tag) or `nothing` (slot = id)
     seed::UInt64
+    c64::CuVector{Float64}     # precomputed exp(-γ dt / m) in Float64 (empty for GJF)
+    rr64::CuVector{Float64}    # precomputed √((1 - c²)/(2 γ dt m)) in Float64 (empty for GJF)
+    cT::V                      # precomputed c in T (empty for GJF)
+    rrT::V                     # precomputed rr in T (empty for GJF)
+    wconsts::WaterBaoabConsts  # uniform rigid-water scalar BAOAB parameters
 end
 
 @inline _noise_id(tags::Nothing,i)=i
