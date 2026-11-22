@@ -2,6 +2,80 @@
 
 All notable user-visible changes to this project will be documented in this file.
 
+## 0.9.0 — 2026-11-22
+
+### Long-range electrostatics and compact 3D FFT
+
+- Exact `P = 4` degree-7 `C²(ℝ)` partition-of-unity assignment window (`W ≥ 0`,
+  `Σ W ≡ 1`) for `ESP(continuity=:c2)` and `DispersionESP` at
+  `tolerance > 2.5e-4` (`P = 5..16` unchanged for tighter tolerances), paired
+  with specialized scaled-`Int32` hardware-atomic shared-memory spreading and
+  56-register dual-mesh gathering (`Float32` force RMSE `2.70e-4 – 3.93e-4`
+  across biomolecular and water benchmarks, `Float64` `< 1e-12`).
+- Native 3-kernel shared-memory 3D FFT + fused spectral solve
+  (`Electrostatics.CompactFFT`) for all 2–3–5–7 smooth meshes with
+  `4 ≤ K₁, K₂, K₃ ≤ 64` on both single-field and fused dual-mesh `(q, √c6)`
+  solvers, eliminating cuFFT launch overhead with zero register spills and
+  round-off parity (`~1e-16` Float64 / `~1e-7` Float32) against cuFFT.
+
+### Direct-space cluster-pair engine
+
+- Packed `NTuple{4,Float32}` `(x, y, z, q)` slot layout and `Float32`-shift
+  minimum-image evaluation in direct-space pair kernels (`64` registers, zero
+  spills), 8-warp AABB `Float32` tile pruning, AoS `(3, nslot)` slot force
+  accumulation, split rebuild-only vs. per-step slot packing (`_pack_static!` /
+  `_pack_coords!`), tolerance-aware `Float32` pair polynomials (`11 → 9` Horner
+  terms for `tolerance ≥ 1e-4`), branchless NVPTX `_to_fixed64`
+  (`cvt.rni.s64.f32`), and bounded exception launches.
+
+### Batched CUDA-graph execution, constraints, barostats, and pure-LJ pipeline
+
+- New exported `step_many!(st, spec, dt, nsteps; compute_energy=false)` and
+  automatic `K`-step unconditional batched CUDA graphs inside `Workflow.run!`
+  across un-sampled intervals (splitting seamlessly at barostat, observable,
+  and host-hook boundaries with bit-exact parity relative to single-step
+  `step!`).
+- Precomputed rigid-water BAOAB/SETTLE constants with reduced-register
+  (`56`-reg Float32 / `72`-reg Float64) closed-form SETTLE/RATTLE, fused
+  single-launch analytical `ConstraintClusters` kernels (`X–H`, `X–H₂`,
+  `X–H₃`, `X–H₄`) overlapping concurrently with `WaterFastPath` inside step
+  CUDA graphs.
+- Parallel O(1)-pass shared-memory Euler-tour molecular PBC coordinate scaling
+  in `MonteCarloBarostat` (`scale=:molecules`, automatic level-BFS fallback for
+  molecules with `> 4096` atoms) and low-overhead `mc_fast_graph` execution.
+- Tightened `:ell` pure-LJ fused CSVR `K`-step batching with sibling device
+  draws inside `K = 20` step graphs and a 46-register precomputed CSVR prefix
+  kernel.
+
+### Measured GPU throughput (RTX 3090, `Float32`, `steps/s`)
+
+- **Pure Argon (`:ell` fused):** `10k` NVE `44,803` (`1.30×` GROMACS GPU,
+  `1.43×` OpenMM + cuPotential), NVT CSVR `34,028` (`1.80×` GROMACS GPU);
+  `100k` NVE `8,036` (`1.19×` GROMACS GPU, `1.52×` OpenMM + cuPotential),
+  NVT CSVR `7,475` (`2.19×` GROMACS GPU), NVT BAOAB `5,954` (`1.03×` OpenMM +
+  cuPotential).
+- **SPC/E rigid water (`30k` atoms, `2 fs`, `298 K`, `rc = 0.90 / 1.00 nm`):**
+  NVT CSVR `5,927 / 5,273` (`1.11–1.44×` GROMACS GPU), NPT C-rescale
+  `5,310 / 4,773` (`1.05–1.33×` GROMACS GPU), NVT BAOAB `6,056 / 5,378`,
+  NPT MC `4,825 / 4,330`.
+- **5M aqueous NaCl (`31.8k` atoms, `2 fs`, `298 K`, `rc = 0.90 / 1.00 nm`):**
+  NVT CSVR `5,432 / 4,879` (`1.12–1.26×` GROMACS GPU), NPT C-rescale
+  `4,878 / 4,450` (`1.06–1.19×` GROMACS GPU), NVT BAOAB `5,542 / 4,974`,
+  NPT MC `4,469 / 4,062`.
+- **Biomolecular `4 fs` HMR & `100k` water (`ESP(continuity=:c2)` / dual-mesh
+  `DispersionESP`):** `dhfr` `5,784` NVT / `5,579` LJPME `0.70 nm` (`74.2%` of
+  OpenMM + cuPotential), `tyk2` `3,438` / `3,443` (`81.2%`), `bace`
+  `2,709` / `2,607` (`79.8%`), `apoa1` `2,075` / `1,937` (`78.6%`), and
+  `water_100k` `2,220` / `2,140` (`83.4%`).
+
+### Fixed
+
+- Guarded pending cluster neighbor-list builds against `:fast` and `:prune`
+  steps after box updates or capacity tightening (`build_pending`), preventing
+  stale row-offset reads on host-scheduled runs.
+- Included runtime engine feature toggles in the CUDA-graph cache fingerprint
+  so toggle changes always rebuild cleanly.
+
 ## 0.8.0 — 2026-11-22
 
 ### Long-range electrostatics and lattice dispersion
@@ -61,7 +135,7 @@ All notable user-visible changes to this project will be documented in this file
   `maxregs=96` sampled pair kernels, 256-thread 4-slice pruning + SMEM-cached
   bounding-box search, and unconditional `:prune`/`:build` CUDA graphs for
   host-scheduled intervals.
-- Measured 5-pair speedups on an RTX 3090 (`monty`, `steps/s`) over the initial
+- Measured 5-pair speedups on an RTX 3090 (`steps/s`) over the initial
   C²/dispersion baseline (`249cc22`): `dhfr` `+55.3%` (`4,950.6 steps/s`,
   `0.90 nm`) / `+52.4%` (`5,009.0 steps/s`, `0.70 nm` LJPME), `tyk2` `+54.4%`
   (`2,655.6`) / `+45.5%` (`2,767.8`), `bace` `+52.0%` (`2,046.0`) / `+49.2%`

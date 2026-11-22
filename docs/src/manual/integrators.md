@@ -14,7 +14,7 @@ Here `all = Group(:all, AllSelection())`; `kT` is an energy in your chosen units
 
 ## Molecular dynamics
 
-For constrained biomolecular systems (rigid TIP3P/SPC water + solute X–Hₙ `ConstraintClusters`), `BAOAB()` (Langevin Middle) and `CSVR` run inside the fused GPU rigid-water integrator with closed-form Miyamoto–Kollman SETTLE/RATTLE, supporting `4 fs` timesteps with hydrogen mass repartitioning (HMR). See [holonomic constraints](bonded_minimization_npt.md#Holonomic-constraints-and-HMR).
+For constrained biomolecular systems (rigid TIP3P/SPC water + solute X–Hₙ `ConstraintClusters`), `BAOAB()` (Langevin Middle) and `CSVR` run inside the fused GPU rigid-water integrator with closed-form Miyamoto–Kollman SETTLE/RATTLE, overlapping rigid-water and solute constraint branches inside CUDA graphs and supporting `4 fs` timesteps with hydrogen mass repartitioning (HMR). Across plain un-sampled intervals, `run!` (and the low-level `step_many!`) automatically launches K-step batched CUDA graphs with bit-exact parity relative to single-step execution. See [holonomic constraints](bonded_minimization_npt.md#Holonomic-constraints-and-HMR).
 
 
 For NVE, provide initial velocities and leave the system without a thermostat:

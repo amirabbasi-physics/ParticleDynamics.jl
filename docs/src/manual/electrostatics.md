@@ -228,7 +228,20 @@ Passing `continuity=:c2` to [`ESP`](@ref) replaces the order-zero prolate split
 and window with Slepian generalized prolates (`(1 − x²)² φ(x)` for the radial
 split and `(1 − y²)³ φ(y)` for the assignment window), so the real-space split
 and its first two derivatives vanish identically at `real_cutoff` and the mesh
-force and force derivative remain continuous across every grid plane.
+force and force derivative remain continuous across every grid plane. For
+`tolerance > 2.5e-4`, `ESP(continuity=:c2)` and [`DispersionESP`](@ref) use an
+exact `P = 4` degree-7 `C²(ℝ)` partition-of-unity window (`W ≥ 0`, `Σ W ≡ 1`)
+with specialized shared-memory spreading and gathering kernels (tighter
+tolerances retain `P = 5..16`).
+
+### Compact shared-memory 3D FFT
+
+On 2–3–5–7 smooth meshes with `4 ≤ K₁, K₂, K₃ ≤ 64`, the mesh engine
+automatically replaces cuFFT with a 3-kernel shared-memory 3D FFT and fused
+spectral solve (`Electrostatics.CompactFFT`) for both single-field and fused
+dual-mesh `(q, √c6)` solvers, matching cuFFT to floating-point round-off while
+eliminating external FFT launch overhead. Larger or non-smooth grids continue
+to use cuFFT transparently.
 
 ### Lattice dispersion
 
@@ -245,7 +258,7 @@ Geometric `c6` tables are split exactly; Lorentz–Berthelot pair tables put
 When [`ESP`](@ref)`(continuity=:c2)` and [`DispersionESP`](@ref) share a mesh
 and window (automatic in the workflow when neither pins conflicting settings),
 the GPU cluster backend executes a single fused dual-mesh `(q, √c6)` pass: one spread,
-one batched 2-field cuFFT R2C/C2R pair, one spectral solve, and one gather.
+one batched 2-field 3D FFT (`CompactFFT` for `≤ 64³` smooth grids, or cuFFT), one spectral solve, and one gather.
 GSD snapshots record dispersion settings in `log/dispersion/settings` and
 restore them via [`dispersion_from_gsd`](@ref); [`tune_dispersion`](@ref)
 selects the coarsest `DispersionESP` tolerance meeting a measured relative RMS

@@ -42,7 +42,7 @@ using Pkg
 Pkg.add("ParticleDynamics")
 ```
 
-These are the documentation pages for **0.8.0**.
+These are the documentation pages for **0.9.0**.
 The [first simulation](quickstart.md) walks through the setup and a complete run.
 All physical quantities use a consistent set of units chosen by you.
 
