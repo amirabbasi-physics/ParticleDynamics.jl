@@ -12,6 +12,7 @@ using CUDA, StaticArrays
 import ..Definitions
 using LinearAlgebra: dot, cross
 
+include("constraints/FloatFloat.jl")
 include("constraints/WaterGeometry.jl")
 include("constraints/WaterCUDA.jl")
 

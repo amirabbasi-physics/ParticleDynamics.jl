@@ -31,11 +31,15 @@ mutable struct ClusterBackend
     dw::Any         # device per-particle √c6 weights (SC.TypeWeights), or nothing
     dual::Any       # ES.DualMeshWorkspace: Coulomb and dispersion share mesh and stencil (one fused
                     # spread, one batched FFT pair, one gather), or nothing
+    ex_in_rlist::Int8 # cached: -1 unchecked, 0 false, 1 all exclusions strictly inside rlist
 end
 
 """Fuse the Coulomb and dispersion meshes when both solvers use the same mesh and window
 (`DUAL_MESH[]`, default on); otherwise they run one after the other."""
 const DUAL_MESH=Ref(true)
+"""Overlap bonded forces and 1-4 exceptions onto the parallel Mesh branch right after
+`_mesh_gather!(set=true)` on non-energy, non-virial steps (`MESH_OVERLAP_BONDED[]`, default on)."""
+const MESH_OVERLAP_BONDED=Ref(true)
 """Super-cluster shared-memory tile spread (alias of `Electrostatics.SPREAD_SMEM`)."""
 const SPREAD_SMEM=ES.SPREAD_SMEM
 """Super-cluster shared-memory tile gather (alias of `Electrostatics.GATHER_SMEM`)."""
@@ -62,10 +66,113 @@ function ClusterBackend(eng,solver,q,typ,Vglobal;barostat=nothing,dsolver=nothin
         (SPREAD_STRIDE[] && length(order)>2 && gb<=SPREAD_STRIDE_BYTES) ?
             CuArray(_spread_order(length(order),gb)) : order
     end
-    return ClusterBackend(eng,solver,q,typ,order,spread_order,perm,nsup,Vglobal,barostat,dsolver,dw,dual)
+    return ClusterBackend(eng,solver,q,typ,order,spread_order,perm,nsup,Vglobal,barostat,dsolver,dw,dual,Int8(-1))
 end
 
 _has_mesh(b::ClusterBackend)=b.solver!==nothing || b.dsolver!==nothing
+
+# Check once (cached on `b.ex_in_rlist`) whether every excluded pair belongs to a rigid water
+# triangle strictly inside `L.rlist`, guaranteeing zero out-of-list exception entries when
+# `n_coul_nz == 0` / `n_lj_nz == 0`.
+function _exclusions_within_rlist(run,b::ClusterBackend)
+    b.ex_in_rlist>=Int8(0) && return b.ex_in_rlist==Int8(1)
+    eng=b.eng; L=eng.list
+    if eng.exo===nothing || L.npmax==0
+        b.ex_in_rlist=Int8(1)
+        return true
+    end
+    if eng.n_coul_nz>Int32(0) && eng.n_lj_nz>Int32(0)
+        b.ex_in_rlist=Int8(0)
+        return false
+    end
+    i_rw=findfirst(f->f isa RigidWaterFeature,run.features)
+    if i_rw===nothing
+        b.ex_in_rlist=Int8(0)
+        return false
+    end
+    w=run.features[i_rw].ws
+    nw=length(w.atoms)
+    max_edge=sqrt(maximum(w.lengths2_f64))
+    if !(max_edge<0.5*Float64(L.rlist)) || L.npmax!=6*nw
+        b.ex_in_rlist=Int8(0)
+        return false
+    end
+    atoms_h=Array(w.atoms)
+    mol_of=zeros(Int32,L.N)
+    @inbounds for (m,t) in enumerate(atoms_h)
+        mol_of[t[1]]=Int32(m); mol_of[t[2]]=Int32(m); mol_of[t[3]]=Int32(m)
+    end
+    exo_h=Array(eng.exo); exj_h=Array(eng.exj)
+    ok=true
+    @inbounds for i in 1:L.N
+        mi=mol_of[i]
+        p0=Int(exo_h[i]); p1=Int(exo_h[i+1])-1
+        if p0<=p1
+            if mi==Int32(0)
+                ok=false; break
+            end
+            for p in p0:p1
+                if mol_of[Int(exj_h[p])]!=mi
+                    ok=false; break
+                end
+            end
+            ok || break
+        end
+    end
+    b.ex_in_rlist=ok ? Int8(1) : Int8(0)
+    return ok
+end
+
+@inline function _has_active_exceptions(eng::CP.ClusterPairEngine,q,in_rlist::Bool)
+    L=eng.list
+    charged=eng.coulomb && q!==nothing
+    need_coul=charged && L.npmax>0 && (eng.n_coul_nz>Int32(0) || !in_rlist)
+    need_lj=eng.lj_excluded && eng.ljk!=CP.LJ_NONE && L.npmax>0 &&
+            (eng.n_lj_nz>Int32(0) || (eng.dispersion && !in_rlist))
+    return need_coul,need_lj
+end
+
+function _enqueue_scatter_only!(eng::CP.ClusterPairEngine{T},q,fx,fy,fz,Epot,V,
+                                compute_energy::Bool;add::Bool=false) where {T}
+    L=eng.list
+    th,bl=CP._launch1(L.nslot)
+    charged=eng.coulomb && q!==nothing
+    @cuda threads=th blocks=bl CP._scatter_kernel!(fx,fy,fz,Epot,V,CP._slot_forces(eng),eng.Ec,eng.Vc,L.perm,
+                                                   charged ? q : L.qs,T(0.5)*eng.coul.C*eng.selfc,
+                                                   Val(compute_energy),Val(charged),Val(add),
+                                                   L.s6,T(0.5)*eng.dselfc,Val(eng.dispersion))
+    return nothing
+end
+
+function _enqueue_exceptions!(eng::CP.ClusterPairEngine{T},rx,ry,rz,q,fx,fy,fz,Epot,V,
+                              compute_energy::Bool;trace::Bool=false,in_rlist::Bool=false) where {T}
+    L=eng.list
+    charged=eng.coulomb && q!==nothing
+    need_coul,need_lj=_has_active_exceptions(eng,q,in_rlist)
+    if need_coul
+        th,bl=CP._launch1(min(L.npmax,max(Int(eng.n_coul_nz),256)))
+        @cuda threads=th blocks=bl CP._scaled_pairs_kernel!(fx,fy,fz,Epot,V,L.pi,L.pj,L.pc,rx,ry,rz,q,
+                                                            eng.coul.C,L.geom,L.counts,Val(compute_energy),
+                                                            trace ? eng.vtrace : nothing)
+    end
+    c=eng.corrections
+    if need_lj
+        th,bl=CP._launch1(min(L.npmax,max(Int(eng.n_lj_nz),256)))
+        typ_arr=c!==nothing ? c.typ : L.ones
+        ljk_restore=eng.ljk==CP.LJ_LB_SHARED ? CP.LJ_TABLE_GLOBAL : eng.ljk
+        @cuda threads=th blocks=bl CP._lj_restore_kernel!(fx,fy,fz,Epot,V,
+                                                          L.lji,L.ljj,L.ljs,L.ljin,rx,ry,rz,
+                                                          typ_arr,eng.s6t,eng.ljp,eng.ntypes,L.geom,L.counts,
+                                                          eng.disp,eng.ljsw,Val(ljk_restore),Val(compute_energy),
+                                                          Val(eng.dispersion),trace ? eng.vtrace : nothing)
+    end
+    if c!==nothing && compute_energy && charged && c.coul_shift!==nothing && eng.coul.eshift!=zero(T)
+        th,bl=CP._launch1(length(c.coul_shift[1]))
+        @cuda threads=th blocks=bl CP._coulomb_shift_kernel!(Epot,c.coul_shift...,rx,ry,rz,q,eng.coul.C,
+                                                             eng.coul.rc2,eng.coul.eshift,L.geom,L.counts)
+    end
+    return nothing
+end
 
 function _copy_mesh_perm_kernel!(dst_perm,src_perm,dst_nsup,counts)
     i=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
@@ -182,7 +289,7 @@ runs in sequence. With `resume = k` the step restarts at rebuild section `k` (ca
 recovery: the moves before it already ran) — a cluster section from its decision, an
 ELL section from its re-armed request."""
 function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0,event::Bool=false,virial::Bool=false,
-                            fast::Bool=false,known::Symbol=:none)
+                            fast::Bool=false,known::Symbol=:none,allow_exc_post::Bool=false)
     eng=b.eng; L=eng.list; ws=run.neighbors; r=run.r; th=run.thermostat
     heun=th isa BrownianData && th.midpoint
     # Collision counting keeps ELL contact rows in the control block: an ELL check
@@ -203,8 +310,10 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     hstep=hs ? (ws.state,NL.DN_STEP) : nothing
     decide=() -> CP.enqueue_decide!(eng,r...;step=hstep)
     # fast path (W1 reduced the displacements): only the decision, except after a pressure
-    # event (positions scaled after W1) and on recovery resumes, which re-measure
-    dstep=rw_fast_path(run) && !event && _cc_feature(run)===nothing ? () -> CP.enqueue_decide_only!(eng;step=hstep) : decide
+    # event (positions scaled after W1) and on recovery resumes, which re-measure.
+    # With fixed intervals (`L.nstlist > 0`), `_decide_kernel!` only checks non-finite `br`,
+    # which the fast-path kernels already reduce even when ConstraintClusters are attached.
+    dstep=rw_fast_path(run) && !event && (_cc_feature(run)===nothing || L.nstlist>0) ? () -> CP.enqueue_decide_only!(eng;step=hstep) : decide
     fast && (dstep=() -> nothing)
     edecide=() -> decide_policy!(ws,r,Val(run.rebuild_policy))
     build(k)=() -> begin
@@ -224,8 +333,22 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     # pairs (one register per thread) instead of energies and per-particle virial tensors
     # GATHER_EARLY: the final mesh gather writes the forces in the parallel node, beside the
     # pair pass; the pair scatter (in the join) adds to them
+    in_rlist=_exclusions_within_rlist(run,b)
+    need_coul,need_lj=_has_active_exceptions(eng,b.q,in_rlist)
+    has_exc=need_coul || need_lj
     early=GATHER_EARLY[] && _has_mesh(b) && _gather_sets(b)
-    scatter(e::Bool;add::Bool=false)=() -> CP.enqueue_scatter!(eng,r...,b.q,run.f...,run.energy,run.virial,e;trace=virial,add)
+    overlap_ok=MESH_OVERLAP_BONDED[] && early && !energy && !virial && !heun && !keep && resume==0 && MESH_PARALLEL[]
+    overlap_bonded=overlap_ok
+    overlap_exc_inline=overlap_ok && fast && has_exc
+    overlap_exc_post_build=overlap_ok && !fast && has_exc && allow_exc_post
+    exc_pass=() -> _enqueue_exceptions!(eng,r...,b.q,run.f...,run.energy,run.virial,false;trace=false,in_rlist)
+    scatter(e::Bool;add::Bool=false)=() -> begin
+        _enqueue_scatter_only!(eng,b.q,run.f...,run.energy,run.virial,e;add)
+        if !(overlap_exc_inline || overlap_exc_post_build)
+            _enqueue_exceptions!(eng,r...,b.q,run.f...,run.energy,run.virial,e;trace=virial,in_rlist)
+        end
+        nothing
+    end
     pairs(e::Bool;scattered::Bool=true)=() -> begin
         CP.enqueue_pairs!(eng,e,Val(false);trace=virial)
         scattered && scatter(e)()
@@ -242,7 +365,13 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     end; nothing)
     transform(e::Bool)=() -> _mesh_transform!(b,r,e || virial,b.spread_order;geom)
     mesh(e::Bool;final::Bool=false)=!_has_mesh(b) ? nothing :
-        (final && early) ? () -> (transform(e)(); gather(e;set=true)()) : transform(e)
+        (final && early) ? () -> begin
+            transform(e)()
+            gather(e;set=true)()
+            overlap_bonded && features_after_force!(run;energy=false)
+            overlap_exc_inline && exc_pass()
+            nothing
+        end : transform(e)
     # Rebuild sections are numbered k = 1, 2, … in step order (marked on the device), so
     # capacity recovery resumes at the failed one: a cluster section from its decision,
     # an ELL section from its re-armed request.
@@ -308,7 +437,7 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
             CP.kcopy!(b.order,CP.mesh_order(eng))
             (ES.SPREAD_SMEM[] || ES.GATHER_SMEM[]) && _kcopy_mesh_perm!(b)
         end
-        features_after_force!(run;energy)
+        overlap_bonded || features_after_force!(run;energy)
         energy && enqueue_virial_sample!(run,b)   # device pressure control: virial for the next event
         virial && !energy && enqueue_virial_trace_sample!(run,b)
         # FOLD_TAIL: the kick's last kernel advances the step counter when no after-kick work follows
@@ -322,7 +451,8 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
         end
     end
     side=sidebath ? (() -> enqueue_rw_bath!(run)) : nothing
-    return sections,pairs(energy;scattered=!early),mesh(energy;final=true),join,after,side
+    exc_post=overlap_exc_post_build ? exc_pass : nothing
+    return sections,pairs(energy;scattered=!early),mesh(energy;final=true),join,after,side,exc_post
 end
 
 """Fewer tail kernels in cluster steps: the kick's last kernel advances the device step counter when
@@ -383,7 +513,7 @@ build_step(run,device_step::Integer)=device_step%run.cluster.eng.list.nstlist==0
 
 function cluster_step_graph(run,b::ClusterBackend;energy::Bool,resume::Integer=0,event::Bool=false,virial::Bool=false,
                             fast::Bool=false,high::Bool=MESH_PRIORITY[],known::Symbol=:none)
-    sections,suffix,parallel,join,after,side=cluster_step_parts(run,b;energy,resume,event,virial,fast,known)
+    sections,suffix,parallel,join,after,side,_=cluster_step_parts(run,b;energy,resume,event,virial,fast,known)
     if parallel!==nothing && !MESH_PARALLEL[]
         mesh=parallel; pairs=suffix
         return NL.flag_conditional_graph(sections,() -> (mesh(); pairs());join,parallel_after=after,side)

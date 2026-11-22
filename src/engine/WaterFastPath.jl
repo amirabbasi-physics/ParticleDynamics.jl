@@ -24,6 +24,12 @@
 const RW_FAST_FEATURES=(UnwrapFeature,MassFeature,BondFeature,BondedTermsFeature,RigidWaterFeature,ConstraintClustersFeature)
 """Use the fast path when it applies (diagnostics: `RW_FAST[] = false` for the generic path)."""
 const RW_FAST=Ref(true)
+"""Fuse inter-step `kick(t) + drift(t+1)` across interior boundaries of K-step cluster BAOAB
+batches (diagnostics: `RW_INTERSTEP_FUSE[] = false` keeps per-step separate kick & drift)."""
+const RW_INTERSTEP_FUSE=Ref(true)
+"""Register cap for 3-lane warp-cooperative `:df64` rigid-water kernels (`0` disables the cap).
+Defaults to `80` so GA102 schedules 6 blocks/SM (24 warps/SM, zero local spills)."""
+const RW_DF64_MAXREGS=Ref(80)
 
 # Capture-time control flags (always restored in try...finally during graph capture):
 # - `_RW_WRITE_EKIN`: plain BAOAB steps skip per-atom `Ekin` stores (refreshed at boundaries).
@@ -92,10 +98,23 @@ end
     return c,rr
 end
 
+struct WaterBaoabDF64
+    uniform::Bool
+    gO::Float32; sO::Float32; cO::Float32; rrO::Float32
+    gH::Float32; sH::Float32; cH::Float32; rrH::Float32
+end
+@inline function _make_water_baoab_df64(wc::WaterBaoabConsts)
+    return WaterBaoabDF64(
+        wc.uniform,
+        Float32(wc.gO), Float32(wc.sO), Float32(wc.cO), Float32(wc.rrO),
+        Float32(wc.gH), Float32(wc.sH), Float32(wc.cH), Float32(wc.rrH),
+    )
+end
+
 @inline function _rw_baoab_atom_cr(oldk::RWC.SVector{3,Float64},v0k::RWC.SVector{3,Float64},
                                    f0k::RWC.SVector{3,Float64},imk::Float64,g::Float64,s::Float64,
                                    c::Float64,rr::Float64,h64::Float64,inv_dt64::Float64,
-                                   seed::UInt64,step::UInt64,id::Integer,::Type{T}) where {T}
+                                   seed::UInt64,step::UInt64,id::Integer,::Type{T},::Val{TRACK}) where {T,TRACK}
     v1=v0k+(h64*imk)*f0k
     xmid=oldk+h64*v1
     xi=philox_normals(T,Val(3),seed,step,id,UInt32(0))
@@ -103,6 +122,9 @@ end
     beta=RWC.SVector{3,Float64}(Float64(b1),Float64(b2),Float64(b3))
     v2=c*v1+rr*beta
     trial=xmid+h64*v2
+    if !TRACK
+        return v2,trial,zero(T),zero(T)
+    end
     if T===Float32
         v1T=RWC.SVector{3,Float32}(Float32(v1[1]),Float32(v1[2]),Float32(v1[3]))
         v2T=RWC.SVector{3,Float32}(Float32(v2[1]),Float32(v2[2]),Float32(v2[3]))
@@ -123,15 +145,19 @@ end
 @inline function _rw_baoab_atom_T(oldk::RWC.SVector{3,T},v0k::RWC.SVector{3,T},
                                   f0k::RWC.SVector{3,T},imk::T,g::T,s::T,
                                   c::T,rr::T,hT::T,inv_dtT::T,
-                                  seed::UInt64,step::UInt64,id::Integer) where {T}
+                                  seed::UInt64,step::UInt64,id::Integer,::Val{TRACK}) where {T,TRACK}
     v1=v0k+(hT*imk)*f0k
-    du=RWC._dot3(v1,f0k)
+    du=TRACK ? RWC._dot3(v1,f0k) : zero(T)
     xmid=oldk+hT*v1
     xi=philox_normals(T,Val(3),seed,step,id,UInt32(0))
     beta=RWC.SVector{3,T}(s*xi[1],s*xi[2],s*xi[3])
     v2=c*v1+rr*beta
-    vbar=T(0.5)*(v1+v2)
-    dq=-g*RWC._dot3(vbar,vbar)+RWC._dot3(vbar,beta)*inv_dtT
+    dq=if TRACK
+        vbar=T(0.5)*(v1+v2)
+        -g*RWC._dot3(vbar,vbar)+RWC._dot3(vbar,beta)*inv_dtT
+    else
+        zero(T)
+    end
     trial=xmid+hT*v2
     return v2,trial,du,dq
 end
@@ -304,7 +330,7 @@ function _rw_drift_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,
 end
 
 function _rw_baoab_drift_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,v,f,unwrap,geom,wcfg,lcfg,
-                                 flags,ref0,pref0,tb2::T,tp2::T,::Val{UNWRAP},::Val{FIXED},::Val{F64},::Val{SOLUTE},::Val{UNIFORM}) where {T,UNWRAP,FIXED,F64,SOLUTE,UNIFORM}
+                                 flags,ref0,pref0,tb2::T,tp2::T,::Val{UNWRAP},::Val{FIXED},::Val{F64},::Val{SOLUTE},::Val{UNIFORM},::Val{TRACK}) where {T,UNWRAP,FIXED,F64,SOLUTE,UNIFORM,TRACK}
     rx,ry,rz=r; vx,vy,vz=v; fx,fy,fz=f
     lengths2,lengths2_f64,sc,tol,maxiter,dt,dt64,inv_dt64=wcfg
     gamma,noise,c64_arr,rr64_arr,cT_arr,rrT_arr,wc,dq,dU,tags,seed=lcfg
@@ -348,13 +374,15 @@ function _rw_baoab_drift_kernel!(state,atoms,weights,status,solute_ids,solute_im
                     g3=Float64(gamma[j3]); s3=Float64(noise[j3]); c3=c64_arr[j3]; rr3=rr64_arr[j3]
                 end
                 v2_1,tr1,du1,dq1=_rw_baoab_atom_cr(old64[1],RWC._sv64(v0[1]),RWC._sv64(f0[1]),im64[1],
-                    g1,s1,c1,rr1,h64,inv_dt64,seed,step,_noise_id(tags,j1),T)
+                    g1,s1,c1,rr1,h64,inv_dt64,seed,step,_noise_id(tags,j1),T,Val(TRACK))
                 v2_2,tr2,du2,dq2=_rw_baoab_atom_cr(old64[2],RWC._sv64(v0[2]),RWC._sv64(f0[2]),im64[2],
-                    g2,s2,c2,rr2,h64,inv_dt64,seed,step,_noise_id(tags,j2),T)
+                    g2,s2,c2,rr2,h64,inv_dt64,seed,step,_noise_id(tags,j2),T,Val(TRACK))
                 v2_3,tr3,du3,dq3=_rw_baoab_atom_cr(old64[3],RWC._sv64(v0[3]),RWC._sv64(f0[3]),im64[3],
-                    g3,s3,c3,rr3,h64,inv_dt64,seed,step,_noise_id(tags,j3),T)
-                dU[j1]+=du1; dU[j2]+=du2; dU[j3]+=du3
-                dq[j1]+=dq1; dq[j2]+=dq2; dq[j3]+=dq3
+                    g3,s3,c3,rr3,h64,inv_dt64,seed,step,_noise_id(tags,j3),T,Val(TRACK))
+                if TRACK
+                    dU[j1]+=du1; dU[j2]+=du2; dU[j3]+=du3
+                    dq[j1]+=dq1; dq[j2]+=dq2; dq[j3]+=dq3
+                end
                 v2=(v2_1,v2_2,v2_3); trial64=(tr1,tr2,tr3)
                 x64,ok,_=RWC.constrain_water_uniform(old64,trial64,im64,lengths2_f64,sc,Float64(tol),maxiter,Val(UNIFORM))
                 status[w]=ok ? Int32(0) : Int32(1)
@@ -401,13 +429,15 @@ function _rw_baoab_drift_kernel!(state,atoms,weights,status,solute_ids,solute_im
                     g3=gamma[j3]; s3=noise[j3]; c3=cT_arr[j3]; rr3=rrT_arr[j3]
                 end
                 v2_1,tr1,du1,dq1=_rw_baoab_atom_T(oldT[1],v0[1],f0[1],im[1],
-                    g1,s1,c1,rr1,hT,inv_dtT,seed,step,_noise_id(tags,j1))
+                    g1,s1,c1,rr1,hT,inv_dtT,seed,step,_noise_id(tags,j1),Val(TRACK))
                 v2_2,tr2,du2,dq2=_rw_baoab_atom_T(oldT[2],v0[2],f0[2],im[2],
-                    g2,s2,c2,rr2,hT,inv_dtT,seed,step,_noise_id(tags,j2))
+                    g2,s2,c2,rr2,hT,inv_dtT,seed,step,_noise_id(tags,j2),Val(TRACK))
                 v2_3,tr3,du3,dq3=_rw_baoab_atom_T(oldT[3],v0[3],f0[3],im[3],
-                    g3,s3,c3,rr3,hT,inv_dtT,seed,step,_noise_id(tags,j3))
-                dU[j1]+=du1; dU[j2]+=du2; dU[j3]+=du3
-                dq[j1]+=dq1; dq[j2]+=dq2; dq[j3]+=dq3
+                    g3,s3,c3,rr3,hT,inv_dtT,seed,step,_noise_id(tags,j3),Val(TRACK))
+                if TRACK
+                    dU[j1]+=du1; dU[j2]+=du2; dU[j3]+=du3
+                    dq[j1]+=dq1; dq[j2]+=dq2; dq[j3]+=dq3
+                end
                 v2T=(v2_1,v2_2,v2_3); trialT=(tr1,tr2,tr3)
                 xT,ok,_=RWC.constrain_water_uniform(oldT,trialT,im,lengths2,sc,tol,maxiter,Val(UNIFORM))
                 status[w]=ok ? Int32(0) : Int32(1)
@@ -451,8 +481,10 @@ function _rw_baoab_drift_kernel!(state,atoms,weights,status,solute_ids,solute_im
                 v0_64=RWC.SVector{3,Float64}(Float64(vx[j]),Float64(vy[j]),Float64(vz[j]))
                 f0_64=RWC.SVector{3,Float64}(Float64(fx[j]),Float64(fy[j]),Float64(fz[j]))
                 v2,trial,du_j,dq_j=_rw_baoab_atom_cr(old64,v0_64,f0_64,imj,
-                    Float64(gamma[j]),Float64(noise[j]),c64_arr[j],rr64_arr[j],h64,inv_dt64,seed,step,_noise_id(tags,j),T)
-                dU[j]+=du_j; dq[j]+=dq_j
+                    Float64(gamma[j]),Float64(noise[j]),c64_arr[j],rr64_arr[j],h64,inv_dt64,seed,step,_noise_id(tags,j),T,Val(TRACK))
+                if TRACK
+                    dU[j]+=du_j; dq[j]+=dq_j
+                end
                 inv_boxT=(T(inv_box64[1]),T(inv_box64[2]),T(inv_box64[3]))
                 p1=_rw_wrap_box(T(trial[1]),box[1],inv_boxT[1])
                 p2=_rw_wrap_box(T(trial[2]),box[2],inv_boxT[2])
@@ -473,8 +505,10 @@ function _rw_baoab_drift_kernel!(state,atoms,weights,status,solute_ids,solute_im
                 v0T=RWC.SVector{3,T}(vx[j],vy[j],vz[j])
                 f0T=RWC.SVector{3,T}(fx[j],fy[j],fz[j])
                 v2T,trialT,du_j,dq_j=_rw_baoab_atom_T(oldT,v0T,f0T,imj,
-                    gamma[j],noise[j],cT_arr[j],rrT_arr[j],hT,inv_dtT,seed,step,_noise_id(tags,j))
-                dU[j]+=du_j; dq[j]+=dq_j
+                    gamma[j],noise[j],cT_arr[j],rrT_arr[j],hT,inv_dtT,seed,step,_noise_id(tags,j),Val(TRACK))
+                if TRACK
+                    dU[j]+=du_j; dq[j]+=dq_j
+                end
                 p1=_rw_wrap_box(trialT[1],box[1],inv_box[1])
                 p2=_rw_wrap_box(trialT[2],box[2],inv_box[2])
                 p3=_rw_wrap_box(trialT[3],box[3],inv_box[3])
@@ -547,7 +581,7 @@ function _rw_solute_drift_kernel!(state,solute_ids,solute_imass,r,v,f,unwrap,geo
 end
 
 function _rw_baoab_solute_drift_kernel!(state,solute_ids,solute_imass,r,v,f,unwrap,geom,dt::T,dt64::Float64,inv_dt64::Float64,
-                                        lcfg,flags,ref0,pref0,tb2::T,tp2::T,::Val{UNWRAP},::Val{FIXED},::Val{F64}) where {T,UNWRAP,FIXED,F64}
+                                        lcfg,flags,ref0,pref0,tb2::T,tp2::T,::Val{UNWRAP},::Val{FIXED},::Val{F64},::Val{TRACK}) where {T,UNWRAP,FIXED,F64,TRACK}
     rx,ry,rz=r; vx,vy,vz=v; fx,fy,fz=f
     gamma,noise,c64_arr,rr64_arr,cT_arr,rrT_arr,_,dq,dU,tags,seed=lcfg
     rx0,ry0,rz0=ref0; px0,py0,pz0=pref0
@@ -566,8 +600,10 @@ function _rw_baoab_solute_drift_kernel!(state,solute_ids,solute_imass,r,v,f,unwr
                 v0_64=RWC.SVector{3,Float64}(Float64(vx[j]),Float64(vy[j]),Float64(vz[j]))
                 f0_64=RWC.SVector{3,Float64}(Float64(fx[j]),Float64(fy[j]),Float64(fz[j]))
                 v2,trial,du_j,dq_j=_rw_baoab_atom_cr(old64,v0_64,f0_64,imj,
-                    Float64(gamma[j]),Float64(noise[j]),c64_arr[j],rr64_arr[j],h64,inv_dt64,seed,step,_noise_id(tags,j),T)
-                dU[j]+=du_j; dq[j]+=dq_j
+                    Float64(gamma[j]),Float64(noise[j]),c64_arr[j],rr64_arr[j],h64,inv_dt64,seed,step,_noise_id(tags,j),T,Val(TRACK))
+                if TRACK
+                    dU[j]+=du_j; dq[j]+=dq_j
+                end
                 p1=_rw_wrap_box(T(trial[1]),box[1],inv_box[1])
                 p2=_rw_wrap_box(T(trial[2]),box[2],inv_box[2])
                 p3=_rw_wrap_box(T(trial[3]),box[3],inv_box[3])
@@ -586,8 +622,10 @@ function _rw_baoab_solute_drift_kernel!(state,solute_ids,solute_imass,r,v,f,unwr
                 v0T=RWC.SVector{3,T}(vx[j],vy[j],vz[j])
                 f0T=RWC.SVector{3,T}(fx[j],fy[j],fz[j])
                 v2T,trialT,du_j,dq_j=_rw_baoab_atom_T(oldT,v0T,f0T,imj,
-                    gamma[j],noise[j],cT_arr[j],rrT_arr[j],hT,inv_dtT,seed,step,_noise_id(tags,j))
-                dU[j]+=du_j; dq[j]+=dq_j
+                    gamma[j],noise[j],cT_arr[j],rrT_arr[j],hT,inv_dtT,seed,step,_noise_id(tags,j),Val(TRACK))
+                if TRACK
+                    dU[j]+=du_j; dq[j]+=dq_j
+                end
                 p1=_rw_wrap_box(trialT[1],box[1],inv_box[1])
                 p2=_rw_wrap_box(trialT[2],box[2],inv_box[2])
                 p3=_rw_wrap_box(trialT[3],box[3],inv_box[3])
@@ -717,7 +755,7 @@ function _rw_kick_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,v
 end
 
 function _rw_baoab_kick_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,v,f,geom,sc::RWC.SettleConsts,dt::T,dU,Ekin,
-                                ::Val{F64},::Val{SOLUTE},::Val{UNIFORM},::Val{WRITE_EKIN}) where {T,F64,SOLUTE,UNIFORM,WRITE_EKIN}
+                                ::Val{F64},::Val{SOLUTE},::Val{UNIFORM},::Val{WRITE_EKIN},::Val{TRACK}) where {T,F64,SOLUTE,UNIFORM,WRITE_EKIN,TRACK}
     rx,ry,rz=r; vx,vy,vz=v; fx,fy,fz=f
     box=Definitions.box_lengths(geom,Val(3))
     sinv=CuStaticSharedArray(Float64,F64 ? 3 : 1)
@@ -755,8 +793,10 @@ function _rw_baoab_kick_kernel!(state,atoms,weights,status,solute_ids,solute_ima
                     j=ids[k]
                     u1=T(u64[k][1]); u2=T(u64[k][2]); u3=T(u64[k][3])
                     vx[j]=u1; vy[j]=u2; vz[j]=u3
-                    fk=f0[k]
-                    dU[j]+=muladd(u1,fk[1],muladd(u2,fk[2],u3*fk[3]))
+                    if TRACK
+                        fk=f0[k]
+                        dU[j]+=muladd(u1,fk[1],muladd(u2,fk[2],u3*fk[3]))
+                    end
                     if WRITE_EKIN
                         hm=sc.uniform_mass ? (k==1 ? T(sc.half_mA) : T(sc.half_mB)) : (T(0.5)/im[k])
                         Ekin[j]=hm*muladd(u1,u1,muladd(u2,u2,u3*u3))
@@ -773,7 +813,9 @@ function _rw_baoab_kick_kernel!(state,atoms,weights,status,solute_ids,solute_ima
                 Base.Cartesian.@nexprs 3 k -> begin
                     j=ids[k]
                     vx[j]=u[k][1]; vy[j]=u[k][2]; vz[j]=u[k][3]
-                    dU[j]+=RWC._dot3(u[k],f0[k])
+                    if TRACK
+                        dU[j]+=RWC._dot3(u[k],f0[k])
+                    end
                     if WRITE_EKIN
                         hm=sc.uniform_mass ? (k==1 ? T(sc.half_mA) : T(sc.half_mB)) : (T(0.5)/im[k])
                         Ekin[j]=hm*RWC._dot3(u[k],u[k])
@@ -793,7 +835,9 @@ function _rw_baoab_kick_kernel!(state,atoms,weights,status,solute_ids,solute_ima
                 u2=T(Float64(vy[j])+(h64*imj)*Float64(fyj))
                 u3=T(Float64(vz[j])+(h64*imj)*Float64(fzj))
                 vx[j]=u1; vy[j]=u2; vz[j]=u3
-                dU[j]+=muladd(u1,fxj,muladd(u2,fyj,u3*fzj))
+                if TRACK
+                    dU[j]+=muladd(u1,fxj,muladd(u2,fyj,u3*fzj))
+                end
                 if WRITE_EKIN
                     Ekin[j]=T(0.5/imj)*muladd(u1,u1,muladd(u2,u2,u3*u3))
                 end
@@ -803,7 +847,9 @@ function _rw_baoab_kick_kernel!(state,atoms,weights,status,solute_ids,solute_ima
                 fxj=fx[j]; fyj=fy[j]; fzj=fz[j]
                 ux=muladd(ci,fxj,vx[j]); uy=muladd(ci,fyj,vy[j]); uz=muladd(ci,fzj,vz[j])
                 vx[j]=ux; vy[j]=uy; vz[j]=uz
-                dU[j]+=muladd(ux,fxj,muladd(uy,fyj,uz*fzj))
+                if TRACK
+                    dU[j]+=muladd(ux,fxj,muladd(uy,fyj,uz*fzj))
+                end
                 if WRITE_EKIN
                     Ekin[j]=(T(0.5)/imj)*muladd(ux,ux,muladd(uy,uy,uz*uz))
                 end
@@ -827,7 +873,7 @@ function _rw_solute_kick_kernel!(solute_ids,solute_imass,v,f,dt::T) where {T}
 end
 
 function _rw_baoab_solute_kick_kernel!(solute_ids,solute_imass,v,f,dt::T,dU,Ekin,
-                                       ::Val{F64},::Val{WRITE_EKIN}) where {T,F64,WRITE_EKIN}
+                                       ::Val{F64},::Val{WRITE_EKIN},::Val{TRACK}) where {T,F64,WRITE_EKIN,TRACK}
     vx,vy,vz=v; fx,fy,fz=f
     idx=(blockIdx().x-1)*blockDim().x+threadIdx().x
     idx>length(solute_ids) && return nothing
@@ -841,7 +887,9 @@ function _rw_baoab_solute_kick_kernel!(solute_ids,solute_imass,v,f,dt::T,dU,Ekin
             u2=T(Float64(vy[j])+(h64*imj)*Float64(fyj))
             u3=T(Float64(vz[j])+(h64*imj)*Float64(fzj))
             vx[j]=u1; vy[j]=u2; vz[j]=u3
-            dU[j]+=muladd(u1,fxj,muladd(u2,fyj,u3*fzj))
+            if TRACK
+                dU[j]+=muladd(u1,fxj,muladd(u2,fyj,u3*fzj))
+            end
             if WRITE_EKIN
                 Ekin[j]=T(0.5/imj)*muladd(u1,u1,muladd(u2,u2,u3*u3))
             end
@@ -850,7 +898,9 @@ function _rw_baoab_solute_kick_kernel!(solute_ids,solute_imass,v,f,dt::T,dU,Ekin
             ci=(dt*T(0.5))*imj
             ux=muladd(ci,fxj,vx[j]); uy=muladd(ci,fyj,vy[j]); uz=muladd(ci,fzj,vz[j])
             vx[j]=ux; vy[j]=uy; vz[j]=uz
-            dU[j]+=muladd(ux,fxj,muladd(uy,fyj,uz*fzj))
+            if TRACK
+                dU[j]+=muladd(ux,fxj,muladd(uy,fyj,uz*fzj))
+            end
             if WRITE_EKIN
                 Ekin[j]=(T(0.5)/imj)*muladd(ux,ux,muladd(uy,uy,uz*uz))
             end
@@ -888,23 +938,1395 @@ end
 
 _rw_unwrap(run)=(i=findfirst(f->f isa UnwrapFeature,run.features); i===nothing ? nothing : run.features[i].arrays)
 _rw_uniform(w)=w.maxiter>Int32(0) && w.settle.symmetric_geom && w.settle.uniform_mass
+_rw_use_df64(::Type{T},w) where {T}=(T===Float32) && (RWC.effective_settle_mode(T)===:df64) && _rw_uniform(w)
+_rw_df64_blocks(nw::Int,nsol::Int,sol::Bool)=cld(cld(nw,10)+(sol ? cld(nsol,32) : 0),4)
+
+# ==============================================================================
+# 3-lane warp-cooperative FloatFloat (`:df64`) rigid-water kernels
+# (10 rigid waters per 32-lane warp, lane < 30, sub ∈ {0,1,2} = {O, H1, H2};
+#  optional warp-aligned solute warps for mixed systems without ConstraintClusters)
+# ==============================================================================
+
+function _rw_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,unwrap,geom,dfcfg,thermo,flags,
+                                ref0,pref0,tb2::Float32,tp2::Float32,
+                                ::Val{CSVR},::Val{UNWRAP},::Val{FIXED},::Val{SOLUTE}) where {CSVR,UNWRAP,FIXED,SOLUTE}
+    rx,ry,rz=r; vx,vy,vz=v; fx,fy,fz=f; bath_id,kacc,nacc=thermo
+    sc_df,dt_df,_,_,dtT,inv_dt_f32=dfcfg
+    rx0,ry0,rz0=ref0; px0,py0,pz0=pref0
+    box=Definitions.box_lengths(geom,Val(3))
+    inv_box=(inv(box[1]),inv(box[2]),inv(box[3]))
+    nw=Int32(length(atoms))
+    n_water_warps=(nw+Int32(9))÷Int32(10)
+    tid=threadIdx().x-Int32(1)
+    lane=tid & Int32(31)
+    warp_global=((blockIdx().x-Int32(1))*blockDim().x+tid)>>Int32(5)
+    ek=0.0; nc=0.0; rb=0.0f0; rp=0.0f0; bad=false
+    if warp_global<n_water_warps
+        @inbounds begin
+            active=lane<Int32(30)
+            w_in_warp=active ? ((lane*Int32(11))>>Int32(5)) : Int32(0)
+            sub=active ? (lane-Int32(3)*w_in_warp) : Int32(0)
+            L0=Int32(3)*w_in_warp+Int32(1)
+            w=warp_global*Int32(10)+w_in_warp+Int32(1)
+            valid=active & (w<=nw)
+            j=Int32(1)
+            rx_j=0.0f0; ry_j=0.0f0; rz_j=0.0f0
+            vx_j=0.0f0; vy_j=0.0f0; vz_j=0.0f0
+            fx_j=0.0f0; fy_j=0.0f0; fz_j=0.0f0
+            if valid
+                ids=atoms[w]
+                j=sub==Int32(0) ? ids[1] : (sub==Int32(1) ? ids[2] : ids[3])
+                rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
+                vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
+                fx_j=fx[j]; fy_j=fy[j]; fz_j=fz[j]
+            end
+            ox=CUDA.shfl_sync(0xffffffff,rx_j,L0)
+            oy=CUDA.shfl_sync(0xffffffff,ry_j,L0)
+            oz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
+            ff0=RWC.FloatFloat(0.0f0,0.0f0)
+            oldx=sub==Int32(0) ? ff0 : RWC._mic_ff(rx_j,ox,box[1],inv_box[1])
+            oldy=sub==Int32(0) ? ff0 : RWC._mic_ff(ry_j,oy,box[2],inv_box[2])
+            oldz=sub==Int32(0) ? ff0 : RWC._mic_ff(rz_j,oz,box[3],inv_box[3])
+            hw32=(0.5f0*dtT)*(sub==Int32(0) ? Float32(sc_df.wO) : Float32(sc_df.wH))
+            vhx=muladd(hw32,fx_j,vx_j); vhy=muladd(hw32,fy_j,vy_j); vhz=muladd(hw32,fz_j,vz_j)
+            tx=oldx+dt_df*vhx; ty=oldy+dt_df*vhy; tz=oldz+dt_df*vhz
+            nx,ny,nz,dxx,dxy,dxz,ok=RWC.settle_water_warp_df64_s(oldx,oldy,oldz,tx,ty,tz,sc_df,sub,L0)
+            if valid
+                if sub==Int32(0)
+                    status[w]=ok ? Int32(0) : Int32(1)
+                    ok || _rw_latch!(state)
+                end
+                if ok
+                    u1=fma(dxx,inv_dt_f32,vhx); u2=fma(dxy,inv_dt_f32,vhy); u3=fma(dxz,inv_dt_f32,vhz)
+                    p1=_rw_wrap_box(Float32(ox+nx),box[1],inv_box[1])
+                    p2=_rw_wrap_box(Float32(oy+ny),box[2],inv_box[2])
+                    p3=_rw_wrap_box(Float32(oz+nz),box[3],inv_box[3])
+                    rx[j]=p1; ry[j]=p2; rz[j]=p3
+                    vx[j]=u1; vy[j]=u2; vz[j]=u3
+                    if UNWRAP
+                        unwrap[1][j]+=Float32(nx-oldx)
+                        unwrap[2][j]+=Float32(ny-oldy)
+                        unwrap[3][j]+=Float32(nz-oldz)
+                    end
+                    if CSVR && Int(bath_id[j])>0
+                        hm=sub==Int32(0) ? sc_df.half_mO : sc_df.half_mH
+                        ek=Float64(hm*muladd(u1,u1,muladd(u2,u2,u3*u3)))
+                        nc=1.0
+                    end
+                    if FIXED
+                        bad=!(isfinite(p1) & isfinite(p2) & isfinite(p3))
+                    else
+                        dx=ClusterPairs._mic(p1-rx0[j],box[1]); dy=ClusterPairs._mic(p2-ry0[j],box[2]); dz=ClusterPairs._mic(p3-rz0[j],box[3])
+                        rt=ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tb2); rb=max(rb,isfinite(rt) ? Float32(rt) : Inf32)
+                        dx=ClusterPairs._mic(p1-px0[j],box[1]); dy=ClusterPairs._mic(p2-py0[j],box[2]); dz=ClusterPairs._mic(p3-pz0[j],box[3])
+                        rp=max(rp,Float32(ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tp2)))
+                    end
+                end
+            end
+        end
+    elseif SOLUTE
+        idx=(warp_global-n_water_warps)*Int32(32)+lane+Int32(1)
+        if idx<=Int32(length(solute_ids))
+            @inbounds begin
+                j=solute_ids[idx]
+                imj=solute_imass[idx]
+                ci=(dtT*0.5f0)*imj
+                vhx=muladd(ci,fx[j],vx[j]); vhy=muladd(ci,fy[j],vy[j]); vhz=muladd(ci,fz[j],vz[j])
+                dpx=dtT*vhx; dpy=dtT*vhy; dpz=dtT*vhz
+                px=_wrap(rx[j]+dpx,box[1]); py=_wrap(ry[j]+dpy,box[2]); pz=_wrap(rz[j]+dpz,box[3])
+                rx[j]=px; ry[j]=py; rz[j]=pz
+                vx[j]=vhx; vy[j]=vhy; vz[j]=vhz
+                if UNWRAP
+                    unwrap[1][j]+=dpx; unwrap[2][j]+=dpy; unwrap[3][j]+=dpz
+                end
+                if CSVR && Int(bath_id[j])>0
+                    ek=Float64((0.5f0/imj)*muladd(vhx,vhx,muladd(vhy,vhy,vhz*vhz)))
+                    nc=1.0
+                end
+                if FIXED
+                    bad=!(isfinite(px) & isfinite(py) & isfinite(pz))
+                else
+                    dx=ClusterPairs._mic(px-rx0[j],box[1]); dy=ClusterPairs._mic(py-ry0[j],box[2]); dz=ClusterPairs._mic(pz-rz0[j],box[3])
+                    rt=ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tb2); rb=max(rb,isfinite(rt) ? Float32(rt) : Inf32)
+                    dx=ClusterPairs._mic(px-px0[j],box[1]); dy=ClusterPairs._mic(py-py0[j],box[2]); dz=ClusterPairs._mic(pz-pz0[j],box[3])
+                    rp=max(rp,Float32(ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tp2)))
+                end
+            end
+        end
+    end
+    if FIXED
+        if CUDA.vote_any_sync(0xffffffff,bad) && lane==Int32(0)
+            infu=reinterpret(UInt32,Inf32)
+            CUDA.atomic_max!(pointer(flags,1),infu)
+            CUDA.atomic_max!(pointer(flags,2),infu)
+        end
+    else
+        sh=CuStaticSharedArray(UInt32,2)
+        ra=_rw_block_max(max(rb,rp),sh,1)
+        rbb=_rw_block_max(rb,sh,2)
+        if threadIdx().x==1
+            ra!=UInt32(0) && CUDA.atomic_max!(pointer(flags,1),ra)
+            rbb!=UInt32(0) && CUDA.atomic_max!(pointer(flags,2),rbb)
+        end
+    end
+    if CSVR
+        sd=CuStaticSharedArray(Float64,2)
+        e=_rw_block_sum(ek,sd,1)
+        n=_rw_block_sum(nc,sd,2)
+        if threadIdx().x==1 && n>0
+            Definitions.@red kacc[1]+=e
+            Definitions.@red nacc[1]+=Int32(n)
+        end
+    end
+    return nothing
+end
+
+function _rw_kick_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,geom,sc_df::RWC.SettleDF64,
+                               h_df::RWC.FloatFloat,dt::Float32,thermo,::Val{CSVR},::Val{SOLUTE}) where {CSVR,SOLUTE}
+    rx,ry,rz=r; vx,vy,vz=v; fx,fy,fz=f; scale,Ekin,kfull,nfull=thermo
+    box=Definitions.box_lengths(geom,Val(3))
+    inv_box=(inv(box[1]),inv(box[2]),inv(box[3]))
+    nw=Int32(length(atoms))
+    n_water_warps=(nw+Int32(9))÷Int32(10)
+    tid=threadIdx().x-Int32(1)
+    lane=tid & Int32(31)
+    warp_global=((blockIdx().x-Int32(1))*blockDim().x+tid)>>Int32(5)
+    ek=0.0; n=0.0
+    if warp_global<n_water_warps
+        @inbounds begin
+            active=lane<Int32(30)
+            w_in_warp=active ? ((lane*Int32(11))>>Int32(5)) : Int32(0)
+            sub=active ? (lane-Int32(3)*w_in_warp) : Int32(0)
+            L0=Int32(3)*w_in_warp+Int32(1)
+            w=warp_global*Int32(10)+w_in_warp+Int32(1)
+            valid=active & (w<=nw)
+            j=Int32(1)
+            rx_j=0.0f0; ry_j=0.0f0; rz_j=0.0f0
+            vx_j=0.0f0; vy_j=0.0f0; vz_j=0.0f0
+            fx_j=0.0f0; fy_j=0.0f0; fz_j=0.0f0
+            if valid
+                ids=atoms[w]
+                j=sub==Int32(0) ? ids[1] : (sub==Int32(1) ? ids[2] : ids[3])
+                rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
+                vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
+                fx_j=fx[j]; fy_j=fy[j]; fz_j=fz[j]
+            end
+            ox=CUDA.shfl_sync(0xffffffff,rx_j,L0)
+            oy=CUDA.shfl_sync(0xffffffff,ry_j,L0)
+            oz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
+            ff0=RWC.FloatFloat(0.0f0,0.0f0)
+            oldx=sub==Int32(0) ? ff0 : RWC._mic_ff(rx_j,ox,box[1],inv_box[1])
+            oldy=sub==Int32(0) ? ff0 : RWC._mic_ff(ry_j,oy,box[2],inv_box[2])
+            oldz=sub==Int32(0) ? ff0 : RWC._mic_ff(rz_j,oz,box[3],inv_box[3])
+            hw32=(0.5f0*dt)*(sub==Int32(0) ? Float32(sc_df.wO) : Float32(sc_df.wH))
+            s=CSVR ? scale[1] : 1.0f0
+            ux0=muladd(hw32,fx_j,s*vx_j); uy0=muladd(hw32,fy_j,s*vy_j); uz0=muladd(hw32,fz_j,s*vz_j)
+            unx,uny,unz,ok=RWC.rattle_water_warp_df64_s(oldx,oldy,oldz,
+                RWC.FloatFloat(ux0,0.0f0),RWC.FloatFloat(uy0,0.0f0),RWC.FloatFloat(uz0,0.0f0),sc_df,sub,L0)
+            if valid
+                if sub==Int32(0)
+                    status[w]=ok ? Int32(0) : Int32(2)
+                    ok || _rw_latch!(state)
+                end
+                u1=Float32(unx); u2=Float32(uny); u3=Float32(unz)
+                vx[j]=u1; vy[j]=u2; vz[j]=u3
+                if CSVR
+                    hm=sub==Int32(0) ? sc_df.half_mO : sc_df.half_mH
+                    e=hm*muladd(u1,u1,muladd(u2,u2,u3*u3))
+                    Ekin[j]=e
+                    ek=Float64(e)
+                    n=1.0
+                end
+            end
+        end
+    elseif SOLUTE
+        idx=(warp_global-n_water_warps)*Int32(32)+lane+Int32(1)
+        if idx<=Int32(length(solute_ids))
+            @inbounds begin
+                j=solute_ids[idx]
+                imj=solute_imass[idx]
+                s=CSVR ? scale[1] : 1.0f0
+                ci=(dt*0.5f0)*imj
+                ux=muladd(ci,fx[j],s*vx[j]); uy=muladd(ci,fy[j],s*vy[j]); uz=muladd(ci,fz[j],s*vz[j])
+                vx[j]=ux; vy[j]=uy; vz[j]=uz
+                if CSVR
+                    e=(0.5f0/imj)*muladd(ux,ux,muladd(uy,uy,uz*uz))
+                    Ekin[j]=e
+                    ek=Float64(e)
+                    n=1.0
+                end
+            end
+        end
+    end
+    if CSVR
+        sd=CuStaticSharedArray(Float64,2)
+        e=_rw_block_sum(ek,sd,1)
+        nb=_rw_block_sum(n,sd,2)
+        if threadIdx().x==1 && nb>0
+            Definitions.@red kfull[1]+=e
+            Definitions.@red nfull[1]+=Int32(nb)
+        end
+    end
+    return nothing
+end
+
+function _rw_baoab_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,unwrap,geom,dfcfg,lcfg,
+                                      flags,ref0,pref0,tb2::Float32,tp2::Float32,
+                                      ::Val{UNWRAP},::Val{FIXED},::Val{SOLUTE},::Val{TRACK},::Val{UNIF_BATH}) where {UNWRAP,FIXED,SOLUTE,TRACK,UNIF_BATH}
+    rx,ry,rz=r; vx,vy,vz=v; fx,fy,fz=f
+    sc_df,_,h_df,_,dtT,inv_dt_f32=dfcfg
+    gamma,noise,_,_,cT_arr,rrT_arr,wdf,dq,dU,tags,seed=lcfg
+    rx0,ry0,rz0=ref0; px0,py0,pz0=pref0
+    box=Definitions.box_lengths(geom,Val(3))
+    nw=Int32(length(atoms))
+    n_water_warps=(nw+Int32(9))÷Int32(10)
+    tid=threadIdx().x-Int32(1)
+    lane=tid & Int32(31)
+    warp_global=((blockIdx().x-Int32(1))*blockDim().x+tid)>>Int32(5)
+    rb=0.0f0; rp=0.0f0; bad=false
+    if warp_global<n_water_warps
+        @inbounds begin
+            active=lane<Int32(30)
+            w_in_warp=active ? ((lane*Int32(11))>>Int32(5)) : Int32(0)
+            sub=active ? (lane-Int32(3)*w_in_warp) : Int32(0)
+            L0=Int32(3)*w_in_warp+Int32(1)
+            w=warp_global*Int32(10)+w_in_warp+Int32(1)
+            valid=active & (w<=nw)
+            j=Int32(1)
+            rx_j=0.0f0; ry_j=0.0f0; rz_j=0.0f0
+            vx_j=0.0f0; vy_j=0.0f0; vz_j=0.0f0
+            fx_j=0.0f0; fy_j=0.0f0; fz_j=0.0f0
+            if valid
+                ids=atoms[w]
+                j=sub==Int32(0) ? ids[1] : (sub==Int32(1) ? ids[2] : ids[3])
+                rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
+                vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
+                fx_j=fx[j]; fy_j=fy[j]; fz_j=fz[j]
+            end
+            ox=CUDA.shfl_sync(0xffffffff,rx_j,L0)
+            oy=CUDA.shfl_sync(0xffffffff,ry_j,L0)
+            oz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
+            ff0=RWC.FloatFloat(0.0f0,0.0f0)
+            oldx=sub==Int32(0) ? ff0 : RWC._mic_ff(rx_j,ox,box[1],inv(box[1]))
+            oldy=sub==Int32(0) ? ff0 : RWC._mic_ff(ry_j,oy,box[2],inv(box[2]))
+            oldz=sub==Int32(0) ? ff0 : RWC._mic_ff(rz_j,oz,box[3],inv(box[3]))
+            hw32=(0.5f0*dtT)*(sub==Int32(0) ? Float32(sc_df.wO) : Float32(sc_df.wH))
+            v1x=muladd(hw32,fx_j,vx_j); v1y=muladd(hw32,fy_j,vy_j); v1z=muladd(hw32,fz_j,vz_j)
+            if TRACK && valid
+                dU[j]+=muladd(v1x,fx_j,muladd(v1y,fy_j,v1z*fz_j))
+            end
+            step=UInt64(state[NL.DN_STEP])
+            id=valid ? _noise_id(tags,j) : Int32(1)
+            xi=philox_normals(Float32,Val(3),seed,step,id,UInt32(0))
+            if UNIF_BATH
+                s_my=sub==Int32(0) ? wdf.sO : wdf.sH
+                c_my=sub==Int32(0) ? wdf.cO : wdf.cH
+                rr_my=sub==Int32(0) ? wdf.rrO : wdf.rrH
+            else
+                s_my=valid ? noise[j] : 0.0f0
+                c_my=valid ? cT_arr[j] : 1.0f0
+                rr_my=valid ? rrT_arr[j] : 0.0f0
+            end
+            b1=s_my*xi[1]; b2=s_my*xi[2]; b3=s_my*xi[3]
+            v2x=fma(c_my,v1x,rr_my*b1); v2y=fma(c_my,v1y,rr_my*b2); v2z=fma(c_my,v1z,rr_my*b3)
+            if TRACK && valid
+                g_my=UNIF_BATH ? (sub==Int32(0) ? wdf.gO : wdf.gH) : gamma[j]
+                vb1=0.5f0*(v1x+v2x); vb2=0.5f0*(v1y+v2y); vb3=0.5f0*(v1z+v2z)
+                vb2n=muladd(vb1,vb1,muladd(vb2,vb2,vb3*vb3))
+                vbb=muladd(vb1,b1,muladd(vb2,b2,vb3*b3))
+                dq[j]+=muladd(-g_my,vb2n,vbb*inv_dt_f32)
+            end
+            tx=oldx+h_df*(v1x+v2x); ty=oldy+h_df*(v1y+v2y); tz=oldz+h_df*(v1z+v2z)
+            nx,ny,nz,dxx,dxy,dxz,ok=RWC.settle_water_warp_df64_s(oldx,oldy,oldz,tx,ty,tz,sc_df,sub,L0)
+            if valid
+                if sub==Int32(0)
+                    status[w]=ok ? Int32(0) : Int32(1)
+                    ok || _rw_latch!(state)
+                end
+                if ok
+                    bx=Definitions.box_lengths(geom,Val(3))
+                    p1=_rw_wrap_box(Float32(ox+nx),bx[1],inv(bx[1]))
+                    p2=_rw_wrap_box(Float32(oy+ny),bx[2],inv(bx[2]))
+                    p3=_rw_wrap_box(Float32(oz+nz),bx[3],inv(bx[3]))
+                    rx[j]=p1; ry[j]=p2; rz[j]=p3
+                    vx[j]=fma(dxx,inv_dt_f32,v2x); vy[j]=fma(dxy,inv_dt_f32,v2y); vz[j]=fma(dxz,inv_dt_f32,v2z)
+                    if UNWRAP
+                        unwrap[1][j]+=Float32(nx-oldx)
+                        unwrap[2][j]+=Float32(ny-oldy)
+                        unwrap[3][j]+=Float32(nz-oldz)
+                    end
+                    if FIXED
+                        bad=!(isfinite(p1) & isfinite(p2) & isfinite(p3))
+                    else
+                        dx=ClusterPairs._mic(p1-rx0[j],bx[1]); dy=ClusterPairs._mic(p2-ry0[j],bx[2]); dz=ClusterPairs._mic(p3-rz0[j],bx[3])
+                        rt=ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tb2); rb=max(rb,isfinite(rt) ? Float32(rt) : Inf32)
+                        dx=ClusterPairs._mic(p1-px0[j],bx[1]); dy=ClusterPairs._mic(p2-py0[j],bx[2]); dz=ClusterPairs._mic(p3-pz0[j],bx[3])
+                        rp=max(rp,Float32(ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tp2)))
+                    end
+                end
+            end
+        end
+    elseif SOLUTE
+        idx=(warp_global-n_water_warps)*Int32(32)+lane+Int32(1)
+        if idx<=Int32(length(solute_ids))
+            @inbounds begin
+                inv_box=(inv(box[1]),inv(box[2]),inv(box[3]))
+                j=solute_ids[idx]
+                step=UInt64(state[NL.DN_STEP])
+                imj=solute_imass[idx]
+                hT=dtT*0.5f0
+                oldT=RWC.SVector{3,Float32}(rx[j],ry[j],rz[j])
+                v0T=RWC.SVector{3,Float32}(vx[j],vy[j],vz[j])
+                f0T=RWC.SVector{3,Float32}(fx[j],fy[j],fz[j])
+                v2T,trialT,du_j,dq_j=_rw_baoab_atom_T(oldT,v0T,f0T,imj,
+                    gamma[j],noise[j],cT_arr[j],rrT_arr[j],hT,inv_dt_f32,seed,step,_noise_id(tags,j),Val(TRACK))
+                if TRACK
+                    dU[j]+=du_j; dq[j]+=dq_j
+                end
+                p1=_rw_wrap_box(trialT[1],box[1],inv_box[1])
+                p2=_rw_wrap_box(trialT[2],box[2],inv_box[2])
+                p3=_rw_wrap_box(trialT[3],box[3],inv_box[3])
+                rx[j]=p1; ry[j]=p2; rz[j]=p3
+                vx[j]=v2T[1]; vy[j]=v2T[2]; vz[j]=v2T[3]
+                if UNWRAP
+                    d=trialT-oldT
+                    unwrap[1][j]+=d[1]; unwrap[2][j]+=d[2]; unwrap[3][j]+=d[3]
+                end
+                if FIXED
+                    bad=!(isfinite(p1) & isfinite(p2) & isfinite(p3))
+                else
+                    dx=ClusterPairs._mic(p1-rx0[j],box[1]); dy=ClusterPairs._mic(p2-ry0[j],box[2]); dz=ClusterPairs._mic(p3-rz0[j],box[3])
+                    rt=ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tb2); rb=max(rb,isfinite(rt) ? Float32(rt) : Inf32)
+                    dx=ClusterPairs._mic(p1-px0[j],box[1]); dy=ClusterPairs._mic(p2-py0[j],box[2]); dz=ClusterPairs._mic(p3-pz0[j],box[3])
+                    rp=max(rp,Float32(ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tp2)))
+                end
+            end
+        end
+    end
+    if FIXED
+        if CUDA.vote_any_sync(0xffffffff,bad) && lane==Int32(0)
+            infu=reinterpret(UInt32,Inf32)
+            CUDA.atomic_max!(pointer(flags,1),infu)
+            CUDA.atomic_max!(pointer(flags,2),infu)
+        end
+    else
+        sh=CuStaticSharedArray(UInt32,2)
+        ra=_rw_block_max(max(rb,rp),sh,1)
+        rbb=_rw_block_max(rb,sh,2)
+        if threadIdx().x==1
+            ra!=UInt32(0) && CUDA.atomic_max!(pointer(flags,1),ra)
+            rbb!=UInt32(0) && CUDA.atomic_max!(pointer(flags,2),rbb)
+        end
+    end
+    return nothing
+end
+
+function _rw_baoab_kick_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,geom,
+                                     sc_df::RWC.SettleDF64,h_df::RWC.FloatFloat,dt::Float32,dU,Ekin,
+                                     ::Val{SOLUTE},::Val{WRITE_EKIN},::Val{TRACK}) where {SOLUTE,WRITE_EKIN,TRACK}
+    rx,ry,rz=r; vx,vy,vz=v; fx,fy,fz=f
+    box=Definitions.box_lengths(geom,Val(3))
+    inv_box=(inv(box[1]),inv(box[2]),inv(box[3]))
+    nw=Int32(length(atoms))
+    n_water_warps=(nw+Int32(9))÷Int32(10)
+    tid=threadIdx().x-Int32(1)
+    lane=tid & Int32(31)
+    warp_global=((blockIdx().x-Int32(1))*blockDim().x+tid)>>Int32(5)
+    if warp_global<n_water_warps
+        @inbounds begin
+            active=lane<Int32(30)
+            w_in_warp=active ? ((lane*Int32(11))>>Int32(5)) : Int32(0)
+            sub=active ? (lane-Int32(3)*w_in_warp) : Int32(0)
+            L0=Int32(3)*w_in_warp+Int32(1)
+            w=warp_global*Int32(10)+w_in_warp+Int32(1)
+            valid=active & (w<=nw)
+            j=Int32(1)
+            rx_j=0.0f0; ry_j=0.0f0; rz_j=0.0f0
+            vx_j=0.0f0; vy_j=0.0f0; vz_j=0.0f0
+            fx_j=0.0f0; fy_j=0.0f0; fz_j=0.0f0
+            if valid
+                ids=atoms[w]
+                j=sub==Int32(0) ? ids[1] : (sub==Int32(1) ? ids[2] : ids[3])
+                rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
+                vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
+                fx_j=fx[j]; fy_j=fy[j]; fz_j=fz[j]
+            end
+            ox=CUDA.shfl_sync(0xffffffff,rx_j,L0)
+            oy=CUDA.shfl_sync(0xffffffff,ry_j,L0)
+            oz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
+            ff0=RWC.FloatFloat(0.0f0,0.0f0)
+            oldx=sub==Int32(0) ? ff0 : RWC._mic_ff(rx_j,ox,box[1],inv_box[1])
+            oldy=sub==Int32(0) ? ff0 : RWC._mic_ff(ry_j,oy,box[2],inv_box[2])
+            oldz=sub==Int32(0) ? ff0 : RWC._mic_ff(rz_j,oz,box[3],inv_box[3])
+            hw32=(0.5f0*dt)*(sub==Int32(0) ? Float32(sc_df.wO) : Float32(sc_df.wH))
+            ux0=muladd(hw32,fx_j,vx_j); uy0=muladd(hw32,fy_j,vy_j); uz0=muladd(hw32,fz_j,vz_j)
+            unx,uny,unz,ok=RWC.rattle_water_warp_df64_s(oldx,oldy,oldz,
+                RWC.FloatFloat(ux0,0.0f0),RWC.FloatFloat(uy0,0.0f0),RWC.FloatFloat(uz0,0.0f0),sc_df,sub,L0)
+            if valid
+                if sub==Int32(0)
+                    status[w]=ok ? Int32(0) : Int32(2)
+                    ok || _rw_latch!(state)
+                end
+                u1=Float32(unx); u2=Float32(uny); u3=Float32(unz)
+                vx[j]=u1; vy[j]=u2; vz[j]=u3
+                if TRACK
+                    dU[j]+=muladd(u1,fx_j,muladd(u2,fy_j,u3*fz_j))
+                end
+                if WRITE_EKIN
+                    hm=sub==Int32(0) ? sc_df.half_mO : sc_df.half_mH
+                    Ekin[j]=hm*muladd(u1,u1,muladd(u2,u2,u3*u3))
+                end
+            end
+        end
+    elseif SOLUTE
+        idx=(warp_global-n_water_warps)*Int32(32)+lane+Int32(1)
+        if idx<=Int32(length(solute_ids))
+            @inbounds begin
+                j=solute_ids[idx]
+                imj=solute_imass[idx]
+                ci=(dt*0.5f0)*imj
+                fxj=fx[j]; fyj=fy[j]; fzj=fz[j]
+                ux=muladd(ci,fxj,vx[j]); uy=muladd(ci,fyj,vy[j]); uz=muladd(ci,fzj,vz[j])
+                vx[j]=ux; vy[j]=uy; vz[j]=uz
+                if TRACK
+                    dU[j]+=muladd(ux,fxj,muladd(uy,fyj,uz*fzj))
+                end
+                if WRITE_EKIN
+                    Ekin[j]=(0.5f0/imj)*muladd(ux,ux,muladd(uy,uy,uz*uz))
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+# Fused inter-step BAOAB water (+ optional free solute) kernel in 3-lane FloatFloat:
+# loads (r, v, f) ONCE -> B2(t-1) + RATTLE(t-1) -> B1(t) + A1(t) + O(t, DN_STEP) + A2(t) + SETTLE(t)
+# -> stores (r(t+1), v_half(t)) ONCE! (`DN_STEP` was already advanced to `t` prior to launch.)
+function _rw_baoab_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,unwrap,geom,dfcfg,lcfg,
+                                           flags,ref0,pref0,tb2::Float32,tp2::Float32,
+                                           ::Val{UNWRAP},::Val{FIXED},::Val{SOLUTE},::Val{TRACK},::Val{UNIF_BATH}) where {UNWRAP,FIXED,SOLUTE,TRACK,UNIF_BATH}
+    rx,ry,rz=r; vx,vy,vz=v; fx,fy,fz=f
+    sc_df,_,h_df,_,dtT,inv_dt_f32=dfcfg
+    gamma,noise,_,_,cT_arr,rrT_arr,wdf,dq,dU,tags,seed=lcfg
+    rx0,ry0,rz0=ref0; px0,py0,pz0=pref0
+    box=Definitions.box_lengths(geom,Val(3))
+    nw=Int32(length(atoms))
+    n_water_warps=(nw+Int32(9))÷Int32(10)
+    tid=threadIdx().x-Int32(1)
+    lane=tid & Int32(31)
+    warp_global=((blockIdx().x-Int32(1))*blockDim().x+tid)>>Int32(5)
+    rb=0.0f0; rp=0.0f0; bad=false
+    if warp_global<n_water_warps
+        @inbounds begin
+            active=lane<Int32(30)
+            w_in_warp=active ? ((lane*Int32(11))>>Int32(5)) : Int32(0)
+            sub=active ? (lane-Int32(3)*w_in_warp) : Int32(0)
+            L0=Int32(3)*w_in_warp+Int32(1)
+            w=warp_global*Int32(10)+w_in_warp+Int32(1)
+            valid=active & (w<=nw)
+            j=Int32(1)
+            rx_j=0.0f0; ry_j=0.0f0; rz_j=0.0f0
+            vx_j=0.0f0; vy_j=0.0f0; vz_j=0.0f0
+            fx_j=0.0f0; fy_j=0.0f0; fz_j=0.0f0
+            if valid
+                ids=atoms[w]
+                j=sub==Int32(0) ? ids[1] : (sub==Int32(1) ? ids[2] : ids[3])
+                rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
+                vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
+                fx_j=fx[j]; fy_j=fy[j]; fz_j=fz[j]
+            end
+            ox=CUDA.shfl_sync(0xffffffff,rx_j,L0)
+            oy=CUDA.shfl_sync(0xffffffff,ry_j,L0)
+            oz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
+            ff0=RWC.FloatFloat(0.0f0,0.0f0)
+            oldx=sub==Int32(0) ? ff0 : RWC._mic_ff(rx_j,ox,box[1],inv(box[1]))
+            oldy=sub==Int32(0) ? ff0 : RWC._mic_ff(ry_j,oy,box[2],inv(box[2]))
+            oldz=sub==Int32(0) ? ff0 : RWC._mic_ff(rz_j,oz,box[3],inv(box[3]))
+            # B2(t-1) + RATTLE(t-1)
+            hw32=(0.5f0*dtT)*(sub==Int32(0) ? Float32(sc_df.wO) : Float32(sc_df.wH))
+            ux0=muladd(hw32,fx_j,vx_j); uy0=muladd(hw32,fy_j,vy_j); uz0=muladd(hw32,fz_j,vz_j)
+            unx,uny,unz,ok_r=RWC.rattle_water_warp_df64_s(oldx,oldy,oldz,
+                RWC.FloatFloat(ux0,0.0f0),RWC.FloatFloat(uy0,0.0f0),RWC.FloatFloat(uz0,0.0f0),sc_df,sub,L0)
+            u1=Float32(unx); u2=Float32(uny); u3=Float32(unz)
+            du_b2=TRACK ? muladd(u1,fx_j,muladd(u2,fy_j,u3*fz_j)) : 0.0f0
+            # B1(t) using the exact same f(t) still in registers
+            v1x=muladd(hw32,fx_j,u1); v1y=muladd(hw32,fy_j,u2); v1z=muladd(hw32,fz_j,u3)
+            if TRACK && valid && ok_r
+                du_b1=muladd(v1x,fx_j,muladd(v1y,fy_j,v1z*fz_j))
+                dU[j]=(dU[j]+du_b2)+du_b1
+            end
+            # O(t, DN_STEP) + A1(t)+A2(t) combined as old + (dt/2)*(v1 + v2)
+            step=UInt64(state[NL.DN_STEP])
+            id=valid ? _noise_id(tags,j) : Int32(1)
+            xi=philox_normals(Float32,Val(3),seed,step,id,UInt32(0))
+            if UNIF_BATH
+                s_my=sub==Int32(0) ? wdf.sO : wdf.sH
+                c_my=sub==Int32(0) ? wdf.cO : wdf.cH
+                rr_my=sub==Int32(0) ? wdf.rrO : wdf.rrH
+            else
+                s_my=valid ? noise[j] : 0.0f0
+                c_my=valid ? cT_arr[j] : 1.0f0
+                rr_my=valid ? rrT_arr[j] : 0.0f0
+            end
+            b1=s_my*xi[1]; b2=s_my*xi[2]; b3=s_my*xi[3]
+            v2x=fma(c_my,v1x,rr_my*b1); v2y=fma(c_my,v1y,rr_my*b2); v2z=fma(c_my,v1z,rr_my*b3)
+            if TRACK && valid && ok_r
+                g_my=UNIF_BATH ? (sub==Int32(0) ? wdf.gO : wdf.gH) : gamma[j]
+                vb1=0.5f0*(v1x+v2x); vb2=0.5f0*(v1y+v2y); vb3=0.5f0*(v1z+v2z)
+                vb2n=muladd(vb1,vb1,muladd(vb2,vb2,vb3*vb3))
+                vbb=muladd(vb1,b1,muladd(vb2,b2,vb3*b3))
+                dq[j]+=muladd(-g_my,vb2n,vbb*inv_dt_f32)
+            end
+            tx=oldx+h_df*(v1x+v2x); ty=oldy+h_df*(v1y+v2y); tz=oldz+h_df*(v1z+v2z)
+            # SETTLE(t)
+            nx,ny,nz,dxx,dxy,dxz,ok_s=RWC.settle_water_warp_df64_s(oldx,oldy,oldz,tx,ty,tz,sc_df,sub,L0)
+            ok=ok_r & ok_s
+            if valid
+                if sub==Int32(0)
+                    status[w]=ok ? Int32(0) : (ok_r ? Int32(1) : Int32(2))
+                    ok || _rw_latch!(state)
+                end
+                if ok
+                    bx=Definitions.box_lengths(geom,Val(3))
+                    p1=_rw_wrap_box(Float32(ox+nx),bx[1],inv(bx[1]))
+                    p2=_rw_wrap_box(Float32(oy+ny),bx[2],inv(bx[2]))
+                    p3=_rw_wrap_box(Float32(oz+nz),bx[3],inv(bx[3]))
+                    rx[j]=p1; ry[j]=p2; rz[j]=p3
+                    vx[j]=fma(dxx,inv_dt_f32,v2x); vy[j]=fma(dxy,inv_dt_f32,v2y); vz[j]=fma(dxz,inv_dt_f32,v2z)
+                    if UNWRAP
+                        unwrap[1][j]+=Float32(nx-oldx)
+                        unwrap[2][j]+=Float32(ny-oldy)
+                        unwrap[3][j]+=Float32(nz-oldz)
+                    end
+                    if FIXED
+                        bad=!(isfinite(p1) & isfinite(p2) & isfinite(p3))
+                    else
+                        dx=ClusterPairs._mic(p1-rx0[j],bx[1]); dy=ClusterPairs._mic(p2-ry0[j],bx[2]); dz=ClusterPairs._mic(p3-rz0[j],bx[3])
+                        rt=ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tb2); rb=max(rb,isfinite(rt) ? Float32(rt) : Inf32)
+                        dx=ClusterPairs._mic(p1-px0[j],bx[1]); dy=ClusterPairs._mic(p2-py0[j],bx[2]); dz=ClusterPairs._mic(p3-pz0[j],bx[3])
+                        rp=max(rp,Float32(ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tp2)))
+                    end
+                end
+            end
+        end
+    elseif SOLUTE
+        idx=(warp_global-n_water_warps)*Int32(32)+lane+Int32(1)
+        if idx<=Int32(length(solute_ids))
+            @inbounds begin
+                inv_box=(inv(box[1]),inv(box[2]),inv(box[3]))
+                j=solute_ids[idx]
+                step=UInt64(state[NL.DN_STEP])
+                imj=solute_imass[idx]
+                hT=dtT*0.5f0
+                ci=hT*imj
+                oldT=RWC.SVector{3,Float32}(rx[j],ry[j],rz[j])
+                f0T=RWC.SVector{3,Float32}(fx[j],fy[j],fz[j])
+                uT=RWC.SVector{3,Float32}(muladd(ci,f0T[1],vx[j]),muladd(ci,f0T[2],vy[j]),muladd(ci,f0T[3],vz[j]))
+                du_b2=TRACK ? RWC._dot3(uT,f0T) : 0.0f0
+                v2T,trialT,du_b1,dq_j=_rw_baoab_atom_T(oldT,uT,f0T,imj,
+                    gamma[j],noise[j],cT_arr[j],rrT_arr[j],hT,inv_dt_f32,seed,step,_noise_id(tags,j),Val(TRACK))
+                if TRACK
+                    dU[j]=(dU[j]+du_b2)+du_b1
+                    dq[j]+=dq_j
+                end
+                p1=_rw_wrap_box(trialT[1],box[1],inv_box[1])
+                p2=_rw_wrap_box(trialT[2],box[2],inv_box[2])
+                p3=_rw_wrap_box(trialT[3],box[3],inv_box[3])
+                rx[j]=p1; ry[j]=p2; rz[j]=p3
+                vx[j]=v2T[1]; vy[j]=v2T[2]; vz[j]=v2T[3]
+                if UNWRAP
+                    d=trialT-oldT
+                    unwrap[1][j]+=d[1]; unwrap[2][j]+=d[2]; unwrap[3][j]+=d[3]
+                end
+                if FIXED
+                    bad=!(isfinite(p1) & isfinite(p2) & isfinite(p3))
+                else
+                    dx=ClusterPairs._mic(p1-rx0[j],box[1]); dy=ClusterPairs._mic(p2-ry0[j],box[2]); dz=ClusterPairs._mic(p3-rz0[j],box[3])
+                    rt=ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tb2); rb=max(rb,isfinite(rt) ? Float32(rt) : Inf32)
+                    dx=ClusterPairs._mic(p1-px0[j],box[1]); dy=ClusterPairs._mic(p2-py0[j],box[2]); dz=ClusterPairs._mic(p3-pz0[j],box[3])
+                    rp=max(rp,Float32(ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tp2)))
+                end
+            end
+        end
+    end
+    if FIXED
+        if CUDA.vote_any_sync(0xffffffff,bad) && lane==Int32(0)
+            infu=reinterpret(UInt32,Inf32)
+            CUDA.atomic_max!(pointer(flags,1),infu)
+            CUDA.atomic_max!(pointer(flags,2),infu)
+        end
+    else
+        sh=CuStaticSharedArray(UInt32,2)
+        ra=_rw_block_max(max(rb,rp),sh,1)
+        rbb=_rw_block_max(rb,sh,2)
+        if threadIdx().x==1
+            ra!=UInt32(0) && CUDA.atomic_max!(pointer(flags,1),ra)
+            rbb!=UInt32(0) && CUDA.atomic_max!(pointer(flags,2),rbb)
+        end
+    end
+    return nothing
+end
+
+# 1-thread-per-water fused inter-step BAOAB kernel for `:f32`, `:f64`, `Float64`, or non-uniform waters.
+function _rw_baoab_fused_step_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,v,f,unwrap,geom,wcfg,lcfg,
+                                      flags,ref0,pref0,tb2::T,tp2::T,
+                                      ::Val{UNWRAP},::Val{FIXED},::Val{F64},::Val{SOLUTE},::Val{UNIFORM},::Val{TRACK}) where {T,UNWRAP,FIXED,F64,SOLUTE,UNIFORM,TRACK}
+    rx,ry,rz=r; vx,vy,vz=v; fx,fy,fz=f
+    lengths2,lengths2_f64,sc,tol,maxiter,dt,dt64,inv_dt64=wcfg
+    gamma,noise,c64_arr,rr64_arr,cT_arr,rrT_arr,wc,dq,dU,tags,seed=lcfg
+    rx0,ry0,rz0=ref0; px0,py0,pz0=pref0
+    box=Definitions.box_lengths(geom,Val(3))
+    sinv=CuStaticSharedArray(Float64,F64 ? 3 : 1)
+    if F64
+        tid=threadIdx().x
+        @inbounds if blockDim().x>=3
+            tid==Int32(1) && (sinv[1]=inv(Float64(box[1])))
+            tid==Int32(2) && (sinv[2]=inv(Float64(box[2])))
+            tid==Int32(3) && (sinv[3]=inv(Float64(box[3])))
+        elseif tid==Int32(1)
+            sinv[1]=inv(Float64(box[1])); sinv[2]=inv(Float64(box[2])); sinv[3]=inv(Float64(box[3]))
+        end
+        sync_threads()
+    end
+    nw=length(atoms)
+    ntotal=SOLUTE ? nw+length(solute_ids) : nw
+    w=(blockIdx().x-1)*blockDim().x+threadIdx().x
+    rb=0.0f0; rp=0.0f0
+    if w<=nw
+        @inbounds begin
+            ids=atoms[w]; im=weights[w]
+            raw=RWC._load_water(rx,ry,rz,ids)
+            v0=RWC._load_water(vx,vy,vz,ids); f0=RWC._load_water(fx,fy,fz,ids)
+            step=UInt64(state[NL.DN_STEP])
+            j1,j2,j3=ids[1],ids[2],ids[3]
+            if F64
+                box64=RWC._t3_64(box); inv_box64=(sinv[1],sinv[2],sinv[3]); im64=RWC._t3_64(im)
+                raw64=RWC._w3_64(raw); origin64=raw64[1]
+                old64=RWC.local_water_origin1_inv(raw64,box64,inv_box64)
+                h64=0.5*dt64
+                f64_1=RWC._sv64(f0[1]); f64_2=RWC._sv64(f0[2]); f64_3=RWC._sv64(f0[3])
+                u64=(RWC._sv64(v0[1])+(h64*im64[1])*f64_1,
+                     RWC._sv64(v0[2])+(h64*im64[2])*f64_2,
+                     RWC._sv64(v0[3])+(h64*im64[3])*f64_3)
+                u64,ok_r=RWC.rattle_water_fast(old64,u64,im64,sc,Val(UNIFORM))
+                if !ok_r
+                    status[w]=Int32(2)
+                    _rw_latch!(state)
+                else
+                    u1T=RWC.SVector{3,T}(T(u64[1][1]),T(u64[1][2]),T(u64[1][3]))
+                    u2T=RWC.SVector{3,T}(T(u64[2][1]),T(u64[2][2]),T(u64[2][3]))
+                    u3T=RWC.SVector{3,T}(T(u64[3][1]),T(u64[3][2]),T(u64[3][3]))
+                    if wc.uniform
+                        g1=wc.gO; s1=wc.sO; c1=wc.cO; rr1=wc.rrO
+                        g2=wc.gH; s2=wc.sH; c2=wc.cH; rr2=wc.rrH
+                        g3=g2;    s3=s2;    c3=c2;    rr3=rr2
+                    else
+                        g1=Float64(gamma[j1]); s1=Float64(noise[j1]); c1=c64_arr[j1]; rr1=rr64_arr[j1]
+                        g2=Float64(gamma[j2]); s2=Float64(noise[j2]); c2=c64_arr[j2]; rr2=rr64_arr[j2]
+                        g3=Float64(gamma[j3]); s3=Float64(noise[j3]); c3=c64_arr[j3]; rr3=rr64_arr[j3]
+                    end
+                    v2_1,tr1,du1,dq1=_rw_baoab_atom_cr(old64[1],RWC._sv64(u1T),f64_1,im64[1],
+                        g1,s1,c1,rr1,h64,inv_dt64,seed,step,_noise_id(tags,j1),T,Val(TRACK))
+                    v2_2,tr2,du2,dq2=_rw_baoab_atom_cr(old64[2],RWC._sv64(u2T),f64_2,im64[2],
+                        g2,s2,c2,rr2,h64,inv_dt64,seed,step,_noise_id(tags,j2),T,Val(TRACK))
+                    v2_3,tr3,du3,dq3=_rw_baoab_atom_cr(old64[3],RWC._sv64(u3T),f64_3,im64[3],
+                        g3,s3,c3,rr3,h64,inv_dt64,seed,step,_noise_id(tags,j3),T,Val(TRACK))
+                    if TRACK
+                        dU[j1]=(dU[j1]+muladd(u1T[1],f0[1][1],muladd(u1T[2],f0[1][2],u1T[3]*f0[1][3])))+du1
+                        dU[j2]=(dU[j2]+muladd(u2T[1],f0[2][1],muladd(u2T[2],f0[2][2],u2T[3]*f0[2][3])))+du2
+                        dU[j3]=(dU[j3]+muladd(u3T[1],f0[3][1],muladd(u3T[2],f0[3][2],u3T[3]*f0[3][3])))+du3
+                        dq[j1]+=dq1; dq[j2]+=dq2; dq[j3]+=dq3
+                    end
+                    v2=(v2_1,v2_2,v2_3); trial64=(tr1,tr2,tr3)
+                    x64,ok_s,_=RWC.constrain_water_uniform(old64,trial64,im64,lengths2_f64,sc,Float64(tol),maxiter,Val(UNIFORM))
+                    status[w]=ok_s ? Int32(0) : Int32(1)
+                    if !ok_s
+                        _rw_latch!(state)
+                    else
+                        inv_boxT=(T(inv_box64[1]),T(inv_box64[2]),T(inv_box64[3]))
+                        for k in 1:3
+                            j=ids[k]
+                            vk64=v2[k]+(x64[k]-trial64[k])*inv_dt64
+                            p1=_rw_wrap_box(T(origin64[1]+x64[k][1]),box[1],inv_boxT[1])
+                            p2=_rw_wrap_box(T(origin64[2]+x64[k][2]),box[2],inv_boxT[2])
+                            p3=_rw_wrap_box(T(origin64[3]+x64[k][3]),box[3],inv_boxT[3])
+                            rx[j]=p1; ry[j]=p2; rz[j]=p3
+                            vx[j]=T(vk64[1]); vy[j]=T(vk64[2]); vz[j]=T(vk64[3])
+                            if UNWRAP
+                                d=x64[k]-old64[k]
+                                unwrap[1][j]=T(Float64(unwrap[1][j])+d[1])
+                                unwrap[2][j]=T(Float64(unwrap[2][j])+d[2])
+                                unwrap[3][j]=T(Float64(unwrap[3][j])+d[3])
+                            end
+                            if FIXED
+                                (isfinite(p1) & isfinite(p2) & isfinite(p3)) || (rb=Inf32)
+                            else
+                                dx=ClusterPairs._mic(p1-rx0[j],box[1]); dy=ClusterPairs._mic(p2-ry0[j],box[2]); dz=ClusterPairs._mic(p3-rz0[j],box[3])
+                                rt=ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tb2); rb=max(rb,isfinite(rt) ? Float32(rt) : Inf32)
+                                dx=ClusterPairs._mic(p1-px0[j],box[1]); dy=ClusterPairs._mic(p2-py0[j],box[2]); dz=ClusterPairs._mic(p3-pz0[j],box[3])
+                                rp=max(rp,Float32(ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tp2)))
+                            end
+                        end
+                    end
+                end
+            else
+                origin=raw[1]
+                inv_box=(inv(box[1]),inv(box[2]),inv(box[3]))
+                oldT=RWC.local_water_origin1_inv(raw,box,inv_box)
+                hT=dt*T(0.5); inv_dtT=T(inv_dt64)
+                uT=(v0[1]+(hT*im[1])*f0[1],v0[2]+(hT*im[2])*f0[2],v0[3]+(hT*im[3])*f0[3])
+                uT,ok_r=RWC.rattle_water_fast(oldT,uT,im,sc,Val(UNIFORM))
+                if !ok_r
+                    status[w]=Int32(2)
+                    _rw_latch!(state)
+                else
+                    if wc.uniform
+                        g1=T(wc.gO); s1=T(wc.sO); c1=T(wc.cO); rr1=T(wc.rrO)
+                        g2=T(wc.gH); s2=T(wc.sH); c2=T(wc.cH); rr2=T(wc.rrH)
+                        g3=g2;       s3=s2;       c3=c2;       rr3=rr2
+                    else
+                        g1=gamma[j1]; s1=noise[j1]; c1=cT_arr[j1]; rr1=rrT_arr[j1]
+                        g2=gamma[j2]; s2=noise[j2]; c2=cT_arr[j2]; rr2=rrT_arr[j2]
+                        g3=gamma[j3]; s3=noise[j3]; c3=cT_arr[j3]; rr3=rrT_arr[j3]
+                    end
+                    v2_1,tr1,du1,dq1=_rw_baoab_atom_T(oldT[1],uT[1],f0[1],im[1],
+                        g1,s1,c1,rr1,hT,inv_dtT,seed,step,_noise_id(tags,j1),Val(TRACK))
+                    v2_2,tr2,du2,dq2=_rw_baoab_atom_T(oldT[2],uT[2],f0[2],im[2],
+                        g2,s2,c2,rr2,hT,inv_dtT,seed,step,_noise_id(tags,j2),Val(TRACK))
+                    v2_3,tr3,du3,dq3=_rw_baoab_atom_T(oldT[3],uT[3],f0[3],im[3],
+                        g3,s3,c3,rr3,hT,inv_dtT,seed,step,_noise_id(tags,j3),Val(TRACK))
+                    if TRACK
+                        dU[j1]=(dU[j1]+RWC._dot3(uT[1],f0[1]))+du1
+                        dU[j2]=(dU[j2]+RWC._dot3(uT[2],f0[2]))+du2
+                        dU[j3]=(dU[j3]+RWC._dot3(uT[3],f0[3]))+du3
+                        dq[j1]+=dq1; dq[j2]+=dq2; dq[j3]+=dq3
+                    end
+                    v2T=(v2_1,v2_2,v2_3); trialT=(tr1,tr2,tr3)
+                    xT,ok_s,_=RWC.constrain_water_uniform(oldT,trialT,im,lengths2,sc,tol,maxiter,Val(UNIFORM))
+                    status[w]=ok_s ? Int32(0) : Int32(1)
+                    if !ok_s
+                        _rw_latch!(state)
+                    else
+                        Base.Cartesian.@nexprs 3 k -> begin
+                            j=ids[k]
+                            vk=v2T[k]+(xT[k]-trialT[k])*inv_dtT
+                            p1=_rw_wrap_box(origin[1]+xT[k][1],box[1],inv_box[1])
+                            p2=_rw_wrap_box(origin[2]+xT[k][2],box[2],inv_box[2])
+                            p3=_rw_wrap_box(origin[3]+xT[k][3],box[3],inv_box[3])
+                            rx[j]=p1; ry[j]=p2; rz[j]=p3
+                            vx[j]=vk[1]; vy[j]=vk[2]; vz[j]=vk[3]
+                            if UNWRAP
+                                d=xT[k]-oldT[k]
+                                unwrap[1][j]+=d[1]; unwrap[2][j]+=d[2]; unwrap[3][j]+=d[3]
+                            end
+                            if FIXED
+                                (isfinite(p1) & isfinite(p2) & isfinite(p3)) || (rb=Inf32)
+                            else
+                                dx=ClusterPairs._mic(p1-rx0[j],box[1]); dy=ClusterPairs._mic(p2-ry0[j],box[2]); dz=ClusterPairs._mic(p3-rz0[j],box[3])
+                                rt=ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tb2); rb=max(rb,isfinite(rt) ? Float32(rt) : Inf32)
+                                dx=ClusterPairs._mic(p1-px0[j],box[1]); dy=ClusterPairs._mic(p2-py0[j],box[2]); dz=ClusterPairs._mic(p3-pz0[j],box[3])
+                                rp=max(rp,Float32(ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tp2)))
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    elseif SOLUTE && w<=ntotal
+        @inbounds begin
+            idx=w-nw
+            j=solute_ids[idx]
+            step=UInt64(state[NL.DN_STEP])
+            if F64
+                box64=RWC._t3_64(box); inv_box64=(sinv[1],sinv[2],sinv[3])
+                imj=Float64(solute_imass[idx])
+                h64=0.5*dt64
+                old64=RWC.SVector{3,Float64}(Float64(rx[j]),Float64(ry[j]),Float64(rz[j]))
+                f0T=RWC.SVector{3,T}(fx[j],fy[j],fz[j])
+                f0_64=RWC._sv64(f0T)
+                u1=T(Float64(vx[j])+(h64*imj)*f0_64[1])
+                u2=T(Float64(vy[j])+(h64*imj)*f0_64[2])
+                u3=T(Float64(vz[j])+(h64*imj)*f0_64[3])
+                du_b2=TRACK ? muladd(u1,f0T[1],muladd(u2,f0T[2],u3*f0T[3])) : zero(T)
+                v2,trial,du_b1,dq_j=_rw_baoab_atom_cr(old64,RWC.SVector{3,Float64}(Float64(u1),Float64(u2),Float64(u3)),f0_64,imj,
+                    Float64(gamma[j]),Float64(noise[j]),c64_arr[j],rr64_arr[j],h64,inv_dt64,seed,step,_noise_id(tags,j),T,Val(TRACK))
+                if TRACK
+                    dU[j]=(dU[j]+du_b2)+du_b1; dq[j]+=dq_j
+                end
+                inv_boxT=(T(inv_box64[1]),T(inv_box64[2]),T(inv_box64[3]))
+                p1=_rw_wrap_box(T(trial[1]),box[1],inv_boxT[1])
+                p2=_rw_wrap_box(T(trial[2]),box[2],inv_boxT[2])
+                p3=_rw_wrap_box(T(trial[3]),box[3],inv_boxT[3])
+                rx[j]=p1; ry[j]=p2; rz[j]=p3
+                vx[j]=T(v2[1]); vy[j]=T(v2[2]); vz[j]=T(v2[3])
+                if UNWRAP
+                    d=trial-old64
+                    unwrap[1][j]=T(Float64(unwrap[1][j])+d[1])
+                    unwrap[2][j]=T(Float64(unwrap[2][j])+d[2])
+                    unwrap[3][j]=T(Float64(unwrap[3][j])+d[3])
+                end
+            else
+                inv_box=(inv(box[1]),inv(box[2]),inv(box[3]))
+                imj=solute_imass[idx]
+                hT=dt*T(0.5); inv_dtT=T(inv_dt64)
+                oldT=RWC.SVector{3,T}(rx[j],ry[j],rz[j])
+                f0T=RWC.SVector{3,T}(fx[j],fy[j],fz[j])
+                ci=hT*imj
+                uT=RWC.SVector{3,T}(muladd(ci,f0T[1],vx[j]),muladd(ci,f0T[2],vy[j]),muladd(ci,f0T[3],vz[j]))
+                du_b2=TRACK ? RWC._dot3(uT,f0T) : zero(T)
+                v2T,trialT,du_b1,dq_j=_rw_baoab_atom_T(oldT,uT,f0T,imj,
+                    gamma[j],noise[j],cT_arr[j],rrT_arr[j],hT,inv_dtT,seed,step,_noise_id(tags,j),Val(TRACK))
+                if TRACK
+                    dU[j]=(dU[j]+du_b2)+du_b1; dq[j]+=dq_j
+                end
+                p1=_rw_wrap_box(trialT[1],box[1],inv_box[1])
+                p2=_rw_wrap_box(trialT[2],box[2],inv_box[2])
+                p3=_rw_wrap_box(trialT[3],box[3],inv_box[3])
+                rx[j]=p1; ry[j]=p2; rz[j]=p3
+                vx[j]=v2T[1]; vy[j]=v2T[2]; vz[j]=v2T[3]
+                if UNWRAP
+                    d=trialT-oldT
+                    unwrap[1][j]+=d[1]; unwrap[2][j]+=d[2]; unwrap[3][j]+=d[3]
+                end
+            end
+            if FIXED
+                (isfinite(p1) & isfinite(p2) & isfinite(p3)) || (rb=Inf32)
+            else
+                dx=ClusterPairs._mic(p1-rx0[j],box[1]); dy=ClusterPairs._mic(p2-ry0[j],box[2]); dz=ClusterPairs._mic(p3-rz0[j],box[3])
+                rt=ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tb2); rb=max(rb,isfinite(rt) ? Float32(rt) : Inf32)
+                dx=ClusterPairs._mic(p1-px0[j],box[1]); dy=ClusterPairs._mic(p2-py0[j],box[2]); dz=ClusterPairs._mic(p3-pz0[j],box[3])
+                rp=max(rp,Float32(ClusterPairs._ratio(dx*dx+dy*dy+dz*dz,tp2)))
+            end
+        end
+    end
+    sh=CuStaticSharedArray(UInt32,2)
+    ra=_rw_block_max(max(rb,rp),sh,1)
+    rbb=_rw_block_max(rb,sh,2)
+    if threadIdx().x==1
+        CUDA.atomic_max!(pointer(flags,1),ra)
+        CUDA.atomic_max!(pointer(flags,2),rbb)
+    end
+    return nothing
+end
+
+# ==============================================================================
+# Fused inter-step solute + star ConstraintClusters BAOAB kernel
+# Replaces 4 tiny solute kernels (kick + rattle_star + drift + shake_star) with 1,
+# matching the unfused 4-kernel sequence bit-for-bit (0 ULP in Float32)!
+# ==============================================================================
+
+@inline _cc_solute_im(im_arr,scalar_im::T,j::Int32,::Val{PER_MASS}) where {T,PER_MASS}=
+    PER_MASS ? (@inbounds im_arr[j]) : scalar_im
+
+@inline function _cc_b2_kick(::Type{P},vx,vy,vz,fx,fy,fz,imj::T,dtT::T,h64::Float64,j::Int32,
+                             ::Val{SOL_F64},::Val{TRACK}) where {P,T,SOL_F64,TRACK}
+    @inbounds begin
+        fxj=fx[j]; fyj=fy[j]; fzj=fz[j]
+        if SOL_F64
+            im64=Float64(imj)
+            u1=T(Float64(vx[j])+(h64*im64)*Float64(fxj))
+            u2=T(Float64(vy[j])+(h64*im64)*Float64(fyj))
+            u3=T(Float64(vz[j])+(h64*im64)*Float64(fzj))
+        else
+            ci=(dtT*T(0.5))*imj
+            u1=muladd(ci,fxj,vx[j]); u2=muladd(ci,fyj,vy[j]); u3=muladd(ci,fzj,vz[j])
+        end
+        du=TRACK ? muladd(u1,fxj,muladd(u2,fyj,u3*fzj)) : zero(T)
+    end
+    return RWC.SVector{3,P}(P(u1),P(u2),P(u3)),du
+end
+
+@inline function _cc_baoab_atom_step(r_oldT::RWC.SVector{3,T},old_rel::RWC.SVector{3,P},
+                                     u_p::RWC.SVector{3,P},fx,fy,fz,du_b2::T,imj::T,
+                                     dtT::T,dt64::Float64,inv_dt64::Float64,
+                                     box,inv_boxT,LP,invLP,lcfg_cc,step::UInt64,j::Int32,unwrap,
+                                     ::Val{SOL_F64},::Val{UNWRAP},::Val{TRACK}) where {P,T,SOL_F64,UNWRAP,TRACK}
+    gamma,noise,c64_arr,rr64_arr,cT_arr,rrT_arr,dq,dU,tags,seed=lcfg_cc
+    @inbounds fT=RWC.SVector{3,T}(fx[j],fy[j],fz[j])
+    uT=RWC.SVector{3,T}(T(u_p[1]),T(u_p[2]),T(u_p[3]))
+    if SOL_F64
+        h64=0.5*dt64
+        old64=RWC._sv64(r_oldT)
+        @inbounds v2_64,trial64,du_b1,dq_j=_rw_baoab_atom_cr(old64,RWC._sv64(uT),RWC._sv64(fT),Float64(imj),
+            Float64(gamma[j]),Float64(noise[j]),c64_arr[j],rr64_arr[j],h64,inv_dt64,seed,step,_noise_id(tags,j),T,Val(TRACK))
+        if TRACK
+            @inbounds begin dU[j]=(dU[j]+du_b2)+du_b1; dq[j]+=dq_j end
+        end
+        p1=_rw_wrap_box(T(trial64[1]),box[1],inv_boxT[1])
+        p2=_rw_wrap_box(T(trial64[2]),box[2],inv_boxT[2])
+        p3=_rw_wrap_box(T(trial64[3]),box[3],inv_boxT[3])
+        v2T=RWC.SVector{3,T}(T(v2_64[1]),T(v2_64[2]),T(v2_64[3]))
+        if UNWRAP
+            d=trial64-old64
+            @inbounds begin
+                unwrap[1][j]=T(Float64(unwrap[1][j])+d[1])
+                unwrap[2][j]=T(Float64(unwrap[2][j])+d[2])
+                unwrap[3][j]=T(Float64(unwrap[3][j])+d[3])
+            end
+        end
+    else
+        hT=dtT*T(0.5); inv_dtT=T(inv_dt64)
+        @inbounds v2T,trialT,du_b1,dq_j=_rw_baoab_atom_T(r_oldT,uT,fT,imj,
+            gamma[j],noise[j],cT_arr[j],rrT_arr[j],hT,inv_dtT,seed,step,_noise_id(tags,j),Val(TRACK))
+        if TRACK
+            @inbounds begin dU[j]=(dU[j]+du_b2)+du_b1; dq[j]+=dq_j end
+        end
+        p1=_rw_wrap_box(trialT[1],box[1],inv_boxT[1])
+        p2=_rw_wrap_box(trialT[2],box[2],inv_boxT[2])
+        p3=_rw_wrap_box(trialT[3],box[3],inv_boxT[3])
+        if UNWRAP
+            d=trialT-r_oldT
+            @inbounds begin unwrap[1][j]+=d[1]; unwrap[2][j]+=d[2]; unwrap[3][j]+=d[3] end
+        end
+    end
+    pP=RWC.SVector{3,P}(P(p1),P(p2),P(p3))
+    r_oldP=RWC.SVector{3,P}(P(r_oldT[1]),P(r_oldT[2]),P(r_oldT[3]))
+    trial_rel=old_rel+CC._mic3_inv(pP-r_oldP,LP,invLP)
+    return v2T,trial_rel
+end
+
+@inline function _cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,
+                                       ref0,pref0,box,LP,invLP,tb2::T,tp2::T,
+                                       j::Int32,oc::RWC.SVector{3,P},
+                                       xnew::RWC.SVector{3,P},trial_rel::RWC.SVector{3,P},
+                                       v2T::RWC.SVector{3,T},inv_dtP::P,
+                                       rb::Float32,rp::Float32,bad::Bool,
+                                       ::Val{UNWRAP},::Val{FIXED}) where {P,T,UNWRAP,FIXED}
+    dx=xnew-trial_rel
+    p=CC._mic3_inv(oc+xnew,LP,invLP)
+    p1=T(p[1]); p2=T(p[2]); p3=T(p[3])
+    @inbounds begin
+        rx[j]=p1; ry[j]=p2; rz[j]=p3
+        vx[j]=T(P(v2T[1])+dx[1]*inv_dtP)
+        vy[j]=T(P(v2T[2])+dx[2]*inv_dtP)
+        vz[j]=T(P(v2T[3])+dx[3]*inv_dtP)
+        if UNWRAP
+            unwrap[1][j]=T(P(unwrap[1][j])+dx[1])
+            unwrap[2][j]=T(P(unwrap[2][j])+dx[2])
+            unwrap[3][j]=T(P(unwrap[3][j])+dx[3])
+        end
+        if FIXED
+            bad|=!(isfinite(p1) & isfinite(p2) & isfinite(p3))
+        else
+            rx0,ry0,rz0=ref0; px0,py0,pz0=pref0
+            d1=ClusterPairs._mic(p1-rx0[j],box[1]); d2=ClusterPairs._mic(p2-ry0[j],box[2]); d3=ClusterPairs._mic(p3-rz0[j],box[3])
+            rt=ClusterPairs._ratio(d1*d1+d2*d2+d3*d3,tb2); rb=max(rb,isfinite(rt) ? Float32(rt) : Inf32)
+            d1=ClusterPairs._mic(p1-px0[j],box[1]); d2=ClusterPairs._mic(p2-py0[j],box[2]); d3=ClusterPairs._mic(p3-pz0[j],box[3])
+            rp=max(rp,Float32(ClusterPairs._ratio(d1*d1+d2*d2+d3*d3,tp2)))
+        end
+    end
+    return rb,rp,bad
+end
+
+function _cc_baoab_fused_step_kernel!(state,topo,dsqs,invm,status,free_ids,free_imass,im_arr,scalar_im::T,
+                                      r,v,f,unwrap,geom,ctrl,lcfg_cc,flags,ref0,pref0,
+                                      tb2::T,tp2::T,n123::Int32,pad123::Int32,
+                                      ::Val{F64},::Val{SOL_F64},::Val{PER_MASS},::Val{UNWRAP},::Val{FIXED},::Val{TRACK}) where {T,F64,SOL_F64,PER_MASS,UNWRAP,FIXED,TRACK}
+    c_idx,h1,h2,h3,_,k_bonds=topo
+    d1_sq,d2_sq,d3_sq,_=dsqs
+    inv_mc,inv_mh1,inv_mh2,inv_mh3,_=invm
+    rx,ry,rz=r; vx,vy,vz=v; fx,fy,fz=f
+    tol,maxiter,dtT,dt64,inv_dt64,inv_dtP=ctrl
+    gamma,noise,c64_arr,rr64_arr,cT_arr,rrT_arr,dq,dU,tags,seed=lcfg_cc
+    P=F64 ? Float64 : T
+    h64=0.5*dt64
+    box=Definitions.box_lengths(geom,Val(3))
+    inv_boxT=(inv(box[1]),inv(box[2]),inv(box[3]))
+    LP=(P(box[1]),P(box[2]),P(box[3]))
+    invLP=CC._load_inv_box(LP)
+    t=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    rb=0.0f0; rp=0.0f0; bad=false
+    if t<=n123
+        @inbounds begin
+            i=t
+            ic=c_idx[i]; k=k_bonds[i]; wc=P(inv_mc[i])
+            imc=_cc_solute_im(im_arr,scalar_im,ic,Val(PER_MASS))
+            step=UInt64(state[NL.DN_STEP])
+            rcT=RWC.SVector{3,T}(rx[ic],ry[ic],rz[ic])
+            oc=RWC.SVector{3,P}(P(rcT[1]),P(rcT[2]),P(rcT[3]))
+            uc0,duc_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,imc,dtT,h64,ic,Val(SOL_F64),Val(TRACK))
+            z3P=RWC.SVector{3,P}(zero(P),zero(P),zero(P))
+            if k==Int32(1)
+                j1=h1[i]; w1=P(inv_mh1[i])
+                im1=_cc_solute_im(im_arr,scalar_im,j1,Val(PER_MASS))
+                r1T=RWC.SVector{3,T}(rx[j1],ry[j1],rz[j1])
+                r1P=RWC.SVector{3,P}(P(r1T[1]),P(r1T[2]),P(r1T[3]))
+                d1=CC._mic3_inv(oc-r1P,LP,invLP)
+                oh1=CC._mic3_inv(r1P-oc,LP,invLP)
+                u10,du1_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im1,dtT,h64,j1,Val(SOL_F64),Val(TRACK))
+                uc,u1,ok_r=CC.rattle_star1(d1,uc0,u10,wc,w1)
+                if !ok_r
+                    status[i]=Int32(2); _rw_latch!(state)
+                else
+                    v2c,tc=_cc_baoab_atom_step(rcT,z3P,uc,fx,fy,fz,duc_b2,imc,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,step,ic,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    v21,th1=_cc_baoab_atom_step(r1T,oh1,u1,fx,fy,fz,du1_b2,im1,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,step,j1,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    xc,xh1,ok_s=CC.shake_star1(-oh1,tc,th1,wc,w1,P(d1_sq[i]))
+                    status[i]=ok_s ? Int32(0) : Int32(1)
+                    if !ok_s
+                        _rw_latch!(state)
+                    else
+                        rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,box,LP,invLP,tb2,tp2,
+                            ic,oc,xc,tc,v2c,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED))
+                        rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,box,LP,invLP,tb2,tp2,
+                            j1,oc,xh1,th1,v21,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED))
+                    end
+                end
+            elseif k==Int32(2)
+                j1=h1[i]; j2=h2[i]; w1=P(inv_mh1[i]); w2=P(inv_mh2[i])
+                im1=_cc_solute_im(im_arr,scalar_im,j1,Val(PER_MASS))
+                im2=_cc_solute_im(im_arr,scalar_im,j2,Val(PER_MASS))
+                r1T=RWC.SVector{3,T}(rx[j1],ry[j1],rz[j1]); r1P=RWC.SVector{3,P}(P(r1T[1]),P(r1T[2]),P(r1T[3]))
+                r2T=RWC.SVector{3,T}(rx[j2],ry[j2],rz[j2]); r2P=RWC.SVector{3,P}(P(r2T[1]),P(r2T[2]),P(r2T[3]))
+                d1=CC._mic3_inv(oc-r1P,LP,invLP); d2=CC._mic3_inv(oc-r2P,LP,invLP)
+                oh1=CC._mic3_inv(r1P-oc,LP,invLP); oh2=CC._mic3_inv(r2P-oc,LP,invLP)
+                u10,du1_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im1,dtT,h64,j1,Val(SOL_F64),Val(TRACK))
+                u20,du2_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im2,dtT,h64,j2,Val(SOL_F64),Val(TRACK))
+                uc,u1,u2,ok_r=CC.rattle_star2(d1,d2,uc0,u10,u20,wc,w1,w2)
+                if !ok_r
+                    status[i]=Int32(2); _rw_latch!(state)
+                else
+                    v2c,tc=_cc_baoab_atom_step(rcT,z3P,uc,fx,fy,fz,duc_b2,imc,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,step,ic,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    v21,th1=_cc_baoab_atom_step(r1T,oh1,u1,fx,fy,fz,du1_b2,im1,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,step,j1,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    v22,th2=_cc_baoab_atom_step(r2T,oh2,u2,fx,fy,fz,du2_b2,im2,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,step,j2,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    xc,xh1,xh2,ok_s=CC.shake_star2(-oh1,-oh2,tc,th1,th2,wc,w1,w2,P(d1_sq[i]),P(d2_sq[i]),tol,maxiter)
+                    status[i]=ok_s ? Int32(0) : Int32(1)
+                    if !ok_s
+                        _rw_latch!(state)
+                    else
+                        rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,box,LP,invLP,tb2,tp2,
+                            ic,oc,xc,tc,v2c,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED))
+                        rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,box,LP,invLP,tb2,tp2,
+                            j1,oc,xh1,th1,v21,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED))
+                        rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,box,LP,invLP,tb2,tp2,
+                            j2,oc,xh2,th2,v22,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED))
+                    end
+                end
+            else
+                j1=h1[i]; j2=h2[i]; j3=h3[i]
+                w1=P(inv_mh1[i]); w2=P(inv_mh2[i]); w3=P(inv_mh3[i])
+                im1=_cc_solute_im(im_arr,scalar_im,j1,Val(PER_MASS))
+                im2=_cc_solute_im(im_arr,scalar_im,j2,Val(PER_MASS))
+                im3=_cc_solute_im(im_arr,scalar_im,j3,Val(PER_MASS))
+                r1T=RWC.SVector{3,T}(rx[j1],ry[j1],rz[j1]); r1P=RWC.SVector{3,P}(P(r1T[1]),P(r1T[2]),P(r1T[3]))
+                r2T=RWC.SVector{3,T}(rx[j2],ry[j2],rz[j2]); r2P=RWC.SVector{3,P}(P(r2T[1]),P(r2T[2]),P(r2T[3]))
+                r3T=RWC.SVector{3,T}(rx[j3],ry[j3],rz[j3]); r3P=RWC.SVector{3,P}(P(r3T[1]),P(r3T[2]),P(r3T[3]))
+                d1=CC._mic3_inv(oc-r1P,LP,invLP); d2=CC._mic3_inv(oc-r2P,LP,invLP); d3=CC._mic3_inv(oc-r3P,LP,invLP)
+                oh1=CC._mic3_inv(r1P-oc,LP,invLP); oh2=CC._mic3_inv(r2P-oc,LP,invLP); oh3=CC._mic3_inv(r3P-oc,LP,invLP)
+                u10,du1_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im1,dtT,h64,j1,Val(SOL_F64),Val(TRACK))
+                u20,du2_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im2,dtT,h64,j2,Val(SOL_F64),Val(TRACK))
+                u30,du3_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im3,dtT,h64,j3,Val(SOL_F64),Val(TRACK))
+                uc,u1,u2,u3,ok_r=CC.rattle_star3(d1,d2,d3,uc0,u10,u20,u30,wc,w1,w2,w3)
+                if !ok_r
+                    status[i]=Int32(2); _rw_latch!(state)
+                else
+                    v2c,tc=_cc_baoab_atom_step(rcT,z3P,uc,fx,fy,fz,duc_b2,imc,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,step,ic,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    v21,th1=_cc_baoab_atom_step(r1T,oh1,u1,fx,fy,fz,du1_b2,im1,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,step,j1,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    v22,th2=_cc_baoab_atom_step(r2T,oh2,u2,fx,fy,fz,du2_b2,im2,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,step,j2,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    v23,th3=_cc_baoab_atom_step(r3T,oh3,u3,fx,fy,fz,du3_b2,im3,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,step,j3,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    xc,xh1,xh2,xh3,ok_s=CC.shake_star3(-oh1,-oh2,-oh3,tc,th1,th2,th3,
+                        wc,w1,w2,w3,P(d1_sq[i]),P(d2_sq[i]),P(d3_sq[i]),tol,maxiter)
+                    status[i]=ok_s ? Int32(0) : Int32(1)
+                    if !ok_s
+                        _rw_latch!(state)
+                    else
+                        rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,box,LP,invLP,tb2,tp2,
+                            ic,oc,xc,tc,v2c,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED))
+                        rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,box,LP,invLP,tb2,tp2,
+                            j1,oc,xh1,th1,v21,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED))
+                        rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,box,LP,invLP,tb2,tp2,
+                            j2,oc,xh2,th2,v22,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED))
+                        rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,box,LP,invLP,tb2,tp2,
+                            j3,oc,xh3,th3,v23,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED))
+                    end
+                end
+            end
+        end
+    elseif t>pad123
+        idx=t-pad123
+        if idx<=Int32(length(free_ids))
+            @inbounds begin
+                j=free_ids[idx]
+                imj=free_imass[idx]
+                step=UInt64(state[NL.DN_STEP])
+                fT=RWC.SVector{3,T}(fx[j],fy[j],fz[j])
+                r_oldT=RWC.SVector{3,T}(rx[j],ry[j],rz[j])
+                if SOL_F64
+                    im64=Float64(imj)
+                    u1=T(Float64(vx[j])+(h64*im64)*Float64(fT[1]))
+                    u2=T(Float64(vy[j])+(h64*im64)*Float64(fT[2]))
+                    u3=T(Float64(vz[j])+(h64*im64)*Float64(fT[3]))
+                    du_b2=TRACK ? muladd(u1,fT[1],muladd(u2,fT[2],u3*fT[3])) : zero(T)
+                    old64=RWC._sv64(r_oldT)
+                    v2_64,trial64,du_b1,dq_j=_rw_baoab_atom_cr(old64,RWC.SVector{3,Float64}(Float64(u1),Float64(u2),Float64(u3)),
+                        RWC._sv64(fT),im64,Float64(gamma[j]),Float64(noise[j]),c64_arr[j],rr64_arr[j],h64,inv_dt64,seed,step,_noise_id(tags,j),T,Val(TRACK))
+                    if TRACK
+                        dU[j]=(dU[j]+du_b2)+du_b1; dq[j]+=dq_j
+                    end
+                    p1=_rw_wrap_box(T(trial64[1]),box[1],inv_boxT[1])
+                    p2=_rw_wrap_box(T(trial64[2]),box[2],inv_boxT[2])
+                    p3=_rw_wrap_box(T(trial64[3]),box[3],inv_boxT[3])
+                    rx[j]=p1; ry[j]=p2; rz[j]=p3
+                    vx[j]=T(v2_64[1]); vy[j]=T(v2_64[2]); vz[j]=T(v2_64[3])
+                    if UNWRAP
+                        d=trial64-old64
+                        unwrap[1][j]=T(Float64(unwrap[1][j])+d[1])
+                        unwrap[2][j]=T(Float64(unwrap[2][j])+d[2])
+                        unwrap[3][j]=T(Float64(unwrap[3][j])+d[3])
+                    end
+                else
+                    hT=dtT*T(0.5); ci=hT*imj
+                    u1=muladd(ci,fT[1],vx[j]); u2=muladd(ci,fT[2],vy[j]); u3=muladd(ci,fT[3],vz[j])
+                    du_b2=TRACK ? muladd(u1,fT[1],muladd(u2,fT[2],u3*fT[3])) : zero(T)
+                    v2T,trialT,du_b1,dq_j=_rw_baoab_atom_T(r_oldT,RWC.SVector{3,T}(u1,u2,u3),fT,imj,
+                        gamma[j],noise[j],cT_arr[j],rrT_arr[j],hT,T(inv_dt64),seed,step,_noise_id(tags,j),Val(TRACK))
+                    if TRACK
+                        dU[j]=(dU[j]+du_b2)+du_b1; dq[j]+=dq_j
+                    end
+                    p1=_rw_wrap_box(trialT[1],box[1],inv_boxT[1])
+                    p2=_rw_wrap_box(trialT[2],box[2],inv_boxT[2])
+                    p3=_rw_wrap_box(trialT[3],box[3],inv_boxT[3])
+                    rx[j]=p1; ry[j]=p2; rz[j]=p3
+                    vx[j]=v2T[1]; vy[j]=v2T[2]; vz[j]=v2T[3]
+                    if UNWRAP
+                        d=trialT-r_oldT
+                        unwrap[1][j]+=d[1]; unwrap[2][j]+=d[2]; unwrap[3][j]+=d[3]
+                    end
+                end
+                if FIXED
+                    bad=!(isfinite(p1) & isfinite(p2) & isfinite(p3))
+                else
+                    rx0,ry0,rz0=ref0; px0,py0,pz0=pref0
+                    d1=ClusterPairs._mic(p1-rx0[j],box[1]); d2=ClusterPairs._mic(p2-ry0[j],box[2]); d3=ClusterPairs._mic(p3-rz0[j],box[3])
+                    rt=ClusterPairs._ratio(d1*d1+d2*d2+d3*d3,tb2); rb=max(rb,isfinite(rt) ? Float32(rt) : Inf32)
+                    d1=ClusterPairs._mic(p1-px0[j],box[1]); d2=ClusterPairs._mic(p2-py0[j],box[2]); d3=ClusterPairs._mic(p3-pz0[j],box[3])
+                    rp=max(rp,Float32(ClusterPairs._ratio(d1*d1+d2*d2+d3*d3,tp2)))
+                end
+            end
+        end
+    end
+    if FIXED
+        if CUDA.vote_any_sync(0xffffffff,bad) && ((threadIdx().x-Int32(1)) & Int32(31))==Int32(0)
+            infu=reinterpret(UInt32,Inf32)
+            CUDA.atomic_max!(pointer(flags,1),infu)
+            CUDA.atomic_max!(pointer(flags,2),infu)
+        end
+    else
+        sh=CuStaticSharedArray(UInt32,2)
+        ra=_rw_block_max(max(rb,rp),sh,1)
+        rbb=_rw_block_max(rb,sh,2)
+        if threadIdx().x==1
+            ra!=UInt32(0) && CUDA.atomic_max!(pointer(flags,1),ra)
+            rbb!=UInt32(0) && CUDA.atomic_max!(pointer(flags,2),rbb)
+        end
+    end
+    return nothing
+end
+
+function _cc_baoab_fused_star4_kernel!(state,topo,dsqs,invm,status,im_arr,scalar_im::T,
+                                       r,v,f,unwrap,geom,ctrl,lcfg_cc,flags,ref0,pref0,
+                                       tb2::T,tp2::T,start_idx::Int32,count::Int32,
+                                       ::Val{F64},::Val{SOL_F64},::Val{PER_MASS},::Val{UNWRAP},::Val{FIXED},::Val{TRACK}) where {T,F64,SOL_F64,PER_MASS,UNWRAP,FIXED,TRACK}
+    c_idx,h1,h2,h3,h4,_=topo
+    d1_sq,d2_sq,d3_sq,d4_sq=dsqs
+    inv_mc,inv_mh1,inv_mh2,inv_mh3,inv_mh4=invm
+    rx,ry,rz=r; vx,vy,vz=v; fx,fy,fz=f
+    tol,maxiter,dtT,dt64,inv_dt64,inv_dtP=ctrl
+    P=F64 ? Float64 : T
+    h64=0.5*dt64
+    box=Definitions.box_lengths(geom,Val(3))
+    inv_boxT=(inv(box[1]),inv(box[2]),inv(box[3]))
+    LP=(P(box[1]),P(box[2]),P(box[3]))
+    invLP=CC._load_inv_box(LP)
+    t=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    rb=0.0f0; rp=0.0f0; bad=false
+    if t<=count
+        @inbounds begin
+            i=start_idx+t-Int32(1)
+            ic=c_idx[i]; j1=h1[i]; j2=h2[i]; j3=h3[i]; j4=h4[i]
+            wc=P(inv_mc[i]); w1=P(inv_mh1[i]); w2=P(inv_mh2[i]); w3=P(inv_mh3[i]); w4=P(inv_mh4[i])
+            imc=_cc_solute_im(im_arr,scalar_im,ic,Val(PER_MASS))
+            im1=_cc_solute_im(im_arr,scalar_im,j1,Val(PER_MASS))
+            im2=_cc_solute_im(im_arr,scalar_im,j2,Val(PER_MASS))
+            im3=_cc_solute_im(im_arr,scalar_im,j3,Val(PER_MASS))
+            im4=_cc_solute_im(im_arr,scalar_im,j4,Val(PER_MASS))
+            step=UInt64(state[NL.DN_STEP])
+            rcT=RWC.SVector{3,T}(rx[ic],ry[ic],rz[ic]); oc=RWC.SVector{3,P}(P(rcT[1]),P(rcT[2]),P(rcT[3]))
+            r1T=RWC.SVector{3,T}(rx[j1],ry[j1],rz[j1]); r1P=RWC.SVector{3,P}(P(r1T[1]),P(r1T[2]),P(r1T[3]))
+            r2T=RWC.SVector{3,T}(rx[j2],ry[j2],rz[j2]); r2P=RWC.SVector{3,P}(P(r2T[1]),P(r2T[2]),P(r2T[3]))
+            r3T=RWC.SVector{3,T}(rx[j3],ry[j3],rz[j3]); r3P=RWC.SVector{3,P}(P(r3T[1]),P(r3T[2]),P(r3T[3]))
+            r4T=RWC.SVector{3,T}(rx[j4],ry[j4],rz[j4]); r4P=RWC.SVector{3,P}(P(r4T[1]),P(r4T[2]),P(r4T[3]))
+            d1=CC._mic3_inv(oc-r1P,LP,invLP); d2=CC._mic3_inv(oc-r2P,LP,invLP)
+            d3=CC._mic3_inv(oc-r3P,LP,invLP); d4=CC._mic3_inv(oc-r4P,LP,invLP)
+            oh1=CC._mic3_inv(r1P-oc,LP,invLP); oh2=CC._mic3_inv(r2P-oc,LP,invLP)
+            oh3=CC._mic3_inv(r3P-oc,LP,invLP); oh4=CC._mic3_inv(r4P-oc,LP,invLP)
+            uc0,duc_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,imc,dtT,h64,ic,Val(SOL_F64),Val(TRACK))
+            u10,du1_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im1,dtT,h64,j1,Val(SOL_F64),Val(TRACK))
+            u20,du2_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im2,dtT,h64,j2,Val(SOL_F64),Val(TRACK))
+            u30,du3_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im3,dtT,h64,j3,Val(SOL_F64),Val(TRACK))
+            u40,du4_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im4,dtT,h64,j4,Val(SOL_F64),Val(TRACK))
+            uc,u1,u2,u3,u4,ok_r=CC.rattle_star4(d1,d2,d3,d4,uc0,u10,u20,u30,u40,wc,w1,w2,w3,w4)
+            z3P=RWC.SVector{3,P}(zero(P),zero(P),zero(P))
+            if !ok_r
+                status[i]=Int32(2); _rw_latch!(state)
+            else
+                v2c,tc=_cc_baoab_atom_step(rcT,z3P,uc,fx,fy,fz,duc_b2,imc,dtT,dt64,inv_dt64,
+                    box,inv_boxT,LP,invLP,lcfg_cc,step,ic,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                v21,th1=_cc_baoab_atom_step(r1T,oh1,u1,fx,fy,fz,du1_b2,im1,dtT,dt64,inv_dt64,
+                    box,inv_boxT,LP,invLP,lcfg_cc,step,j1,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                v22,th2=_cc_baoab_atom_step(r2T,oh2,u2,fx,fy,fz,du2_b2,im2,dtT,dt64,inv_dt64,
+                    box,inv_boxT,LP,invLP,lcfg_cc,step,j2,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                v23,th3=_cc_baoab_atom_step(r3T,oh3,u3,fx,fy,fz,du3_b2,im3,dtT,dt64,inv_dt64,
+                    box,inv_boxT,LP,invLP,lcfg_cc,step,j3,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                v24,th4=_cc_baoab_atom_step(r4T,oh4,u4,fx,fy,fz,du4_b2,im4,dtT,dt64,inv_dt64,
+                    box,inv_boxT,LP,invLP,lcfg_cc,step,j4,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                xc,xh1,xh2,xh3,xh4,ok_s=CC.shake_star4(-oh1,-oh2,-oh3,-oh4,tc,th1,th2,th3,th4,
+                    wc,w1,w2,w3,w4,P(d1_sq[i]),P(d2_sq[i]),P(d3_sq[i]),P(d4_sq[i]),tol,maxiter)
+                status[i]=ok_s ? Int32(0) : Int32(1)
+                if !ok_s
+                    _rw_latch!(state)
+                else
+                    rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,box,LP,invLP,tb2,tp2,
+                        ic,oc,xc,tc,v2c,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED))
+                    rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,box,LP,invLP,tb2,tp2,
+                        j1,oc,xh1,th1,v21,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED))
+                    rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,box,LP,invLP,tb2,tp2,
+                        j2,oc,xh2,th2,v22,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED))
+                    rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,box,LP,invLP,tb2,tp2,
+                        j3,oc,xh3,th3,v23,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED))
+                    rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,box,LP,invLP,tb2,tp2,
+                        j4,oc,xh4,th4,v24,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED))
+                end
+            end
+        end
+    end
+    if FIXED
+        if CUDA.vote_any_sync(0xffffffff,bad) && ((threadIdx().x-Int32(1)) & Int32(31))==Int32(0)
+            infu=reinterpret(UInt32,Inf32)
+            CUDA.atomic_max!(pointer(flags,1),infu)
+            CUDA.atomic_max!(pointer(flags,2),infu)
+        end
+    else
+        sh=CuStaticSharedArray(UInt32,2)
+        ra=_rw_block_max(max(rb,rp),sh,1)
+        rbb=_rw_block_max(rb,sh,2)
+        if threadIdx().x==1
+            ra!=UInt32(0) && CUDA.atomic_max!(pointer(flags,1),ra)
+            rbb!=UInt32(0) && CUDA.atomic_max!(pointer(flags,2),rbb)
+        end
+    end
+    return nothing
+end
+
+function _get_cc_free_solute(rw::RigidWaterFeature,cc::ConstraintClustersFeature)
+    ws=cc.ws
+    cache=ws.free_cache
+    if cache!==nothing && cache[1]===rw.solute_ids
+        return cache[2],cache[3]
+    end
+    sids_h=Array(rw.solute_ids)
+    sim_h=Array(rw.solute_imass)
+    in_cc=falses(ws.nparticles)
+    for st in ws.host_stars
+        in_cc[Int(st.c)]=true
+        for m in 1:Int(st.k)
+            in_cc[Int(st.h[m])]=true
+        end
+    end
+    for g in ws.host_general
+        for a in g.atoms
+            in_cc[Int(a)]=true
+        end
+    end
+    f_ids=Int32[]
+    f_im=eltype(sim_h)[]
+    @inbounds for i in eachindex(sids_h)
+        a=sids_h[i]
+        if !in_cc[Int(a)]
+            push!(f_ids,a)
+            push!(f_im,sim_h[i])
+        end
+    end
+    free_ids=CuArray(f_ids)
+    free_im=CuArray(f_im)
+    ws.free_cache=(rw.solute_ids,free_ids,free_im)
+    return free_ids,free_im
+end
+
+function _baoab_interstep_fusable(run)
+    RW_INTERSTEP_FUSE[] || return false
+    run.cluster===nothing && return false
+    rw_fast_path(run) || return false
+    th=run.thermostat
+    (th isa LangevinData && th.scheme==LANGEVIN_BAOAB) || return false
+    any(needs_neighbors,run.features) && return false
+    cc=_cc_feature(run)
+    if cc!==nothing
+        (RW_CC_PARALLEL[] && cc.ws.general.n==0) || return false
+    end
+    return true
+end
 
 """W1 (+ the CSVR bath update unless `bath=false`): the whole drift phase of a fast-path step."""
 function enqueue_rw_drift!(run;launch::Bool=true,bath::Bool=true,solute::Bool=true)
     T=eltype(run.r[1]); ws=run.neighbors; rw=_rw_feature(run); w=rw.ws
     sol=solute && !isempty(rw.solute_ids)
-    ntotal=sol ? length(w.atoms)+length(rw.solute_ids) : length(w.atoms)
+    nw=length(w.atoms); nsol=length(rw.solute_ids)
+    ntotal=sol ? nw+nsol : nw
     eng=run.cluster.eng; L=eng.list; th=run.thermostat
     u=_rw_unwrap(run)
     un=u===nothing ? run.r : u
-    f64=Val(RWC.SETTLE_F64[]); unif=Val(_rw_uniform(w))
+    use_df64=_rw_use_df64(T,w)
+    f64=Val(RWC.effective_settle_mode(T)===:f64); unif=Val(_rw_uniform(w))
     dtT=T(run.dt); dt64=Float64(dtT); inv_dt64=inv(dt64)
+    if use_df64
+        sc_df=RWC.make_settle_df64(w.settle)
+        dfcfg=(sc_df,RWC.FloatFloat(dt64),RWC.FloatFloat(0.5*dt64),RWC.FloatFloat(inv_dt64),dtT,Float32(inv_dt64))
+        bl=_rw_df64_blocks(nw,nsol,sol)
+        if th isa LangevinData
+            wdf=_make_water_baoab_df64(th.wconsts)
+            lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,wdf,th.dq,th.dU,th.tags,th.seed)
+            args=(ws.state,w.atoms,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
+                  dfcfg,lcfg,L.flags,(L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),Float32(eng.skin/2)^2,Float32(eng.prune_buffer/2)^2,
+                  Val(u!==nothing),Val(L.nstlist>0),Val(sol),Val(th.track_thermo),Val(wdf.uniform))
+            mr=RW_DF64_MAXREGS[]
+            k=mr>0 ? (@cuda launch=false maxregs=mr NL._device_if_valid!(ws.state,_rw_baoab_drift_df64_kernel!,args...)) :
+                     (@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_drift_df64_kernel!,args...))
+            launch && k(ws.state,_rw_baoab_drift_df64_kernel!,args...;threads=128,blocks=bl)
+            return nothing
+        end
+        csvr=th isa CSVRData
+        csvr && nbaths(th)!=1 && error("Rigid-water fast path: one CSVR bath")
+        bid,kacc,nacc=csvr ? (th.bath_id,th.kacc,th.nacc) : (w.status,L.flags,w.status)
+        args=(ws.state,w.atoms,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
+              dfcfg,(bid,kacc,nacc),L.flags,(L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),
+              Float32(eng.skin/2)^2,Float32(eng.prune_buffer/2)^2,Val(csvr),Val(u!==nothing),Val(L.nstlist>0),Val(sol))
+        mr=RW_DF64_MAXREGS[]
+        k=mr>0 ? (@cuda launch=false maxregs=mr NL._device_if_valid!(ws.state,_rw_drift_df64_kernel!,args...)) :
+                 (@cuda launch=false NL._device_if_valid!(ws.state,_rw_drift_df64_kernel!,args...))
+        launch && k(ws.state,_rw_drift_df64_kernel!,args...;threads=128,blocks=bl)
+        if csvr && bath
+            a2=_rw_bath_args(run)
+            k2=@cuda launch=false NL._device_if_valid!(ws.state,_csvr_bath_kernel!,a2...)
+            launch && k2(ws.state,_csvr_bath_kernel!,a2...;threads=32,blocks=1)
+        end
+        return nothing
+    end
     wcfg=(w.lengths2,w.lengths2_f64,w.settle,w.tolerance,w.maxiter,dtT,dt64,inv_dt64)
     if th isa LangevinData
         lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,th.wconsts,th.dq,th.dU,th.tags,th.seed)
         args=(ws.state,w.atoms,w.inverse_masses,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
               wcfg,lcfg,L.flags,(L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),T(eng.skin/2)^2,T(eng.prune_buffer/2)^2,
-              Val(u!==nothing),Val(L.nstlist>0),f64,Val(sol),unif)
+              Val(u!==nothing),Val(L.nstlist>0),f64,Val(sol),unif,Val(th.track_thermo))
         k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_drift_kernel!,args...)
         launch && k(ws.state,_rw_baoab_drift_kernel!,args...;threads=128,blocks=cld(ntotal,128))
         return nothing
@@ -934,9 +2356,10 @@ function enqueue_rw_solute_drift!(run;launch::Bool=true)
     dtT=T(run.dt); dt64=Float64(dtT); inv_dt64=inv(dt64)
     if th isa LangevinData
         lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,th.wconsts,th.dq,th.dU,th.tags,th.seed)
+        f64=Val(RWC.effective_settle_mode(T)===:f64)
         args=(ws.state,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,dtT,dt64,inv_dt64,
               lcfg,L.flags,(L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),T(eng.skin/2)^2,T(eng.prune_buffer/2)^2,
-              Val(u!==nothing),Val(L.nstlist>0),Val(RWC.SETTLE_F64[]))
+              Val(u!==nothing),Val(L.nstlist>0),f64,Val(th.track_thermo))
         k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_solute_drift_kernel!,args...)
         launch && k(ws.state,_rw_baoab_solute_drift_kernel!,args...;threads=128,blocks=cld(nsol,128))
     else
@@ -967,11 +2390,40 @@ end
 function enqueue_rw_kick!(run;launch::Bool=true,advance::Bool=false,solute::Bool=true,write_ekin::Bool=_RW_WRITE_EKIN[])
     T=eltype(run.r[1]); ws=run.neighbors; rw=_rw_feature(run); w=rw.ws
     sol=solute && !isempty(rw.solute_ids)
-    ntotal=sol ? length(w.atoms)+length(rw.solute_ids) : length(w.atoms)
-    th=run.thermostat; f64=Val(RWC.SETTLE_F64[]); unif=Val(_rw_uniform(w))
+    nw=length(w.atoms); nsol=length(rw.solute_ids)
+    ntotal=sol ? nw+nsol : nw
+    th=run.thermostat; use_df64=_rw_use_df64(T,w)
+    f64=Val(RWC.effective_settle_mode(T)===:f64); unif=Val(_rw_uniform(w))
+    if use_df64
+        sc_df=RWC.make_settle_df64(w.settle)
+        dtT=T(run.dt); h_df=RWC.FloatFloat(0.5*Float64(dtT))
+        bl=_rw_df64_blocks(nw,nsol,sol)
+        if th isa LangevinData
+            args=(ws.state,w.atoms,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,ws.geom,
+                  sc_df,h_df,dtT,th.dU,th.Ekin,Val(sol),Val(write_ekin),Val(th.track_thermo))
+            wk=advance ? NL._device_if_valid_advance! : NL._device_if_valid!
+            k=@cuda launch=false wk(ws.state,_rw_baoab_kick_df64_kernel!,args...)
+            launch && k(ws.state,_rw_baoab_kick_df64_kernel!,args...;threads=128,blocks=bl)
+            return advance
+        end
+        csvr=th isa CSVRData
+        sc,ek,kf,nf=csvr ? (th.scale,th.Ekin,th.kfull,th.nfull) : (run.r[1],run.r[1],run.r[1],w.status)
+        args=(ws.state,w.atoms,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,ws.geom,
+              sc_df,h_df,dtT,(sc,ek,kf,nf),Val(csvr),Val(sol))
+        wk=(advance && !csvr) ? NL._device_if_valid_advance! : NL._device_if_valid!
+        k=@cuda launch=false wk(ws.state,_rw_kick_df64_kernel!,args...)
+        launch && k(ws.state,_rw_kick_df64_kernel!,args...;threads=128,blocks=bl)
+        if csvr
+            a2=(th.kfull,th.nfull,th.kinetic)
+            wr=advance ? NL._device_if_valid_advance! : NL._device_if_valid!
+            k2=@cuda launch=false wr(ws.state,_csvr_report_kernel!,a2...)
+            launch && k2(ws.state,_csvr_report_kernel!,a2...;threads=32,blocks=1)
+        end
+        return advance
+    end
     if th isa LangevinData
         args=(ws.state,w.atoms,w.inverse_masses,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,ws.geom,
-              w.settle,T(run.dt),th.dU,th.Ekin,f64,Val(sol),unif,Val(write_ekin))
+              w.settle,T(run.dt),th.dU,th.Ekin,f64,Val(sol),unif,Val(write_ekin),Val(th.track_thermo))
         wk=advance ? NL._device_if_valid_advance! : NL._device_if_valid!
         k=@cuda launch=false wk(ws.state,_rw_baoab_kick_kernel!,args...)
         launch && k(ws.state,_rw_baoab_kick_kernel!,args...;threads=128,blocks=cld(ntotal,128))
@@ -998,13 +2450,112 @@ function enqueue_rw_solute_kick!(run;launch::Bool=true,write_ekin::Bool=_RW_WRIT
     nsol==0 && return nothing
     T=eltype(run.r[1]); ws=run.neighbors; th=run.thermostat
     if th isa LangevinData
-        args=(rw.solute_ids,rw.solute_imass,run.v,run.f,T(run.dt),th.dU,th.Ekin,Val(RWC.SETTLE_F64[]),Val(write_ekin))
+        f64=Val(RWC.effective_settle_mode(T)===:f64)
+        args=(rw.solute_ids,rw.solute_imass,run.v,run.f,T(run.dt),th.dU,th.Ekin,f64,Val(write_ekin),Val(th.track_thermo))
         k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_solute_kick_kernel!,args...)
         launch && k(ws.state,_rw_baoab_solute_kick_kernel!,args...;threads=128,blocks=cld(nsol,128))
     else
         args=(rw.solute_ids,rw.solute_imass,run.v,run.f,T(run.dt))
         k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_solute_kick_kernel!,args...)
         launch && k(ws.state,_rw_solute_kick_kernel!,args...;threads=128,blocks=cld(nsol,128))
+    end
+    return nothing
+end
+
+"""Inter-step fused BAOAB water (+ optional free solute) kernel: executes `kick(t-1) + drift(t)`
+in a single kernel launch (`DN_STEP` must already be advanced to `t`)."""
+function enqueue_rw_baoab_fused_step!(run;launch::Bool=true,solute::Bool=true)
+    T=eltype(run.r[1]); ws=run.neighbors; rw=_rw_feature(run); w=rw.ws
+    sol=solute && !isempty(rw.solute_ids)
+    nw=length(w.atoms); nsol=length(rw.solute_ids)
+    ntotal=sol ? nw+nsol : nw
+    eng=run.cluster.eng; L=eng.list; th=run.thermostat
+    u=_rw_unwrap(run)
+    un=u===nothing ? run.r : u
+    dtT=T(run.dt); dt64=Float64(dtT); inv_dt64=inv(dt64)
+    if _rw_use_df64(T,w)
+        sc_df=RWC.make_settle_df64(w.settle)
+        dfcfg=(sc_df,RWC.FloatFloat(dt64),RWC.FloatFloat(0.5*dt64),RWC.FloatFloat(inv_dt64),dtT,Float32(inv_dt64))
+        wdf=_make_water_baoab_df64(th.wconsts)
+        lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,wdf,th.dq,th.dU,th.tags,th.seed)
+        bl=_rw_df64_blocks(nw,nsol,sol)
+        args=(ws.state,w.atoms,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
+              dfcfg,lcfg,L.flags,(L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),Float32(eng.skin/2)^2,Float32(eng.prune_buffer/2)^2,
+              Val(u!==nothing),Val(L.nstlist>0),Val(sol),Val(th.track_thermo),Val(wdf.uniform))
+        mr=RW_DF64_MAXREGS[]
+        k=mr>0 ? (@cuda launch=false maxregs=mr NL._device_if_valid!(ws.state,_rw_baoab_fused_step_df64_kernel!,args...)) :
+                 (@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_fused_step_df64_kernel!,args...))
+        launch && k(ws.state,_rw_baoab_fused_step_df64_kernel!,args...;threads=128,blocks=bl)
+        return nothing
+    end
+    f64=Val(RWC.effective_settle_mode(T)===:f64); unif=Val(_rw_uniform(w))
+    wcfg=(w.lengths2,w.lengths2_f64,w.settle,w.tolerance,w.maxiter,dtT,dt64,inv_dt64)
+    lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,th.wconsts,th.dq,th.dU,th.tags,th.seed)
+    args=(ws.state,w.atoms,w.inverse_masses,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
+          wcfg,lcfg,L.flags,(L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),T(eng.skin/2)^2,T(eng.prune_buffer/2)^2,
+          Val(u!==nothing),Val(L.nstlist>0),f64,Val(sol),unif,Val(th.track_thermo))
+    k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_fused_step_kernel!,args...)
+    launch && k(ws.state,_rw_baoab_fused_step_kernel!,args...;threads=128,blocks=cld(ntotal,128))
+    return nothing
+end
+
+"""Inter-step fused solute + star ConstraintClusters BAOAB kernel: fuses
+`solute_kick + rattle_star + solute_drift + shake_star` into one kernel launch (plus an optional
+k=4 launch only when k=4 star clusters exist)."""
+function enqueue_cc_baoab_fused_step!(run,cc::ConstraintClustersFeature;launch::Bool=true)
+    rw=_rw_feature(run); cws=cc.ws; s=cws.stars
+    free_ids,free_imass=_get_cc_free_solute(rw,cc)
+    n123=s.k_offsets[4]-1
+    s4,n4=CC.star_range(s,4)
+    nfree=length(free_ids)
+    (n123==0 && nfree==0 && n4==0) && return nothing
+    T=eltype(run.r[1]); ws=run.neighbors; eng=run.cluster.eng; L=eng.list; th=run.thermostat
+    u=_rw_unwrap(run); un=u===nothing ? run.r : u
+    dtT=T(run.dt); dt64=Float64(dtT); inv_dt64=inv(dt64)
+    use_f64=CC.CONSTRAINT_F64[] || T===Float64
+    sol_f64=(RWC.effective_settle_mode(T)===:f64)
+    P=use_f64 ? Float64 : T
+    tolP=P===Float32 ? max(Float32(cws.tolerance),8.0f0*eps(Float32)) : P(cws.tolerance)
+    ctrl=(tolP,cws.maxiter,dtT,dt64,inv_dt64,P(inv_dt64))
+    dsqs=use_f64 ? CC.star_dsq(s) : CC.star_dsq32(s)
+    invm=use_f64 ? CC.star_invm(s) : CC.star_invm32(s)
+    mi=findfirst(f->f isa MassFeature,run.features)
+    per_mass=mi!==nothing
+    im_arr=per_mass ? run.features[mi].im : run.r[1]
+    scalar_im=inv(T(run.mass))
+    lcfg_cc=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,th.dq,th.dU,th.tags,th.seed)
+    topo=CC.star_topo(s)
+    tb2=T(eng.skin/2)^2; tp2=T(eng.prune_buffer/2)^2
+    unw=Val(u!==nothing); fix=Val(L.nstlist>0); f64v=Val(use_f64); sf64v=Val(sol_f64); pmv=Val(per_mass); trk=Val(th.track_thermo)
+    if n123>0 || nfree>0
+        pad123=cld(n123,32)*32
+        ntot=pad123+nfree
+        args=(ws.state,topo,dsqs,invm,cws.status,free_ids,free_imass,im_arr,scalar_im,
+              run.r,run.v,run.f,un,ws.geom,ctrl,lcfg_cc,L.flags,
+              (L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),tb2,tp2,Int32(n123),Int32(pad123),
+              f64v,sf64v,pmv,unw,fix,trk)
+        k=@cuda launch=false NL._device_if_valid!(ws.state,_cc_baoab_fused_step_kernel!,args...)
+        launch && k(ws.state,_cc_baoab_fused_step_kernel!,args...;threads=CC.STAR_THREADS,blocks=cld(ntot,CC.STAR_THREADS))
+    end
+    if n4>0
+        args4=(ws.state,topo,dsqs,invm,cws.status,im_arr,scalar_im,
+               run.r,run.v,run.f,un,ws.geom,ctrl,lcfg_cc,L.flags,
+               (L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),tb2,tp2,Int32(s4),Int32(n4),
+               f64v,sf64v,pmv,unw,fix,trk)
+        k4=@cuda launch=false NL._device_if_valid!(ws.state,_cc_baoab_fused_star4_kernel!,args4...)
+        launch && k4(ws.state,_cc_baoab_fused_star4_kernel!,args4...;threads=CC.STAR_THREADS,blocks=cld(n4,CC.STAR_THREADS))
+    end
+    return nothing
+end
+
+function _compile_batch_fused!(run)
+    _baoab_interstep_fusable(run) || return nothing
+    cc=_cc_feature(run)
+    if cc!==nothing
+        enqueue_rw_baoab_fused_step!(run;launch=false,solute=false)
+        enqueue_cc_baoab_fused_step!(run,cc;launch=false)
+    else
+        enqueue_rw_baoab_fused_step!(run;launch=false,solute=true)
     end
     return nothing
 end
