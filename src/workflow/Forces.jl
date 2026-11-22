@@ -41,18 +41,21 @@ Neighbor-list policy for workflow nonbonded forces.
 end
 
 """
-    ClusterPairList(; buffer=0.1, prune_buffer=nothing)
+    ClusterPairList(; buffer=0.1, prune_buffer=nothing, force_accumulation=:float32)
 
 Cluster-pair traversal for 3D Lennard-Jones (uniform or pair table) and
 real-space Coulomb: one fused kernel over a Newton-3 list of 8×8 particle
 tiles. The list radius is the largest
 interaction cutoff plus `buffer`; between rebuilds the list is pruned to the
 cutoff plus `prune_buffer` (default `buffer/2`). Bond exclusions of the vdW
-term are not supported (use `CellList`).
+term are not supported (use `CellList`). `force_accumulation=:fixed64` (Float32 states)
+accumulates the pair forces of each slot in 64-bit fixed point (`2⁻³⁰` resolution), so the
+summation is associative and the forces are bitwise reproducible across launches.
 """
 @kwdef struct ClusterPairList
     buffer::Float64 = 0.1
     prune_buffer::Union{Nothing,Float64} = nothing
+    force_accumulation::Symbol = :float32
 end
 
 """
@@ -74,12 +77,13 @@ function PairTable(; sigma, epsilon, cutoff, type_names)
 end
 
 """
-    LennardJones(; epsilon, sigma, cutoff, pairs=:all, mode=:standard, pair_table=nothing, neighborlist=nothing, vdw_modifier=:none)
+    LennardJones(; epsilon, sigma, cutoff, pairs=:all, mode=:standard, pair_table=nothing, neighborlist=nothing,
+                   vdw_modifier=:none, switch_distance=nothing)
 
-Workflow Lennard-Jones force descriptor. `vdw_modifier` sets the energy
-convention at the cutoff: `:none` truncates, `:potential_shift` uses
-`u(r) − u(r_c)` (the GROMACS default). Forces, virials and dynamics are the same
-for both; only energies differ.
+Workflow Lennard-Jones force descriptor. `vdw_modifier` sets the convention at the cutoff:
+`:none` truncates, `:potential_shift` uses `u(r) − u(r_c)` (the GROMACS default; forces
+unchanged), `:force_switch` / `:potential_switch` smoothly switch the force or potential to zero
+between `switch_distance` (default `0.85·cutoff`) and `cutoff` (C², no force jump at the cutoff).
 """
 @kwdef struct LennardJones <: Force
     epsilon = nothing
@@ -90,6 +94,8 @@ for both; only energies differ.
     pair_table = nothing
     neighborlist = nothing
     vdw_modifier::Symbol = :none
+    switch_distance = nothing
+    scaled_pairs = ()
 end
 
 """
@@ -262,6 +268,9 @@ function _neighbor_kwargs(force)
         kwargs[:skin] = Float64(spec.buffer)
         kwargs[:nonbonded_backend] = :cluster
         kwargs[:prune_buffer] = spec.prune_buffer
+        spec.force_accumulation in (:float32, :fixed64, :auto) ||
+            throw(ArgumentError("ClusterPairList force_accumulation must be :float32, :fixed64 or :auto."))
+        kwargs[:force_accumulation] = spec.force_accumulation
         # the cluster engine keeps its own list; no typed stencil list is built
         return kwargs, false
     end
@@ -371,12 +380,23 @@ function _compile_nonbonded(system::ParticleSystem, force::LennardJones, ::Type{
                                              _pair_table_kwargs(system, force, :lj, T; list_floor)
     kwargs, post, meta = compiled
     modifier = force.vdw_modifier
+    rsw = force.switch_distance
+    (rsw === nothing || modifier in (:force_switch, :potential_switch)) ||
+        throw(ArgumentError("LennardJones switch_distance only applies to vdw_modifier=:force_switch or :potential_switch."))
     kwargs[:vdw_modifier] = modifier
-    modifier === :none && return kwargs, post, meta
-    # A supplied state (`state=`) is not rebuilt, so the post-build hook applies the shift too.
+    rsw === nothing || (kwargs[:vdw_switch_distance] = Float64(rsw))
+    sp = force.scaled_pairs
+    has_sp = !isempty(sp)
+    modifier === :none && !has_sp && return kwargs, post, meta
+    # A supplied state (`state=`) is not rebuilt, so the post-build hook applies modifier and scaled pairs.
     shifted_post = st -> begin
         post(st)
-        st.vdw_modifier === modifier || SimulationCore.set_vdw_modifier!(st, modifier)
+        if modifier !== :none
+            want = rsw === nothing ? nothing : Float64(rsw)
+            same = st.vdw_modifier === modifier && (want === nothing || st.vdw_switch_distance == want)
+            same || SimulationCore.set_vdw_modifier!(st, modifier; switch_distance=want)
+        end
+        has_sp && SimulationCore.set_lj_exceptions!(st, sp)
         st
     end
     return kwargs, shifted_post, meta
@@ -455,6 +475,7 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
     nonbonded = Force[]
     bonded = Force[]
     electrostatic = Force[]
+    dispersion = Force[]
     for force in force_list
         if force isa Union{LennardJones,WCA,SoftRepulsive}
             push!(nonbonded, force)
@@ -462,6 +483,8 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
             push!(bonded, force)
         elseif force isa ElectrostaticsForce
             push!(electrostatic, force)
+        elseif force isa DispersionForce
+            push!(dispersion, force)
         else
             throw(ArgumentError("Unsupported workflow force type $(typeof(force))."))
         end
@@ -471,6 +494,10 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
         throw(ArgumentError("Only one nonbonded force family may be active per simulation with the current engine."))
     length(electrostatic) <= 1 ||
         throw(ArgumentError("Only one long-range electrostatics force may be active per simulation."))
+    length(dispersion) <= 1 ||
+        throw(ArgumentError("Only one lattice-dispersion force may be active per simulation."))
+    isempty(dispersion) || (length(nonbonded) == 1 && only(nonbonded) isa LennardJones) ||
+        throw(ArgumentError("$(nameof(typeof(only(dispersion)))) complements a LennardJones force; add exactly one."))
 
     build_kwargs = Dict{Symbol,Any}()
     post_build_hooks = Function[]
@@ -505,6 +532,49 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
         push!(post_build_hooks, st -> SimulationCore.attach_electrostatics!(st, elec_spec; charges=q, exceptions=exc))
         metadata[:electrostatics] = elec_spec
         metadata[:electrostatic_exceptions] = exc
+    end
+
+    if !isempty(dispersion)
+        length(system.box) == 3 || throw(ArgumentError("Lattice dispersion requires a 3D ParticleSystem."))
+        dforce = only(dispersion)
+        disp_spec = dispersion_spec(dforce, T)
+        # Co-grid C² ESP + DispersionESP automatically when neither pins conflicting mesh/window,
+        # activating the fused dual-mesh (q, √c6) pipeline in ClusterBackend.
+        if elec_spec !== nothing && dforce isa DispersionESP
+            eforce = only(electrostatic)
+            if eforce isa ESP && eforce.continuity === :c2 &&
+               eforce.mesh === nothing && dforce.mesh === nothing &&
+               eforce.order === nothing && dforce.order === nothing &&
+               eforce.window_shape === nothing && dforce.window_shape === nothing
+                Kq = Electrostatics.resolve_mesh(elec_spec, system.box.lengths)
+                Kd = Electrostatics.resolve_mesh(disp_spec, system.box.lengths)
+                K = max.(Kq, Kd)
+                P = max(elec_spec.window.order, disp_spec.window.order)
+                c1 = max(elec_spec.window.shape, disp_spec.window.shape)
+                win = Electrostatics.C2ProlateWindow(P, c1)
+                elec_spec = Electrostatics.ElectrostaticsSpec(;
+                    coulomb_prefactor=elec_spec.coulomb_prefactor,
+                    relative_permittivity=elec_spec.relative_permittivity,
+                    real_cutoff=elec_spec.real_cutoff, split=elec_spec.split, window=win,
+                    mesh=K, influence=elec_spec.influence, alias_order=elec_spec.alias_order,
+                    net_charge=elec_spec.net_charge, boundary=elec_spec.boundary,
+                    real_space_modifier=elec_spec.real_space_modifier,
+                    net_charge_tolerance=elec_spec.net_charge_tolerance)
+                disp_spec = Electrostatics.DispersionSpec(;
+                    real_cutoff=disp_spec.real_cutoff, split=disp_spec.split, window=win,
+                    mesh=K, influence=disp_spec.influence, alias_order=disp_spec.alias_order,
+                    real_space_modifier=disp_spec.real_space_modifier,
+                    lb_switch_fraction=disp_spec.lb_switch_fraction)
+                exc = metadata[:electrostatic_exceptions]
+                q = copy(system.charges)
+                # Replace the electrostatics attachment hook so the co-gridded spec is attached.
+                pop!(post_build_hooks)
+                push!(post_build_hooks, st -> SimulationCore.attach_electrostatics!(st, elec_spec; charges=q, exceptions=exc))
+                metadata[:electrostatics] = elec_spec
+            end
+        end
+        push!(post_build_hooks, st -> SimulationCore.attach_dispersion!(st, disp_spec))
+        metadata[:dispersion] = disp_spec
     end
 
     if isempty(nonbonded) && elec_spec === nothing

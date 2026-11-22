@@ -23,6 +23,7 @@ using ..Collisions
 using ..Electrostatics
 using ..ClusterPairs
 import ..RigidWaterConstraints
+import ..ConstraintClusters
 
 # Weeks-Chandler-Andersen cutoff factor: r_c = 2^(1/6) * σ ≈ 1.12246 σ
 const WCA_RC_FACTOR = 1.122462048309373
@@ -45,14 +46,15 @@ export IntegratorSpec, VVSpec, BAOABSpec, BAOASpec, GSMSpec, BrownianSpec, EMSpe
 export velocityverlet, baoab, baoa, gsm, eulerheun, eulermaruyama, nve, nosehooverchain, csvr
 export AbstractExternalPotential, external_forces!, attach_external_potential!, detach_external_potential!
 export attach_electrostatics!, detach_electrostatics!, set_charges!, charges, electrostatic_energy, set_box!
-export set_nonbonded_backend!, nonbonded_backend, set_vdw_modifier!, vdw_modifier
-export attach_rigid_water!, kinetic_dof, constraint_virial_trace, molecular_virial_trace,
+export attach_dispersion!, detach_dispersion!, dispersion_energy
+export set_nonbonded_backend!, nonbonded_backend, set_vdw_modifier!, vdw_modifier, set_force_accumulation!, force_accumulation, set_lj_exceptions!, lj_exceptions
+export attach_rigid_water!, attach_constraint_clusters!, kinetic_dof, constraint_virial_trace, molecular_virial_trace,
        attach_pressure_control!, detach_pressure_control!
 export EvaluationRequest, evaluate_configuration!, total_potential_energy, total_virial_trace, total_configurational_virial
 export attach_bonded_terms!, detach_bonded_terms!, bonded_energy_components
 export minimize!, SteepestDescent, FIRE, MinimizationResult
 export set_cell_and_positions!, set_cell_and_molecules!, cell_volume, cell_supported, TrialWorkspace, save_trial_state!, restore_trial_state!
-export total_kinetic_energy, mechanical_pressure, MonteCarloVolumeMove, monte_carlo_volume_move!, acceptance_ratio,
+export total_kinetic_energy, mechanical_pressure, MonteCarloVolumeMove, monte_carlo_volume_move!, acceptance_ratio, MonteCarloBarostatSpec,
        StochasticCellRescalingState, stochastic_cell_rescale!
 
 include("SimulationState.jl")
@@ -292,7 +294,9 @@ include("simulation/ExternalPotential.jl")
 include("simulation/ForceEvaluation.jl")
 include("simulation/ElectrostaticsCoupling.jl")
 include("simulation/ClusterCoupling.jl")
+include("simulation/DispersionCoupling.jl")
 include("simulation/RigidWaterCoupling.jl")
+include("simulation/ConstraintClusterCoupling.jl")
 include("simulation/ConfigurationEvaluation.jl")
 include("simulation/Minimization.jl")
 include("simulation/CellUpdates.jl")

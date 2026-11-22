@@ -298,6 +298,11 @@ _ensure_sample_buffers!(st::SimulationState, spec::IntegratorSpec) = nothing
 _ensure_sample_buffers!(st::SimulationState{T}, spec::NVESpec{T}) where {T<:AbstractFloat} =
     _refresh_kinetic_buffer!(st)
 
+function _ensure_sample_buffers!(st::SimulationState{T}, spec::BAOABSpec{T}) where {T<:AbstractFloat}
+    st.constraint_clusters === nothing || _refresh_kinetic_buffer!(st)
+    return nothing
+end
+
 """
     collect_step_observables(st, spec) -> NamedTuple
 
@@ -307,7 +312,7 @@ entropy totals accumulated since the last reset of the relevant buffers.
 function collect_step_observables(st::SimulationState{T},
                                   spec::IntegratorSpec{T}) where {T<:AbstractFloat}
     _engine_boundary!(st.engine, st)
-    st.rigid_water === nothing || evaluate_configuration!(st, EvaluationRequest(virial=true))
+    (st.rigid_water === nothing && st.constraint_clusters === nothing) || evaluate_configuration!(st, EvaluationRequest(virial=true))
     _ensure_sample_buffers!(st, spec)
     Epot_total = T(CUDA.sum(st.Epot))
     Ekin_total = T(CUDA.sum(st.Ekin))

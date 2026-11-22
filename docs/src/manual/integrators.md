@@ -14,6 +14,9 @@ Here `all = Group(:all, AllSelection())`; `kT` is an energy in your chosen units
 
 ## Molecular dynamics
 
+For constrained biomolecular systems (rigid TIP3P/SPC water + solute X–Hₙ `ConstraintClusters`), `BAOAB()` (Langevin Middle) and `CSVR` run inside the fused GPU rigid-water integrator with closed-form Miyamoto–Kollman SETTLE/RATTLE, supporting `4 fs` timesteps with hydrogen mass repartitioning (HMR). See [holonomic constraints](bonded_minimization_npt.md#Holonomic-constraints-and-HMR).
+
+
 For NVE, provide initial velocities and leave the system without a thermostat:
 
 ```julia

@@ -11,13 +11,17 @@
 `ParticleDynamics` is a GPU-native Julia package for particle-based simulations with CUDA, including native GPU long-range electrostatics (smooth PME, PPPM and Ewald summation with prolates) and integrations for MACE and Orb machine-learned interatomic potentials. It provides a high-level workflow API for building a particle system, attaching forces and methods, sampling observables, writing outputs, and running simulations without hand-written timestep loops. Every step runs on a device-resident CUDA-graph engine.
 
 Beyond pair fluids and bead-spring polymers it covers typed bonded terms
-(bonds, angles, dihedrals, impropers), rigid three-site water, energy
-minimization (FIRE, steepest descent) and constant pressure (Monte Carlo
-volume moves, stochastic cell rescaling).
+(bonds, angles, dihedrals, impropers), per-pair 1–4 LJ and Coulomb scaling,
+rigid three-site water (closed-form Miyamoto–Kollman SETTLE/RATTLE), general
+analytical holonomic H-bond constraints (`ConstraintClusters`, 4 fs HMR),
+long-range `1/r⁶` lattice dispersion (`DispersionESP`, `DispersionPME`, fused
+dual-mesh), deterministic `:fixed64` force accumulation, energy minimization
+(FIRE, steepest descent), and device-resident constant pressure (isotropic /
+semiisotropic / z Monte Carlo barostat and non-neutral stochastic cell rescaling).
 
 ## Version
 
-The development version is **0.7.0**.
+The current version is **0.8.0**.
 For changes, see the [changelog](CHANGELOG.md),
 [integrator manual](docs/src/manual/integrators.md), and
 [force manual](docs/src/manual/forces.md).
@@ -242,9 +246,10 @@ including `PD_REQUIRE_GOLDEN=1` for full validation.
 ## Current limitations
 
 - CUDA is the only backend; a CUDA-capable NVIDIA GPU is required.
-- Bonded terms cover bonds, angles, dihedrals and impropers (see the
-  changelog); CMAP terms and general holonomic constraints beyond rigid
-  three-site water are not implemented.
+- Bonded terms cover bonds, angles, dihedrals, impropers, 1–4 LJ/Coulomb
+  scaling, rigid three-site water, and analytical X–Hₙ `ConstraintClusters`
+  (see the changelog); CMAP terms and arbitrary cyclic constraint networks
+  fall back to iterative SHAKE/RATTLE.
 - Long-range electrostatics covers 3D orthorhombic periodic boxes with
   tin-foil boundary conditions on a single GPU; slab, triclinic and
   multi-GPU electrostatics are not implemented.

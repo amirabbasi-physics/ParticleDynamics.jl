@@ -2,7 +2,7 @@
 #   Low-level electrostatics specification
 # =========================
 
-const INFLUENCE_KINDS = (:spme, :p3m_ad, :p3m_ik, :esp, :esp_deconvolution)
+const INFLUENCE_KINDS = (:spme, :p3m_ad, :p3m_ik, :esp, :esp_deconvolution, :c2_esp, :c2_esp_deconvolution)
 
 """
     ElectrostaticsSpec
@@ -73,6 +73,13 @@ function ElectrostaticsSpec(; coulomb_prefactor::Real,
         # near-zero values.
         window.order <= max_prolate_order(window.shape) ||
             throw(ArgumentError("A prolate window of shape $(round(window.shape; digits=3)) supports at most $(max_prolate_order(window.shape)) grid points (P ≤ 2c/π − ½); got $(window.order). Use a larger window shape (tighter tolerance) or a narrower window."))
+    elseif influence === :c2_esp || influence === :c2_esp_deconvolution
+        split isa C2ProlateSplit && window isa C2ProlateWindow ||
+            throw(ArgumentError("C2 ESP requires a C2ProlateSplit and a C2ProlateWindow."))
+        isapprox(split.cutoff, real_cutoff; rtol=1e-12) ||
+            throw(ArgumentError("The C2 prolate split is defined for cutoff $(split.cutoff), not $(real_cutoff)."))
+        window.order <= max_c2_prolate_order(window.shape) ||
+            throw(ArgumentError("A C2 prolate window of shape $(round(window.shape; digits=3)) supports at most $(max_c2_prolate_order(window.shape)) grid points; got $(window.order). Use a larger window shape or a narrower window."))
     else
         split isa GaussianSplit && window isa BSplineWindow ||
             throw(ArgumentError("PME/PPPM require a Gaussian split and a B-spline window."))
@@ -113,6 +120,17 @@ measured to lose accuracy by orders of magnitude (the deconvolution divides by
 values near the band edge).
 """
 max_prolate_order(shape::Real) = floor(Int, 2 * shape / pi - 0.5 + 1e-9)
+
+"""
+    max_c2_prolate_order(shape) -> Int
+
+Widest C² prolate assignment window (grid points) for window shape `c`:
+uses the mainlobe bandlimit `u₀` of `Φ₃ᶜ` (`P ≤ 2u₀/π − ½`).
+"""
+function max_c2_prolate_order(shape::Real)
+    u0 = generalized_prolate_bandlimit(GeneralizedProlateFunction(shape, 3))
+    return floor(Int, 2 * u0 / pi - 0.5 + 1e-9)
+end
 
 """
     fft_friendly(n) -> Int
@@ -191,25 +209,82 @@ _host_erfc(x::Real) = _host_erfc(Float64(x))
 # -------------------------
 
 """
-    normalize_exceptions(exceptions, N) -> Vector{Tuple{Int32,Int32,Float64}}
+    normalize_pair_exceptions(exceptions, N) -> (coul_exceptions, lj_exceptions)
 
-Validate and deduplicate `(i, j, scale)` triples (stable 1-based particle ids,
-`i ≠ j`, `0 ≤ scale`). A pair listed twice must carry the same scale. Pairs
-with `scale == 1` are dropped (they are ordinary interactions).
+Validate and deduplicate pair exceptions in stable 1-based particle ids (`i ≠ j`):
+- `(i, j)`: Coulomb scale `0.0` (LJ unchanged);
+- `(i, j, coul_scale)`: Coulomb scale `coul_scale` (LJ unchanged);
+- `(i, j, coul_scale, lj_scale)`: per-pair Coulomb and Lennard-Jones scales (`≥ 0`).
+
+A pair listed twice must carry the same scale(s). Entries equal to `1.0` are dropped
+from their respective output list (ordinary interaction).
 """
-function normalize_exceptions(exceptions, N::Integer)
-    seen = Dict{Tuple{Int32,Int32},Float64}()
+function normalize_pair_exceptions(exceptions, N::Integer)
+    seen_coul = Dict{Tuple{Int32,Int32},Float64}()
+    seen_lj = Dict{Tuple{Int32,Int32},Float64}()
     for item in exceptions
-        length(item) in (2, 3) || throw(ArgumentError("Each electrostatic exception must be (i, j) or (i, j, scale)."))
+        n = length(item)
+        n in (2, 3, 4) || throw(ArgumentError(
+            "Each pair exception must be (i, j), (i, j, coul_scale), or (i, j, coul_scale, lj_scale)."))
         i = Int(item[1])
         j = Int(item[2])
-        s = length(item) == 3 ? Float64(item[3]) : 0.0
+        sc = n >= 3 ? Float64(item[3]) : 0.0
         1 <= i <= N && 1 <= j <= N || throw(ArgumentError("Exception pair ($(i), $(j)) is out of range for N=$(N)."))
         i != j || throw(ArgumentError("Exception pair ($(i), $(j)) refers to a single particle."))
-        isfinite(s) && s >= 0 || throw(ArgumentError("Exception scale must be finite and nonnegative; got $(s)."))
+        isfinite(sc) && sc >= 0 || throw(ArgumentError("Exception scale must be finite and nonnegative; got $(sc)."))
+        key = i < j ? (Int32(i), Int32(j)) : (Int32(j), Int32(i))
+        if haskey(seen_coul, key)
+            seen_coul[key] == sc || throw(ArgumentError(
+                "Exception pair $(key) is listed with conflicting Coulomb scales $(seen_coul[key]) and $(sc)."))
+        else
+            seen_coul[key] = sc
+        end
+        if n == 4
+            slj = Float64(item[4])
+            isfinite(slj) && slj >= 0 || throw(ArgumentError("LJ exception scale must be finite and nonnegative; got $(slj)."))
+            if haskey(seen_lj, key)
+                seen_lj[key] == slj || throw(ArgumentError(
+                    "Exception pair $(key) is listed with conflicting LJ scales $(seen_lj[key]) and $(slj)."))
+            else
+                seen_lj[key] = slj
+            end
+        end
+    end
+    coul = Tuple{Int32,Int32,Float64}[]
+    for (key, s) in seen_coul
+        s == 1.0 && continue
+        push!(coul, (key[1], key[2], s))
+    end
+    lj = Tuple{Int32,Int32,Float64}[]
+    for (key, s) in seen_lj
+        s == 1.0 && continue
+        push!(lj, (key[1], key[2], s))
+    end
+    sort!(coul); sort!(lj)
+    return coul, lj
+end
+
+"""
+    normalize_lj_exceptions(exceptions, N) -> Vector{Tuple{Int32,Int32,Float64}}
+
+Validate and deduplicate Lennard-Jones pair exceptions `(i, j)` (scale `0.0`) or
+`(i, j, lj_scale)` in stable 1-based particle ids (`i ≠ j`, `0 ≤ lj_scale`).
+Pairs with `lj_scale == 1` are dropped (ordinary interaction).
+"""
+function normalize_lj_exceptions(exceptions, N::Integer)
+    seen = Dict{Tuple{Int32,Int32},Float64}()
+    for item in exceptions
+        n = length(item)
+        n in (2, 3) || throw(ArgumentError("Each LJ exception must be (i, j) or (i, j, lj_scale)."))
+        i = Int(item[1])
+        j = Int(item[2])
+        s = n == 3 ? Float64(item[3]) : 0.0
+        1 <= i <= N && 1 <= j <= N || throw(ArgumentError("LJ exception pair ($(i), $(j)) is out of range for N=$(N)."))
+        i != j || throw(ArgumentError("LJ exception pair ($(i), $(j)) refers to a single particle."))
+        isfinite(s) && s >= 0 || throw(ArgumentError("LJ exception scale must be finite and nonnegative; got $(s)."))
         key = i < j ? (Int32(i), Int32(j)) : (Int32(j), Int32(i))
         if haskey(seen, key)
-            seen[key] == s || throw(ArgumentError("Exception pair $(key) is listed with conflicting scales $(seen[key]) and $(s)."))
+            seen[key] == s || throw(ArgumentError("LJ exception pair $(key) is listed with conflicting scales $(seen[key]) and $(s)."))
         else
             seen[key] = s
         end
@@ -222,3 +297,12 @@ function normalize_exceptions(exceptions, N::Integer)
     sort!(out)
     return out
 end
+
+"""
+    normalize_exceptions(exceptions, N) -> Vector{Tuple{Int32,Int32,Float64}}
+
+Validate and deduplicate `(i, j)`, `(i, j, scale)`, or `(i, j, coul_scale, lj_scale)`
+exceptions (stable 1-based particle ids, `i ≠ j`, `0 ≤ scale`), returning the
+normalized Coulomb exception triples. Pairs with `coul_scale == 1` are dropped.
+"""
+normalize_exceptions(exceptions, N::Integer) = normalize_pair_exceptions(exceptions, N)[1]

@@ -42,7 +42,7 @@ using Pkg
 Pkg.add("ParticleDynamics")
 ```
 
-These are the development docs for **0.7.0**; the registered release may differ.
+These are the documentation pages for **0.8.0**.
 The [first simulation](quickstart.md) walks through the setup and a complete run.
 All physical quantities use a consistent set of units chosen by you.
 
@@ -75,5 +75,6 @@ and isotropic pressure control are also available.
 Long-range electrostatics requires a 3D orthorhombic periodic box. Pressure
 control has specific integrator requirements, described in the
 [bonds, minimization and pressure guide](manual/bonded_minimization_npt.md).
-General holonomic constraints beyond rigid three-site water, triclinic
-electrostatics and multi-GPU execution are not implemented.
+Holonomic constraints cover rigid three-site water (closed-form SETTLE/RATTLE)
+and analytical solute X–Hₙ `ConstraintClusters` (4 fs HMR). Triclinic
+electrostatics, CMAP torsions, and multi-GPU execution are not implemented.

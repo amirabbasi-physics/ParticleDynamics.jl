@@ -35,12 +35,18 @@ capture (which executes no GPU work) is repeated on a fresh stream, up to
 """
 # `high=true`: capture on the highest-priority stream; its kernel nodes keep that priority in
 # graphs instantiated with CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY (`GRAPH_FLAGS`).
+const _CAPTURE_USES_MODE = :mode in Base.kwarg_decl(first(methods(CUDA.capture)))
+
 function capture_graph(f;attempts::Int=4,high::Bool=false)
     for _ in 1:attempts
         s=high ? CUDA.CuStream(;flags=ConditionalCUDA.STREAM_NON_BLOCKING,priority=last(CUDA.priority_range())) :
                  CUDA.CuStream(;flags=ConditionalCUDA.STREAM_NON_BLOCKING)
         g=CUDA.stream!(s) do
-            CUDA.capture(f;flags=ConditionalCUDA.STREAM_CAPTURE_MODE_RELAXED,throw_error=false)
+            if _CAPTURE_USES_MODE
+                CUDA.capture(f;mode=ConditionalCUDA.STREAM_CAPTURE_MODE_RELAXED,throw_error=false)
+            else
+                CUDA.capture(f;flags=ConditionalCUDA.STREAM_CAPTURE_MODE_RELAXED,throw_error=false)
+            end
         end
         g===nothing || return g
         CUDA.synchronize()
@@ -117,8 +123,8 @@ end
     flag_conditional_graph(sections, suffix; parallel=nothing, join=nothing) -> CuGraph
 
 Chain of `(prefix, flags, idx, body)` sections: each `prefix` runs, then `body`
-runs if and only if `flags[idx] != 0` on the device at that point; `suffix` (or
-`nothing`) follows the last section. Used by the cluster-pair backend,
+runs if and only if `flags[idx] != 0` on the device at that point (`flags = nothing`:
+always, as its own node after the prefix); `suffix` (or `nothing`) follows the last section. Used by the cluster-pair backend,
 whose step has two device decisions (rebuild, prune). `parallel` (a callable)
 is captured as a separate root node that runs concurrently with the whole
 chain, and `join` runs after both (the mesh transform overlaps the list
@@ -137,6 +143,12 @@ function flag_conditional_graph(sections,suffix;parallel=nothing,join=nothing,pa
         if body===nothing   # a section without a decision: its prefix only
             first=_add_child_graph!(graph,capture_graph(prefix),deps)
             push!(firsts,first); deps=CC.CUgraphNode[first]
+            continue
+        end
+        if flags===nothing  # a decision the host knows (host-scheduled steps): the body follows unconditionally
+            first=_add_child_graph!(graph,capture_graph(prefix),deps)
+            push!(firsts,first)
+            deps=CC.CUgraphNode[_add_child_graph!(graph,capture_graph(body),CC.CUgraphNode[first])]
             continue
         end
         handle=Ref{CC.CUgraphConditionalHandle}()

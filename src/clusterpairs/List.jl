@@ -44,7 +44,8 @@ const CL_REQUEST = 9
 const CL_NBUILD = 10
 const CL_NPRUNE = 11
 const CL_DSTEP = 12   # device decisions so far (the step of fixed list intervals)
-const CL_LEN = 12
+const CL_NLJ = 13     # scaled/restored/out-of-list LJ exception pairs
+const CL_LEN = 13
 # CL_ERR codes
 const CL_ERR_CAPACITY = Int32(1)
 const CL_ERR_NONFINITE = Int32(2)
@@ -109,6 +110,29 @@ end
 """Smallest box-length ratio (new/at setup) the cluster grid covers without a host setup."""
 const GEOMETRY_SHRINK = 0.98
 
+"""Enable Int32 box-fraction slot coordinates (`X2`) for Float32 periodic boxes."""
+const INT32_SLOTS = Ref(true)
+@inline _use_int32_slots(::Type{T}) where {T} = (T === Float32) && INT32_SLOTS[]
+
+const _TWO_P32_F64 = 4294967296.0
+const _INV_2P32_F32 = Float32(2.0^-32)
+
+# Wrap a Float32 coordinate into a signed 32-bit periodic box fraction in [-2^31, 2^31 - 1]:
+# 2's-complement Int32 subtraction `ui - uj` then yields the exact minimum image with zero branches.
+# Uses Float64 -> Int64 -> low-32-bit Int32 so values at 0, ±L/2, L, or tiny negative values
+# (where `f - floor(f) == 1.0` -> 2^32) wrap cleanly to 0 without `fptosi` overflow/UB.
+@inline function _to_int32_frac(x::Float32, L::Float32)
+    f = Float64(x) / Float64(L)
+    f -= floor(f)
+    return isfinite(f) ? (unsafe_trunc(Int64, round(f * _TWO_P32_F64)) % Int32) : Int32(0)
+end
+
+@inline function _to_int32_frac_inv(x::Float32, invL64::Float64)
+    f = Float64(x) * invL64
+    f -= floor(f)
+    return isfinite(f) ? (unsafe_trunc(Int64, round(f * _TWO_P32_F64)) % Int32) : Int32(0)
+end
+
 mutable struct ClusterPairList{T}
     N::Int
     box::NTuple{3,T}         # host copy of the box (`setup!`)
@@ -134,6 +158,7 @@ mutable struct ClusterPairList{T}
     # evaluation. Build-time [0,L) coordinates are only for list geometry;
     # force differences use compensated MIC rather than translated positions.
     xs::CuVector{T}; ys::CuVector{T}; zs::CuVector{T}; qs::CuVector{T}; ts::CuVector{Int32}
+    ix::CuVector{Int32}; iy::CuVector{Int32}; iz::CuVector{Int32}
     xw0::CuVector{T}; yw0::CuVector{T}; zw0::CuVector{T}
     s6::CuVector{T}; s12::CuVector{T}
     # bounding boxes at build time
@@ -160,6 +185,8 @@ mutable struct ClusterPairList{T}
     xidw::CuVector{Int32}
     # scaled pairs inside the list (coef = s) and exception pairs outside it (coef = s − 1)
     pi::CuVector{Int32}; pj::CuVector{Int32}; pc::CuVector{T}
+    # scaled/restored LJ exception pairs (lin = 1 in-list with scale ljs; lin = 0 out-of-list for dispersion)
+    lji::CuVector{Int32}; ljj::CuVector{Int32}; ljs::CuVector{T}; ljin::CuVector{UInt8}
     # persistent scans
     scan_bin::DeviceScan; scan_col::DeviceScan; scan_sc::DeviceScan; scan_e::DeviceScan; scan_slot::DeviceScan
     # reference coordinates for the rebuild and prune triggers
@@ -273,7 +300,7 @@ function _super_offsets_kernel!(col_sc_off, incl, counts)
         col_sc_off[c + 1] = incl[c]
         if c == length(incl)
             counts[CL_NS] = incl[c]
-            counts[CL_NP] = Int32(0); counts[CL_UNSORTED] = Int32(0)
+            counts[CL_NP] = Int32(0); counts[CL_NLJ] = Int32(0); counts[CL_UNSORTED] = Int32(0)
         end
     end
     return
@@ -374,36 +401,65 @@ function _order_kernel!(order, perm, rank)
     return
 end
 
-function _pack_kernel!(xs, ys, zs, qs, ts, s6s, s12s, perm, rx, ry, rz, q, typ, s6t, s12t,
+function _pack_kernel!(xs, ys, zs, ix, iy, iz, qs, ts, s6s, s12s, perm, rx, ry, rz, q, typ, s6t, s12t,
                        xw0, yw0, zw0, rx0, ry0, rz0,
                        box::Union{NTuple{3,T},AbstractVector{T}}, ::Val{CHARGED}, ::Val{SEP}, ::Val{BUILD},
-                       ::Val{MIX}) where {T,CHARGED,SEP,BUILD,MIX}
+                       ::Val{MIX}, ::Val{DISPTAB}, ::Val{I32}) where {T,CHARGED,SEP,BUILD,MIX,DISPTAB,I32}
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
+    sinv = CuStaticSharedArray(Float64, (I32 && T === Float32 && !BUILD) ? 3 : 1)
+    if I32 && T === Float32 && !BUILD
+        tid = threadIdx().x
+        @inbounds if blockDim().x >= 3
+            tid == Int32(1) && (sinv[1] = inv(Float64(Lx)))
+            tid == Int32(2) && (sinv[2] = inv(Float64(Ly)))
+            tid == Int32(3) && (sinv[3] = inv(Float64(Lz)))
+        elseif tid == Int32(1)
+            sinv[1] = inv(Float64(Lx)); sinv[2] = inv(Float64(Ly)); sinv[3] = inv(Float64(Lz))
+        end
+        sync_threads()
+    end
     s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     s > length(perm) && return
     @inbounds begin
         i = perm[s]
         if i == Int32(0)
-            xs[s] = T(NaN); ys[s] = T(NaN); zs[s] = T(NaN); qs[s] = zero(T); ts[s] = Int32(1)
-            if SEP || MIX
+            xs[s] = T(NaN); ys[s] = T(NaN); zs[s] = T(NaN)
+            qs[s] = I32 ? T(NaN) : zero(T)
+            ts[s] = Int32(1)
+            if I32
+                ix[s] = Int32(0); iy[s] = Int32(0); iz[s] = Int32(0)
+            end
+            if SEP || MIX || DISPTAB
                 s6s[s] = zero(T); s12s[s] = zero(T)
             end
         else
+            x = rx[i]; y = ry[i]; z = rz[i]
             if BUILD
-                xs[s] = _wrapc(rx[i], Lx); ys[s] = _wrapc(ry[i], Ly); zs[s] = _wrapc(rz[i], Lz)
+                xs[s] = _wrapc(x, Lx); ys[s] = _wrapc(y, Ly); zs[s] = _wrapc(z, Lz)
             else
                 # Force coordinates use their centered image. Build/prune
                 # membership is periodic; carrying the build-time [0,L) image
                 # here needlessly rounds both the image and its displacement.
-                xs[s] = force_coordinate(rx[i], Lx)
-                ys[s] = force_coordinate(ry[i], Ly)
-                zs[s] = force_coordinate(rz[i], Lz)
+                xs[s] = force_coordinate(x, Lx)
+                ys[s] = force_coordinate(y, Ly)
+                zs[s] = force_coordinate(z, Lz)
+                if I32 && T === Float32
+                    ix[s] = _to_int32_frac_inv(x, sinv[1])
+                    iy[s] = _to_int32_frac_inv(y, sinv[2])
+                    iz[s] = _to_int32_frac_inv(z, sinv[3])
+                end
             end
             ty = typ[i]
-            qs[s] = CHARGED ? q[i] : zero(T)
+            if I32 && !(isfinite(x) && isfinite(y) && isfinite(z))
+                qs[s] = T(NaN)
+            else
+                qs[s] = CHARGED ? q[i] : zero(T)
+            end
             ts[s] = ty
             if SEP
                 s6s[s] = s6t[ty]; s12s[s] = s12t[ty]
+            elseif DISPTAB
+                s6s[s] = s6t[ty]
             elseif MIX   # per-particle σ (s6t holds σ by particle)
                 s6s[s] = s6t[i]
             end
@@ -558,6 +614,135 @@ end
 
 # scio = [0; entries up to and including each super-cluster] from the inclusive scan
 # over (super-cluster, column slot) counts; NE = the last value, checked against the capacity
+
+
+const FAST_SEARCH = Ref(true)
+
+@inline function _mic_h(d::T, h::T, L::T) where {T}
+    d -= (d > h) * L
+    d += (d < -h) * L
+    return d
+end
+
+@inline function _bbgap2_h(c1x::T, c1y::T, c1z::T, h1x::T, h1y::T, h1z::T,
+                           c2x::T, c2y::T, c2z::T, h2x::T, h2y::T, h2z::T,
+                           hx::T, hy::T, hz::T, Lx::T, Ly::T, Lz::T) where {T}
+    gx = max(abs(_mic_h(c1x - c2x, hx, Lx)) - h1x - h2x, zero(T))
+    gy = max(abs(_mic_h(c1y - c2y, hy, Ly)) - h1y - h2y, zero(T))
+    gz = max(abs(_mic_h(c1z - c2z, hz, Lz)) - h1z - h2z, zero(T))
+    return muladd(gx, gx, muladd(gy, gy, gz * gz))
+end
+
+# Fast warp-parallel search (CP4f): caches S 8 i-cluster bboxes in per-warp SMEM (4 warps/block = 768B F32),
+# culls each j-cluster against S super-cluster bbox before the 8 i-cluster loop, skips empty warps.
+function _search_warp_kernel_fast!(cnt, incl, cjout, ncs::Int32, counts, sc_col, col_sc_off, ncx::Int32, ncy::Int32,
+                                   mx::Int32, my::Int32, bcx, bcy, bcz, bhx, bhy, bhz, sbcx, sbcy, sbcz, sbhx, sbhy, sbhz,
+                                   box::Union{NTuple{3,T},AbstractVector{T}}, rl2::T, ::Val{FILL}) where {T,FILL}
+    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    hx = T(0.5) * Lx; hy = T(0.5) * Ly; hz = T(0.5) * Lz
+    tid = threadIdx().x - Int32(1)
+    lane = tid & Int32(31)
+    wloc = tid >> Int32(5)
+    gw = (blockIdx().x - Int32(1)) * (blockDim().x >> Int32(5)) + wloc
+    S = gw ÷ ncs + Int32(1); k = gw % ncs
+    @inbounds S > counts[CL_NS] && return
+    @inbounds (FILL && counts[CL_ERR] != Int32(0)) && return
+    sib = CuStaticSharedArray(NTuple{6,T}, 4 * CLUSTER)
+    bcx = CUDA.Const(bcx); bcy = CUDA.Const(bcy); bcz = CUDA.Const(bcz)
+    bhx = CUDA.Const(bhx); bhy = CUDA.Const(bhy); bhz = CUDA.Const(bhz)
+    sbcx = CUDA.Const(sbcx); sbcy = CUDA.Const(sbcy); sbcz = CUDA.Const(sbcz)
+    sbhx = CUDA.Const(sbhx); sbhy = CUDA.Const(sbhy); sbhz = CUDA.Const(sbhz)
+    sc_col = CUDA.Const(sc_col); col_sc_off = CUDA.Const(col_sc_off)
+    @inbounds begin
+        c = sc_col[S]
+        cx = c % ncx; cy = c ÷ ncx
+        nxr = min(Int32(2) * mx + Int32(1), ncx); nyr = min(Int32(2) * my + Int32(1), ncy)
+        k >= nxr * nyr && return
+        dy = k ÷ nxr; dx = k % nxr
+        x0 = nxr == ncx ? Int32(0) : cx - mx
+        y0 = nyr == ncy ? Int32(0) : cy - my
+        slot = gw + Int32(1)
+        out = FILL ? incl[slot] - cnt[slot] : Int32(0)
+        n = Int32(0)
+        s1x = sbcx[S]; s1y = sbcy[S]; s1z = sbcz[S]; h1x = sbhx[S]; h1y = sbhy[S]; h1z = sbhz[S]
+        ci0 = (S - Int32(1)) * Int32(CLUSTER)
+        wbase = wloc * Int32(CLUSTER)
+        ix_l = T(NaN)
+        if lane < Int32(CLUSTER)
+            ci = ci0 + lane + Int32(1)
+            ix_l = bcx[ci]
+            sib[wbase + lane + Int32(1)] = (ix_l, bcy[ci], bcz[ci], bhx[ci], bhy[ci], bhz[ci])
+        end
+        live_i = CUDA.vote_ballot_sync(0xffffffff, (lane < Int32(CLUSTER)) & !isnan(ix_l)) & UInt32(0xff)
+        sync_warp()
+        rl2_s = rl2 * (one(T) + T(16) * eps(T))
+        cc = mod(x0 + dx, ncx) + ncx * mod(y0 + dy, ncy) + Int32(1)
+        lo = col_sc_off[cc] + Int32(1); hi = col_sc_off[cc + Int32(1)]
+        base = lo
+        while base <= hi
+            S2 = base + lane
+            ok = (S2 <= hi) && (S2 >= S)
+            if ok
+                ok = _bbgap2_h(s1x, s1y, s1z, h1x, h1y, h1z, sbcx[S2], sbcy[S2], sbcz[S2],
+                               sbhx[S2], sbhy[S2], sbhz[S2], hx, hy, hz, Lx, Ly, Lz) < rl2
+            end
+            if !vote_any_sync(0xffffffff, ok)
+                base += Int32(32)
+                continue
+            end
+            mlo = UInt32(0); mhi = UInt32(0); k8 = Int32(0)
+            if ok
+                for j in Int32(1):Int32(CLUSTER)
+                    cj = (S2 - Int32(1)) * Int32(CLUSTER) + j
+                    jx = bcx[cj]
+                    m = UInt32(0)
+                    if !isnan(jx)
+                        jy = bcy[cj]; jz = bcz[cj]; hjx = bhx[cj]; hjy = bhy[cj]; hjz = bhz[cj]
+                        if _bbgap2_h(s1x, s1y, s1z, h1x, h1y, h1z, jx, jy, jz, hjx, hjy, hjz,
+                                     hx, hy, hz, Lx, Ly, Lz) < rl2_s
+                            im = live_i
+                            while im != UInt32(0)
+                                kk0 = Int32(trailing_zeros(im))
+                                im &= im - UInt32(1)
+                                ci = ci0 + kk0 + Int32(1)
+                                cj >= ci || continue
+                                ix, iy, iz, hix, hiy, hiz = sib[wbase + kk0 + Int32(1)]
+                                if _bbgap2_h(ix, iy, iz, hix, hiy, hiz, jx, jy, jz, hjx, hjy, hjz,
+                                             hx, hy, hz, Lx, Ly, Lz) < rl2
+                                    m |= UInt32(1) << kk0
+                                end
+                            end
+                        end
+                    end
+                    if j <= Int32(4)
+                        mlo |= m << (Int32(8) * (j - Int32(1)))
+                    else
+                        mhi |= m << (Int32(8) * (j - Int32(5)))
+                    end
+                    k8 += (m != UInt32(0)) ? Int32(1) : Int32(0)
+                end
+            end
+            off, total = _warp_exclusive_scan(k8, lane)
+            if FILL && k8 > Int32(0)
+                w = out + n + off
+                for j in Int32(1):Int32(CLUSTER)
+                    m = j <= Int32(4) ? (mlo >> (Int32(8) * (j - Int32(1)))) & UInt32(0xff) :
+                                        (mhi >> (Int32(8) * (j - Int32(5)))) & UInt32(0xff)
+                    if m != UInt32(0)
+                        w += Int32(1)
+                        cj = (S2 - Int32(1)) * Int32(CLUSTER) + j
+                        cjout[w] = (UInt32(cj - Int32(1)) << 9) | m
+                    end
+                end
+            end
+            n += total
+            base += Int32(32)
+        end
+        (!FILL && lane == Int32(0)) && (cnt[slot] = n)
+    end
+    return
+end
+
 function _entry_offsets_kernel!(scio, incl, counts, necap::Int32, ncs::Int32)
     S = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     S > length(scio) - 1 && return
@@ -630,9 +815,11 @@ end
 # ---------- exclusions ----------
 # Canonical orientation: the pair is stored under the lower cluster (lower
 # slot inside one cluster). PASS 1 flags entries, PASS 2 sets mask bits and
-# collects scaled in-list pairs (coef s) and out-of-list pairs (coef s − 1).
-function _exclusion_kernel!(flag, masks, xid, counts, pi, pj, pc, exo, exj, exs, slot_of, scio, cjo,
-                            ::Val{PASS}) where {PASS}
+# collects scaled in-list pairs (Coulomb coef s, LJ scale slj) and out-of-list
+# pairs (Coulomb coef s − 1, and dispersion LJ scale slj when DISP && slj != 1).
+function _exclusion_kernel!(flag, masks, xid, counts, pi, pj, pc, lji, ljj, ljs, ljin,
+                            exo, exj, exs, exlj, slot_of, scio, cjo,
+                            ::Val{PASS}, ::Val{HASLJ}, ::Val{DISP}, ::Val{COUL}) where {PASS,HASLJ,DISP,COUL}
     i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     i > length(slot_of) && return
     @inbounds counts[CL_ERR] != Int32(0) && return
@@ -675,13 +862,29 @@ function _exclusion_kernel!(flag, masks, xid, counts, pi, pj, pc, exo, exj, exs,
             elseif e > 0
                 bit = UInt64(1) << ((si & Int32(7)) * Int32(8) + (sj & Int32(7)))
                 CUDA.@atomic masks[(xid[e] - Int32(1)) * Int32(8) + k + Int32(1)] |= bit
-                if s != zero(s)
+                if COUL && s != zero(s)
                     n = CUDA.@atomic counts[CL_NP] += Int32(1)
                     pi[n + 1] = i; pj[n + 1] = j; pc[n + 1] = s
                 end
+                if HASLJ
+                    slj = exlj[p]
+                    if slj != zero(slj)
+                        m = CUDA.@atomic counts[CL_NLJ] += Int32(1)
+                        lji[m + 1] = i; ljj[m + 1] = j; ljs[m + 1] = slj; ljin[m + 1] = UInt8(1)
+                    end
+                end
             else
-                n = CUDA.@atomic counts[CL_NP] += Int32(1)
-                pi[n + 1] = i; pj[n + 1] = j; pc[n + 1] = s - one(s)
+                if COUL && s != one(s)
+                    n = CUDA.@atomic counts[CL_NP] += Int32(1)
+                    pi[n + 1] = i; pj[n + 1] = j; pc[n + 1] = s - one(s)
+                end
+                if HASLJ && DISP
+                    slj = exlj[p]
+                    if slj != one(slj)
+                        m = CUDA.@atomic counts[CL_NLJ] += Int32(1)
+                        lji[m + 1] = i; ljj[m + 1] = j; ljs[m + 1] = slj; ljin[m + 1] = UInt8(0)
+                    end
+                end
             end
         end
     end
@@ -850,12 +1053,14 @@ function ClusterPairList(N::Integer, box::NTuple{3,<:Real}, ::Type{T}) where {T}
                               e(Int32), e(Int32), e(Int32), e(Int32), e(Int32), e(Int32), e(Int32), e(Int32), e(Int32),
                               e(Int32), e(Int32), e(Int32), e(Int32), e(T), e(Int32),
                               e(Int32), CuVector{Int32}(undef, N), CuVector{Int32}(undef, N),
-                              e(T), e(T), e(T), e(T), e(Int32), e(T), e(T), e(T), e(T), e(T),
+                              e(T), e(T), e(T), e(T), e(Int32), e(Int32), e(Int32), e(Int32),
+                              e(T), e(T), e(T), e(T), e(T),
                               e(T), e(T), e(T), e(T), e(T), e(T), e(T), e(T), e(T), e(T), e(T), e(T),
                               e(Int32), e(Int32), e(UInt32), e(Int32), e(Int32), e(UInt64), e(UInt8), e(UInt8),
                               e(UInt32), e(UInt8), e(Int32), e(Int32),
                               e(Int32), e(Int32), e(UInt32), e(UInt8), e(Int32),
                               e(Int32), e(Int32), e(T),
+                              e(Int32), e(Int32), e(T), e(UInt8),
                               es, es, es, es, es,
                               CuVector{T}(undef, N), CuVector{T}(undef, N), CuVector{T}(undef, N),
                               CuVector{T}(undef, N), CuVector{T}(undef, N), CuVector{T}(undef, N),
@@ -913,6 +1118,8 @@ function setup!(L::ClusterPairList{T}, box::NTuple{3,<:Real}, rlist::Real, npmax
     L.ones = CUDA.ones(Int32, N); L.dummy = CuVector{T}(undef, 1); L.occ = CUDA.zeros(Int32, nslot)
     L.perm = CUDA.zeros(Int32, nslot)
     L.xs = CuVector{T}(undef, nslot); L.ys = similar(L.xs); L.zs = similar(L.xs); L.qs = similar(L.xs)
+    nix = T === Float32 ? nslot : 1
+    L.ix = CuVector{Int32}(undef, nix); L.iy = similar(L.ix); L.iz = similar(L.ix)
     L.ts = CuVector{Int32}(undef, nslot); L.s6 = similar(L.xs); L.s12 = similar(L.xs)
     L.xw0 = similar(L.xs); L.yw0 = similar(L.xs); L.zw0 = similar(L.xs)
     NC = CLUSTER * NSmax
@@ -928,6 +1135,8 @@ function setup!(L::ClusterPairList{T}, box::NTuple{3,<:Real}, rlist::Real, npmax
     L.npmax = max(Int(npmax), 0)
     np1 = max(L.npmax, 1)
     L.pi = CUDA.zeros(Int32, np1); L.pj = CUDA.zeros(Int32, np1); L.pc = CUDA.zeros(T, np1)
+    L.lji = CUDA.zeros(Int32, np1); L.ljj = CUDA.zeros(Int32, np1)
+    L.ljs = CUDA.zeros(T, np1); L.ljin = CUDA.zeros(UInt8, np1)
     L.scan_bin = DeviceScan(nbin); L.scan_col = DeviceScan(ncol); L.scan_sc = DeviceScan(NSmax)
     L.scan_slot = DeviceScan(nslot)
     _alloc_entries!(L, max(L.necap, 1))
@@ -976,7 +1185,8 @@ exception CSR rows (storage indices) to bit masks, write the full-list masks
 and record the reference coordinates. Device work only, at the geometry of
 the last [`setup!`](@ref); an outer-list overflow latches `counts[CL_ERR]`.
 """
-function build!(L::ClusterPairList{T}, rx, ry, rz; exo=nothing, exj=nothing, exs=nothing) where {T}
+function build!(L::ClusterPairList{T}, rx, ry, rz; exo=nothing, exj=nothing, exs=nothing,
+                exlj=nothing, disp::Bool=false, coul::Bool=true) where {T}
     N = L.N
     g = L.geom   # device box
     c = L.counts
@@ -1008,9 +1218,9 @@ function build!(L::ClusterPairList{T}, rx, ry, rz; exo=nothing, exj=nothing, exs
     rank = scan!(L.scan_slot, L.occ)
     @cuda threads=ts blocks=bs _order_kernel!(L.order, L.perm, rank)
     d = L.dummy
-    @cuda threads=ts blocks=bs _pack_kernel!(L.xs, L.ys, L.zs, L.qs, L.ts, L.s6, L.s12, L.perm, rx, ry, rz, d,
-                                             L.ones, d, d, d, d, d, d, d, d, g, Val(false), Val(false), Val(true),
-                                             Val(false))
+    @cuda threads=ts blocks=bs _pack_kernel!(L.xs, L.ys, L.zs, L.ix, L.iy, L.iz, L.qs, L.ts, L.s6, L.s12, L.perm,
+                                             rx, ry, rz, d, L.ones, d, d, d, d, d, d, d, d, g, Val(false), Val(false),
+                                             Val(true), Val(false), Val(false), Val(false))
     kcopy!(L.xw0, L.xs); kcopy!(L.yw0, L.ys); kcopy!(L.zw0, L.zs)
     t4, b4 = _launch1(CLUSTER * L.NSmax)
     @cuda threads=t4 blocks=b4 _bbox_kernel!(L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz, L.xs, L.ys, L.zs)
@@ -1023,22 +1233,38 @@ function build!(L::ClusterPairList{T}, rx, ry, rz; exo=nothing, exj=nothing, exs
              L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz, g, rl2)
     wblocks = cld(L.NSmax * Int(L.ncs), 4)       # one warp per (super-cluster, column slot), 4 per block
     kfill!(L.cntS, Int32(0))
-    @cuda threads=128 blocks=wblocks _search_warp_kernel!(L.cntS, L.cntS, L.cjo, L.ncs, sargs..., Val(false))
-    incl = scan!(L.scan_scs, L.cntS)
-    t6, b6 = _launch1(L.NSmax)
-    @cuda threads=t6 blocks=b6 _entry_offsets_kernel!(L.scio, incl, c, Int32(L.necap), L.ncs)
-    @cuda threads=128 blocks=wblocks _search_warp_kernel!(L.cntS, incl, L.cjo, L.ncs, sargs..., Val(true))
+    if FAST_SEARCH[]
+        @cuda threads=128 blocks=wblocks _search_warp_kernel_fast!(L.cntS, L.cntS, L.cjo, L.ncs, sargs..., Val(false))
+        incl = scan!(L.scan_scs, L.cntS)
+        t6, b6 = _launch1(L.NSmax)
+        @cuda threads=t6 blocks=b6 _entry_offsets_kernel!(L.scio, incl, c, Int32(L.necap), L.ncs)
+        @cuda threads=128 blocks=wblocks _search_warp_kernel_fast!(L.cntS, incl, L.cjo, L.ncs, sargs..., Val(true))
+    else
+        @cuda threads=128 blocks=wblocks _search_warp_kernel!(L.cntS, L.cntS, L.cjo, L.ncs, sargs..., Val(false))
+        incl = scan!(L.scan_scs, L.cntS)
+        t6, b6 = _launch1(L.NSmax)
+        @cuda threads=t6 blocks=b6 _entry_offsets_kernel!(L.scio, incl, c, Int32(L.necap), L.ncs)
+        @cuda threads=128 blocks=wblocks _search_warp_kernel!(L.cntS, incl, L.cjo, L.ncs, sargs..., Val(true))
+    end
     @cuda threads=256 blocks=L.NSmax _sort_entries_kernel!(L.cjo, L.scio, c)
     # exclusions
     te, be = _launch1(L.necap)
     if exo !== nothing && L.npmax > 0
         kfill!(L.flag, Int32(0)); kfill!(L.masks, UInt64(0))
-        @cuda threads=th blocks=bl _exclusion_kernel!(L.flag, L.masks, L.xido, c, L.pi, L.pj, L.pc, exo, exj, exs,
-                                                      L.slot_of, L.scio, L.cjo, Val(1))
+        haslj = exlj !== nothing
+        exlj_arg = haslj ? exlj : exs
+        @cuda threads=th blocks=bl _exclusion_kernel!(L.flag, L.masks, L.xido, c, L.pi, L.pj, L.pc,
+                                                      L.lji, L.ljj, L.ljs, L.ljin,
+                                                      exo, exj, exs, exlj_arg,
+                                                      L.slot_of, L.scio, L.cjo,
+                                                      Val(1), Val(haslj), Val(disp), Val(coul))
         kcopy!(L.xido, scan!(L.scan_e, L.flag))
         @cuda threads=te blocks=be _flag_entries_kernel!(L.cjo, L.flag, L.xido, c)
-        @cuda threads=th blocks=bl _exclusion_kernel!(L.flag, L.masks, L.xido, c, L.pi, L.pj, L.pc, exo, exj, exs,
-                                                      L.slot_of, L.scio, L.cjo, Val(2))
+        @cuda threads=th blocks=bl _exclusion_kernel!(L.flag, L.masks, L.xido, c, L.pi, L.pj, L.pc,
+                                                      L.lji, L.ljj, L.ljs, L.ljin,
+                                                      exo, exj, exs, exlj_arg,
+                                                      L.slot_of, L.scio, L.cjo,
+                                                      Val(2), Val(haslj), Val(disp), Val(coul))
     else
         kfill!(L.xido, Int32(0))
     end

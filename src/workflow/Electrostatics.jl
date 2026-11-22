@@ -30,9 +30,10 @@ reciprocal accuracy.
 
 Exceptions: `exclusions=:topology` excludes `Topology.exclusions` pairs (scale
 0); `exclude_bonded=true` also excludes bonded pairs; `scaled_pairs` lists
-`(i, j, scale)` triples (e.g. 1–4 scaling) and overrides the other two. Each
-exception removes or scales the pair's minimum-image interaction while its
-periodic images remain.
+`(i, j, coul_scale)` triples (LJ unchanged, `1.0`) or `(i, j, coul_scale, lj_scale)`
+4-tuples (per-pair 1–4 Coulomb and Lennard-Jones scaling, e.g. `(i, j, 1/1.2, 0.5)`
+for AMBER) and overrides the other two. Each exception removes or scales the
+pair's minimum-image interaction while its periodic images remain.
 
 `net_charge=:error` rejects charged systems; `:background` adds a uniform
 neutralising background (energy and virial, no force).
@@ -139,6 +140,7 @@ window. `influence=:deconvolution` uses the plain window deconvolution
     split_shape = nothing
     window_shape = nothing
     order = nothing
+    continuity::Symbol = :c0
     influence::Symbol = :optimal
     alias_order::Int = 2
     mesh = nothing
@@ -250,36 +252,88 @@ end
 
 electrostatics_spec(f::ElectrostaticsForce, ::Type{<:AbstractFloat}) = electrostatics_spec(f)
 
+function c2_esp_order_for_tolerance(eps::Real)
+    d = -log10(Float64(eps))
+    d <= 3.55 && return 5
+    d <= 4.35 && return 6
+    d <= 5.35 && return 7
+    d <= 6.35 && return 8
+    c1 = Electrostatics.generalized_prolate_shape_for_tolerance(Float64(eps) / 2, 3)
+    return clamp(Electrostatics.max_c2_prolate_order(c1) - 1, 8, 16)
+end
+
+function c2_esp_window_shape(eps::Real, P::Integer, ::Type{T}) where {T<:AbstractFloat}
+    c_tol = Electrostatics.generalized_prolate_shape_for_tolerance(Float64(eps) / 2, 3)
+    # At fixed stencil width P <= 8, tightening c₁ to 2P − 0.5 narrows the window's alias
+    # passband (halving force error at P = 5..7) while keeping Nyquist attenuation well above
+    # Float32 resolution and sidelobes below ε/2.
+    c1 = P <= 8 ? min(c_tol, 2.0 * Float64(P) - 0.5) : c_tol
+    Electrostatics.c2_window_resolved(P, c1, T) && P <= Electrostatics.max_c2_prolate_order(c1) && return c1
+    lo = c1
+    hi = c1 + 0.5
+    ok(c) = Electrostatics.c2_window_resolved(P, c, T) && P <= Electrostatics.max_c2_prolate_order(c)
+    while !ok(hi)
+        lo = hi
+        hi += 0.5
+        hi < 85 || throw(ArgumentError("No C2 prolate window of width $(P) is resolved in $(T)."))
+    end
+    while hi - lo > 1e-3
+        mid = 0.5 * (lo + hi)
+        ok(mid) ? (hi = mid) : (lo = mid)
+    end
+    return hi
+end
+
 function electrostatics_spec(f::ESP, ::Type{T}=Float64) where {T<:AbstractFloat}
     pref, rc = _require_common(f)
+    f.continuity in (:c0, :c2) ||
+        throw(ArgumentError("ESP continuity must be :c0 or :c2; got :$(f.continuity)."))
     if f.split_shape === nothing || f.window_shape === nothing || f.order === nothing
         f.tolerance === nothing &&
             throw(ArgumentError("ESP needs `tolerance`, or explicit `split_shape`, `window_shape` and `order`."))
     end
     eps = f.tolerance === nothing ? nothing : Float64(f.tolerance)
-    c = f.split_shape === nothing ? Electrostatics.prolate_shape_for_tolerance(eps) : Float64(f.split_shape)
-    P = f.order === nothing ? esp_order_for_tolerance(eps) : Int(f.order)
-    c1 = f.window_shape === nothing ? esp_window_shape(eps, P, T) : Float64(f.window_shape)
-    spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? pi * rc / c : f.mesh_spacing
     f.influence in (:optimal, :deconvolution) ||
         throw(ArgumentError("ESP influence must be :optimal or :deconvolution; got $(f.influence)."))
-    return Electrostatics.ElectrostaticsSpec(; coulomb_prefactor=pref,
-        relative_permittivity=f.relative_permittivity, real_cutoff=rc,
-        split=Electrostatics.ProlateSplit(rc, c),
-        window=Electrostatics.ProlateWindow(P, c1),
-        mesh=f.mesh, mesh_spacing=spacing,
-        influence=f.influence === :optimal ? :esp : :esp_deconvolution, alias_order=f.alias_order,
-        net_charge=f.net_charge, boundary=f.boundary, real_space_modifier=f.real_space_modifier)
+    if f.continuity === :c0
+        c = f.split_shape === nothing ? Electrostatics.prolate_shape_for_tolerance(eps) : Float64(f.split_shape)
+        P = f.order === nothing ? esp_order_for_tolerance(eps) : Int(f.order)
+        c1 = f.window_shape === nothing ? esp_window_shape(eps, P, T) : Float64(f.window_shape)
+        spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? pi * rc / c : f.mesh_spacing
+        return Electrostatics.ElectrostaticsSpec(; coulomb_prefactor=pref,
+            relative_permittivity=f.relative_permittivity, real_cutoff=rc,
+            split=Electrostatics.ProlateSplit(rc, c),
+            window=Electrostatics.ProlateWindow(P, c1),
+            mesh=f.mesh, mesh_spacing=spacing,
+            influence=f.influence === :optimal ? :esp : :esp_deconvolution, alias_order=f.alias_order,
+            net_charge=f.net_charge, boundary=f.boundary, real_space_modifier=f.real_space_modifier)
+    else
+        c = f.split_shape === nothing ? Electrostatics.generalized_prolate_shape_for_tolerance(eps, 2) : Float64(f.split_shape)
+        P = f.order === nothing ? c2_esp_order_for_tolerance(eps) : Int(f.order)
+        c1 = f.window_shape === nothing ? c2_esp_window_shape(eps, P, T) : Float64(f.window_shape)
+        u0 = Electrostatics.generalized_prolate_bandlimit(Electrostatics.GeneralizedProlateFunction(c, 2))
+        spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? pi * rc / u0 : f.mesh_spacing
+        return Electrostatics.ElectrostaticsSpec(; coulomb_prefactor=pref,
+            relative_permittivity=f.relative_permittivity, real_cutoff=rc,
+            split=Electrostatics.C2ProlateSplit(rc, c),
+            window=Electrostatics.C2ProlateWindow(P, c1),
+            mesh=f.mesh, mesh_spacing=spacing,
+            influence=f.influence === :optimal ? :c2_esp : :c2_esp_deconvolution, alias_order=f.alias_order,
+            net_charge=f.net_charge, boundary=f.boundary, real_space_modifier=f.real_space_modifier)
+    end
 end
 
 """
-    electrostatic_exceptions(system, force) -> Vector{Tuple{Int32,Int32,Float64}}
+    electrostatic_exceptions(system, force) -> Vector
 
 Exception list implied by a descriptor's `exclusions`, `exclude_bonded` and
-`scaled_pairs` for `system` (build-time particle ids).
+`scaled_pairs` for `system` (build-time particle ids). Returns `(i, j, coul_scale)`
+triples when no per-pair `lj_scale` is supplied, or `(i, j, coul_scale, lj_scale)`
+4-tuples when any `scaled_pairs` entry specifies a 4-tuple.
 """
 function electrostatic_exceptions(system::ParticleSystem, f::ElectrostaticsForce)
     scales = Dict{Tuple{Int32,Int32},Float64}()
+    lj_scales = Dict{Tuple{Int32,Int32},Float64}()
     key(i, j) = i < j ? (Int32(i), Int32(j)) : (Int32(j), Int32(i))
     excl = f.exclusions
     if excl === :topology
@@ -298,11 +352,22 @@ function electrostatic_exceptions(system::ParticleSystem, f::ElectrostaticsForce
             scales[key(i, j)] = 0.0
         end
     end
+    has_lj = false
     for item in f.scaled_pairs
-        length(item) == 3 || throw(ArgumentError("scaled_pairs entries must be (i, j, scale)."))
-        scales[key(item[1], item[2])] = Float64(item[3])
+        n = length(item)
+        n in (3, 4) || throw(ArgumentError("scaled_pairs entries must be (i, j, coul_scale) or (i, j, coul_scale, lj_scale)."))
+        k = key(item[1], item[2])
+        scales[k] = Float64(item[3])
+        if n == 4
+            lj_scales[k] = Float64(item[4])
+            has_lj = true
+        end
     end
-    return Tuple{Int32,Int32,Float64}[(k[1], k[2], s) for (k, s) in sort!(collect(scales); by=first)]
+    if !has_lj
+        return Tuple{Int32,Int32,Float64}[(k[1], k[2], s) for (k, s) in sort!(collect(scales); by=first)]
+    end
+    allkeys = sort!(collect(union(keys(scales), keys(lj_scales))))
+    return Tuple{Int32,Int32,Float64,Float64}[(k[1], k[2], get(scales, k, 1.0), get(lj_scales, k, 1.0)) for k in allkeys]
 end
 
 """
@@ -326,7 +391,13 @@ function electrostatics_from_settings(rec::AbstractVector{<:Real}, exceptions=()
     mesh = (Int(rec[9]), Int(rec[10]), Int(rec[11]))
     net = rec[13] == 1.0 ? :background : :error
     modifier = (length(rec) >= 15 && rec[15] == 1.0) ? :potential_shift : :none
-    pairs = Tuple{Int32,Int32,Float64}[(Int32(e[1]), Int32(e[2]), Float64(e[3])) for e in exceptions]
+    has_lj = any(e -> length(e) == 4, exceptions)
+    pairs = if has_lj
+        Tuple{Int32,Int32,Float64,Float64}[(Int32(e[1]), Int32(e[2]), Float64(e[3]),
+                                            length(e) == 4 ? Float64(e[4]) : 1.0) for e in exceptions]
+    else
+        Tuple{Int32,Int32,Float64}[(Int32(e[1]), Int32(e[2]), Float64(e[3])) for e in exceptions]
+    end
     common = (coulomb_prefactor=Float64(rec[3]), relative_permittivity=Float64(rec[4]),
               real_cutoff=Float64(rec[5]), mesh=mesh, net_charge=net, real_space_modifier=modifier,
               exclusions=:none, scaled_pairs=pairs)
@@ -338,7 +409,11 @@ function electrostatics_from_settings(rec::AbstractVector{<:Real}, exceptions=()
     elseif method == 4 || method == 5
         return ESP(; common..., tolerance=nothing, split_shape=Float64(rec[6]), order=Int(rec[7]),
                    window_shape=Float64(rec[8]), alias_order=Int(rec[12]),
-                   influence=method == 4 ? :optimal : :deconvolution)
+                   continuity=:c0, influence=method == 4 ? :optimal : :deconvolution)
+    elseif method == 6 || method == 7
+        return ESP(; common..., tolerance=nothing, split_shape=Float64(rec[6]), order=Int(rec[7]),
+                   window_shape=Float64(rec[8]), alias_order=Int(rec[12]),
+                   continuity=:c2, influence=method == 6 ? :optimal : :deconvolution)
     end
     throw(ArgumentError("Unknown electrostatics method code $(method)."))
 end
@@ -354,9 +429,25 @@ function electrostatics_from_gsd(path::AbstractString; frame::Integer=-1)
     rec = read_gsd_log(path, "log/electrostatics/settings"; frame=frame)
     rec === nothing && return nothing
     exc = read_gsd_log(path, "log/electrostatics/exceptions"; frame=frame)
-    triples = exc === nothing ? () :
-              [(exc[3k - 2], exc[3k - 1], exc[3k]) for k in 1:(length(exc) ÷ 3)]
-    return electrostatics_from_settings(rec, triples)
+    lj_exc = read_gsd_log(path, "log/electrostatics/lj_exceptions"; frame=frame)
+    if lj_exc === nothing || isempty(lj_exc)
+        triples = exc === nothing ? () :
+                  [(exc[3k - 2], exc[3k - 1], exc[3k]) for k in 1:(length(exc) ÷ 3)]
+        return electrostatics_from_settings(rec, triples)
+    end
+    coul_map = Dict{Tuple{Int32,Int32},Float64}()
+    if exc !== nothing
+        for k in 1:(length(exc) ÷ 3)
+            coul_map[(Int32(exc[3k - 2]), Int32(exc[3k - 1]))] = Float64(exc[3k])
+        end
+    end
+    lj_map = Dict{Tuple{Int32,Int32},Float64}()
+    for k in 1:(length(lj_exc) ÷ 3)
+        lj_map[(Int32(lj_exc[3k - 2]), Int32(lj_exc[3k - 1]))] = Float64(lj_exc[3k])
+    end
+    allkeys = sort!(collect(union(keys(coul_map), keys(lj_map))))
+    quads = Tuple{Int32,Int32,Float64,Float64}[(k[1], k[2], get(coul_map, k, 1.0), get(lj_map, k, 1.0)) for k in allkeys]
+    return electrostatics_from_settings(rec, quads)
 end
 
 # -------------------------
@@ -553,13 +644,19 @@ function _tune_for_time(st::SimulationState{T}, force::ElectrostaticsForce; targ
         record!(f, r) = push!(candidates, (force=f, error=r.err, mesh=r.mesh, time_ms=_state_time_ms(st)))
         if force isa ESP
             eps_list = target .* (0.75 .^ (0:16))
-            P0 = esp_order_for_tolerance(target)
+            is_c2 = force.continuity === :c2
+            P0 = is_c2 ? c2_esp_order_for_tolerance(target) : esp_order_for_tolerance(target)
             Ps = orders === nothing ? (P0 - 1, P0, P0 + 1) : Tuple(orders)
             for P in Ps
                 P >= 3 || continue
                 for eps in eps_list
-                    shape = Electrostatics.prolate_shape_for_tolerance(eps / 2)
-                    P <= Electrostatics.max_prolate_order(shape) || continue
+                    if is_c2
+                        shape = Electrostatics.generalized_prolate_shape_for_tolerance(eps / 2, 3)
+                        P <= Electrostatics.max_c2_prolate_order(shape) || continue
+                    else
+                        shape = Electrostatics.prolate_shape_for_tolerance(eps / 2)
+                        P <= Electrostatics.max_prolate_order(shape) || continue
+                    end
                     f = _rebuild_force(force; tolerance=eps, split_shape=nothing, window_shape=nothing,
                                        order=P, mesh=nothing, mesh_spacing=nothing)
                     r = trial(f)

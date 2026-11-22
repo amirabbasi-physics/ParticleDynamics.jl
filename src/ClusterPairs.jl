@@ -30,7 +30,8 @@ using ..Definitions: periodic_delta, force_coordinate
 using ..Electrostatics
 const ES = Electrostatics
 
-export ClusterPairEngine, CoulombPolynomial, coulomb_polynomial, coulomb_reaction_field
+export ClusterPairEngine, CoulombPolynomial, coulomb_polynomial, coulomb_reaction_field,
+       DispersionPolynomial, dispersion_polynomial
 
 include("clusterpairs/PairFunctor.jl")
 include("clusterpairs/List.jl")

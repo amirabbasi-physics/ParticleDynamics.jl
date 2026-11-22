@@ -271,6 +271,7 @@ function _reset_interval_buffers!(sim)
     fill!(st.virial_tensor_accum, zero(T))
     fill!(st.virial_global_accum, zero(T))
     st.rigid_water === nothing || fill!(st.rigid_water.virial_accum, zero(T))
+    st.constraint_clusters === nothing || fill!(st.constraint_clusters.virial_accum, zero(T))
     if sim.lowlevel_integrator !== nothing
         SimulationCore.reset_bath_exchange_accumulators!(st, sim.lowlevel_integrator)
     else
@@ -315,8 +316,8 @@ function _thermodynamic_data(sim, obs::ThermodynamicObservable)
     potential = Filters.sum(st.Epot, st, filter)
     virial = _group_virial(st, filter, n, false)
     dof = dim * n
-    if st.rigid_water !== nothing
-        n == length(st.rx) || throw(ArgumentError("Rigid-water temperature requires a whole-system group"))
+    if st.rigid_water !== nothing || st.constraint_clusters !== nothing
+        n == length(st.rx) || throw(ArgumentError("Constrained temperature requires a whole-system group"))
         dof = SimulationCore.kinetic_dof(st)
     end
     temperature = dof == 0 ? zero(eltype(st.rx)) : (2 * kinetic / dof)
@@ -371,7 +372,7 @@ end
 # are rejected in `sample_observable`).
 function _group_virial(st::SimulationState, filter, n::Integer, accumulated::Bool)
     local_sum = Filters.sum(accumulated ? st.virial_accum : st.virial, st, filter)
-    if st.rigid_water !== nothing
+    if st.rigid_water !== nothing || st.constraint_clusters !== nothing
         n == length(st.rx) || return oftype(local_sum, NaN)
         local_sum += SimulationCore.constraint_virial_trace(st; accumulated)
     end
@@ -397,7 +398,7 @@ _observable_field_uses_virial(::Observable, ::Symbol) = false
 
 function _reject_subgroup_global_virial(sim, obs::Observable, fields)
     st = sim.state::SimulationState
-    (SimulationCore.has_global_virial(st) || st.rigid_water !== nothing) || return nothing
+    (SimulationCore.has_global_virial(st) || st.rigid_water !== nothing || st.constraint_clusters !== nothing) || return nothing
     hasproperty(obs, :group) || return nothing
     any(field -> _observable_field_uses_virial(obs, field), fields) || return nothing
     filter = _group_filter(sim, getfield(obs, :group))

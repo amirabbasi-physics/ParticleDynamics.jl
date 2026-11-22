@@ -27,7 +27,7 @@ also needs the dense list layout for its staged release path."""
 function external_supported(st)
     return (st.rz!==nothing ? st.box3!==nothing : st.box2!==nothing) && st.tag===nothing &&
         st.bonds===nothing && st.bonded===nothing && st.electrostatics===nothing &&
-        st.rigid_water===nothing && st.cluster===nothing &&
+        st.rigid_water===nothing && st.constraint_clusters===nothing && st.cluster===nothing &&
         (!st.coll_enabled || (st.nbh isa NL.NeighborMatrix && st.nonbonded_backend===:ell)) &&
         _max_skin(st)>0
 end

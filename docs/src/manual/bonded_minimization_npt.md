@@ -40,8 +40,9 @@ forces = Force[
 Every label must be assigned exactly once per section; missing or duplicate
 assignments are errors. Torsions and impropers require 3D. Invalid geometry
 (zero-length bonds, collinear torsion planes, FENE beyond `R0`) raises
-`DomainError` with the topology index. Exclusion and 1–4 scaling policies
-beyond the existing bonded-pair exclusion are not implemented yet.
+`DomainError` with the topology index. Per-pair 1–4 LJ and Coulomb scaling is supported on the `:cluster` backend
+via 4-tuple `(i, j, coul_scale, lj_scale)` exceptions or `set_lj_exceptions!`
+(see [Interactions](forces.md#Per-pair-1–4-LJ-and-Coulomb-scaling)).
 
 ```@docs
 ParticleDynamics.HarmonicBondForce
@@ -54,6 +55,29 @@ ParticleDynamics.OPLSDihedralForce
 ParticleDynamics.RyckaertBellemansDihedralForce
 ParticleDynamics.HarmonicImproperForce
 ParticleDynamics.PeriodicImproperForce
+```
+
+## Holonomic constraints and HMR
+
+Rigid three-site water (`attach_rigid_water!`) uses closed-form Miyamoto–Kollman
+SETTLE/RATTLE (with exact center-of-mass impulse conservation in state precision,
+plus optional `Float64` promotion) inside the fused GPU rigid-water integrator
+across NVE, CSVR, and BAOAB (Langevin Middle) runs —
+even in mixed solute + water systems.
+
+For solute bonds involving hydrogen (`X–H`, `X–H₂`, `X–H₃`, `X–H₄`, plus general
+fallback clusters), `ConstraintClusters` partitions the constraint graph into
+independent analytical register-resident `Float64` clusters and provides
+hydrogen mass repartitioning (HMR) helpers for `4 fs` production timesteps:
+
+```julia
+h_cons, remaining_bonds = ConstraintClusters.extract_hbond_constraints(
+    raw_bonds, masses; exclude_atoms=water_atoms,
+)
+masses_hmr = ConstraintClusters.apply_hmr(
+    masses, h_cons; hydrogen_mass=1.5, exclude_atoms=water_atoms,
+)
+attach_constraint_clusters!(st, h_cons; tolerance=1e-7, maxiter=50)
 ```
 
 ## Energy minimization
@@ -91,11 +115,15 @@ integrator = Integrator(dt=4e-3, scheme=BAOAB(), forces=forces,
 ```
 
 Pressure is in E/L³, compressibility in L³/E. Both barostats scale all
-coordinates with the cell and leave velocities unchanged. They currently
-require 3D, `scheme=BAOAB()` with one `Langevin` method on all particles at
-the barostat `kT`, no freezing or external potentials. Long-range
-electrostatics follow the cell: the mesh influence function, reciprocal
-virial and background term are recomputed at every cell change.
+coordinates with the cell and leave velocities unchanged. Both barostats run fully on-device inside CUDA graphs (including
+non-neutral charged systems under `StochasticCellRescaling`, where the uniform
+background energy `U_bg(V)` and virial `W_bg(V)` refresh dynamically on the
+device with zero graph recaptures). `MonteCarloBarostat` supports
+`:isotropic`, `:semiisotropic`, and `:z` coupling with BFS spanning-tree
+molecular center-of-mass scaling (`scale=:molecules`) to preserve rigid waters
+and `ConstraintClusters` exactly. Long-range electrostatics and lattice
+dispersion follow the cell: the mesh influence function, reciprocal virial, and
+background term update automatically at every cell change.
 Monte Carlo moves use a log-volume proposal with the `(N+1)` Jacobian;
 stochastic cell rescaling follows Bernetti & Bussi (2020) with a fresh virial
 at every event. `barostat_diagnostics(sim)` reports volume, acceptance and

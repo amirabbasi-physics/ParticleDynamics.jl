@@ -2,7 +2,83 @@
 
 All notable user-visible changes to this project will be documented in this file.
 
-## 0.7.0 — unreleased
+## 0.8.0 — 2026-11-22
+
+### Long-range electrostatics and lattice dispersion
+
+- `ESP` now accepts `continuity=:c2` (default `:c0`), using Slepian generalized
+  prolates (`(1 − x²)² φ(x)` for the radial split, `(1 − y²)³ φ(y)` for the
+  assignment window) so forces and force derivatives remain continuous across
+  both the real-space cutoff and grid-plane crossings.
+- New long-range `1/r⁶` lattice-dispersion solvers `DispersionESP` (C² prolate)
+  and `DispersionPME` (Essmann/Wennberg Gaussian), including the mandatory
+  `k = 0` energy and diagonal virial term, exclusion cancellation,
+  Lorentz–Berthelot pair-table support (C²-switched residual), device-resident
+  barostat refresh, GSD serialization (`dispersion_from_gsd`), and
+  `tune_dispersion`.
+- Co-gridded `ESP(continuity=:c2)` and `DispersionESP` automatically execute a
+  fused dual-mesh `(q, √c6)` pipeline (single spread, batched 2-field cuFFT,
+  single spectral solve, single gather) inside `DeviceEngine` CUDA graphs.
+- `LennardJones` and `set_vdw_modifier!` now support C² cutoff switches
+  `vdw_modifier=:force_switch` and `:potential_switch` (`switch_distance`) on
+  both `:ell` and `:cluster` backends.
+- Deterministic 64-bit fixed-point slot force accumulation on `Float32`
+  cluster-pair runs (`ClusterPairList(force_accumulation=:fixed64)`,
+  `set_force_accumulation!`), eliminating schedule-dependent atomic rounding.
+
+### Biomolecular force-field and ensemble parity
+
+- Per-pair 1–4 Lennard-Jones and Coulomb scaling on the `:cluster` backend via
+  4-tuple `(i, j, coul_scale, lj_scale)` exceptions in `attach_electrostatics!`
+  or `set_lj_exceptions!`, with exact `DispersionESP` out-of-list cancellation
+  and GSD round-trip serialization.
+- Closed-form Miyamoto–Kollman SETTLE/RATTLE for rigid three-site water
+  (`attach_rigid_water!`) with exact center-of-mass linear impulse conservation
+  in state precision (plus opt-in `Float64` promotion), integrated into the
+  fused GPU rigid-water step for NVE, single-bath CSVR, and constrained BAOAB
+  (Langevin Middle) in both pure water and mixed solute + water systems.
+- General analytical holonomic solute constraints (`ConstraintClusters`,
+  `attach_constraint_clusters!`) for `X–H`, `X–H₂`, `X–H₃`, and `X–H₄` clusters
+  with iterative SHAKE/RATTLE fallback, plus `extract_hbond_constraints` and
+  `apply_hmr` helpers for `4 fs` hydrogen mass repartitioning (HMR) runs.
+- Non-neutral device-resident `StochasticCellRescaling` NPT barostat with
+  dynamic GPU refresh of uniform-background energy `U_bg(V)` and diagonal virial
+  `W_bg(V)` (zero CUDA graph recaptures), and device-resident
+  `MonteCarloBarostat` (`:isotropic`, `:semiisotropic`, `:z`) with BFS
+  molecular center-of-mass scaling (`scale=:molecules`) preserving rigid waters
+  and `ConstraintClusters`.
+
+### GPU performance (RTX 3090, `steps/s`)
+
+- Super-cluster shared-memory mesh spreading and 1-thread/atom unrolled SMEM
+  mesh gathering (with automatic mesh-density fallback to strided 16-lane
+  kernels on sparse meshes).
+- Fused mixed solute + rigid-water integration, single-pass grouped bonded
+  forces, 1D shared-memory Lorentz–Berthelot pair tables (`ntypes > 16`),
+  `Int32` periodic box-fraction slot coordinates with block-shared `inv(L)`,
+  FTZ `rsqrt` + SMEM prefolding + unified cutoff select + even/odd Horner
+  evaluation, warp-level cutoff tile skip with `maxregs=64` plain / `half4`
+  `maxregs=96` sampled pair kernels, 256-thread 4-slice pruning + SMEM-cached
+  bounding-box search, and unconditional `:prune`/`:build` CUDA graphs for
+  host-scheduled intervals.
+- Measured 5-pair speedups on an RTX 3090 (`monty`, `steps/s`) over the initial
+  C²/dispersion baseline (`249cc22`): `dhfr` `+55.3%` (`4,950.6 steps/s`,
+  `0.90 nm`) / `+52.4%` (`5,009.0 steps/s`, `0.70 nm` LJPME), `tyk2` `+54.4%`
+  (`2,655.6`) / `+45.5%` (`2,767.8`), `bace` `+52.0%` (`2,046.0`) / `+49.2%`
+  (`2,116.5`), `apoa1` `+48.6%` (`1,500.7`) / `+48.6%` (`1,520.9`),
+  `water_100k` `+31.6%` (`1,617.8`) / `+34.4%` (`1,757.6`), `spce_30k` `+21.2%`
+  (`4,483.6`), `slab_15k` `+7.4%` (`6,273.0`), and `nacl_10k` `+0.5%`
+  (`8,894.0`).
+
+### Fixed
+
+- Compatibility with `CUDA.jl` 6.5+: `CUDA.capture` now passes `mode=` (falling
+  back to `flags=` on older 6.x releases), eliminating deprecation warnings in
+  graph capture.
+- Added `Dates`, `Statistics`, and `TOML` to `Project.toml` `[extras]` and
+  `[targets] test` for clean sandboxed `Pkg.test()` on Julia 1.11/1.12.
+
+## 0.7.0 — 2026-11-16
 
 ### Compatibility and documentation
 

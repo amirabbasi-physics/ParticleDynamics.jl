@@ -14,10 +14,12 @@
 
 const RWC=RigidWaterConstraints
 
-struct RigidWaterFeature{W,U,V} <: EngineFeature
-    ws::W        # RigidWaterConstraints.WaterWorkspace (state-owned)
-    unwrap::U    # unwrapped coordinates (state-owned) or nothing
-    vcons::V     # N×6 constraint virial rows (first atom of each water), engine-owned
+struct RigidWaterFeature{W,U,V,SI,SM} <: EngineFeature
+    ws::W             # RigidWaterConstraints.WaterWorkspace (state-owned)
+    unwrap::U         # unwrapped coordinates (state-owned) or nothing
+    vcons::V          # N×6 constraint virial rows (first atom of each water), engine-owned
+    solute_ids::SI    # CuVector{Int32}: atom indices 1..N not in any rigid water (empty for pure water)
+    solute_imass::SM  # CuVector{T}: per-solute-atom inv(mass) (empty for pure water)
 end
 
 function make_feature(::Type{RigidWaterFeature},st::SC.SimulationState{T},spec) where {T}
@@ -25,11 +27,28 @@ function make_feature(::Type{RigidWaterFeature},st::SC.SimulationState{T},spec) 
     ws=st.rigid_water.workspace
     RWC.save_reference!(ws,st.rx,st.ry,st.rz)   # the first drift's reference (current positions)
     unwrap=st.rx_unwrap===nothing ? nothing : (st.rx_unwrap,st.ry_unwrap,st.rz_unwrap)
-    return RigidWaterFeature(ws,unwrap,CUDA.zeros(T,length(st.rx),6))
+    N=length(st.rx); nw=length(ws.atoms)
+    if 3*nw==N
+        solute_ids=CuVector{Int32}(undef,0)
+        solute_imass=CuVector{T}(undef,0)
+    else
+        in_w=Array(st.rigid_water.in_water)
+        sids=Int32[Int32(i) for i in 1:N if !in_w[i]]
+        im_h=if st.inv_mass_particle===nothing
+            inv_m=st.mass>zero(T) ? inv(T(st.mass)) : zero(T)
+            fill(inv_m,length(sids))
+        else
+            im_all=Array(st.inv_mass_particle)
+            T[im_all[i] for i in sids]
+        end
+        solute_ids=CuVector{Int32}(sids)
+        solute_imass=CuVector{T}(im_h)
+    end
+    return RigidWaterFeature(ws,unwrap,CUDA.zeros(T,N,6),solute_ids,solute_imass)
 end
 feature_signature(::Type{RigidWaterFeature},st,spec)=st.rigid_water===nothing ? nothing :
     (pointer(st.rigid_water.workspace.atoms),st.rigid_water.workspace.lengths2,st.rigid_water.workspace.tolerance,
-     st.rigid_water.workspace.maxiter)
+     st.rigid_water.workspace.maxiter,RWC.SETTLE_F64[])
 device_part(f::RigidWaterFeature)=(vcons=f.vcons,)
 constrained_dof(f::RigidWaterFeature)=3*length(f.ws.atoms)
 
@@ -52,7 +71,8 @@ function after_position!(run,f::RigidWaterFeature;midpoint::Bool=false,launch::B
     T=eltype(run.r[1]); ws=f.ws; n=length(ws.atoms)
     u=f.unwrap===nothing ? run.r : f.unwrap
     args=(ws.atoms,ws.inverse_masses,ws.reference,ws.status,run.r...,run.v...,u...,_box3(run),ws.lengths2,
-          ws.tolerance,ws.maxiter,T(run.dt),Val(f.unwrap!==nothing))
+          ws.lengths2_f64,ws.settle,ws.tolerance,ws.maxiter,T(run.dt),inv(Float64(T(run.dt))),
+          Val(f.unwrap!==nothing),Val(RWC.SETTLE_F64[]))
     _feature_launch!(run,RWC._shake_water_kernel!,args,n;launch,threads=128)
     _latch_status!(run,f;launch)
     return nothing
@@ -61,8 +81,12 @@ end
 constrains_velocities(::RigidWaterFeature)=true
 function constrain_velocities!(run,f::RigidWaterFeature;launch::Bool=true)
     ws=f.ws
-    _feature_launch!(run,RWC._rattle_water_kernel!,(ws.atoms,ws.inverse_masses,ws.status,run.r...,run.v...,_box3(run)),
-        length(ws.atoms);launch,threads=128)
+    th=run.thermostat
+    write_ekin=th isa LangevinData
+    ekin=write_ekin ? th.Ekin : run.v[1]
+    args=(ws.atoms,ws.inverse_masses,ws.status,run.r...,run.v...,ekin,_box3(run),ws.settle,
+          Val(write_ekin),Val(RWC.SETTLE_F64[]))
+    _feature_launch!(run,RWC._rattle_water_kernel!,args,length(ws.atoms);launch,threads=128)
     _latch_status!(run,f;launch)
     return nothing
 end

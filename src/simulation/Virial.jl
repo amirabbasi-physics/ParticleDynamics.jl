@@ -21,7 +21,7 @@ virial_components(st::SimulationState) =
 True while a term without a per-particle virial decomposition (the
 reciprocal-space electrostatic tensor) contributes to `st.virial_global`.
 """
-has_global_virial(st::SimulationState) = st.electrostatics !== nothing
+has_global_virial(st::SimulationState) = st.electrostatics !== nothing || st.dispersion !== nothing
 
 """
     global_virial_trace(st; accumulated=false)
@@ -74,7 +74,7 @@ Rigid-water contributions are recomputed from current coordinates, velocities
 and conservative forces when sampled; they are not stored in `st.virial`.
 """
 function virial_tensor(st::SimulationState{T}; part::Symbol=:total, accumulated::Bool=false) where {T<:AbstractFloat}
-    st.rigid_water !== nothing && !accumulated && part === :total &&
+    (st.rigid_water !== nothing || st.constraint_clusters !== nothing) && !accumulated && part === :total &&
         evaluate_configuration!(st, EvaluationRequest(virial=true))
     comps = if part === :reciprocal
         Array(accumulated ? st.virial_global_accum : st.virial_global)
@@ -84,7 +84,7 @@ function virial_tensor(st::SimulationState{T}; part::Symbol=:total, accumulated:
             (c .+= Array(accumulated ? st.virial_global_accum : st.virial_global))
         c
     end
-    if part === :total && st.rigid_water !== nothing
+    if part === :total && (st.rigid_water !== nothing || st.constraint_clusters !== nothing)
         comps .+= _constraint_virial_components(st; accumulated)
     end
     if st.rz === nothing
@@ -191,9 +191,10 @@ tensor. `st.virial` remains the scalar per-particle trace of the
 configurational virial tensor for backward compatibility.
 """
 function accumulate_virial!(st::SimulationState{T}) where {T<:AbstractFloat}
-    if st.rigid_water !== nothing
+    if st.rigid_water !== nothing || st.constraint_clusters !== nothing
         evaluate_configuration!(st, EvaluationRequest(virial=true))
-        _constraint_virial_buffer(st)
+        st.rigid_water === nothing || _constraint_virial_buffer(st)
+        st.constraint_clusters === nothing || _cluster_virial_buffer(st)
     end
     N = length(st.virial)
     threads = min(256, N)
@@ -207,5 +208,6 @@ function accumulate_virial!(st::SimulationState{T}) where {T<:AbstractFloat}
     end
     has_global_virial(st) && (st.virial_global_accum .+= st.virial_global)
     st.rigid_water === nothing || (st.rigid_water.virial_accum .+= st.rigid_water.virial)
+    st.constraint_clusters === nothing || (st.constraint_clusters.virial_accum .+= st.constraint_clusters.virial)
     return nothing
 end

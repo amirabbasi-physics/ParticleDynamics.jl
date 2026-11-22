@@ -63,7 +63,10 @@ function attach_bonded_terms!(st::SimulationState, terms::BondedForces.BondedTer
         eltype(fam.lfx) == eltype(st.rx) || throw(ArgumentError("bonded table $(fam.name) precision does not match the state"))
     end
     # Tables hold build-time particle ids; sorted states map them through `tag`/`slot_of`.
-    st.bonded = isempty(terms) ? nothing : terms
+    # Exclude any bond pairs already constrained by attached ConstraintClusters.
+    filtered = st.constraint_clusters === nothing ? terms :
+        _filter_bonded_terms(terms, st.constraint_clusters.constrained_pairs, length(st.rx))
+    st.bonded = (filtered === nothing || isempty(filtered)) ? nothing : filtered
     invalidate_forces!(st)
     return st
 end
@@ -127,7 +130,7 @@ function total_configurational_virial(st::SimulationState)
         g = Array(st.virial_global)
         comps = ntuple(c -> comps[c] + Float64(g[c]), ncomp)
     end
-    if st.rigid_water !== nothing
+    if st.rigid_water !== nothing || st.constraint_clusters !== nothing
         rigid = _constraint_virial_components(st)
         comps = ntuple(c -> comps[c] + rigid[c], ncomp)
     end

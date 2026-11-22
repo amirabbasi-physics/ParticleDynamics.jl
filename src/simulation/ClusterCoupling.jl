@@ -34,8 +34,11 @@ function set_nonbonded_backend!(st::SimulationState{T}, backend::Symbol;
     backend in (:ell, :cluster) || throw(ArgumentError("nonbonded backend must be :ell or :cluster."))
     # charged states may use the dense list when the solver has no Coulomb exceptions
     # (excluded pairs are corrected on the cluster backend only)
-    backend === :ell && st.electrostatics !== nothing && length(st.electrostatics.exj) > 0 &&
-        throw(ArgumentError("long-range electrostatics with Coulomb exceptions run on the cluster-pair backend only."))
+    backend === :ell && st.electrostatics !== nothing &&
+        (length(st.electrostatics.exj) > 0 || !isempty(st.electrostatics.lj_exceptions)) &&
+        throw(ArgumentError("long-range electrostatics with pair exceptions run on the cluster-pair backend only."))
+    backend === :ell && !isempty(st.lj_exceptions) &&
+        throw(ArgumentError("per-pair LJ exceptions run on the cluster-pair backend only."))
     if backend === :cluster
         _cluster_supported(st)
         cfg = st.cluster_config
@@ -88,6 +91,12 @@ function _cluster_supported(st::SimulationState)
     # collision counting: the device engine keeps contact rows for it
     st.nb_kind in (NB_KIND_LJ, NB_KIND_WCA, NB_KIND_NONE) ||
         throw(ArgumentError("The cluster-pair backend supports LJ, WCA or no vdW term; soft repulsion runs on the :ell backend (without electrostatics)."))
+    if st.vdw_modifier in (:force_switch, :potential_switch)
+        st.nb_kind == NB_KIND_LJ ||
+            throw(ArgumentError("vdw_modifier=:$(st.vdw_modifier) applies to Lennard-Jones states only."))
+        st.sigma_particle === nothing ||
+            throw(ArgumentError("vdw_modifier=:$(st.vdw_modifier) does not support per-particle mixed σ on the cluster-pair backend."))
+    end
     return nothing
 end
 
@@ -113,14 +122,17 @@ function _cluster_lj_table(st::SimulationState{T}) where {T}
         sig = fill(Float64(p.σ), n, n); eps = fill(Float64(p.ϵ), n, n); rc = fill(rcu, n, n)
     end
     rmax = maximum(Float64(rc[a, b]) for a in axes(rc, 1), b in axes(rc, 2) if eps[a, b] != 0; init=0.0)
-    return (table=ClusterPairs.lj_type_table(sig, eps, rc; T=T, shift=_lj_shifted(st), wca), ntypes=size(sig, 1)), rmax
+    sh = _lj_shifted(st)
+    return (table=ClusterPairs.lj_type_table(sig, eps, rc; T=T, shift=sh, wca), ntypes=size(sig, 1),
+            sigma=sig, epsilon=eps, rcut=rc, shift=sh, wca=wca), rmax
 end
 
 # The box is not part of the key: a box change (set_box!, barostats) only
 # rebuilds the list, which `update_list!` does when the box differs.
 function _cluster_source(st::SimulationState)
-    return (st.electrostatics, st.nb_kind, st.pair_lj, st.sigma_pair, st.epsilon_pair, st.rcut_pair,
-            st.cluster_config, st.vdw_modifier, st.bonds, st.exclude_bonded, st.typeid, st.sigma_particle, st.rcut_factor)
+    return (st.electrostatics, st.dispersion, st.nb_kind, st.pair_lj, st.sigma_pair, st.epsilon_pair, st.rcut_pair,
+            st.cluster_config, st.vdw_modifier, st.bonds, st.exclude_bonded, st.typeid, st.sigma_particle, st.rcut_factor,
+            st.vdw_switch_distance, st.force_accumulation, ClusterPairs.LB_SHARED[], st.lj_exceptions)
 end
 
 _same_source(a, b) = length(a) == length(b) && all(x -> x[1] === x[2] || (isbits(x[1]) && x[1] == x[2]), zip(a, b))
@@ -148,21 +160,45 @@ function _cluster_engine!(st::SimulationState{T}) where {T}
         selfc = Float64(s.selfc)
         length(s.exj) > 0 && (exceptions = (s.exo, s.exj, s.exs))
     end
+    dispersion = nothing
+    dselfc = 0.0
+    if st.dispersion !== nothing
+        dsp = st.dispersion
+        dispersion = ClusterPairs.dispersion_polynomial(dsp.spec.split; T=T, cutoff=dsp.spec.real_cutoff,
+                                                        lb_switch_fraction=dsp.spec.lb_switch_fraction)
+        dselfc = Float64(dsp.selfc)
+    end
+    ljsw = ClusterPairs.no_lj_switch(T)
+    if st.vdw_modifier in (:force_switch, :potential_switch)
+        lj === nothing && throw(ArgumentError("vdw_modifier=:$(st.vdw_modifier) needs a Lennard-Jones term."))
+        rcs = unique(Float64(e[3]) for e in lj.table if e[3] > 0 && (e[1] != 0 || e[2] != 0))
+        length(rcs) <= 1 || throw(ArgumentError(
+            "vdw_modifier=:$(st.vdw_modifier) on the cluster-pair backend needs one Lennard-Jones cutoff for all pairs."))
+        ljsw = ClusterPairs.lj_cluster_switch(T, st.vdw_switch_distance, sqrt(isempty(rcs) ? rlj^2 : rcs[1]), st.vdw_modifier)
+    end
     rmax = max(rlj, rcoul)
     rmax > 0 || throw(ArgumentError("The cluster-pair backend needs a vdW term or an electrostatics solver."))
-    # Bond exclusions of the vdW term: one tile mask for the bonded pairs and the
-    # Coulomb exceptions, with corrections for what the shared mask removes beyond them.
+    # Bond exclusions and per-pair LJ scaling: one tile mask shared with the
+    # Coulomb exceptions, with per-pair (coul_scale, lj_scale) CSR rows.
+    lj_exc = _merged_lj_exceptions(st)
+    has_bonded_excl = st.bonds !== nothing && st.exclude_bonded
     lj_excluded = false
     corrections = nothing
-    if lj !== nothing && st.bonds !== nothing && st.exclude_bonded
-        exceptions, corrections = ClusterPairs.bond_exclusion_rows(T, length(st.rx), _bond_pairs(st.bonds, _slot_of!(st)),
-            s === nothing ? () : _exception_pairs(s); coulomb=s !== nothing, typ=st.typeid)
+    if lj !== nothing && (has_bonded_excl || !isempty(lj_exc))
+        slot_of = _slot_of!(st)
+        bonded_slots = has_bonded_excl ? _bond_pairs(st.bonds, slot_of) : Tuple{Int32,Int32}[]
+        coul_slots = s === nothing ? () : _exception_pairs(s)
+        lj_slots = _map_exception_pairs(lj_exc, slot_of)
+        exceptions, corrections = ClusterPairs.bond_exclusion_rows(T, length(st.rx), bonded_slots, coul_slots;
+            coulomb=s !== nothing, typ=st.typeid, lj_exceptions=lj_slots)
         lj_excluded = true
     end
     st.cluster = ClusterPairs.ClusterPairEngine(T, length(st.rx), st.box3; lj=lj, coulomb=coulomb, selfc=selfc,
                                                 rmax=rmax, skin=cfg.skin, prune_buffer=cfg.prune_buffer,
                                                 exceptions=exceptions, lj_excluded=lj_excluded,
-                                                corrections=corrections, source=src)
+                                                corrections=corrections, source=src,
+                                                dispersion=dispersion, dselfc=dselfc, ljsw=ljsw,
+                                                force_accumulation=st.force_accumulation)
     nl, np = get(cfg, :intervals, (0, 0))
     st.cluster.list.nstlist = Int32(nl); st.cluster.list.nstprune = Int32(np)
     return st.cluster
@@ -180,3 +216,71 @@ function _exception_pairs(s)
     o = Array(s.exo); js = Array(s.exj); ss = Array(s.exs)
     return [(i, Int(js[p]), Float64(ss[p])) for i in 1:length(o)-1 for p in o[i]:(o[i + 1] - 1) if i < js[p]]
 end
+
+function _map_exception_pairs(pairs, slot_of)
+    isempty(pairs) && return Tuple{Int32,Int32,Float64}[]
+    slot_of === nothing && return copy(pairs)
+    s = Array(slot_of)
+    return Tuple{Int32,Int32,Float64}[(Int32(s[i]), Int32(s[j]), sc) for (i, j, sc) in pairs]
+end
+
+function _merged_lj_exceptions(st::SimulationState)
+    e_lj = st.electrostatics === nothing ? Tuple{Int32,Int32,Float64}[] : st.electrostatics.lj_exceptions
+    s_lj = st.lj_exceptions
+    isempty(e_lj) && return s_lj
+    isempty(s_lj) && return e_lj
+    merged = Dict{Tuple{Int32,Int32},Float64}()
+    for (i, j, sc) in e_lj
+        merged[(i, j)] = sc
+    end
+    for (i, j, sc) in s_lj
+        k = (i, j)
+        if haskey(merged, k) && merged[k] != sc
+            throw(ArgumentError("LJ exception pair $(k) has conflicting scales $(merged[k]) (electrostatics) and $(sc) (state)."))
+        end
+        merged[k] = sc
+    end
+    return sort!(Tuple{Int32,Int32,Float64}[(k[1], k[2], sc) for (k, sc) in merged])
+end
+
+"""
+    set_lj_exceptions!(st, exceptions) -> st
+
+Set per-pair Lennard-Jones scaling exceptions on a 3D state. Each entry is
+`(i, j)` (full exclusion, scale `0.0`) or `(i, j, lj_scale)` in build-time
+particle ids (`0 ≤ lj_scale`; entries with `lj_scale == 1` are dropped).
+When non-empty, switches the state to the `:cluster` nonbonded backend.
+"""
+function set_lj_exceptions!(st::SimulationState{T}, exceptions) where {T}
+    N = length(st.rx)
+    exc = Electrostatics.normalize_lj_exceptions(exceptions, N)
+    if !isempty(exc)
+        _is_3d(st) || throw(ArgumentError("Per-pair LJ exceptions support 3D periodic boxes only."))
+        if st.nonbonded_backend !== :cluster
+            _cluster_supported(st)
+            rmax = max(_cluster_lj_table(st)[2],
+                       st.electrostatics === nothing ? 0.0 : Float64(st.electrostatics.spec.real_cutoff))
+            set_nonbonded_backend!(st, :cluster)
+            skin = min(st.cluster_config.skin, max(0.999 * (minimum(Float64.(st.box3)) / 2 - rmax), 0.0))
+            st.cluster_config = merge(st.cluster_config, (auto=true, skin=skin, prune_buffer=min(st.cluster_config.prune_buffer, skin)))
+        end
+    end
+    _drop_engine!(st.engine, st)
+    st.lj_exceptions = exc
+    if isempty(exc)
+        cfg = st.cluster_config
+        (cfg !== nothing && get(cfg, :auto, false) && st.electrostatics === nothing && st.dispersion === nothing) &&
+            set_nonbonded_backend!(st, :ell)
+    end
+    st.cluster = nothing
+    invalidate_forces!(st)
+    return st
+end
+
+"""
+    lj_exceptions(st) -> Vector{Tuple{Int32,Int32,Float64}}
+
+Copy of the state's per-pair Lennard-Jones scaling exceptions `(i, j, lj_scale)`
+in build-time particle ids.
+"""
+lj_exceptions(st::SimulationState) = copy(st.lj_exceptions)
