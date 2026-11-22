@@ -213,6 +213,7 @@ function refresh_geometry!(s::ElectrostaticsSolver{T}, box::NTuple{3,<:Real}) wh
     copyto!(s.ws.Vc, T.(V64))
     CUDA.unsafe_free!(G64)
     CUDA.unsafe_free!(V64)
+    delete!(_INFLUENCE_CACHE, s)
     _refresh_background!(s)
     return s
 end

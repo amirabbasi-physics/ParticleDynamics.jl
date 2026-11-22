@@ -188,13 +188,23 @@ struct ProlateDispersionSpectral{V}
     w_dphi::V
 end
 
-struct TabulatedDispersionSpectral{V}
+struct TabulatedDispersionSpectral{VT,VE}
     rc::Float64
     du::Float64
-    g::V
-    dg::V
-    exact::ProlateDispersionSpectral{V}
+    g::VT
+    dg::VT
+    exact::ProlateDispersionSpectral{VE}
 end
+
+struct FastTabulatedDispersionSpectral32{V}
+    rc::Float32
+    inv_du::Float32
+    rc_inv_du::Float32
+    gpk0::Float32
+    gd::V
+end
+
+@inline spectral_g_only(s, k) = spectral_g(s, k)[1]
 
 @inline function spectral_g(s::GaussianDispersionSpectral, k::Float64)
     u = k / (2.0 * s.beta)
@@ -206,7 +216,56 @@ end
     gpk = 0.5 * (pi * sqrt(pi)) * s.beta * (u * sqrt(pi) * erfc_u - eu)
     return g, gpk
 end
-@inline spectral_g(s::GaussianDispersionSpectral, k::Float32) = map(Float32, spectral_g(s, Float64(k)))
+
+@inline function _gauss_disp_f32_factors(u::Float32)
+    u2 = u * u
+    u2 > 85.0f0 && return 0.0f0, 0.0f0
+    eu = exp(-u2)
+    if u >= 2.2f0
+        t = 0.5f0 / u2
+        d = 0.0f0
+        # 14-term continued fraction for √π u erfcx(u) = (1 + d) / (1 + d + t): cancellation-free
+        d = (14.0f0 * t) / (1.0f0 + d)
+        d = (13.0f0 * t) / (1.0f0 + d)
+        d = (12.0f0 * t) / (1.0f0 + d)
+        d = (11.0f0 * t) / (1.0f0 + d)
+        d = (10.0f0 * t) / (1.0f0 + d)
+        d = (9.0f0 * t) / (1.0f0 + d)
+        d = (8.0f0 * t) / (1.0f0 + d)
+        d = (7.0f0 * t) / (1.0f0 + d)
+        d = (6.0f0 * t) / (1.0f0 + d)
+        d = (5.0f0 * t) / (1.0f0 + d)
+        d = (4.0f0 * t) / (1.0f0 + d)
+        d = (3.0f0 * t) / (1.0f0 + d)
+        d = (2.0f0 * t) / (1.0f0 + d)
+        inv_den = 1.0f0 / (1.0f0 + d + t)
+        return eu * (d + t) * inv_den, -eu * t * inv_den
+    end
+    erfc_u = _erfc(u)
+    sp = Float32(sqrt(pi))
+    f = muladd(muladd(-2.0f0, u2, 1.0f0), eu, 2.0f0 * (u2 * u) * sp * erfc_u)
+    df = muladd(u * sp, erfc_u, -eu)
+    return f, df
+end
+
+@inline function spectral_g(s::GaussianDispersionSpectral, k::Float32)
+    beta = Float32(s.beta)
+    u = k / (2.0f0 * beta)
+    f, df = _gauss_disp_f32_factors(u)
+    pi_sp = Float32(pi * sqrt(pi))
+    pref = (pi_sp / 3.0f0) * (beta * beta * beta)
+    g = pref * f
+    gpk = (0.5f0 * pi_sp) * beta * df
+    return g, gpk
+end
+
+@inline function spectral_g_only(s::GaussianDispersionSpectral, k::Float32)
+    beta = Float32(s.beta)
+    u = k / (2.0f0 * beta)
+    f, _ = _gauss_disp_f32_factors(u)
+    pref = Float32(pi * sqrt(pi) / 3.0) * (beta * beta * beta)
+    return pref * f
+end
 
 @inline function spectral_g(s::ProlateDispersionSpectral, k::Float64)
     g0, gpk0 = spectral_g(GaussianDispersionSpectral(s.beta_ref), k)
@@ -239,14 +298,70 @@ end
     j >= length(s.g) - 1 && return spectral_g(s.exact, k)
     θ = t - j; θ2 = θ * θ; θ3 = θ2 * θ
     @inbounds begin
-        g0 = s.g[j + 1]; g1 = s.g[j + 2]; d0 = s.dg[j + 1] * s.du; d1 = s.dg[j + 2] * s.du
+        g0 = Float64(s.g[j + 1]); g1 = Float64(s.g[j + 2])
+        d0 = Float64(s.dg[j + 1]) * s.du; d1 = Float64(s.dg[j + 2]) * s.du
     end
     g = (2θ3 - 3θ2 + 1) * g0 + (θ3 - 2θ2 + θ) * d0 + (-2θ3 + 3θ2) * g1 + (θ3 - θ2) * d1
     dg_du = ((6θ2 - 6θ) * g0 + (3θ2 - 4θ + 1) * d0 + (-6θ2 + 6θ) * g1 + (3θ2 - 2θ) * d1) / s.du
     gpk = k > 1e-12 ? (dg_du * s.rc / k) : spectral_g(s.exact, k)[2]
     return g, gpk
 end
-@inline spectral_g(s::TabulatedDispersionSpectral, k::Float32) = map(Float32, spectral_g(s, Float64(k)))
+
+@inline function spectral_g(s::TabulatedDispersionSpectral, k::Float32)
+    rc = Float32(s.rc); du = Float32(s.du); inv_du = 1.0f0 / du
+    t = (k * rc) * inv_du
+    j = unsafe_trunc(Int32, t)
+    j >= Int32(length(s.g) - 1) && return map(Float32, spectral_g(s.exact, Float64(k)))
+    θ = t - Float32(j)
+    @inbounds begin
+        g0 = Float32(s.g[j + Int32(1)]); g1 = Float32(s.g[j + Int32(2)])
+        d0 = Float32(s.dg[j + Int32(1)]) * du; d1 = Float32(s.dg[j + Int32(2)]) * du
+    end
+    dg = g1 - g0
+    a2 = muladd(3.0f0, dg, -muladd(2.0f0, d0, d1))
+    a3 = muladd(-2.0f0, dg, d0 + d1)
+    g = muladd(θ, muladd(θ, muladd(θ, a3, a2), d0), g0)
+    dg_dθ = muladd(θ, muladd(3.0f0 * θ, a3, 2.0f0 * a2), d0)
+    gpk = k > 1.0f-12 ? ((dg_dθ * inv_du) * rc / k) : Float32(spectral_g(s.exact, Float64(k))[2])
+    return g, gpk
+end
+
+@inline function spectral_g_only(s::FastTabulatedDispersionSpectral32, k::Float32)
+    t = k * s.rc_inv_du
+    j = unsafe_trunc(Int32, t)
+    j >= Int32(length(s.gd) - 1) && return 0.0f0
+    θ = t - Float32(j)
+    @inbounds begin
+        p0 = s.gd[j + Int32(1)]
+        p1 = s.gd[j + Int32(2)]
+    end
+    g0 = p0[1]; d0 = p0[2]
+    g1 = p1[1]; d1 = p1[2]
+    dg = g1 - g0
+    a2 = muladd(3.0f0, dg, -muladd(2.0f0, d0, d1))
+    a3 = muladd(-2.0f0, dg, d0 + d1)
+    return muladd(θ, muladd(θ, muladd(θ, a3, a2), d0), g0)
+end
+
+@inline function spectral_g(s::FastTabulatedDispersionSpectral32, k::Float32)
+    t = k * s.rc_inv_du
+    j = unsafe_trunc(Int32, t)
+    j >= Int32(length(s.gd) - 1) && return 0.0f0, 0.0f0
+    θ = t - Float32(j)
+    @inbounds begin
+        p0 = s.gd[j + Int32(1)]
+        p1 = s.gd[j + Int32(2)]
+    end
+    g0 = p0[1]; d0 = p0[2]
+    g1 = p1[1]; d1 = p1[2]
+    dg = g1 - g0
+    a2 = muladd(3.0f0, dg, -muladd(2.0f0, d0, d1))
+    a3 = muladd(-2.0f0, dg, d0 + d1)
+    g = muladd(θ, muladd(θ, muladd(θ, a3, a2), d0), g0)
+    dg_dθ = muladd(θ, muladd(3.0f0 * θ, a3, 2.0f0 * a2), d0)
+    gpk = k > 1.0f-6 ? ((dg_dθ * s.rc_inv_du) / k) : s.gpk0
+    return g, gpk
+end
 
 function _dispersion_table_kernel!(gt, dgt, exact::ProlateDispersionSpectral, rc::Float64, du::Float64)
     j = (blockIdx().x - 1) * blockDim().x + threadIdx().x
@@ -256,5 +371,16 @@ function _dispersion_table_kernel!(gt, dgt, exact::ProlateDispersionSpectral, rc
     g, gpk = spectral_g(exact, max(k, 1e-12))
     @inbounds gt[j] = g
     @inbounds dgt[j] = (gpk * k) / rc
+    return
+end
+
+function _dispersion_table_f32_kernel!(gd, exact::ProlateDispersionSpectral, rc::Float64, du::Float64)
+    j = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    j > length(gd) && return
+    u = Float64(j - Int32(1)) * du
+    k = u / rc
+    g, gpk = spectral_g(exact, max(k, 1e-12))
+    dg_du = (gpk * k) / rc
+    @inbounds gd[j] = (Float32(g), Float32(dg_du * du))
     return
 end
