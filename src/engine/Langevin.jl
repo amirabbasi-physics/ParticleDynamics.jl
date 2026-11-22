@@ -46,7 +46,13 @@ struct LangevinData{T,V<:CuArray{T,1},I,F}
     cT::V                      # precomputed c in T (empty for GJF)
     rrT::V                     # precomputed rr in T (empty for GJF)
     wconsts::WaterBaoabConsts  # uniform rigid-water scalar BAOAB parameters
+    track_thermo::Bool         # false for baoab_fast (omits per-step dU/dq accumulation)
 end
+LangevinData(scheme::UInt8, f0, gamma::V, noise::V, dq::V, dU::V, Ekin::V, tags, seed::UInt64,
+             c64::CuVector{Float64}, rr64::CuVector{Float64}, cT::V, rrT::V,
+             wconsts::WaterBaoabConsts) where {T,V<:CuArray{T,1}} =
+    LangevinData{T,V,typeof(tags),typeof(f0)}(scheme, f0, gamma, noise, dq, dU, Ekin, tags, seed,
+                                              c64, rr64, cT, rrT, wconsts, true)
 
 @inline _noise_id(tags::Nothing,i)=i
 @inline _noise_id(tags,i)=@inbounds tags[i]

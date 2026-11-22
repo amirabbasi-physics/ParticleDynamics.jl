@@ -86,7 +86,7 @@ using .Thermostats: AbstractThermostat, ThermostatState,
 using .SimulationCore: SimulationState, build_simulation, step!, step_graph!, step_many!, sync_unwrapped!, invalidate_forces!, accumulate_virial!, virial_components, virial_tensor
 using .SimulationCore: collect_step_observables, reset_bath_exchange_accumulators!
 using .SimulationCore: IntegratorSpec, VVSpec, BAOABSpec, BAOASpec, GSMSpec, BrownianSpec, EMSpec, NVESpec, NHCParams, NHCSpec, CSVRParams, CSVRSpec
-using .SimulationCore: velocityverlet, baoab, baoa, gsm, eulerheun, eulermaruyama, nve, nosehooverchain, csvr
+using .SimulationCore: velocityverlet, baoab, baoab_fast, baoa, gsm, eulerheun, eulermaruyama, nve, nosehooverchain, csvr
 using .SimulationCore: AbstractExternalPotential, external_forces!, attach_external_potential!, detach_external_potential!
 using .SimulationCore: attach_electrostatics!, detach_electrostatics!, set_charges!, charges, electrostatic_energy, set_box!
 using .SimulationCore: attach_dispersion!, detach_dispersion!, dispersion_energy
@@ -142,7 +142,7 @@ export Filters, BondedForces, ParticleGroups, Thermostats, SimulationCore,
        collect_step_observables, reset_bath_exchange_accumulators!,
        AbstractIntegratorSpec,
        IntegratorSpec, VVSpec, BAOABSpec, BAOASpec, GSMSpec, BrownianSpec, EMSpec, NVESpec, NHCParams, NHCSpec, CSVRParams, CSVRSpec,
-       velocityverlet, baoab, baoa, gsm, eulerheun, eulermaruyama, nve, nosehooverchain, csvr,
+       velocityverlet, baoab, baoab_fast, baoa, gsm, eulerheun, eulermaruyama, nve, nosehooverchain, csvr,
        AbstractExternalPotential, external_forces!, attach_external_potential!, detach_external_potential!,
        # Conservative configuration evaluation
        EvaluationRequest, evaluate_configuration!, total_potential_energy, total_virial_trace, total_configurational_virial,

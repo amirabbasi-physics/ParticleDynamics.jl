@@ -142,7 +142,7 @@ end
 
 function _set_corr_time_view!(spec::Union{BAOABSpec{T},BAOASpec{T},GSMSpec{T}}, corr::Union{Nothing,CuArray{T,1}}) where {T<:AbstractFloat}
     p = spec.params
-    spec.params = BAOABParams{T}(p.gamma, p.mass, p.noise_scale; dt=p.dt, corr_time=corr, ou=p.ou)
+    spec.params = BAOABParams{T}(p.gamma, p.mass, p.noise_scale; dt=p.dt, corr_time=corr, ou=p.ou, track_thermo=p.track_thermo)
     return spec
 end
 
@@ -166,7 +166,7 @@ end
 
 function _set_ou_view!(spec::Union{BAOABSpec{T},BAOASpec{T},GSMSpec{T}}, ou::Union{Nothing,Definitions.OUSpectrum{T}}) where {T<:AbstractFloat}
     p = spec.params
-    spec.params = BAOABParams{T}(p.gamma, p.mass, p.noise_scale; dt=p.dt, corr_time=p.corr_time, ou=ou)
+    spec.params = BAOABParams{T}(p.gamma, p.mass, p.noise_scale; dt=p.dt, corr_time=p.corr_time, ou=ou, track_thermo=p.track_thermo)
     return spec
 end
 

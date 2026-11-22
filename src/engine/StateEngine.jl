@@ -385,7 +385,8 @@ _spec_signature(spec::SC.NVESpec)=(:nve,)
 # Keyed on the parameter arrays, not the spec object: `step!(st, ::BAOABParams, dt)`
 # wraps the same parameters in a new spec on every call.
 _spec_signature(spec::LangevinSpec)=(typeof(spec).name.name,pointer(spec.params.gamma),
-    pointer(spec.params.noise_scale),spec.params.mass,spec.params.dt)
+    pointer(spec.params.noise_scale),spec.params.mass,spec.params.dt,
+    spec.params isa SC.BAOABParams ? spec.params.track_thermo : true)
 function _spec_signature(spec::SC.CSVRSpec)
     ws=spec.workspace; p=spec.params
     return (:csvr,map(pointer,(ws.particle_bath_id,ws.target_temperature,ws.tau,ws.kinetic_total_per_bath,
@@ -521,9 +522,10 @@ function _thermostat(st::SC.SimulationState{T},spec::LangevinSpec,dt::T) where {
         cT=T===Float64 ? c64 : CuArray(T.(c64_h))
         rrT=T===Float64 ? rr64 : CuArray(T.(rr64_h))
     end
+    track = spec.params isa SC.BAOABParams ? spec.params.track_thermo : true
     return LangevinData(sch,spec isa SC.VVSpec ? _old_forces(st) : nothing,
         spec.params.gamma,spec.params.noise_scale,st.dq,st.dU,st.Ekin,
-        st.tag,rand(UInt64),c64,rr64,cT,rrT,wc) # seed from the host RNG: `Random.seed!` makes runs reproducible
+        st.tag,rand(UInt64),c64,rr64,cT,rrT,wc,track) # seed from the host RNG: `Random.seed!` makes runs reproducible
 end
 
 """Capture an engine for `st`. With `evaluation=true` the engine only evaluates
@@ -541,8 +543,8 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
     thermostat=_thermostat(st,spec,dt)
     features=make_features(st,spec)  # Features.jl registry (unwrap, masses, freeze, OU, …)
     host=any(host_forces,features)   # forces from the host between graph segments
-    # single-bath CSVR fuses too (its half-step K in the prefix, the scaled kick in the force kernel)
-    ((thermostat===nothing || (thermostat isa CSVRData && nbaths(thermostat)==1 && D==3)) &&
+    # fusable thermostats (NVE, single-bath CSVR, and single-bath BAOAB)
+    (_thermostat_fusable(thermostat,D) &&
         all(f->fusable(f) || (model isa ChargedPairs && f isa MassFeature),features) && !(model isa NoPairs)) ||
         (s=merge(s,(;fused=false))) # other thermostats, most features and pair-free states run unfused
     # the fused gather-kick differentiates the potential grid (analytic-differentiation gather):

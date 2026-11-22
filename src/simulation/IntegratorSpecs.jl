@@ -52,19 +52,22 @@ struct BAOABParams{T<:AbstractFloat}
     noise_scale::CuArray{T,1}
     corr_time::Union{Nothing,CuArray{T,1}}
     ou::Union{Nothing,Definitions.OUSpectrum{T}}
+    track_thermo::Bool
 end
 BAOABParams(gamma::CuArray{T,1}, mass::T, noise_scale::CuArray{T,1};
             dt::T=one(T),
             corr_time::Union{Nothing,CuArray{T,1}}=nothing,
-            ou::Union{Nothing,Definitions.OUSpectrum{T}}=nothing) where {T<:AbstractFloat} = begin
+            ou::Union{Nothing,Definitions.OUSpectrum{T}}=nothing,
+            track_thermo::Bool=true) where {T<:AbstractFloat} = begin
     @assert corr_time === nothing || length(corr_time) == length(gamma)
-    BAOABParams{T}(gamma, mass, dt, noise_scale, corr_time, ou)
+    BAOABParams{T}(gamma, mass, dt, noise_scale, corr_time, ou, track_thermo)
 end
 BAOABParams{T}(gamma::CuArray{T,1}, mass::T, noise_scale::CuArray{T,1};
                dt::T=one(T),
                corr_time::Union{Nothing,CuArray{T,1}}=nothing,
-               ou::Union{Nothing,Definitions.OUSpectrum{T}}=nothing) where {T<:AbstractFloat} =
-    BAOABParams(gamma, mass, noise_scale; dt=dt, corr_time=corr_time, ou=ou)
+               ou::Union{Nothing,Definitions.OUSpectrum{T}}=nothing,
+               track_thermo::Bool=true) where {T<:AbstractFloat} =
+    BAOABParams(gamma, mass, noise_scale; dt=dt, corr_time=corr_time, ou=ou, track_thermo=track_thermo)
 
 """
     BrownianParams(gamma, noise_scale[, corr_time[, dt[, ou]]])

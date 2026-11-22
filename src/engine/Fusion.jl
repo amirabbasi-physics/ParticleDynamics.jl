@@ -5,6 +5,9 @@
 #   suffix: cooperative force + final kick + step counter (one kernel)
 # Arithmetic, checks and decisions are identical to the unfused kernels.
 
+# Thermostats eligible for ELL control-kernel fusion (`Fusion.jl` owns this predicate).
+_thermostat_fusable(th, D::Integer) = th === nothing || (th isa CSVRData && nbaths(th) == 1 && D == 3)
+
 struct FusionWorkspace{U}
     maxbits::CuArray{U,1} # running maximum of displacement² as float bits
     ticket::CuArray{Int32,1}

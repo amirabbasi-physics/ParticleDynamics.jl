@@ -43,7 +43,7 @@ export SimulationState, build_simulation, step!, step_graph!, step_many!, sync_u
 export collect_step_observables
 export reset_bath_exchange_accumulators!
 export IntegratorSpec, VVSpec, BAOABSpec, BAOASpec, GSMSpec, BrownianSpec, EMSpec, NVESpec, NHCParams, NHCSpec, CSVRParams, CSVRSpec
-export velocityverlet, baoab, baoa, gsm, eulerheun, eulermaruyama, nve, nosehooverchain, csvr
+export velocityverlet, baoab, baoab_fast, baoa, gsm, eulerheun, eulermaruyama, nve, nosehooverchain, csvr
 export AbstractExternalPotential, external_forces!, attach_external_potential!, detach_external_potential!
 export attach_electrostatics!, detach_electrostatics!, set_charges!, charges, electrostatic_energy, set_box!
 export attach_dispersion!, detach_dispersion!, dispersion_energy

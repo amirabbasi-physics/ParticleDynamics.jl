@@ -42,8 +42,8 @@ function Run(r::NTuple{D,CuArray{T,1}},v::NTuple{D,CuArray{T,1}},box::NTuple{D,T
         "2D runs use the serial row builder and unfused steps (cooperative builder and fusion are 3D)")))
     validate_builder(build_lanes)
     validate_policy(rebuild_policy)
-    fused && thermostat!==nothing && !(thermostat isa CSVRData && nbaths(thermostat)==1) &&
-        throw(ArgumentError("Thermostatted runs other than single-bath CSVR are unfused"))
+    fused && !_thermostat_fusable(thermostat,D) &&
+        throw(ArgumentError("Thermostatted runs other than fusable single-bath CSVR/BAOAB are unfused"))
     # charged (mesh) runs fuse with per-particle masses: their prefix and gather-kick take the masses
     fused && !all(f->fusable(f) || (mesh!==nothing && f isa MassFeature),features) &&
         throw(ArgumentError("A feature of this run requires the unfused path"))

@@ -32,12 +32,14 @@ function _build_baoab_params(st::SimulationState{T};
                              noise_corr_time::Union{Nothing,AbstractVector{<:Real},Real}=nothing,
                              ou_scales::Union{Nothing,AbstractVector{<:Real},Real}=nothing,
                              mass::Real=st.mass,
-                             dt::Real=st.dt) where {T<:AbstractFloat}
+                             dt::Real=st.dt,
+                             track_thermo::Bool=true) where {T<:AbstractFloat}
     vv = _build_vv_params(st; gamma=gamma, temperature=temperature,
                           noise_corr_time=noise_corr_time,
                           ou_scales=ou_scales,
                           mass=mass, dt=dt)
-    return BAOABParams{T}(vv.gamma, vv.mass, vv.noise_scale; dt=vv.dt, corr_time=vv.corr_time, ou=vv.ou)
+    return BAOABParams{T}(vv.gamma, vv.mass, vv.noise_scale; dt=vv.dt, corr_time=vv.corr_time, ou=vv.ou,
+                          track_thermo=track_thermo)
 end
 
 """
@@ -62,9 +64,11 @@ end
 
 """
     baoab(st; gamma, temperature, noise_corr_time=nothing, ou_scales=nothing,
-          mass=st.mass, dt=st.dt) -> BAOABSpec
+          mass=st.mass, dt=st.dt, track_thermo=true) -> BAOABSpec
 
 Construct a BAOAB Langevin spec with integrator-owned stochastic buffers.
+Set `track_thermo=false` (or call [`baoab_fast`](@ref)) to omit per-step
+stochastic-thermodynamics `dU` and `dq` accumulation.
 """
 function baoab(st::SimulationState{T};
                gamma::Union{AbstractVector{<:Real},Real},
@@ -72,11 +76,35 @@ function baoab(st::SimulationState{T};
                noise_corr_time::Union{Nothing,AbstractVector{<:Real},Real}=nothing,
                ou_scales::Union{Nothing,AbstractVector{<:Real},Real}=nothing,
                mass::Real=st.mass,
-               dt::Real=st.dt) where {T<:AbstractFloat}
+               dt::Real=st.dt,
+               track_thermo::Bool=true) where {T<:AbstractFloat}
     return BAOABSpec(_build_baoab_params(st; gamma=gamma, temperature=temperature,
                                          noise_corr_time=noise_corr_time,
                                          ou_scales=ou_scales,
-                                         mass=mass, dt=dt))
+                                         mass=mass, dt=dt,
+                                         track_thermo=track_thermo))
+end
+
+"""
+    baoab_fast(st; gamma, temperature, noise_corr_time=nothing, ou_scales=nothing,
+               mass=st.mass, dt=st.dt) -> BAOABSpec
+
+Copy of [`baoab`](@ref) with per-step stochastic-thermodynamics `dU` and `dq`
+accumulation disabled (`track_thermo=false`), producing identical Langevin
+trajectories without per-atom `dU`/`dq` global memory read-modify-writes.
+"""
+function baoab_fast(st::SimulationState{T};
+                    gamma::Union{AbstractVector{<:Real},Real},
+                    temperature::Union{AbstractVector{<:Real},Real},
+                    noise_corr_time::Union{Nothing,AbstractVector{<:Real},Real}=nothing,
+                    ou_scales::Union{Nothing,AbstractVector{<:Real},Real}=nothing,
+                    mass::Real=st.mass,
+                    dt::Real=st.dt) where {T<:AbstractFloat}
+    return baoab(st; gamma=gamma, temperature=temperature,
+                 noise_corr_time=noise_corr_time,
+                 ou_scales=ou_scales,
+                 mass=mass, dt=dt,
+                 track_thermo=false)
 end
 
 """
