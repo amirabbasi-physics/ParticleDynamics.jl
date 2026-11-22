@@ -127,6 +127,12 @@ const _INV_2P32_F32 = Float32(2.0^-32)
     return isfinite(f) ? (unsafe_trunc(Int64, round(f * _TWO_P32_F64)) % Int32) : Int32(0)
 end
 
+@inline function _to_int32_frac_inv(x::Float32, invL64::Float64)
+    f = Float64(x) * invL64
+    f -= floor(f)
+    return isfinite(f) ? (unsafe_trunc(Int64, round(f * _TWO_P32_F64)) % Int32) : Int32(0)
+end
+
 mutable struct ClusterPairList{T}
     N::Int
     box::NTuple{3,T}         # host copy of the box (`setup!`)
@@ -400,6 +406,18 @@ function _pack_kernel!(xs, ys, zs, ix, iy, iz, qs, ts, s6s, s12s, perm, rx, ry, 
                        box::Union{NTuple{3,T},AbstractVector{T}}, ::Val{CHARGED}, ::Val{SEP}, ::Val{BUILD},
                        ::Val{MIX}, ::Val{DISPTAB}, ::Val{I32}) where {T,CHARGED,SEP,BUILD,MIX,DISPTAB,I32}
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
+    sinv = CuStaticSharedArray(Float64, (I32 && T === Float32 && !BUILD) ? 3 : 1)
+    if I32 && T === Float32 && !BUILD
+        tid = threadIdx().x
+        @inbounds if blockDim().x >= 3
+            tid == Int32(1) && (sinv[1] = inv(Float64(Lx)))
+            tid == Int32(2) && (sinv[2] = inv(Float64(Ly)))
+            tid == Int32(3) && (sinv[3] = inv(Float64(Lz)))
+        elseif tid == Int32(1)
+            sinv[1] = inv(Float64(Lx)); sinv[2] = inv(Float64(Ly)); sinv[3] = inv(Float64(Lz))
+        end
+        sync_threads()
+    end
     s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     s > length(perm) && return
     @inbounds begin
@@ -426,9 +444,9 @@ function _pack_kernel!(xs, ys, zs, ix, iy, iz, qs, ts, s6s, s12s, perm, rx, ry, 
                 ys[s] = force_coordinate(y, Ly)
                 zs[s] = force_coordinate(z, Lz)
                 if I32 && T === Float32
-                    ix[s] = _to_int32_frac(x, Lx)
-                    iy[s] = _to_int32_frac(y, Ly)
-                    iz[s] = _to_int32_frac(z, Lz)
+                    ix[s] = _to_int32_frac_inv(x, sinv[1])
+                    iy[s] = _to_int32_frac_inv(y, sinv[2])
+                    iz[s] = _to_int32_frac_inv(z, sinv[3])
                 end
             end
             ty = typ[i]

@@ -5,6 +5,7 @@ mutable struct WaterWorkspace{T}
     status::CuVector{Int32}
     lengths2::NTuple{3,T}
     lengths2_f64::NTuple{3,Float64}
+    settle::SettleConsts
     tolerance::T
     maxiter::Int32
     nparticles::Int
@@ -27,8 +28,9 @@ function WaterWorkspace(::Type{T}, triples, masses; oh::Real, hh::Real,
     length(unique(ids)) == length(ids) || throw(ArgumentError("Rigid waters must not share atoms"))
     w = [ntuple(k -> inv(T(masses[t[k]])), 3) for t in atoms]
     all(v -> all(x -> isfinite(x) && x > 0, v), w) || throw(ArgumentError("Inverse masses are not representable in $T"))
+    sc = make_settle_consts(lengths2_f64, atoms, masses)
     return WaterWorkspace(CuArray(atoms), CuArray(w), CuVector{NTuple{3,SVector{3,T}}}(undef, length(atoms)),
-                          CUDA.zeros(Int32, length(atoms)), lengths2, lengths2_f64, T(tolerance), Int32(maxiter), length(masses), false)
+                          CUDA.zeros(Int32, length(atoms)), lengths2, lengths2_f64, sc, T(tolerance), Int32(maxiter), length(masses), false)
 end
 
 function _validate_buffers(ws::WaterWorkspace{T}, arrays) where {T}
@@ -67,8 +69,21 @@ function save_reference!(ws::WaterWorkspace, rx, ry, rz)
 end
 
 function _shake_water_kernel!(atoms, weights, ref, status, rx, ry, rz, vx, vy, vz, rxu, ryu, rzu,
-                              box, lengths2, lengths2_f64, tol, maxiter, h, ::Val{UNWRAP}, ::Val{F64}) where {UNWRAP,F64}
+                              box, lengths2, lengths2_f64, sc::SettleConsts, tol, maxiter, h, inv_h64::Float64,
+                              ::Val{UNWRAP}, ::Val{F64}) where {UNWRAP,F64}
     box = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
+    sinv = CuStaticSharedArray(Float64, F64 ? 3 : 1)
+    if F64
+        tid = threadIdx().x
+        @inbounds if blockDim().x >= 3
+            tid == Int32(1) && (sinv[1] = inv(Float64(box[1])))
+            tid == Int32(2) && (sinv[2] = inv(Float64(box[2])))
+            tid == Int32(3) && (sinv[3] = inv(Float64(box[3])))
+        elseif tid == Int32(1)
+            sinv[1] = inv(Float64(box[1])); sinv[2] = inv(Float64(box[2])); sinv[3] = inv(Float64(box[3]))
+        end
+        sync_threads()
+    end
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     i > length(atoms) && return
     T = eltype(rx)
@@ -76,19 +91,19 @@ function _shake_water_kernel!(atoms, weights, ref, status, rx, ry, rz, vx, vy, v
         ids = atoms[i]
         if F64
             box64 = _t3_64(box)
+            inv_box64 = (sinv[1], sinv[2], sinv[3])
             ref64 = _w3_64(ref[i])
             origin64 = ref64[1]
-            old64 = local_water(ref64, origin64, box64)
-            trial64 = local_water(_w3_64(_load_water(rx, ry, rz, ids)), origin64, box64)
+            old64 = local_water_origin1_inv(ref64, box64, inv_box64)
+            trial64 = local_water_inv(_w3_64(_load_water(rx, ry, rz, ids)), origin64, box64, inv_box64)
             im64 = _t3_64(weights[i])
-            x64, ok, _ = constrain_water_f64(old64, trial64, im64, lengths2_f64, Float64(tol), maxiter)
+            x64, ok, _ = constrain_water_f64(old64, trial64, im64, lengths2_f64, sc, Float64(tol), maxiter)
             status[i] = ok ? Int32(0) : Int32(1)
             ok || return
-            inv_h64 = inv(Float64(h))
             for k in 1:3
                 j = ids[k]
                 dx = x64[k] - trial64[k]
-                wrapped = _image(origin64 + x64[k], box64)
+                wrapped = _image_inv(origin64 + x64[k], box64, inv_box64)
                 # Explicit indexing avoids device-side iteration over SVector.
                 rx[j] = T(wrapped[1])
                 ry[j] = T(wrapped[2])
@@ -104,9 +119,10 @@ function _shake_water_kernel!(atoms, weights, ref, status, rx, ry, rz, vx, vy, v
             end
         else
             origin = ref[i][1]
-            old = local_water(ref[i], origin, box)
-            trial = local_water(_load_water(rx, ry, rz, ids), origin, box)
-            x, ok, _ = shake_water(old, trial, weights[i], lengths2, tol, maxiter)
+            inv_box = (inv(box[1]), inv(box[2]), inv(box[3]))
+            old = local_water_origin1_inv(ref[i], box, inv_box)
+            trial = local_water_inv(_load_water(rx, ry, rz, ids), origin, box, inv_box)
+            x, ok, _ = constrain_water_native(old, trial, weights[i], lengths2, sc, tol, maxiter)
             status[i] = ok ? Int32(0) : Int32(1)
             ok || return
             for k in 1:3
@@ -152,16 +168,28 @@ function constrain_positions!(ws::WaterWorkspace{T}, rx, ry, rz, vx, vy, vz, box
     length(u) == 3 || throw(ArgumentError("Expected three unwrapped coordinate buffers"))
     _validate_buffers(ws, u)
     @cuda threads=128 blocks=cld(length(ws.atoms), 128) _shake_water_kernel!(ws.atoms, ws.inverse_masses,
-        ws.reference, ws.status, rx, ry, rz, vx, vy, vz, u..., L, ws.lengths2, ws.lengths2_f64,
-        ws.tolerance, ws.maxiter, T(h), Val(unwrapped !== nothing), Val(SETTLE_F64[]))
+        ws.reference, ws.status, rx, ry, rz, vx, vy, vz, u..., L, ws.lengths2, ws.lengths2_f64, ws.settle,
+        ws.tolerance, ws.maxiter, T(h), inv(Float64(T(h))), Val(unwrapped !== nothing), Val(SETTLE_F64[]))
     ws.reference_ready = false
     check_status(ws)
     return nothing
 end
 
-function _rattle_water_kernel!(atoms, weights, status, rx, ry, rz, vx, vy, vz, ekin, box,
+function _rattle_water_kernel!(atoms, weights, status, rx, ry, rz, vx, vy, vz, ekin, box, sc::SettleConsts,
                                ::Val{WRITE_EKIN}, ::Val{F64}) where {WRITE_EKIN,F64}
     box = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
+    sinv = CuStaticSharedArray(Float64, F64 ? 3 : 1)
+    if F64
+        tid = threadIdx().x
+        @inbounds if blockDim().x >= 3
+            tid == Int32(1) && (sinv[1] = inv(Float64(box[1])))
+            tid == Int32(2) && (sinv[2] = inv(Float64(box[2])))
+            tid == Int32(3) && (sinv[3] = inv(Float64(box[3])))
+        elseif tid == Int32(1)
+            sinv[1] = inv(Float64(box[1])); sinv[2] = inv(Float64(box[2])); sinv[3] = inv(Float64(box[3]))
+        end
+        sync_threads()
+    end
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     i > length(atoms) && return
     T = eltype(vx)
@@ -169,8 +197,9 @@ function _rattle_water_kernel!(atoms, weights, status, rx, ry, rz, vx, vy, vz, e
         ids = atoms[i]
         if F64
             box64 = _t3_64(box)
+            inv_box64 = (sinv[1], sinv[2], sinv[3])
             raw64 = _w3_64(_load_water(rx, ry, rz, ids))
-            x64 = local_water(raw64, raw64[1], box64)
+            x64 = local_water_origin1_inv(raw64, box64, inv_box64)
             im64 = _t3_64(weights[i])
             v64, ok = rattle_water(x64, _w3_64(_load_water(vx, vy, vz, ids)), im64)
             status[i] = ok ? Int32(0) : Int32(2)
@@ -181,7 +210,8 @@ function _rattle_water_kernel!(atoms, weights, status, rx, ry, rz, vx, vy, vz, e
                 vy[j] = T(v64[k][2])
                 vz[j] = T(v64[k][3])
                 if WRITE_EKIN
-                    ekin[j] = T(0.5 / im64[k] * _dot3(v64[k], v64[k]))
+                    hm = sc.uniform_mass ? (k == 1 ? sc.half_mA : sc.half_mB) : (0.5 / im64[k])
+                    ekin[j] = T(hm * _dot3(v64[k], v64[k]))
                 end
             end
         else
@@ -209,7 +239,7 @@ function constrain_velocities!(ws::WaterWorkspace{T}, rx, ry, rz, vx, vy, vz, bo
     _validate_buffers(ws, (rx,ry,rz,vx,vy,vz))
     L = _water_box(ws, box)
     @cuda threads=128 blocks=cld(length(ws.atoms), 128) _rattle_water_kernel!(ws.atoms, ws.inverse_masses,
-        ws.status, rx, ry, rz, vx, vy, vz, vx, L, Val(false), Val(SETTLE_F64[]))
+        ws.status, rx, ry, rz, vx, vy, vz, vx, L, ws.settle, Val(false), Val(SETTLE_F64[]))
     check_status(ws)
     return nothing
 end

@@ -296,6 +296,28 @@ const SPREAD_DUAL_TILE_CAP_F64 = 1000  # 10³ × 2 (15.6 KiB Float64)
 @inline _spread_dual_tile_cap(::Type{Float32}) = Val(SPREAD_DUAL_TILE_CAP_F32)
 @inline _spread_dual_tile_cap(::Type{Float64}) = Val(SPREAD_DUAL_TILE_CAP_F64)
 
+@inline _spread_tile_cap_int(::Type{Float32}) = SPREAD_TILE_CAP_F32
+@inline _spread_tile_cap_int(::Type{Float64}) = SPREAD_TILE_CAP_F64
+@inline _spread_dual_tile_cap_int(::Type{Float32}) = SPREAD_DUAL_TILE_CAP_F32
+@inline _spread_dual_tile_cap_int(::Type{Float64}) = SPREAD_DUAL_TILE_CAP_F64
+@inline _gather_tile_cap_int(::Type{Float32}) = GATHER_TILE_CAP_F32
+@inline _gather_tile_cap_int(::Type{Float64}) = GATHER_TILE_CAP_F64
+@inline _gather_dual_tile_cap_int(::Type{Float32}) = GATHER_DUAL_TILE_CAP_F32
+@inline _gather_dual_tile_cap_int(::Type{Float64}) = GATHER_DUAL_TILE_CAP_F64
+
+# Super-cluster SMEM spread/gather requires the typical 64-atom tile (plus stencil margin)
+# to fit inside the shared-memory tile cap. On sparse meshes (e.g. molten salt or tall
+# vacuum slabs with low N / (K1*K2*K3)), super-clusters overflow `cap` and fall back to
+# low-occupancy global writes/reads; skip the SMEM kernels and use the fast 16-lane strided
+# line kernels directly.
+@inline function _smem_mesh_dense(N::Integer, K1::Integer, K2::Integer, K3::Integer,
+                                  P::Integer, cap::Integer)
+    N > 0 || return false
+    M = Float64(K1) * Float64(K2) * Float64(K3)
+    side = cbrt(64.0 * M / Float64(N)) + Float64(P - 1)
+    return (side * side * side) <= 0.78 * Float64(cap)
+end
+
 @inline function _mic_idx(b::Int32, ref::Int32, K::Int32)
     d = b - ref
     half = K >> Int32(1)

@@ -596,7 +596,7 @@ function dual_mesh_transform!(dw::DualMeshWorkspace{T}, sq::ElectrostaticsSolver
     Lb = geom === nothing ? T.(sq.box) : geom
     N = length(rx)
     fill!(dw.grid2, zero(T))
-    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing
+    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing && _smem_mesh_dense(N, K1, K2, K3, _stencil_order(sq.stencil), _spread_dual_tile_cap_int(T))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
             @cuda threads=SPREAD_SMEM_THREADS blocks=nsmax _spread_dual_supercluster_kernel!(
@@ -635,7 +635,7 @@ function dual_mesh_gather!(dw::DualMeshWorkspace{T}, sq::ElectrostaticsSolver{T}
     Lb = geom === nothing ? T.(sq.box) : geom
     bgq_v = sq.spec.net_charge === :background ? (-Float64(sq.C) * sq.bgcoef * sq.qtotal) : 0.0
     bgd_v = -sd.zcoef * sd.s6total
-    if GATHER_SMEM[] && perm !== nothing && nsup !== nothing && _stencil_order(sq.stencil) <= 8
+    if GATHER_SMEM[] && perm !== nothing && nsup !== nothing && _stencil_order(sq.stencil) <= 8 && _smem_mesh_dense(length(rx), K1, K2, K3, _stencil_order(sq.stencil), _gather_dual_tile_cap_int(T))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
             @cuda threads=GATHER_SMEM_THREADS blocks=nsmax _gather_dual_ad_lines_smem_kernel!(

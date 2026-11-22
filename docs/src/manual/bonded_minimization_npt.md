@@ -59,9 +59,10 @@ ParticleDynamics.PeriodicImproperForce
 
 ## Holonomic constraints and HMR
 
-Rigid three-site water (`attach_rigid_water!`) uses closed-form `Float64`
-Miyamoto–Kollman SETTLE/RATTLE inside the fused GPU `WaterFastPath`, eliminating
-`Float32` constraint drift across NVE, CSVR, and BAOAB (Langevin Middle) runs —
+Rigid three-site water (`attach_rigid_water!`) uses closed-form Miyamoto–Kollman
+SETTLE/RATTLE (with exact center-of-mass impulse conservation in state precision,
+plus optional `Float64` promotion) inside the fused GPU rigid-water integrator
+across NVE, CSVR, and BAOAB (Langevin Middle) runs —
 even in mixed solute + water systems.
 
 For solute bonds involving hydrogen (`X–H`, `X–H₂`, `X–H₃`, `X–H₄`, plus general
@@ -117,7 +118,7 @@ Pressure is in E/L³, compressibility in L³/E. Both barostats scale all
 coordinates with the cell and leave velocities unchanged. Both barostats run fully on-device inside CUDA graphs (including
 non-neutral charged systems under `StochasticCellRescaling`, where the uniform
 background energy `U_bg(V)` and virial `W_bg(V)` refresh dynamically on the
-device with zero graph recaptures). `MonteCarloBarostatSpec` supports
+device with zero graph recaptures). `MonteCarloBarostat` supports
 `:isotropic`, `:semiisotropic`, and `:z` coupling with BFS spanning-tree
 molecular center-of-mass scaling (`scale=:molecules`) to preserve rigid waters
 and `ConstraintClusters` exactly. Long-range electrostatics and lattice

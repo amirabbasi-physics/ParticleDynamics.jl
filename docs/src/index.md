@@ -75,6 +75,6 @@ and isotropic pressure control are also available.
 Long-range electrostatics requires a 3D orthorhombic periodic box. Pressure
 control has specific integrator requirements, described in the
 [bonds, minimization and pressure guide](manual/bonded_minimization_npt.md).
-Holonomic constraints cover rigid three-site water (`Float64` closed-form SETTLE)
+Holonomic constraints cover rigid three-site water (closed-form SETTLE/RATTLE)
 and analytical solute X–Hₙ `ConstraintClusters` (4 fs HMR). Triclinic
 electrostatics, CMAP torsions, and multi-GPU execution are not implemented.

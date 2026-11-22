@@ -244,7 +244,7 @@ Geometric `c6` tables are split exactly; Lorentz–Berthelot pair tables put
 
 When [`ESP`](@ref)`(continuity=:c2)` and [`DispersionESP`](@ref) share a mesh
 and window (automatic in the workflow when neither pins conflicting settings),
-`ClusterBackend` executes a single fused dual-mesh `(q, √c6)` pass: one spread,
+the GPU cluster backend executes a single fused dual-mesh `(q, √c6)` pass: one spread,
 one batched 2-field cuFFT R2C/C2R pair, one spectral solve, and one gather.
 GSD snapshots record dispersion settings in `log/dispersion/settings` and
 restore them via [`dispersion_from_gsd`](@ref); [`tune_dispersion`](@ref)

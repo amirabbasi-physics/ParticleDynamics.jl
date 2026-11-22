@@ -21,10 +21,17 @@ end
                          rhs::SVector{3,T}) where {T}
     bc = _cross3(b, c)
     det = _dot3(a, bc)
-    scale = sqrt(_dot3(a, a) * _dot3(b, b) * _dot3(c, c))
-    ok = isfinite(det) && isfinite(scale) && abs(det) > 16eps(T) * scale
+    scale2 = _dot3(a, a) * _dot3(b, b) * _dot3(c, c)
+    if T === Float64
+        tol2 = (16.0 * eps(Float64))^2
+        ok = isfinite(det) && isfinite(scale2) && (det * det > tol2 * scale2)
+    else
+        scale = sqrt(scale2)
+        ok = isfinite(det) && isfinite(scale) && abs(det) > 16eps(T) * scale
+    end
     ok || return SVector{3,T}(zero(T), zero(T), zero(T)), false
-    v = (rhs[1] * bc + rhs[2] * _cross3(c, a) + rhs[3] * _cross3(a, b)) / det
+    inv_det = inv(det)
+    v = (rhs[1] * bc + rhs[2] * _cross3(c, a) + rhs[3] * _cross3(a, b)) * inv_det
     return v, isfinite(v[1]) && isfinite(v[2]) && isfinite(v[3])
 end
 
@@ -105,10 +112,30 @@ end
 
 # Relative coordinates near the oxygen avoid subtracting two large absolute
 # coordinates during iteration and handle molecules split across the PBC.
+@inline _image_inv(v::SVector{3,T}, box::NTuple{3,T}, inv_box::NTuple{3,T}) where {T} =
+    SVector{3,T}(v[1] - round(v[1] * inv_box[1]) * box[1],
+                 v[2] - round(v[2] * inv_box[2]) * box[2],
+                 v[3] - round(v[3] * inv_box[3]) * box[3])
+
 @inline function local_water(x::NTuple{3,SVector{3,T}}, origin::SVector{3,T},
                              box::NTuple{3,T}) where {T}
     return (_image(x[1] - origin, box), _image(x[2] - origin, box),
             _image(x[3] - origin, box))
+end
+
+@inline function local_water_inv(x::NTuple{3,SVector{3,T}}, origin::SVector{3,T},
+                                 box::NTuple{3,T}, inv_box::NTuple{3,T}) where {T}
+    return (_image_inv(x[1] - origin, box, inv_box),
+            _image_inv(x[2] - origin, box, inv_box),
+            _image_inv(x[3] - origin, box, inv_box))
+end
+
+@inline function local_water_origin1_inv(x::NTuple{3,SVector{3,T}},
+                                         box::NTuple{3,T}, inv_box::NTuple{3,T}) where {T}
+    o = x[1]
+    return (SVector{3,T}(zero(T), zero(T), zero(T)),
+            _image_inv(x[2] - o, box, inv_box),
+            _image_inv(x[3] - o, box, inv_box))
 end
 
 """
@@ -151,7 +178,7 @@ end
 """Use Float64 internal arithmetic and closed-form analytic SETTLE for rigid-water
 position/velocity constraints even when state buffers are Float32. Set to `false`
 for legacy native-precision SHAKE/RATTLE (diagnostic/regression comparisons)."""
-const SETTLE_F64 = Ref(true)
+const SETTLE_F64 = Ref(false)
 
 @inline _sv64(v::SVector{3,T}) where {T} = SVector{3,Float64}(Float64(v[1]), Float64(v[2]), Float64(v[3]))
 @inline _w3_64(x::NTuple{3,SVector{3,T}}) where {T} = (_sv64(x[1]), _sv64(x[2]), _sv64(x[3]))
@@ -262,6 +289,153 @@ Solve three-site rigid-water position constraints in Float64 using closed-form
 analytic `settle_water` for symmetric waters, falling back to Float64 `shake_water`
 for asymmetric waters or extreme rotations. Honors `maxiter <= 0`.
 """
+struct SettleConsts
+    rc::Float64
+    inv_2rc::Float64
+    h::Float64
+    symmetric_geom::Bool
+    uniform_mass::Bool
+    fA::Float64
+    fB::Float64
+    ra::Float64
+    inv_ra::Float64
+    rb::Float64
+    half_mA::Float64
+    half_mB::Float64
+end
+
+function make_settle_consts(lengths2_f64::NTuple{3,Float64}, atoms::AbstractVector{NTuple{3,Int32}}, masses)
+    rc = 0.5 * sqrt(lengths2_f64[3])
+    h2 = lengths2_f64[1] - rc * rc
+    sym_geom = (abs(lengths2_f64[1] - lengths2_f64[2]) <= 1e-12 * max(lengths2_f64[1], lengths2_f64[2])) &&
+               (h2 > 0.0) && (rc > 0.0)
+    h = sym_geom ? sqrt(h2) : 0.0
+    inv_2rc = sym_geom ? inv(2.0 * rc) : 0.0
+    if sym_geom && !isempty(atoms)
+        mO0 = Float64(masses[atoms[1][1]])
+        mH0 = Float64(masses[atoms[1][2]])
+        mH1 = Float64(masses[atoms[1][3]])
+        unif = (abs(mH1 - mH0) <= 1e-12 * max(mH0, mH1)) && (mO0 > 0.0) && (mH0 > 0.0)
+        if unif
+            for t in atoms
+                if Float64(masses[t[1]]) != mO0 || Float64(masses[t[2]]) != mH0 || Float64(masses[t[3]]) != mH0
+                    unif = false
+                    break
+                end
+            end
+        end
+        if unif
+            invM = inv(mO0 + 2.0 * mH0)
+            fA = mO0 * invM
+            fB = mH0 * invM
+            ra = 2.0 * fB * h
+            inv_ra = inv(ra)
+            rb = fA * h
+            return SettleConsts(rc, inv_2rc, h, true, true, fA, fB, ra, inv_ra, rb, 0.5 * mO0, 0.5 * mH0)
+        end
+    end
+    return SettleConsts(rc, inv_2rc, h, sym_geom, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+end
+
+@inline function settle_water_fast(old::NTuple{3,SVector{3,Float64}},
+                                   trial::NTuple{3,SVector{3,Float64}},
+                                   w::NTuple{3,Float64},
+                                   sc::SettleConsts)
+    sc.symmetric_geom || return trial, false
+    if sc.uniform_mass
+        fA = sc.fA; fB = sc.fB; ra = sc.ra; inv_ra = sc.inv_ra; rb = sc.rb
+    else
+        abs(w[2] - w[3]) <= 1e-12 * max(w[2], w[3]) || return trial, false
+        inv_wsum = inv(w[2] + 2.0 * w[1])
+        fA = w[2] * inv_wsum
+        fB = w[1] * inv_wsum
+        ra = 2.0 * fB * sc.h
+        inv_ra = inv(ra)
+        rb = fA * sc.h
+    end
+    rc = sc.rc
+    inv_2rc = sc.inv_2rc
+
+    a0, b0, c0 = old
+    a1, b1, c1 = trial
+    b0a = b0 - a0
+    c0a = c0 - a0
+    zvec = _cross3(b0a, c0a)
+    zn2 = _dot3(zvec, zvec)
+    (isfinite(zn2) && zn2 > 1e-24) || return trial, false
+    ez = zvec * inv(sqrt(zn2))
+
+    d0 = fA * a1 + fB * (b1 + c1)
+    a1p = a1 - d0
+    b1p = b1 - d0
+    c1p = c1 - d0
+
+    xvec = _cross3(a1p, ez)
+    xn2 = _dot3(xvec, xvec)
+    (isfinite(xn2) && xn2 > 1e-24) || return trial, false
+    ex = xvec * inv(sqrt(xn2))
+    ey = _cross3(ez, ex)
+
+    a0p = -fB * (b0a + c0a)
+    b0p = a0p + b0a
+    c0p = a0p + c0a
+    XA0 = _dot3(a0p, ex); YA0 = _dot3(a0p, ey)
+    XB0 = _dot3(b0p, ex); YB0 = _dot3(b0p, ey)
+    XC0 = _dot3(c0p, ex); YC0 = _dot3(c0p, ey)
+
+    YA1 = _dot3(a1p, ey); ZA1 = _dot3(a1p, ez)
+    XB1 = _dot3(b1p, ex); YB1 = _dot3(b1p, ey); ZB1 = _dot3(b1p, ez)
+    XC1 = _dot3(c1p, ex); YC1 = _dot3(c1p, ey); ZC1 = _dot3(c1p, ez)
+
+    sphi = ZA1 * inv_ra
+    cphi2 = 1.0 - sphi * sphi
+    (isfinite(cphi2) && cphi2 > 1e-12) || return trial, false
+    inv_cphi = inv(sqrt(cphi2))
+    cphi = cphi2 * inv_cphi
+
+    spsi = (ZB1 - ZC1) * inv_2rc * inv_cphi
+    cpsi2 = 1.0 - spsi * spsi
+    (isfinite(cpsi2) && cpsi2 > 1e-12) || return trial, false
+    cpsi = sqrt(cpsi2)
+
+    yA2 = ra * cphi
+    xB2 = -rc * cpsi; yB2 = -rb * cphi - rc * spsi * sphi
+    xC2 =  rc * cpsi; yC2 = -rb * cphi + rc * spsi * sphi
+
+    alpha = fA * (YA0 * yA2) + fB * (XB0 * xB2 + YB0 * yB2 + XC0 * xC2 + YC0 * yC2)
+    beta  = fA * (XA0 * yA2) + fB * (XB0 * yB2 - YB0 * xB2 + XC0 * yC2 - YC0 * xC2)
+    gamma = fA * (XA0 * YA1) + fB * (XB0 * YB1 - YB0 * XB1 + XC0 * YC1 - YC0 * XC1)
+
+    D = alpha * alpha + beta * beta
+    S2 = D - gamma * gamma
+    (isfinite(D) && isfinite(S2) && D > 1e-24 && S2 >= 0.0) || return trial, false
+    S = sqrt(S2)
+    invD = inv(D)
+    sth = (alpha * gamma - beta * S) * invD
+    cth = (beta * gamma + alpha * S) * invD
+
+    xA3 = -yA2 * sth;            yA3 = yA2 * cth
+    xB3 = xB2 * cth - yB2 * sth; yB3 = xB2 * sth + yB2 * cth
+    xC3 = xC2 * cth - yC2 * sth; yC3 = xC2 * sth + yC2 * cth
+
+    a3 = d0 + xA3 * ex + yA3 * ey + ZA1 * ez
+    b3 = d0 + xB3 * ex + yB3 * ey + ZB1 * ez
+    c3 = d0 + xC3 * ex + yC3 * ey + ZC1 * ez
+    ok = isfinite(a3[1]) & isfinite(a3[2]) & isfinite(a3[3]) &
+         isfinite(b3[1]) & isfinite(b3[2]) & isfinite(b3[3]) &
+         isfinite(c3[1]) & isfinite(c3[2]) & isfinite(c3[3])
+    return ok ? ((a3, b3, c3), true) : (trial, false)
+end
+
+@inline function _shake_water_fallback(old::NTuple{3,SVector{3,Float64}},
+                                         trial::NTuple{3,SVector{3,Float64}},
+                                         w::NTuple{3,Float64},
+                                         lengths2::NTuple{3,Float64},
+                                         tolerance::Float64,
+                                         maxiter::Int32)
+    return shake_water(old, trial, w, lengths2, min(tolerance, 1e-13), maxiter)
+end
+
 @inline function constrain_water_f64(old::NTuple{3,SVector{3,Float64}},
                                      trial::NTuple{3,SVector{3,Float64}},
                                      w::NTuple{3,Float64},
@@ -274,5 +448,148 @@ for asymmetric waters or extreme rotations. Honors `maxiter <= 0`.
     end
     x, ok = settle_water(old, trial, w, lengths2)
     ok && return x, true, Int32(0)
-    return shake_water(old, trial, w, lengths2, min(tolerance, 1e-13), maxiter)
+    return _shake_water_fallback(old, trial, w, lengths2, tolerance, Int32(maxiter))
+end
+
+@inline function constrain_water_f64(old::NTuple{3,SVector{3,Float64}},
+                                     trial::NTuple{3,SVector{3,Float64}},
+                                     w::NTuple{3,Float64},
+                                     lengths2::NTuple{3,Float64},
+                                     sc::SettleConsts,
+                                     tolerance::Float64,
+                                     maxiter::Int32)
+    if maxiter <= Int32(0)
+        err = distance_error(trial, lengths2)
+        return trial, isfinite(err) && err <= tolerance, Int32(0)
+    end
+    x, ok = settle_water_fast(old, trial, w, sc)
+    ok && return x, true, Int32(0)
+    return _shake_water_fallback(old, trial, w, lengths2, tolerance, maxiter)
+end
+
+# Closed-form analytic SETTLE in native Float32 (local water frame around O, ~4e-8 nm error,
+# 5-15x finer than Float32 coordinate storage). Falls back to @noinline shake_water if
+# asymmetric or extreme rotation.
+@inline function settle_water_fast(old::NTuple{3,SVector{3,Float32}},
+                                   trial::NTuple{3,SVector{3,Float32}},
+                                   w::NTuple{3,Float32},
+                                   sc::SettleConsts)
+    sc.symmetric_geom || return trial, false
+    if sc.uniform_mass
+        fA = Float32(sc.fA); fB = Float32(sc.fB)
+        ra = Float32(sc.ra); inv_ra = Float32(sc.inv_ra); rb = Float32(sc.rb)
+    else
+        abs(w[2] - w[3]) <= 1f-6 * max(w[2], w[3]) || return trial, false
+        inv_wsum = inv(w[2] + 2.0f0 * w[1])
+        fA = w[2] * inv_wsum
+        fB = w[1] * inv_wsum
+        h = Float32(sc.h)
+        ra = 2.0f0 * fB * h
+        inv_ra = inv(ra)
+        rb = fA * h
+    end
+    rc = Float32(sc.rc)
+    inv_2rc = Float32(sc.inv_2rc)
+
+    a0, b0, c0 = old
+    a1, b1, c1 = trial
+    b0a = b0 - a0
+    c0a = c0 - a0
+    zvec = _cross3(b0a, c0a)
+    zn2 = _dot3(zvec, zvec)
+    (isfinite(zn2) && zn2 > 1f-12) || return trial, false
+    ez = zvec * inv(sqrt(zn2))
+
+    d0 = fA * a1 + fB * (b1 + c1)
+    a1p = a1 - d0
+    b1p = b1 - d0
+    c1p = c1 - d0
+
+    xvec = _cross3(a1p, ez)
+    xn2 = _dot3(xvec, xvec)
+    (isfinite(xn2) && xn2 > 1f-12) || return trial, false
+    ex = xvec * inv(sqrt(xn2))
+    ey = _cross3(ez, ex)
+
+    a0p = -fB * (b0a + c0a)
+    b0p = a0p + b0a
+    c0p = a0p + c0a
+    XA0 = _dot3(a0p, ex); YA0 = _dot3(a0p, ey)
+    XB0 = _dot3(b0p, ex); YB0 = _dot3(b0p, ey)
+    XC0 = _dot3(c0p, ex); YC0 = _dot3(c0p, ey)
+
+    YA1 = _dot3(a1p, ey); ZA1 = _dot3(a1p, ez)
+    XB1 = _dot3(b1p, ex); YB1 = _dot3(b1p, ey); ZB1 = _dot3(b1p, ez)
+    XC1 = _dot3(c1p, ex); YC1 = _dot3(c1p, ey); ZC1 = _dot3(c1p, ez)
+
+    sphi = ZA1 * inv_ra
+    cphi2 = 1.0f0 - sphi * sphi
+    (isfinite(cphi2) && cphi2 > 1f-6) || return trial, false
+    inv_cphi = inv(sqrt(cphi2))
+    cphi = cphi2 * inv_cphi
+
+    spsi = (ZB1 - ZC1) * inv_2rc * inv_cphi
+    cpsi2 = 1.0f0 - spsi * spsi
+    (isfinite(cpsi2) && cpsi2 > 1f-6) || return trial, false
+    cpsi = sqrt(cpsi2)
+
+    yA2 = ra * cphi
+    xB2 = -rc * cpsi; yB2 = -rb * cphi - rc * spsi * sphi
+    xC2 =  rc * cpsi; yC2 = -rb * cphi + rc * spsi * sphi
+
+    alpha = fA * (YA0 * yA2) + fB * (XB0 * xB2 + YB0 * yB2 + XC0 * xC2 + YC0 * yC2)
+    beta  = fA * (XA0 * yA2) + fB * (XB0 * yB2 - YB0 * xB2 + XC0 * yC2 - YC0 * xC2)
+    gamma = fA * (XA0 * YA1) + fB * (XB0 * YB1 - YB0 * XB1 + XC0 * YC1 - YC0 * XC1)
+
+    D = alpha * alpha + beta * beta
+    S2 = muladd(alpha, alpha, (beta - gamma) * (beta + gamma))
+    (isfinite(D) && isfinite(S2) && D > 1f-12 && S2 >= 0.0f0) || return trial, false
+    S = sqrt(S2)
+    invD = inv(D)
+    sth = (alpha * gamma - beta * S) * invD
+    cth = (beta * gamma + alpha * S) * invD
+
+    xA3 = -yA2 * sth;            yA3 = yA2 * cth
+    xB3 = xB2 * cth - yB2 * sth; yB3 = xB2 * sth + yB2 * cth
+    xC3 = xC2 * cth - yC2 * sth; yC3 = xC2 * sth + yC2 * cth
+
+    a3_0 = d0 + xA3 * ex + yA3 * ey + ZA1 * ez
+    b3_0 = d0 + xB3 * ex + yB3 * ey + ZB1 * ez
+    c3_0 = d0 + xC3 * ex + yC3 * ey + ZC1 * ez
+    # Project out any Float32 center-of-mass rounding residual uniformly (preserves all
+    # three bond lengths identically) and enforce exact zero net linear impulse so
+    # dividing (x - trial) / dt does not accumulate COM momentum drift.
+    com_err = fA * (a3_0 - a1) + fB * ((b3_0 - b1) + (c3_0 - c1))
+    b3 = b3_0 - com_err
+    c3 = c3_0 - com_err
+    a3 = a1 - (fB / fA) * ((b3 - b1) + (c3 - c1))
+    ok = isfinite(a3[1]) & isfinite(a3[2]) & isfinite(a3[3]) &
+         isfinite(b3[1]) & isfinite(b3[2]) & isfinite(b3[3]) &
+         isfinite(c3[1]) & isfinite(c3[2]) & isfinite(c3[3])
+    return ok ? ((a3, b3, c3), true) : (trial, false)
+end
+
+@inline function _shake_water_fallback(old::NTuple{3,SVector{3,Float32}},
+                                         trial::NTuple{3,SVector{3,Float32}},
+                                         w::NTuple{3,Float32},
+                                         lengths2::NTuple{3,Float32},
+                                         tolerance::Float32,
+                                         maxiter::Int32)
+    return shake_water(old, trial, w, lengths2, tolerance, maxiter)
+end
+
+@inline function constrain_water_native(old::NTuple{3,SVector{3,T}},
+                                        trial::NTuple{3,SVector{3,T}},
+                                        w::NTuple{3,T},
+                                        lengths2::NTuple{3,T},
+                                        sc::SettleConsts,
+                                        tolerance::T,
+                                        maxiter::Int32) where {T}
+    if maxiter <= Int32(0)
+        err = distance_error(trial, lengths2)
+        return trial, isfinite(err) && err <= tolerance, Int32(0)
+    end
+    x, ok = settle_water_fast(old, trial, w, sc)
+    ok && return x, true, Int32(0)
+    return _shake_water_fallback(old, trial, w, lengths2, tolerance, maxiter)
 end

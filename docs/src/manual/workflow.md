@@ -41,7 +41,7 @@ ParticleDynamics.CellList
 `ClusterPairList` is described under [Forces](forces.md). Bonded force
 descriptors are listed under
 [Bonded Terms, Minimization and NPT](bonded_minimization_npt.md), and
-long-range Coulomb forces under [Electrostatics](electrostatics.md).
+long-range Coulomb and `1/r⁶` lattice dispersion forces under [Electrostatics](electrostatics.md).
 
 ## Integrator, schemes and methods
 

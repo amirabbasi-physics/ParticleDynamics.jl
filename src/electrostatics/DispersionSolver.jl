@@ -269,7 +269,7 @@ function mesh_transform!(s::DispersionSolver{T}, rx, ry, rz, s6, compute_energy:
     part === :fft && @goto transforms
     part === :clear && (fill!(ws.grid, zero(T)); return nothing)
     part === :spread_only || fill!(ws.grid, zero(T))
-    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing
+    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing && _smem_mesh_dense(N, K1, K2, K3, _stencil_order(s.stencil), _spread_tile_cap_int(T))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
             @cuda threads=SPREAD_SMEM_THREADS blocks=nsmax _spread_supercluster_kernel!(
@@ -341,7 +341,7 @@ function mesh_gather!(s::DispersionSolver{T}, rx, ry, rz, s6, fx, fy, fz, Epot, 
     ws = s.ws
     K1, K2, K3 = Int32.(ws.mesh)
     Lb = geom === nothing ? T.(s.box) : geom
-    if GATHER_SMEM[] && perm !== nothing && nsup !== nothing && _stencil_order(s.stencil) <= 8
+    if GATHER_SMEM[] && perm !== nothing && nsup !== nothing && _stencil_order(s.stencil) <= 8 && _smem_mesh_dense(length(rx), K1, K2, K3, _stencil_order(s.stencil), _gather_tile_cap_int(T))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
             @cuda threads=GATHER_SMEM_THREADS blocks=nsmax _gather_disp_ad_lines_smem_kernel!(

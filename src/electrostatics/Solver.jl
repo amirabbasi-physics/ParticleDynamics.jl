@@ -320,7 +320,7 @@ function mesh_transform!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, compute_ener
     part === :fft && @goto transforms
     part === :clear && (fill!(ws.grid, zero(T)); return nothing)
     part === :spread_only || fill!(ws.grid, zero(T))
-    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing && xq === nothing
+    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing && xq === nothing && _smem_mesh_dense(N, K1, K2, K3, _stencil_order(s.stencil), _spread_tile_cap_int(T))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
             @cuda threads=SPREAD_SMEM_THREADS blocks=nsmax _spread_supercluster_kernel!(
@@ -386,7 +386,7 @@ function mesh_gather!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, fx, fy, fz, Epo
         @cuda threads=pthreads blocks=pblocks _gather_ik_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order,
             ff[1], ff[2], ff[3], ws.grid_flat, Lb, K1, K2, K3, s.stencil, bg_v,
             Val(compute_energy))
-    elseif GATHER_SMEM[] && perm !== nothing && nsup !== nothing && _stencil_order(s.stencil) <= 8
+    elseif GATHER_SMEM[] && perm !== nothing && nsup !== nothing && _stencil_order(s.stencil) <= 8 && _smem_mesh_dense(length(rx), K1, K2, K3, _stencil_order(s.stencil), _gather_tile_cap_int(T))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
             @cuda threads=GATHER_SMEM_THREADS blocks=nsmax _gather_ad_lines_smem_kernel!(

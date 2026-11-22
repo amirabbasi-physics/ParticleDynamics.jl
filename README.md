@@ -12,7 +12,7 @@
 
 Beyond pair fluids and bead-spring polymers it covers typed bonded terms
 (bonds, angles, dihedrals, impropers), per-pair 1–4 LJ and Coulomb scaling,
-rigid three-site water (`Float64` closed-form SETTLE/RATTLE), general
+rigid three-site water (closed-form Miyamoto–Kollman SETTLE/RATTLE), general
 analytical holonomic H-bond constraints (`ConstraintClusters`, 4 fs HMR),
 long-range `1/r⁶` lattice dispersion (`DispersionESP`, `DispersionPME`, fused
 dual-mesh), deterministic `:fixed64` force accumulation, energy minimization
