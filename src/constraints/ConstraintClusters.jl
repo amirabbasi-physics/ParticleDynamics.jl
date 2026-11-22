@@ -658,6 +658,15 @@ struct StarClusterData
     inv_mh2::CuVector{Float64}
     inv_mh3::CuVector{Float64}
     inv_mh4::CuVector{Float64}
+    d1_sq32::CuVector{Float32}
+    d2_sq32::CuVector{Float32}
+    d3_sq32::CuVector{Float32}
+    d4_sq32::CuVector{Float32}
+    inv_mc32::CuVector{Float32}
+    inv_mh1_32::CuVector{Float32}
+    inv_mh2_32::CuVector{Float32}
+    inv_mh3_32::CuVector{Float32}
+    inv_mh4_32::CuVector{Float32}
     ref_x::CuMatrix{Float64}
     ref_y::CuMatrix{Float64}
     ref_z::CuMatrix{Float64}
@@ -691,10 +700,12 @@ end
 # Compact tuple views keeping every kernel well under Julia's 32-arg varargs limit.
 const STAR_THREADS = 32   # 1 warp/block: saturates SMs for ~1k-4k solute star clusters
 
-star_topo(s::StarClusterData)  = (s.c_idx, s.h1, s.h2, s.h3, s.h4, s.k_bonds)
-star_dsq(s::StarClusterData)   = (s.d1_sq, s.d2_sq, s.d3_sq, s.d4_sq)
-star_invm(s::StarClusterData)  = (s.inv_mc, s.inv_mh1, s.inv_mh2, s.inv_mh3, s.inv_mh4)
-star_refs(s::StarClusterData)  = (s.ref_x, s.ref_y, s.ref_z)
+star_topo(s::StarClusterData)   = (s.c_idx, s.h1, s.h2, s.h3, s.h4, s.k_bonds)
+star_dsq(s::StarClusterData)    = (s.d1_sq, s.d2_sq, s.d3_sq, s.d4_sq)
+star_invm(s::StarClusterData)   = (s.inv_mc, s.inv_mh1, s.inv_mh2, s.inv_mh3, s.inv_mh4)
+star_dsq32(s::StarClusterData)  = (s.d1_sq32, s.d2_sq32, s.d3_sq32, s.d4_sq32)
+star_invm32(s::StarClusterData) = (s.inv_mc32, s.inv_mh1_32, s.inv_mh2_32, s.inv_mh3_32, s.inv_mh4_32)
+star_refs(s::StarClusterData)   = (s.ref_x, s.ref_y, s.ref_z)
 star_range(s::StarClusterData, k::Int) = (s.k_offsets[k], s.k_offsets[k + 1] - s.k_offsets[k])
 
 gen_topo(g::GeneralClusterData) = (g.atom_off, g.atom_len, g.edge_off, g.edge_len,
@@ -717,6 +728,7 @@ mutable struct ConstraintClusterWorkspace{T}
     host_stars::Vector{HostStarCluster}
     host_general::Vector{HostGeneralCluster}
     constrained_pairs::Vector{Tuple{Int32,Int32}}
+    free_cache::Any
 end
 
 function _build_star_data(stars::Vector{HostStarCluster})
@@ -759,6 +771,8 @@ function _build_star_data(stars::Vector{HostStarCluster})
         n, k_offsets, CuArray(c_idx), CuArray(h1), CuArray(h2), CuArray(h3), CuArray(h4), CuArray(k_bonds),
         CuArray(d1_sq), CuArray(d2_sq), CuArray(d3_sq), CuArray(d4_sq),
         CuArray(inv_mc), CuArray(inv_mh1), CuArray(inv_mh2), CuArray(inv_mh3), CuArray(inv_mh4),
+        CuArray(Float32.(d1_sq)), CuArray(Float32.(d2_sq)), CuArray(Float32.(d3_sq)), CuArray(Float32.(d4_sq)),
+        CuArray(Float32.(inv_mc)), CuArray(Float32.(inv_mh1)), CuArray(Float32.(inv_mh2)), CuArray(Float32.(inv_mh3)), CuArray(Float32.(inv_mh4)),
         CUDA.zeros(Float64, m, 5), CUDA.zeros(Float64, m, 5), CUDA.zeros(Float64, m, 5),
     )
 end
@@ -813,7 +827,7 @@ function ConstraintClusterWorkspace(::Type{T}, constraints, masses::AbstractVect
         sdata, gdata, CUDA.zeros(Int32, n_clusters),
         tol, Int32(maxiter), max_dist, length(masses),
         n_constraints, n_reduced, n_clusters, false,
-        stars, generals, pairs,
+        stars, generals, pairs, nothing,
     )
 end
 

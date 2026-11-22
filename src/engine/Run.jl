@@ -538,9 +538,10 @@ _rw_cc_parallel(run,event::Bool,resume::Integer)=RW_CC_PARALLEL[] && rw_fast_pat
 # and multi-step K-step batching while reusing `cluster_step_parts` directly (zero duplication).
 function _append_cluster_step!(graph::CUDA.CuGraph,deps,run,b;energy::Bool=false,resume::Integer=0,
                                event::Bool=false,virial::Bool=false,fast::Bool=false,
-                               high::Bool=MESH_PRIORITY[],known::Symbol=:none)
+                               high::Bool=MESH_PRIORITY[],known::Symbol=:none,
+                               skip_drift::Bool=false,defer_kick::Bool=false)
     CC=NL.ConditionalCUDA
-    sections,suffix,parallel,join,after,side=cluster_step_parts(run,b;energy,resume,event,virial,fast,known)
+    sections,suffix,parallel,join,after,side,exc_post=cluster_step_parts(run,b;energy,resume,event,virial,fast,known,allow_exc_post=true)
     if parallel!==nothing && !MESH_PARALLEL[]
         mesh=parallel; pairs=suffix
         suffix=() -> (mesh(); pairs())
@@ -550,20 +551,27 @@ function _append_cluster_step!(graph::CUDA.CuGraph,deps,run,b;energy::Bool=false
     cc=par_cc ? _cc_feature(run) : nothing
     cur=CC.CUgraphNode[deps...]
     firsts=Vector{Vector{CC.CUgraphNode}}()
+    build_done=CC.CUgraphNode[]
 
     for (si,(prefix,flags,idx,body)) in enumerate(sections)
-        if par_cc && si==1
+        if par_cc && !skip_drift && si==1
             nw=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_rw_drift!(run;solute=false)),cur)
             ns=NL._add_child_graph!(graph,NL.capture_graph(() -> (enqueue_rw_solute_drift!(run); after_position!(run,cc))),cur)
             cur=CC.CUgraphNode[nw,ns]
             if body===nothing && fast
                 push!(firsts,cur)
+                si==after && (build_done=cur)
                 continue
             end
+        elseif skip_drift && si==1 && body===nothing && fast
+            push!(firsts,cur)
+            si==after && (build_done=cur)
+            continue
         end
+        skip_d=(par_cc || skip_drift) && si==1
         if body===nothing
             first=NL._add_child_graph!(graph,NL.capture_graph() do
-                if par_cc && si==1
+                if skip_d
                     _RW_CC_SKIP_DRIFT[]=true
                     try; prefix(); finally; _RW_CC_SKIP_DRIFT[]=false; end
                 else
@@ -571,11 +579,12 @@ function _append_cluster_step!(graph::CUDA.CuGraph,deps,run,b;energy::Bool=false
                 end
             end,cur)
             push!(firsts,CC.CUgraphNode[first]); cur=CC.CUgraphNode[first]
+            si==after && (build_done=cur)
             continue
         end
         if flags===nothing
             first=NL._add_child_graph!(graph,NL.capture_graph() do
-                if par_cc && si==1
+                if skip_d
                     _RW_CC_SKIP_DRIFT[]=true
                     try; prefix(); finally; _RW_CC_SKIP_DRIFT[]=false; end
                 else
@@ -584,6 +593,7 @@ function _append_cluster_step!(graph::CUDA.CuGraph,deps,run,b;energy::Bool=false
             end,cur)
             push!(firsts,CC.CUgraphNode[first])
             cur=CC.CUgraphNode[NL._add_child_graph!(graph,NL.capture_graph(body),CC.CUgraphNode[first])]
+            si==after && (build_done=cur)
             continue
         end
         handle=Ref{CC.CUgraphConditionalHandle}()
@@ -591,7 +601,7 @@ function _append_cluster_step!(graph::CUDA.CuGraph,deps,run,b;energy::Bool=false
         CUDA.@cuda launch=false NL._device_set_flag_condition_kernel!(handle[],flags,Int32(idx))
         CUDA.synchronize()
         before=NL.capture_graph() do
-            if par_cc && si==1
+            if skip_d
                 _RW_CC_SKIP_DRIFT[]=true
                 try; prefix(); finally; _RW_CC_SKIP_DRIFT[]=false; end
             else
@@ -604,19 +614,35 @@ function _append_cluster_step!(graph::CUDA.CuGraph,deps,run,b;energy::Bool=false
         conditional,bgraph=NL._add_conditional_graph!(graph,handle[],first)
         NL._add_child_graph!(bgraph,NL.capture_graph(body),CC.CUgraphNode[])
         cur=CC.CUgraphNode[conditional]
+        si==after && (build_done=cur)
     end
 
     suffix===nothing || (cur=CC.CUgraphNode[NL._add_child_graph!(graph,NL.capture_graph(suffix),cur)])
     if parallel!==nothing
         pdeps=after>0 ? firsts[after] : CC.CUgraphNode[deps...]
-        push!(cur,NL._add_child_graph!(graph,NL.capture_graph(parallel;high),pdeps))
+        pnode=NL._add_child_graph!(graph,NL.capture_graph(parallel;high),pdeps)
+        if exc_post!==nothing
+            edeps=CC.CUgraphNode[pnode,build_done...]
+            push!(cur,NL._add_child_graph!(graph,NL.capture_graph(exc_post;high),edeps))
+        else
+            push!(cur,pnode)
+        end
     end
     if side!==nothing
         sdeps=after>0 ? firsts[after] : CC.CUgraphNode[deps...]
         push!(cur,NL._add_child_graph!(graph,NL.capture_graph(side),sdeps))
     end
     if join!==nothing
-        if par_cc && !energy
+        if defer_kick && !energy
+            jpre=NL._add_child_graph!(graph,NL.capture_graph() do
+                _RW_CC_SKIP_KICK[]=true; _RW_WRITE_EKIN[]=false
+                try; join(); finally; _RW_CC_SKIP_KICK[]=false; _RW_WRITE_EKIN[]=true; end
+            end,cur)
+            # Advance DN_STEP concurrently with _scatter_kernel_ so the fused inter-step
+            # boundary kernel(s) observe exact step = t+1 with zero race and zero extra latency.
+            adv=NL._add_child_graph!(graph,NL.capture_graph(() -> NL.advance_device_neighbor_step!(run.neighbors)),cur)
+            cur=CC.CUgraphNode[jpre,adv]
+        elseif par_cc && !energy
             jpre=NL._add_child_graph!(graph,NL.capture_graph() do
                 _RW_CC_SKIP_KICK[]=true; _RW_WRITE_EKIN[]=false
                 try; join(); finally; _RW_CC_SKIP_KICK[]=false; _RW_WRITE_EKIN[]=true; end
@@ -715,16 +741,34 @@ function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=M
     isempty(kinds) && throw(ArgumentError("Batch must contain at least one step"))
     compile_integration!(run)
     @cuda launch=false NL._device_neighbor_advance_kernel!(run.neighbors.state)
+    _compile_batch_fused!(run)
     CUDA.synchronize()
     run.fusion!==nothing && enqueue_csvr_draws_now!(run)
     graph=CUDA.CuGraph()
     deps=NL.ConditionalCUDA.CUgraphNode[]
+    use_cc_high=false
     if run.cluster!==nothing
         b=run.cluster
-        for kind in kinds
+        K=length(kinds)
+        use_fused=K>=2 && _baoab_interstep_fusable(run)
+        cc=use_fused ? _cc_feature(run) : nothing
+        use_cc_high=use_fused && cc!==nothing
+        CC_G=NL.ConditionalCUDA
+        for (step_i,kind) in enumerate(kinds)
+            if use_fused && step_i>1
+                if cc!==nothing
+                    nw=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_rw_baoab_fused_step!(run;solute=false)),deps)
+                    ns=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_cc_baoab_fused_step!(run,cc);high=true),deps)
+                    deps=CC_G.CUgraphNode[nw,ns]
+                else
+                    nw=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_rw_baoab_fused_step!(run;solute=true)),deps)
+                    deps=CC_G.CUgraphNode[nw]
+                end
+            end
             fast=(kind===:fast)
             known=(kind===:prune || kind===:build) ? kind : :none
-            deps=_append_cluster_step!(graph,deps,run,b;energy=false,resume=0,event=false,virial=false,fast,high,known)
+            deps=_append_cluster_step!(graph,deps,run,b;energy=false,resume=0,event=false,virial=false,fast,high,known,
+                skip_drift=(use_fused && step_i>1),defer_kick=(use_fused && step_i<K))
         end
     else
         for kind in kinds
@@ -732,7 +776,7 @@ function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=M
             deps=_append_ell_step!(graph,deps,run)
         end
     end
-    return CUDA.instantiate(graph,(run.cluster!==nothing && high) ? GRAPH_FLAGS() : 0)
+    return CUDA.instantiate(graph,(run.cluster!==nothing && (high || use_cc_high)) ? GRAPH_FLAGS() : 0)
 end
 
 """Graph of a step with a device pressure event: the event after the move; no energies
