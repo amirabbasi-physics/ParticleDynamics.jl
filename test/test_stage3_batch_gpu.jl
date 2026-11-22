@@ -260,17 +260,32 @@ end
             end
         end
 
-        @testset "Cluster capacity overflow recovery during step_many!" begin
+        @testset "Cluster capacity overflow recovery during step_many! and step!" begin
             RW.SETTLE_F64[] = false; CC.CONSTRAINT_F64[] = false
+            # 1) step_many! starting on a non-scheduled step (dstep=1, nstprune=4)
             st, masses, _, _ = _s3_build_water_cc(Float32; add_solute=true, dt=0.002, nstlist=20, nstprune=4)
             spec = SC.baoab(st; gamma=1.0 .* masses, temperature=kT, dt=0.002)
             SC.step!(st, spec, 0.002f0; compute_energy=false)
             DE.synchronize_state!(st)
             DE.tighten_cluster_capacity!(st)
+            @test st.engine.build_pending
             SC.step_many!(st, spec, 0.002f0, 60; compute_energy=false)
+            @test !st.engine.build_pending
             DE.synchronize_state!(st)
-            @test st.engine.recoveries >= 1
+            @test st.engine.recoveries == 1
             @test st.step == 61
+            @test isfinite(Float64(sum(Array(st.Ekin))))
+
+            # 2) single-step step! starting on a non-scheduled step (dstep=61, nstprune=4)
+            DE.tighten_cluster_capacity!(st)
+            @test st.engine.build_pending
+            for _ in 1:6
+                SC.step!(st, spec, 0.002f0; compute_energy=false)
+            end
+            @test !st.engine.build_pending
+            DE.synchronize_state!(st)
+            @test st.engine.recoveries == 2
+            @test st.step == 67
             @test isfinite(Float64(sum(Array(st.Ekin))))
         end
 

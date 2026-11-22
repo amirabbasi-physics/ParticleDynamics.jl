@@ -332,6 +332,7 @@ mutable struct StateEngine
     prune::Any         # scheduled plain step with its pruning pass unconditional (KNOWN_SCHEDULE), or nothing
     build::Any         # scheduled plain build step without conditional nodes (KNOWN_SCHEDULE), or nothing
     batches::Dict{Any,Any} # lazy K-step batched CUDA graph cache (cleared on recapture/dispose)
+    build_pending::Bool    # pending cluster request_build! must not be skipped by :fast/:prune
 end
 
 """Enable K-step unconditional batched CUDA graphs inside `step_many!` / `Workflow.run!`."""
@@ -406,7 +407,8 @@ _fingerprint(st,dt)=(map(a->a===nothing ? nothing : pointer(a),_particle_arrays(
     map(a->a===nothing ? nothing : pointer(a),(st.sigma_particle,st.sigma_pair,st.epsilon_pair,st.rcut_pair)),
     (length(st.rx),_box(st),st.pair_lj,st.nb_kind,st.softrep,st.rcut_factor,st.vdw_modifier,st.vdw_switch_distance,
      st.force_accumulation,st.mass,dt,st.reorder_interval,CP.LB_SHARED[],CP.INT32_SLOTS[],
-     CP.FAST_PAIR_BODY[],CP.CP4E_OPT[],CP.FAST_PRUNE[],CP.FAST_SEARCH[],Electrostatics.SPREAD_SMEM[],Electrostatics.GATHER_SMEM[]),
+     CP.FAST_PAIR_BODY[],CP.CP4E_OPT[],CP.FAST_PRUNE[],CP.FAST_SEARCH[],Electrostatics.SPREAD_SMEM[],Electrostatics.GATHER_SMEM[],
+     RWC.SETTLE_F64[],CC.CONSTRAINT_F64[],RW_CC_PARALLEL[]),
     _feature_signature(st))
 
 # Everything `engine_supported` inspects besides coefficients: attaching any of
@@ -616,7 +618,7 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
     fp=evaluation ? _evaluation_fingerprint(st,dt) : _fingerprint(st,dt,spec)
     due=sortg===nothing ? 0 : status.step+run.ordering.interval
     return StateEngine(run,plain,sampled,fp,evaluation ? nothing : spec,s,0,status.step,false,Int8[],0,box,false,false,false,event,nothing,nothing,
-        sortg,due,nothing,nothing,nothing,Dict{Any,Any}())
+        sortg,due,nothing,nothing,nothing,Dict{Any,Any}(),false)
 end
 """Cluster-pair runs: the cluster backend supplies pair (and mesh) forces; the ELL
 workspace is the control block. Its list is built only when a feature reads contact
@@ -699,7 +701,7 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
     buildg=known ? capture_known_graph(run,:build) : nothing
     s=(;build_lanes=1,force_lanes=1,skin=Float64(eng.skin),fused=false,cell_sub=1)
     return StateEngine(run,plain,sampled,fp,evaluation ? nothing : spec,s,0,status.step,false,Int8[],0,box,false,false,false,event,virial,fast,
-        nothing,0,tune,pruneg,buildg,Dict{Any,Any}())
+        nothing,0,tune,pruneg,buildg,Dict{Any,Any}(),false)
 end
 
 _evaluation_fingerprint(st,dt)=(:evaluation,feature_signatures(st,SC.nve(st)),_fingerprint(st,dt)...)
@@ -870,6 +872,7 @@ function SC._engine_evaluate!(e::StateEngine,st::SC.SimulationState,energy::Bool
             features_after_force!(run;energy)
         else
             enqueue_force!(run;energy)
+            run.cluster!==nothing && (e.build_pending=false)
             energy && run.sample_hook!==nothing && run.sample_hook()
         end
         SC._engine_boundary!(e,st)    # device checks (e.g. the FENE domain) throw here, as staged
@@ -972,6 +975,7 @@ function SC._engine_set_box!(e::StateEngine,st,box)
         SC._engine_boundary!(e,st)    # earlier steps settle first (recovery replays them in the old box)
         if e.run.cluster!==nothing   # cluster list geometry; the control block keeps the volume
             realloc=CP.setup!(e.run.cluster.eng,box)
+            e.build_pending=true
             bar=e.run.cluster.barostat   # device pressure control: grid reference = this setup
             if bar isa DeviceCRescale
                 copyto!(view(bar.buf,_BARO_REF:_BARO_REF+2),Float64.(collect(box)))
@@ -1015,6 +1019,7 @@ function _recapture!(e;warm::Bool=true)
         bar=_baro_ctx(e.run).barostat
         bar isa DeviceMonteCarloBarostat && (bar.mc_fast_graph[]=nothing)
     end
+    warm && (e.build_pending=false)
     return nothing
 end
 
@@ -1066,6 +1071,7 @@ function tighten_cluster_capacity!(st)
     need=Int(Array(L.counts)[CP.CL_NE])
     CP._alloc_entries!(L,max(1,need÷2)); CP.request_build!(L)
     _recapture!(e;warm=false)   # no eager build: the graph overflows
+    e.build_pending=true
     return st
 end
 
@@ -1172,9 +1178,9 @@ function _engine_step!(st::SC.SimulationState{T},spec,dt::Real,compute_energy::B
     kind=_launch_kind(st,e,compute_energy)
     g=kind==3 ? e.virial : kind==2 ? e.event : kind==1 ? e.sampled : e.plain
     # host-scheduled fixed intervals: plain steps between scheduled ones need no list decision
-    (kind==0 && e.fast!==nothing && !scheduled_step(e.run,e.device_step0+e.launched)) && (g=e.fast)
+    (kind==0 && !e.build_pending && e.fast!==nothing && !scheduled_step(e.run,e.device_step0+e.launched)) && (g=e.fast)
     # host-scheduled known decisions: a scheduled plain step prunes, a build step also rebuilds
-    (kind==0 && g===e.plain && e.prune!==nothing) && (g=build_step(e.run,e.device_step0+e.launched) ? e.build : e.prune)
+    (kind==0 && !e.build_pending && g===e.plain && e.prune!==nothing) && (g=build_step(e.run,e.device_step0+e.launched) ? e.build : e.prune)
     # host-scheduled sorting: a plain step at or past the due step is the sort step (flag 4)
     if kind==0 && e.sort!==nothing && e.device_step0+e.launched>=e.sort_due
         g=e.sort; kind=Int8(4); e.sort_due=e.device_step0+e.launched+e.run.ordering.interval
@@ -1185,6 +1191,7 @@ function _engine_step!(st::SC.SimulationState{T},spec,dt::Real,compute_energy::B
         g isa SplitStep ? _launch_split!(g,e,st) : CUDA.launch(g)
     end
     e.launched+=1; e.moved=false
+    e.build_pending && g!==e.fast && (e.build_pending=false)
     push!(e.flags,kind)
     # Device steps end with forces (and, when sampled, energies) at the new positions.
     st.force_valid=true
@@ -1283,19 +1290,23 @@ function _select_batch_plan(e::StateEngine,avail::Int)
         dstep=e.device_step0+e.launched
         pl=dstep%nl; pp=dstep%np
         known=e.prune!==nothing
+        pending=e.build_pending
         if pl==0 && nl<=maxb && avail>=nl
             kinds=Symbol[k==0 ? (known ? :build : :plain) :
                          (k%np==0 ? (known ? :prune : :plain) : :fast) for k in 0:(nl-1)]
             return (:list_cycle,nl,np,known),kinds
         end
         if pp==0 && np>=2 && np<=maxb && avail>=np
-            first_k=pl==0 ? (known ? :build : :plain) : (known ? :prune : :plain)
+            first_k=pl==0 ? (known ? :build : :plain) : ((known && !pending) ? :prune : :plain)
             kinds=Symbol[first_k,fill(:fast,np-1)...]
             return (:prune_cycle,first_k,np),kinds
         end
         if pp>0
             kf=min(avail,np-pp,maxb)
             if kf>=2
+                if pending
+                    return (:pending_fast,kf),Symbol[:plain,fill(:fast,kf-1)...]
+                end
                 return (:fast_only,kf),fill(:fast,kf)
             end
         end
@@ -1360,6 +1371,7 @@ function _engine_step_many!(st::SC.SimulationState{T},spec,dt::Real,nsteps::Int,
         end
         CUDA.launch(g)
         e.launched+=K; e.moved=false
+        e.build_pending && kinds[1]!==:fast && (e.build_pending=false)
         nold=length(e.flags); resize!(e.flags,nold+K)
         @inbounds for j in (nold+1):(nold+K)
             e.flags[j]=Int8(0)
