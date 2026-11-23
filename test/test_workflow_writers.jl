@@ -83,7 +83,7 @@ end
             observables=[
                 thermo => [:temperature, :potential_energy, :virial],
                 bath => [:heat, :entropy_production_rate],
-                collisions => [:counts],
+                collisions => [:counts, :rate],
             ],
         )
 
@@ -102,6 +102,7 @@ end
         @test occursin("virial", lines[1])
         @test occursin("Bath Energy", lines[1])
         @test occursin("Entropy Production Rate", lines[1])
+        @test occursin("collision counts", lines[1])
         @test occursin("collision rate", lines[1])
         @test occursin("|", lines[1])
         @test !occursin("bath.heat", lines[1])

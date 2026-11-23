@@ -430,17 +430,20 @@ function electrostatics_from_settings(rec::AbstractVector{<:Real}, exceptions=()
 end
 
 """
-    electrostatics_from_gsd(path; frame=-1) -> ElectrostaticsForce or nothing
+    electrostatics_from_gsd(path; frame=nothing, step=nothing) -> ElectrostaticsForce or nothing
 
 Read the solver settings and exceptions stored in a GSD frame written while
 electrostatics was attached, and return the matching descriptor (`nothing`
-if the frame carries no electrostatics record).
+if the frame carries no electrostatics record). `frame` is a strict 1-based
+frame index (`-1` or `nothing` = last); `step` selects by `configuration/step`.
 """
-function electrostatics_from_gsd(path::AbstractString; frame::Integer=-1)
-    rec = read_gsd_log(path, "log/electrostatics/settings"; frame=frame)
+function electrostatics_from_gsd(path::AbstractString;
+                                 frame::Union{Nothing,Integer}=nothing,
+                                 step::Union{Nothing,Integer}=nothing)
+    rec = read_gsd_log(path, "log/electrostatics/settings"; frame=frame, step=step)
     rec === nothing && return nothing
-    exc = read_gsd_log(path, "log/electrostatics/exceptions"; frame=frame)
-    lj_exc = read_gsd_log(path, "log/electrostatics/lj_exceptions"; frame=frame)
+    exc = read_gsd_log(path, "log/electrostatics/exceptions"; frame=frame, step=step)
+    lj_exc = read_gsd_log(path, "log/electrostatics/lj_exceptions"; frame=frame, step=step)
     if lj_exc === nothing || isempty(lj_exc)
         triples = exc === nothing ? () :
                   [(exc[3k - 2], exc[3k - 1], exc[3k]) for k in 1:(length(exc) ÷ 3)]

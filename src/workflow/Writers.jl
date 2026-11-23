@@ -187,7 +187,11 @@ mutable struct PreparedWriter
     start_written::Bool
     needs_energy::Bool
     needs_interval_reset::Bool
+    needs_energy_accumulation::Bool
     opened::Bool
+    last_interval_time::Float64
+    interval_snapshots::Dict{Any,Any}
+    pending_snapshots::Dict{Any,Any}
 end
 
 function _normalize_writer_requests(sim, writer::TableWriter)
@@ -251,20 +255,83 @@ _writer_needs_energy(writer::GSDWriter) = writer.write_virial
 _writer_needs_energy(writer::InMemoryWriter) = :energy in writer.fields || :virial in writer.fields
 _writer_needs_energy(::Writer) = false
 
+function _writer_interval_elapsed(sim, ctx::PreparedWriter)
+    dt = _current_dt(sim)
+    current_time = _workflow_time(sim)
+    elapsed = current_time - ctx.last_interval_time
+    return elapsed > 0 ? elapsed : dt
+end
+
+function _commit_writer_interval_snapshots!(sim, ctx::PreparedWriter)
+    if !isempty(ctx.pending_snapshots)
+        for (k, v) in ctx.pending_snapshots
+            ctx.interval_snapshots[k] = v
+        end
+        empty!(ctx.pending_snapshots)
+    end
+    if ctx.needs_interval_reset
+        ctx.last_interval_time = _workflow_time(sim)
+    end
+    return ctx
+end
+
+function _reset_writer_interval_snapshots!(sim)
+    t = _workflow_time(sim)
+    for ctx in _writer_contexts(sim)
+        empty!(ctx.interval_snapshots)
+        empty!(ctx.pending_snapshots)
+        ctx.last_interval_time = t
+    end
+    return sim
+end
+
+function _sync_writer_interval_references_on_step_reset!(sim, new_step::Int, new_time::Float64)
+    for ctx in _writer_contexts(sim)
+        ctx.last_interval_time = new_time
+        if new_step == 0 && schedule_matches_initial(ctx.schedule, 0) && !_start_frame(ctx.writer)
+            ctx.start_written = false
+        end
+    end
+    return sim
+end
+
+function _any_writer_needs_energy_accumulation(sim)
+    for ctx in _writer_contexts(sim)
+        ctx.needs_energy_accumulation && return true
+    end
+    return false
+end
+
 function prepare_writers!(sim)
     previous = _writer_contexts(sim)
     contexts = PreparedWriter[]
+    tracked_groups = Dict{Any,NamedTuple{(:group, :ekin, :epot, :virial),Tuple{Any,Bool,Bool,Bool}}}()
+    now_t = _workflow_time(sim)
     for writer in sim.writers
         _validate_writer(writer)
         requests = _normalize_writer_requests(sim, writer)
         for req in requests
             _ensure_observable_context!(sim, req.observable)
+            if observable_needs_energy_accumulation(req.observable, req.fields)
+                g = getfield(req.observable, :group)
+                gkey = _workflow_group_key(g)
+                prev_info = get(tracked_groups, gkey, (group=g, ekin=false, epot=false, virial=false))
+                tracked_groups[gkey] = (
+                    group = g,
+                    ekin = prev_info.ekin || (:kinetic_energy_accumulated in req.fields),
+                    epot = prev_info.epot || (:potential_energy_accumulated in req.fields),
+                    virial = prev_info.virial || (:virial_accumulated in req.fields),
+                )
+            end
         end
         schedule = normalize_schedule(every=getfield(writer, :every), schedule=getfield(writer, :schedule), default=Every(1))
         needs_energy = any(req -> observable_requires_energy(req.observable, req.fields), requests) ||
                        _writer_needs_energy(writer)
         needs_interval_reset = any(req -> observable_has_interval_fields(req.observable, req.fields), requests)
-        ctx = PreparedWriter(writer, schedule, requests, nothing, String[], false, false, needs_energy, needs_interval_reset, false)
+        needs_energy_accum = any(req -> observable_needs_energy_accumulation(req.observable, req.fields), requests)
+        ctx = PreparedWriter(writer, schedule, requests, nothing, String[], false, false,
+                             needs_energy, needs_interval_reset, needs_energy_accum, false,
+                             now_t, Dict{Any,Any}(), Dict{Any,Any}())
         old_index = findfirst(old -> old.writer === writer, previous)
         if old_index !== nothing
             old = previous[old_index]
@@ -273,6 +340,8 @@ function prepare_writers!(sim)
             ctx.header_written = old.header_written
             ctx.start_written = old.start_written
             ctx.opened = old.opened
+            ctx.last_interval_time = old.last_interval_time
+            merge!(ctx.interval_snapshots, old.interval_snapshots)
         end
         push!(contexts, ctx)
     end
@@ -280,6 +349,7 @@ function prepare_writers!(sim)
         any(ctx -> ctx.writer === old.writer, contexts) || _close_writer!(old)
     end
     sim.metadata[:workflow_writer_contexts] = contexts
+    sim.metadata[:workflow_accum_tracked_groups] = tracked_groups
     return sim
 end
 
@@ -448,14 +518,16 @@ function _log_field_label(obs::VirialObservable, field::Symbol)
     return _titleize_label(field) * suffix
 end
 
-function _log_collision_pair_label(pairkey)
+function _log_collision_pair_label(pairkey, field::Symbol)
     text = replace(String(pairkey), "_" => "/")
-    return text * " collision rate"
+    return field === :pair_counts ? text * " collision counts" : text * " collision rate"
 end
 
 _log_field_label(::CollisionObservable, field::Symbol) =
-    field in (:counts, :rate) ? "collision rate" :
-    field in (:pair_counts, :pair_rates) ? "pair collision rate" :
+    field === :counts ? "collision counts" :
+    field === :rate ? "collision rate" :
+    field === :pair_counts ? "pair collision counts" :
+    field === :pair_rates ? "pair collision rate" :
     _titleize_label(field)
 
 function _log_field_label(obs::Union{MSDObservable,VACFObservable}, field::Symbol)
@@ -473,7 +545,7 @@ function _log_format_value(value)
     if value isa AbstractFloat
         return @sprintf("%.5e", value)
     elseif value isa Integer
-        return @sprintf("%.5e", float(value))
+        return string(value)
     elseif value isa Real
         return @sprintf("%.5e", Float64(value))
     elseif value isa Symbol
@@ -498,19 +570,29 @@ end
 
 function _log_headers_and_values(sim, ctx::PreparedWriter, step::Int)
     headers = String["Time"]
-    values = Any[step]
+    values = Any[_workflow_time(sim)]
+    empty!(ctx.pending_snapshots)
     for req in ctx.requests
         _reject_subgroup_global_virial(sim, req.observable, req.fields)
         _refresh_energies_for!(sim, req.observable, req.fields)
-        data = _observable_data(sim, req.observable)
+        data = _observable_data(sim, req.observable, req.fields; writer_ctx=ctx)
         for field in req.fields
-            if req.observable isa CollisionObservable && field in (:counts, :rate)
-                push!(headers, _log_field_label(req.observable, field))
+            if req.observable isa CollisionObservable && field === :counts
+                push!(headers, _log_field_label(req.observable, :counts))
+                push!(values, getproperty(data, :counts))
+            elseif req.observable isa CollisionObservable && field === :rate
+                push!(headers, _log_field_label(req.observable, :rate))
                 push!(values, getproperty(data, :rate))
-            elseif req.observable isa CollisionObservable && field in (:pair_counts, :pair_rates)
+            elseif req.observable isa CollisionObservable && field === :pair_counts
+                pair_counts = getproperty(data, :pair_counts)
+                for key in _collision_pair_labels(sim)
+                    push!(headers, _log_collision_pair_label(key, :pair_counts))
+                    push!(values, get(pair_counts, key, Int64(0)))
+                end
+            elseif req.observable isa CollisionObservable && field === :pair_rates
                 pair_rates = getproperty(data, :pair_rates)
                 for key in _collision_pair_labels(sim)
-                    push!(headers, _log_collision_pair_label(key))
+                    push!(headers, _log_collision_pair_label(key, :pair_rates))
                     push!(values, get(pair_rates, key, 0.0))
                 end
             else
@@ -519,6 +601,7 @@ function _log_headers_and_values(sim, ctx::PreparedWriter, step::Int)
             end
         end
     end
+    _commit_writer_interval_snapshots!(sim, ctx)
     return headers, String[_log_format_value(value) for value in values]
 end
 
@@ -553,8 +636,9 @@ function _csv_headers_and_values(sim, ctx::PreparedWriter, step::Int)
     writer = ctx.writer::TableWriter
     headers = String["step"]
     values = Any[step]
+    empty!(ctx.pending_snapshots)
     for req in ctx.requests
-        sample = sample_observable(sim, req.observable; fields=req.fields)
+        sample = sample_observable(sim, req.observable; fields=req.fields, writer_ctx=ctx)
         for field in req.fields
             prefix = string(observable_name(req.observable), ".", field)
             subheaders, subvalues = _flatten_table_value(prefix, getproperty(sample, field))
@@ -562,6 +646,7 @@ function _csv_headers_and_values(sim, ctx::PreparedWriter, step::Int)
             append!(values, subvalues)
         end
     end
+    _commit_writer_interval_snapshots!(sim, ctx)
     return headers, String[_format_table_value(writer, value) for value in values]
 end
 
@@ -601,6 +686,9 @@ function _write_gsd!(sim, ctx::PreparedWriter, step::Int)
     _open_writer!(ctx)
     writer = ctx.writer::GSDWriter
     _validate_gsd_group(sim, writer)
+    if sim.state !== nothing
+        SimulationCore._engine_boundary!(sim.state.engine, sim.state)
+    end
     write_gsd_frame!(
         ctx.handle,
         sim.state;
@@ -611,16 +699,52 @@ function _write_gsd!(sim, ctx::PreparedWriter, step::Int)
         write_virial=writer.write_virial,
         write_unwrapped=writer.write_unwrapped,
         sync_on_write=writer.sync_on_write,
-        logs=_writer_logs(sim),
+        logs=_writer_logs(sim, ctx),
     )
     return ctx
 end
 
-# Restart records written with every GSD frame.
-function _writer_logs(sim)
-    ctx = get(sim.metadata, :barostat_context, nothing)
-    ctx === nothing && return ()
-    return ("log/barostat/state" => barostat_state_record(sim),)
+function _append_observable_logs!(out::Vector{Pair{String,Vector{Float64}}}, prefix::String, value)
+    if value isa Real
+        push!(out, prefix => Float64[Float64(value)])
+    elseif value isa AbstractVector{<:Real}
+        push!(out, prefix => Float64.(collect(value)))
+    elseif value isa AbstractDict
+        for key in sort!(collect(keys(value)); by=string)
+            _append_observable_logs!(out, string(prefix, "/", key), value[key])
+        end
+    elseif value isa NamedTuple
+        for name in keys(value)
+            _append_observable_logs!(out, string(prefix, "/", name), getproperty(value, name))
+        end
+    end
+    return out
+end
+
+# Restart records and requested scalar observables written with every GSD frame.
+function _writer_logs(sim, ctx::PreparedWriter)
+    logs = Pair{String,Vector{Float64}}[]
+    bctx = get(sim.metadata, :barostat_context, nothing)
+    if bctx !== nothing
+        push!(logs, "log/barostat/state" => barostat_state_record(sim))
+    end
+    if !isempty(ctx.requests)
+        empty!(ctx.pending_snapshots)
+        for req in ctx.requests
+            sample = sample_observable(sim, req.observable; fields=req.fields, writer_ctx=ctx)
+            obs_name = String(observable_name(req.observable))
+            for field in req.fields
+                _append_observable_logs!(logs, "log/observables/$(obs_name)/$(field)", getproperty(sample, field))
+            end
+        end
+        _commit_writer_interval_snapshots!(sim, ctx)
+    end
+    return logs
+end
+
+_writer_logs(sim) = begin
+    bctx = get(sim.metadata, :barostat_context, nothing)
+    bctx === nothing ? () : ("log/barostat/state" => barostat_state_record(sim),)
 end
 
 _brownian_run(sim) = sim.lowlevel_integrator isa Union{SimulationCore.BrownianSpec,SimulationCore.EMSpec}
@@ -647,6 +771,7 @@ end
 function _write_in_memory!(sim, ctx::PreparedWriter, step::Int)
     writer = ctx.writer::InMemoryWriter
     st = sim.state::SimulationState
+    SimulationCore._engine_boundary!(st.engine, st)
     T = eltype(st.rx)
     n = length(st.rx)
     dim = st.rz === nothing ? 2 : 3
@@ -676,8 +801,11 @@ function _write_in_memory!(sim, ctx::PreparedWriter, step::Int)
             _record_particle_block!(buffer(f), (st.fx, st.fy, st.fz)[1:dim], tag_host, writer.scratch)
         elseif f === :energy
             st.energy_valid || SimulationCore.ensure_energies!(st)
-            push!(buffer(f), T(Base.sum(st.Ekin)), T(Base.sum(st.Epot)))
+            sim.lowlevel_integrator === nothing || SimulationCore._ensure_sample_buffers!(st, sim.lowlevel_integrator)
+            push!(buffer(f), T(CUDA.mapreduce(Float64, +, st.Ekin; init=0.0)),
+                             T(CUDA.mapreduce(Float64, +, st.Epot; init=0.0)))
         elseif f === :virial
+            st.energy_valid || SimulationCore.ensure_energies!(st)
             v = SimulationCore.virial_tensor(st)
             block = dim == 2 ? T[v.xx, v.xy, v.xy, v.yy] :
                 T[v.xx, v.xy, v.xz, v.xy, v.yy, v.yz, v.xz, v.yz, v.zz]
@@ -703,18 +831,23 @@ _start_frame(writer::Union{GSDWriter,InMemoryWriter}) = writer.write_start
 _start_frame(::Writer) = false
 _start_needs_forces(writer::GSDWriter) = writer.write_forces || writer.write_virial
 _start_needs_forces(writer::InMemoryWriter) = :forces in writer.fields || :virial in writer.fields
+_start_needs_forces(::Writer) = false
 _start_needs_virial(writer::GSDWriter) = writer.write_virial
 _start_needs_virial(writer::InMemoryWriter) = :virial in writer.fields
+_start_needs_virial(::Writer) = false
 
 function write_initial_frames!(sim)
     st = sim.state
     st === nothing && return sim
     for ctx in _writer_contexts(sim)
         writer = ctx.writer
-        if _start_frame(writer) && !ctx.start_written
+        initial_sched = (st.step == 0) && schedule_matches_initial(ctx.schedule, 0)
+        if (_start_frame(writer) || initial_sched) && !ctx.start_written
             if _start_needs_forces(writer)
                 spring = SimulationCore._freeze_active!(st) && st.freeze_mode == SimulationCore.FREEZE_SPRING
                 SimulationCore.evaluate_current_configuration!(st, _start_needs_virial(writer); freeze_spring=spring)
+            elseif ctx.needs_energy && !st.energy_valid
+                SimulationCore.ensure_energies!(st)
             end
             _write_writer!(sim, ctx, st.step)
             ctx.start_written = true

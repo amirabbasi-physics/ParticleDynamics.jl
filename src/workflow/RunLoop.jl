@@ -130,12 +130,23 @@ function _workflow_seed_temperature(sim, ::Type{T}) where {T<:AbstractFloat}
     return isempty(temps) ? zero(T) : Base.sum(temps) / T(length(temps))
 end
 
+function _writer_has_msd_observable(writer)
+    hasproperty(writer, :observables) || return false
+    for entry in getfield(writer, :observables)
+        obs = entry isa Pair ? entry.first : entry
+        obs isa MSDObservable && return true
+    end
+    return false
+end
+
 function _workflow_needs_unwrapped_positions(sim)
     for obs in sim.observables
         obs isa MSDObservable && return true
     end
     for writer in sim.writers
         writer isa GSDWriter && writer.write_unwrapped && return true
+        writer isa InMemoryWriter && (:unwrapped_positions in writer.fields) && return true
+        _writer_has_msd_observable(writer) && return true
     end
     return false
 end
@@ -200,6 +211,8 @@ function _validate_writer_state_requirements(sim)
     for writer in sim.writers
         if writer isa GSDWriter && writer.write_unwrapped && st.rx_unwrap === nothing
             throw(ArgumentError("GSDWriter(write_unwrapped=true) requires unwrapped position buffers. Build the workflow Simulation without a prebuilt state, or provide a low-level state built with `unwrapped_positions=true`."))
+        elseif writer isa InMemoryWriter && (:unwrapped_positions in writer.fields) && st.rx_unwrap === nothing
+            throw(ArgumentError("InMemoryWriter(fields=[:unwrapped_positions, ...]) requires unwrapped position buffers. Build the workflow Simulation without a prebuilt state, or provide a low-level state built with `unwrapped_positions=true`."))
         end
     end
     return sim
@@ -260,7 +273,6 @@ particle groups, initialize forces and dynamics, and set up measurements and
 output. Call this again after replacing the integrator.
 """
 function prepare!(sim)
-    _apply_workflow_seed!(sim.seed)
     _workflow_validate_mass_model!(sim)
     built_state = false
 
@@ -275,6 +287,11 @@ function prepare!(sim)
         sim.metadata[:compiled_integrator] = compile_integrator(sim.system, sim.integrator; precision=sim.precision)
     else
         pop!(sim.metadata, :compiled_integrator, nothing)
+    end
+
+    if !get(sim.metadata, :workflow_seed_applied, false)
+        _apply_workflow_seed!(sim.seed)
+        sim.metadata[:workflow_seed_applied] = true
     end
 
     if sim.state === nothing
@@ -311,16 +328,38 @@ function prepare!(sim)
 end
 
 """
-    reset_step!(sim, step=0)
+    reset_step!(sim, step=0; dt=_current_dt(sim))
 
-Reset the visible workflow step counter.
+Reset the visible workflow step counter, keeping `workflow_time`, interval
+references, active barostat timestamps, and any pending `freeze_until` step
+deadline consistent.
 """
-function reset_step!(sim, step::Integer=0)
+function reset_step!(sim, step::Integer=0; dt::Real=_current_dt(sim))
     if sim.state !== nothing
-        sim.state.step = Int(step)
-        sim.metadata[:workflow_time] = Float64(step) * _current_dt(sim)
-        sim.metadata[:workflow_interval_reference_step] = sim.state.step
-        sim.metadata[:workflow_interval_reference_time] = sim.metadata[:workflow_time]
+        st = sim.state
+        SimulationCore._engine_boundary!(st.engine, st)
+        old_step = st.step
+        new_step = Int(step)
+        new_time = Float64(new_step) * Float64(dt)
+        st.step = new_step
+        if st.freeze_until >= 0
+            remaining = st.freeze_until - old_step
+            if remaining <= 0
+                st.freeze_mode = SimulationCore.FREEZE_NONE
+                st.freeze_until = -1
+                SimulationCore.invalidate_forces!(st)
+            else
+                st.freeze_until = new_step + remaining
+            end
+        end
+        sim.metadata[:workflow_time] = new_time
+        sim.metadata[:workflow_interval_reference_step] = new_step
+        sim.metadata[:workflow_interval_reference_time] = new_time
+        bctx = get(sim.metadata, :barostat_context, nothing)
+        if bctx !== nothing
+            bctx.last_time = new_time
+        end
+        _sync_writer_interval_references_on_step_reset!(sim, new_step, new_time)
     end
     return sim
 end
@@ -329,14 +368,72 @@ function _effective_dt(sim, stage::Stage)
     return stage.dt === nothing ? _current_dt(sim) : Float64(stage.dt)
 end
 
-function _stage_compute_energy(sim, stage::Stage, next_step::Int)
+function _stage_compute_energy(sim, stage::Stage, next_step::Int, force_accum::Bool=false)
     if stage.compute_energy === :auto
-        return active_writer_requires_energy(sim, next_step)
+        return force_accum || active_writer_requires_energy(sim, next_step)
     elseif stage.compute_energy isa Bool
         return stage.compute_energy
     else
         throw(ArgumentError("Stage.compute_energy must be :auto or Bool; got $(stage.compute_energy)."))
     end
+end
+
+function _copy_integrator_dynamic_state!(dst, src)
+    dst === src && return dst
+    if dst isa SimulationCore.NHCSpec && src isa SimulationCore.NHCSpec
+        dw = dst.workspace
+        sw = src.workspace
+        if size(dw.xi) == size(sw.xi)
+            copyto!(dw.xi, sw.xi)
+            copyto!(dw.eta, sw.eta)
+            copyto!(dw.chain_force, sw.chain_force)
+            copyto!(dw.cumulative_energy_exchange_per_bath, sw.cumulative_energy_exchange_per_bath)
+            copyto!(dw.thermostat_kinetic_per_bath, sw.thermostat_kinetic_per_bath)
+            copyto!(dw.thermostat_potential_per_bath, sw.thermostat_potential_per_bath)
+            copyto!(dw.last_velocity_scale_per_bath, sw.last_velocity_scale_per_bath)
+            dw.kinetic_initialized = false
+            dw.dof_dirty = true
+        end
+    elseif dst isa SimulationCore.CSVRSpec && src isa SimulationCore.CSVRSpec
+        dw = dst.workspace
+        sw = src.workspace
+        if length(dw.cumulative_energy_exchange_per_bath) == length(sw.cumulative_energy_exchange_per_bath)
+            copyto!(dw.cumulative_energy_exchange_per_bath, sw.cumulative_energy_exchange_per_bath)
+            copyto!(dw.last_velocity_scale_per_bath, sw.last_velocity_scale_per_bath)
+            dw.kinetic_initialized = false
+            dw.dof_dirty = true
+        end
+    elseif hasproperty(dst, :workspace) && hasproperty(src, :workspace) &&
+           dst.workspace isa SimulationCore.StochasticWorkspace &&
+           src.workspace isa SimulationCore.StochasticWorkspace &&
+           hasproperty(dst, :params) && hasproperty(src, :params) &&
+           hasproperty(dst.params, :ou) && hasproperty(src.params, :ou)
+        dou = dst.params.ou
+        sou = src.params.ou
+        if dou !== nothing && sou !== nothing &&
+           length(dou.active_idx) == length(sou.active_idx) &&
+           size(dou.tau) == size(sou.tau)
+            copyto!(dou.active_idx, sou.active_idx)
+            copyto!(dou.tau, sou.tau)
+            copyto!(dou.scale, sou.scale)
+            T = eltype(dou.tau)
+            coeff_a, coeff_c = SimulationCore._ou_coefficients(Backends.CUDABackend(), T, dou.dt, Array(dou.tau), Array(dou.scale))
+            copyto!(dou.coeff_a, coeff_a)
+            copyto!(dou.coeff_c, coeff_c)
+            sw = src.workspace
+            dw = dst.workspace
+            if sw.ou_x !== nothing && size(sw.ou_x) == size(dou.coeff_a)
+                dw.ou_x = dw.ou_x !== nothing && size(dw.ou_x) == size(sw.ou_x) ? copyto!(dw.ou_x, sw.ou_x) : copy(sw.ou_x)
+            end
+            if sw.ou_y !== nothing && size(sw.ou_y) == size(dou.coeff_a)
+                dw.ou_y = dw.ou_y !== nothing && size(dw.ou_y) == size(sw.ou_y) ? copyto!(dw.ou_y, sw.ou_y) : copy(sw.ou_y)
+            end
+            if sw.ou_z !== nothing && size(sw.ou_z) == size(dou.coeff_a)
+                dw.ou_z = dw.ou_z !== nothing && size(dw.ou_z) == size(sw.ou_z) ? copyto!(dw.ou_z, sw.ou_z) : copy(sw.ou_z)
+            end
+        end
+    end
+    return dst
 end
 
 function _build_stage_integrator(sim, stage::Stage)
@@ -345,6 +442,7 @@ function _build_stage_integrator(sim, stage::Stage)
     end
     sim.integrator !== nothing || throw(ArgumentError("Stage dt override requires a workflow Integrator."))
     haskey(sim.metadata, :compiled_integrator) || throw(ArgumentError("Stage dt override requires prepared workflow integrator metadata."))
+    SimulationCore._engine_boundary!(sim.state.engine, sim.state)
     stage_integrator = Integrator(
         dt=stage.dt,
         scheme=sim.integrator.scheme,
@@ -358,6 +456,7 @@ function _build_stage_integrator(sim, stage::Stage)
                                      sim.state;
                                      system=sim.system,
                                      materialized_groups=sim.metadata[:materialized_groups])
+    _copy_integrator_dynamic_state!(spec, sim.lowlevel_integrator)
     return spec, Float64(stage.dt), true
 end
 
@@ -402,7 +501,7 @@ end
 
 function run!(sim, stage::Stage)
     sim.prepared || prepare!(sim)
-    sim.state === nothing && throw(ArgumentError("Simulation state is not initialized. Stage 10 has not built a low-level state yet; pass `state=` explicitly for now."))
+    sim.state === nothing && throw(ArgumentError("Simulation state is not initialized. Call `prepare!(sim)` or pass `state=` explicitly."))
     sim.lowlevel_integrator === nothing && throw(ArgumentError("Low-level integrator is not initialized. Provide workflow methods or a prepared low-level integrator."))
 
     st = sim.state
@@ -410,11 +509,11 @@ function run!(sim, stage::Stage)
     original_integrator = sim.lowlevel_integrator
     executed = 0
 
-    stage.reset_observables && reset_observables!(sim)
-    stage.reset_step === nothing || reset_step!(sim, stage.reset_step)
-
     local_spec, local_dt, overridden_spec = _build_stage_integrator(sim, stage)
-    stage.reset_step === nothing || (sim.metadata[:workflow_time] = Float64(stage.reset_step) * local_dt)
+    # Run reset_step! BEFORE reset_observables! so reference_step/reference_time
+    # and barostat timestamps are initialized consistently at the new step/time.
+    stage.reset_step === nothing || reset_step!(sim, stage.reset_step; dt=local_dt)
+    stage.reset_observables && reset_observables!(sim)
     t0_ns = time_ns()
     last_report_ns = t0_ns
     last_report_step = st.step
@@ -426,11 +525,12 @@ function run!(sim, stage::Stage)
         bctx = get(sim.metadata, :barostat_context, nothing)
         host_baro = bctx !== nothing
         wctxs = _writer_contexts(sim)
+        any_accum = _any_writer_needs_energy_accumulation(sim)
         max_chunk = isfinite(stage.max_seconds) ? 100 : stage.steps
         while executed < stage.steps
             rem = stage.steps - executed
             plain_chunk = 0
-            if stage.compute_energy !== true
+            if stage.compute_energy !== true && !any_accum
                 lim = min(rem, max_chunk)
                 base_step = st.step
                 while plain_chunk < lim
@@ -455,14 +555,23 @@ function run!(sim, stage::Stage)
                 executed += plain_chunk
             else
                 next_step = st.step + 1
-                compute_energy = _stage_compute_energy(sim, stage, next_step)
+                compute_energy = _stage_compute_energy(sim, stage, next_step, any_accum)
                 step!(st, local_spec, local_dt; compute_energy=compute_energy)
                 sim.metadata[:workflow_time] = _workflow_time(sim) + local_dt
                 executed += 1
                 _barostat_event!(sim, st)
+                if any_accum && compute_energy
+                    st.energy_valid || SimulationCore.ensure_energies!(st)
+                    SimulationCore._ensure_sample_buffers!(st, local_spec)
+                    SimulationCore.accumulate_energies!(st)
+                    if st.rigid_water !== nothing || st.constraint_clusters !== nothing
+                        SimulationCore.constraint_virial_trace(st)
+                    end
+                    SimulationCore.accumulate_virial!(st)
+                end
 
                 output_status = write_scheduled_outputs!(sim, st.step)
-                output_status.interval_consumed && _reset_interval_buffers!(sim)
+                output_status.interval_consumed && _flush_and_reset_interval_buffers!(sim)
                 if output_status.wrote_any
                     interval_elapsed_s = (time_ns() - last_report_ns) / 1.0e9
                     interval_steps = st.step - last_report_step
@@ -478,7 +587,13 @@ function run!(sim, stage::Stage)
         end
     finally
         st.neigh_interval = original_neigh_interval
-        sim.lowlevel_integrator = overridden_spec ? original_integrator : local_spec
+        if overridden_spec
+            SimulationCore._engine_boundary!(st.engine, st)
+            _copy_integrator_dynamic_state!(original_integrator, local_spec)
+            sim.lowlevel_integrator = original_integrator
+        else
+            sim.lowlevel_integrator = local_spec
+        end
         close_writers!(sim)
     end
 

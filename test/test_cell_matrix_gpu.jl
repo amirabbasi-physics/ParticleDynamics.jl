@@ -677,9 +677,9 @@ end
     end
 end
 
-# Optional real DHFR parity test when official exported coordinates are available on the cluster
-_DHFR_DIR = "/net/storage/abbaa90/pd-agent/cupo_bench/exported_official/dhfr"
-if isdir(_DHFR_DIR)
+# Optional real DHFR parity test when official exported coordinates are supplied via PD_DHFR_DIR
+_DHFR_DIR = get(ENV, "PD_DHFR_DIR", "")
+if !isempty(_DHFR_DIR) && isdir(_DHFR_DIR)
     @testset "CellMatrix: Real DHFR (23,558 atoms, 16 types, 7,023 waters, 1-4 + LJPME)" begin
         read_bin(::Type{T}, p) where {T} = open(p, "r") do io
             v = Vector{T}(undef, filesize(p) ÷ sizeof(T)); read!(io, v); v

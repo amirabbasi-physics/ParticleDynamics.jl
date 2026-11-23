@@ -40,6 +40,8 @@ struct Between <: AbstractSchedule
         first_i = Int(first)
         last_i = Int(last)
         every_i = Int(every)
+        first_i >= 0 || throw(ArgumentError("Between(first, last) requires first >= 0."))
+        last_i >= 0 || throw(ArgumentError("Between(first, last) requires last >= 0."))
         first_i <= last_i || throw(ArgumentError("Between(first, last) requires first <= last."))
         every_i >= 1 || throw(ArgumentError("Between(...; every) requires every >= 1."))
         new(first_i, last_i, every_i)
@@ -47,12 +49,16 @@ struct Between <: AbstractSchedule
 end
 
 schedule_matches(schedule::Every, step::Integer) = (Int(step) % schedule.interval) == 0
-schedule_matches(schedule::AtSteps, step::Integer) = Int(step) in schedule.steps
+schedule_matches(schedule::AtSteps, step::Integer) = insorted(Int(step), schedule.steps)
 function schedule_matches(schedule::Between, step::Integer)
     host = Int(step)
     schedule.first <= host <= schedule.last || return false
     return ((host - schedule.first) % schedule.every) == 0
 end
+
+schedule_matches_initial(::Every, ::Integer) = false
+schedule_matches_initial(schedule::AtSteps, step::Integer) = schedule_matches(schedule, step)
+schedule_matches_initial(schedule::Between, step::Integer) = schedule_matches(schedule, step)
 
 function normalize_schedule(; every=nothing, schedule=nothing, default=Every(1))
     if every !== nothing && schedule !== nothing

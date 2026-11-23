@@ -1,4 +1,6 @@
 """
+    read_gsd_frame!(file_path; frame=nothing, step=nothing) -> GSDFrameData
+
 Read a valid frame from a GSD file and return a `GSDFrameData`.
 
 The returned object can still be destructured into the legacy tuple
@@ -9,15 +11,25 @@ directly into ParticleDynamics initialisation routines.
 
 Arguments:
 - `file_path`: path to the GSD file.
-- `step`: optional timestep or frame index to target. When `nothing`, the
-  most recent complete frame is returned. When provided, the routine first
-  searches for a frame whose `configuration/step` matches and, if none exist,
-  treats the value as a 1-based frame index.
+- `frame`: optional 1-based frame index (`-1` selects the last frame). Mutually
+  exclusive with `step`.
+- `step`: optional simulation timestep (`configuration/step`) to select. Mutually
+  exclusive with `frame`.
+- When both `frame` and `step` are `nothing`, the most recent complete frame is returned.
+
+Chunks omitted in frames after frame 1 inherit from the most recent earlier
+frame following the GSD specification.
 
 Throws:
-- `ArgumentError` if mandatory chunks are missing or no readable frame exists.
+- `ArgumentError` if mandatory chunks are missing, both `frame` and `step` are
+  supplied, or the requested frame/step does not exist.
 """
-function read_gsd_frame!(file_path::AbstractString; step::Union{Nothing,Integer}=nothing)
+function read_gsd_frame!(file_path::AbstractString;
+                         frame::Union{Nothing,Integer}=nothing,
+                         step::Union{Nothing,Integer}=nothing)
+    if frame !== nothing && step !== nothing
+        throw(ArgumentError("Specify either `frame` or `step`, not both."))
+    end
     r = GSDFiles.open_read(file_path)
     try
         if isempty(r.index)
@@ -117,23 +129,30 @@ function read_gsd_frame!(file_path::AbstractString; step::Union{Nothing,Integer}
         last_idx = Int(maximum(e -> e.frame, r.index)) + 1
         last_error = nothing
         candidates = Int[]
-        if step === nothing
-            candidates = collect(last_idx:-1:1)
-        else
+        if frame !== nothing
+            f = Int(frame)
+            if f == -1
+                candidates = collect(last_idx:-1:1)
+            elseif 1 <= f <= last_idx
+                push!(candidates, f)
+            else
+                throw(ArgumentError("Requested frame=$(frame) is out of range (1:$(last_idx), or -1 for last) in $file_path"))
+            end
+        elseif step !== nothing
+            target_step = Int(step)
             for i in 1:last_idx
                 fid_i = UInt64(i - 1)
                 ents_i = GSDFiles._entries_for_frame(r, fid_i)
                 stp_e = GSDFiles._maybe_one(r, ents_i, "configuration/step")
                 if stp_e !== nothing
                     stp_val = Int(GSDFiles._read_scalar(r.io, stp_e, UInt64))
-                    stp_val == step && push!(candidates, i)
+                    stp_val == target_step && push!(candidates, i)
                 end
             end
-            if isempty(candidates) && 1 <= step <= last_idx
-                push!(candidates, Int(step))
-            end
+            isempty(candidates) && throw(ArgumentError("Requested step=$(step) not found in $file_path"))
+        else
+            candidates = collect(last_idx:-1:1)
         end
-        isempty(candidates) && error("Requested step=$(step) not found in $file_path")
 
         for idx in candidates
             try
@@ -146,6 +165,18 @@ function read_gsd_frame!(file_path::AbstractString; step::Union{Nothing,Integer}
                     matches = filter(e -> (e.id == id && e.frame <= fid), r.index)
                     isempty(matches) && return nothing
                     return matches[argmax(getfield.(matches, :frame))]
+                end
+
+                function latest_of(names::Vector{String})
+                    best = nothing
+                    for name in names
+                        cand = latest(name)
+                        cand === nothing && continue
+                        if best === nothing || cand.frame > best.frame
+                            best = cand
+                        end
+                    end
+                    return best
                 end
 
                 step_e = latest("configuration/step")
@@ -163,10 +194,7 @@ function read_gsd_frame!(file_path::AbstractString; step::Union{Nothing,Integer}
                 N_e === nothing && throw(ArgumentError("particles/N missing"))
                 N = Int(GSDFiles._read_scalar(r.io, N_e, UInt32))
 
-                pos_e = begin
-                    cand = GSDFiles._maybe_one_of(r, ents, ["particles/position", "particles/positions"])
-                    cand === nothing ? latest("particles/position") : cand
-                end
+                pos_e = latest_of(["particles/position", "particles/positions"])
                 pos_e === nothing && throw(ArgumentError("particles/position missing"))
                 pos_raw = read_chunk(pos_e)
                 pos_raw isa AbstractMatrix || throw(ArgumentError("particles/position expected matrix data"))
@@ -179,7 +207,7 @@ function read_gsd_frame!(file_path::AbstractString; step::Union{Nothing,Integer}
                 ry = posM[:,2]
                 rz = D == 3 ? posM[:,3] : nothing
 
-                vel_e = GSDFiles._maybe_one_of(r, ents, ["particles/velocity", "particles/velocities"])
+                vel_e = latest_of(["particles/velocity", "particles/velocities"])
                 local vx::Vector{T}; local vy::Vector{T}; local vz
                 if vel_e === nothing
                     vx = fill(zero(T), N)
@@ -197,10 +225,7 @@ function read_gsd_frame!(file_path::AbstractString; step::Union{Nothing,Integer}
 
                 types_e = latest("particles/types")
                 types = types_e === nothing ? String[] : GSDFiles._decode_types(r.io, types_e)
-                tid_e = begin
-                    cand = GSDFiles._maybe_one_of(r, ents, ["particles/typeid", "particles/typeids"])
-                    cand === nothing ? latest("particles/typeid") : cand
-                end
+                tid_e = latest_of(["particles/typeid", "particles/typeids"])
                 local typeid1::Vector{Int32}
                 if tid_e === nothing
                     typeid1 = fill(Int32(1), N)
@@ -241,7 +266,7 @@ function read_gsd_frame!(file_path::AbstractString; step::Union{Nothing,Integer}
                 particle_props = Dict{Symbol,Any}()
 
                 function maybe_read_vec!(dict::Dict{Symbol,Any}, key::Symbol, names::Vector{String}, ::Type{Tc}) where {Tc}
-                    entry = GSDFiles._maybe_one_of(r, ents, names)
+                    entry = latest_of(names)
                     entry === nothing && return nothing
                     raw = read_chunk(entry)
                     raw isa AbstractVector || throw(ArgumentError("Chunk $(r.names[Int(entry.id)+1]) expected to be a vector"))
@@ -250,7 +275,7 @@ function read_gsd_frame!(file_path::AbstractString; step::Union{Nothing,Integer}
                 end
 
                 function maybe_read_mat!(dict::Dict{Symbol,Any}, key::Symbol, names::Vector{String}, ::Type{Tc}) where {Tc}
-                    entry = GSDFiles._maybe_one_of(r, ents, names)
+                    entry = latest_of(names)
                     entry === nothing && return nothing
                     raw = read_chunk(entry)
                     raw isa AbstractMatrix || throw(ArgumentError("Chunk $(r.names[Int(entry.id)+1]) expected to be a matrix"))
@@ -269,6 +294,15 @@ function read_gsd_frame!(file_path::AbstractString; step::Union{Nothing,Integer}
                 maybe_read_mat!(particle_props, :acceleration, ["particles/acceleration"], T)
                 maybe_read_mat!(particle_props, :momentum, ["particles/momentum"], T)
                 maybe_read_mat!(particle_props, :torque, ["particles/torque"], T)
+
+                # Read unwrapped positions preserving stored float precision (Float32 or Float64).
+                posu_e = latest_of(["particles/position_unwrapped"])
+                if posu_e !== nothing
+                    raw_u = read_chunk(posu_e)
+                    raw_u isa AbstractMatrix || throw(ArgumentError("Chunk particles/position_unwrapped expected to be a matrix"))
+                    eltype(raw_u) <: AbstractFloat || throw(ArgumentError("Chunk particles/position_unwrapped must be floating-point"))
+                    particle_props[:position_unwrapped] = Matrix(raw_u)
+                end
 
                 if local_forceM !== nothing
                     particle_props[:force] = local_forceM
@@ -319,7 +353,7 @@ function read_gsd_frame!(file_path::AbstractString; step::Union{Nothing,Integer}
                 end
 
                 per_type = Dict{Symbol,Any}()
-                type_shapes_e = GSDFiles._maybe_one(r, ents, "particles/type_shapes")
+                type_shapes_e = latest("particles/type_shapes")
                 if type_shapes_e !== nothing
                     raw = read_chunk(type_shapes_e)
                     if raw isa Vector{UInt8}
@@ -349,26 +383,49 @@ function read_gsd_frame!(file_path::AbstractString; step::Union{Nothing,Integer}
                     config_extras[sym] = as_scalar(raw)
                 end
 
-                bonds_section     = convert_topology(GSDFiles.read_bonds(r, idx), Val(2))
-                angles_section    = convert_topology(GSDFiles.read_angles(r, idx), Val(3))
-                dihedrals_section = convert_topology(GSDFiles.read_dihedrals(r, idx), Val(4))
-                impropers_section = convert_topology(GSDFiles.read_impropers(r, idx), Val(4))
+                function read_topology_section(prefix::String, group_names::Vector{String}, ::Val{C}) where {C}
+                    types_e = latest(prefix * "/types")
+                    sec_types = types_e === nothing ? String[] : GSDFiles._decode_types(r.io, types_e)
+                    N_e = latest(prefix * "/N")
+                    tid_e = latest_of([prefix * "/typeid", prefix * "/typeids"])
+                    grp_e = latest_of(group_names)
+                    if N_e === nothing
+                        raw = (N = 0, types = sec_types, typeid = UInt32[], group = reshape(UInt32[], 0, C))
+                        return convert_topology(raw, Val(C))
+                    end
+                    Nval = Int(GSDFiles._read_scalar(r.io, N_e, UInt32))
+                    if Nval == 0 || grp_e === nothing
+                        raw = (N = 0, types = sec_types, typeid = UInt32[], group = reshape(UInt32[], 0, C))
+                        return convert_topology(raw, Val(C))
+                    end
+                    group0 = GSDFiles._read_mat_u32(r.io, grp_e)
+                    @assert size(group0, 2) == C "$(prefix)/group must have $(C) columns"
+                    typeid0 = tid_e === nothing ? fill(UInt32(0), Nval) : GSDFiles._read_vec(r.io, tid_e, UInt32)
+                    raw = (N = Nval, types = sec_types, typeid = typeid0, group = group0)
+                    return convert_topology(raw, Val(C))
+                end
+
+                bonds_section     = read_topology_section("bonds", ["bonds/group"], Val(2))
+                angles_section    = read_topology_section("angles", ["angles/angle", "angles/group"], Val(3))
+                dihedrals_section = read_topology_section("dihedrals", ["dihedrals/dihedral", "dihedrals/group"], Val(4))
+                impropers_section = read_topology_section("impropers", ["impropers/improper", "impropers/group"], Val(4))
 
                 function read_constraints_section(::Type{T}) where {T}
-                    types_e = GSDFiles._maybe_one(r, ents, "constraints/types")
-                    types = types_e === nothing ? String[] : GSDFiles._decode_types(r.io, types_e)
-                    N_e = GSDFiles._maybe_one(r, ents, "constraints/N")
-                    grp_e = GSDFiles._maybe_one_of(r, ents, ["constraints/group", "constraints/constraint"])
-                    tid_e = GSDFiles._maybe_one_of(r, ents, ["constraints/typeid", "constraints/typeids"])
-                    val_e = GSDFiles._maybe_one(r, ents, "constraints/value")
-                    if N_e === nothing || grp_e === nothing
+                    types_e = latest("constraints/types")
+                    sec_types = types_e === nothing ? String[] : GSDFiles._decode_types(r.io, types_e)
+                    N_e = latest("constraints/N")
+                    grp_e = latest_of(["constraints/group", "constraints/constraint"])
+                    tid_e = latest_of(["constraints/typeid", "constraints/typeids"])
+                    val_e = latest("constraints/value")
+                    Nval = N_e === nothing ? 0 : Int(GSDFiles._read_scalar(r.io, N_e, UInt32))
+                    if Nval == 0 || grp_e === nothing
                         group0 = reshape(UInt32[], 0, 2)
                         group1 = reshape(Int32[], 0, 2)
-                        typeid0 = tid_e === nothing ? UInt32[] : GSDFiles._read_vec(r.io, tid_e, UInt32)
-                        typeid = Int32.(typeid0 .+ UInt32(1))
+                        typeid0 = UInt32[]
+                        typeid = Int32[]
                         return (;
                             N = 0,
-                            types = types,
+                            types = sec_types,
                             typeid0 = typeid0,
                             typeid = typeid,
                             group0 = group0,
@@ -376,7 +433,6 @@ function read_gsd_frame!(file_path::AbstractString; step::Union{Nothing,Integer}
                             value = nothing,
                         )
                     end
-                    Nval = Int(GSDFiles._read_scalar(r.io, N_e, UInt32))
                     group0 = GSDFiles._read_mat_u32(r.io, grp_e)
                     cols = size(group0, 2)
                     group1 = Array{Int32}(undef, size(group0))
@@ -393,16 +449,16 @@ function read_gsd_frame!(file_path::AbstractString; step::Union{Nothing,Integer}
                     if val_e !== nothing
                         raw_val = read_chunk(val_e)
                         if raw_val isa AbstractVector
-                            values = T.(raw_val)
+                            values = eltype(raw_val) <: AbstractFloat ? collect(raw_val) : T.(raw_val)
                         elseif raw_val isa AbstractMatrix
-                            values = T.(vec(raw_val))
+                            values = eltype(raw_val) <: AbstractFloat ? vec(raw_val) : T.(vec(raw_val))
                         elseif raw_val isa Number
-                            values = T[T(raw_val)]
+                            values = eltype(raw_val) <: AbstractFloat ? [raw_val] : T[T(raw_val)]
                         end
                     end
                     return (;
                         N = Nval,
-                        types = types,
+                        types = sec_types,
                         typeid0 = typeid0,
                         typeid = typeid,
                         group0 = group0,
@@ -412,19 +468,19 @@ function read_gsd_frame!(file_path::AbstractString; step::Union{Nothing,Integer}
                 end
 
                 function read_pairs_section()
-                    types_e = GSDFiles._maybe_one(r, ents, "pairs/types")
-                    types = types_e === nothing ? String[] : GSDFiles._decode_types(r.io, types_e)
-                    N_e = GSDFiles._maybe_one(r, ents, "pairs/N")
-                    grp_e = GSDFiles._maybe_one_of(r, ents, ["pairs/pair", "pairs/group"])
-                    tid_e = GSDFiles._maybe_one_of(r, ents, ["pairs/typeid", "pairs/typeids"])
-                    if N_e === nothing || grp_e === nothing
-                        raw = (N = 0, types = types, typeid = UInt32[], group = reshape(UInt32[], 0, 2))
+                    types_e = latest("pairs/types")
+                    sec_types = types_e === nothing ? String[] : GSDFiles._decode_types(r.io, types_e)
+                    N_e = latest("pairs/N")
+                    grp_e = latest_of(["pairs/pair", "pairs/group"])
+                    tid_e = latest_of(["pairs/typeid", "pairs/typeids"])
+                    Nval = N_e === nothing ? 0 : Int(GSDFiles._read_scalar(r.io, N_e, UInt32))
+                    if Nval == 0 || grp_e === nothing
+                        raw = (N = 0, types = sec_types, typeid = UInt32[], group = reshape(UInt32[], 0, 2))
                         return convert_topology(raw, Val(2))
                     end
-                    Nval = Int(GSDFiles._read_scalar(r.io, N_e, UInt32))
                     group0 = GSDFiles._read_mat_u32(r.io, grp_e)
                     typeid0 = tid_e === nothing ? fill(UInt32(0), Nval) : GSDFiles._read_vec(r.io, tid_e, UInt32)
-                    raw = (N = Nval, types = types, typeid = typeid0, group = group0)
+                    raw = (N = Nval, types = sec_types, typeid = typeid0, group = group0)
                     return convert_topology(raw, Val(2))
                 end
 
@@ -463,7 +519,7 @@ function read_gsd_frame!(file_path::AbstractString; step::Union{Nothing,Integer}
                     topology = topology_obj,
                 )
 
-                if idx != last_idx && step === nothing
+                if idx != last_idx && step === nothing && (frame === nothing || frame == -1)
                     @warn "Last frame appears incomplete; using previous valid frame" file=file_path chosen_frame=idx last_probe=last_idx
                 end
 
@@ -483,18 +539,40 @@ function read_gsd_frame!(file_path::AbstractString; step::Union{Nothing,Integer}
 end
 
 """
-    read_gsd_log(path, name; frame=-1) -> Vector{Float64} or nothing
+    read_gsd_log(path, name; frame=nothing, step=nothing) -> Vector{Float64} or nothing
 
 Read the Float64 log chunk `name` (e.g. `"log/electrostatics/settings"`) of
-the given 1-based `frame` (`-1` = last). Frames that do not repeat the chunk
-inherit it from the closest earlier frame, following the GSD convention.
+the given 1-based `frame` (`-1` or `nothing` = last) or matching simulation
+`step` (`configuration/step`). Frames that do not repeat the chunk inherit it
+from the closest earlier frame, following the GSD convention.
 """
-function read_gsd_log(file_path::AbstractString, name::AbstractString; frame::Integer=-1)
+function read_gsd_log(file_path::AbstractString, name::AbstractString;
+                      frame::Union{Nothing,Integer}=nothing,
+                      step::Union{Nothing,Integer}=nothing)
+    if frame !== nothing && step !== nothing
+        throw(ArgumentError("Specify either `frame` or `step`, not both."))
+    end
     r = GSDFiles.open_read(file_path)
     try
         isempty(r.index) && return nothing
         last_idx = Int(maximum(e -> e.frame, r.index)) + 1
-        idx = frame == -1 ? last_idx : Int(frame)
+        idx = if step !== nothing
+            target_step = Int(step)
+            found = nothing
+            for i in 1:last_idx
+                ents_i = GSDFiles._entries_for_frame(r, UInt64(i - 1))
+                stp_e = GSDFiles._maybe_one(r, ents_i, "configuration/step")
+                if stp_e !== nothing && Int(GSDFiles._read_scalar(r.io, stp_e, UInt64)) == target_step
+                    found = i
+                    break
+                end
+            end
+            found === nothing && throw(ArgumentError("Requested step=$(step) not found in $(file_path)."))
+            found
+        else
+            f = frame === nothing ? -1 : Int(frame)
+            f == -1 ? last_idx : f
+        end
         1 <= idx <= last_idx || throw(ArgumentError("Frame $(frame) is out of range for $(file_path)."))
         for i in idx:-1:1
             ents = GSDFiles._entries_for_frame(r, UInt64(i - 1))

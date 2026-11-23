@@ -73,7 +73,8 @@ function _validate_barostat_dynamics(sim, b::Barostat)
         throw(ArgumentError("$(name) requires the Langevin method to cover all particles (partial-system pressure control is not supported)."))
     (m.kT isa Real && m.gamma isa Real && m.gamma > 0) ||
         throw(ArgumentError("$(name) requires a uniform positive Langevin friction and a single bath temperature."))
-    isapprox(Float64(m.kT), Float64(b.kT); rtol=1e-12) ||
+    kT_rtol = _workflow_state_dtype(sim) === Float32 ? 1e-6 : 1e-12
+    isapprox(Float64(m.kT), Float64(b.kT); rtol=kT_rtol) ||
         throw(ArgumentError("$(name) kT=$(b.kT) must equal the Langevin bath kT=$(m.kT)."))
     # long-range electrostatics: validated with cell changes on the device engine
     return nothing
@@ -95,15 +96,16 @@ function _prepare_barostat!(sim)
     b = sim.integrator === nothing ? nothing : sim.integrator.barostat
     if b === nothing
         pop!(sim.metadata, :barostat_context, nothing)
+        pop!(sim.metadata, :barostat_descriptor, nothing)
         return nothing
     end
     b isa Barostat || throw(ArgumentError("Integrator barostat must be a Barostat; got $(typeof(b))."))
     sim.state === nothing && throw(ArgumentError("Barostats require a built simulation state."))
+    _validate_barostat_dynamics(sim, b)
     old = get(sim.metadata, :barostat_context, nothing)
     if old !== nothing && get(sim.metadata, :barostat_descriptor, nothing) === b
         return nothing       # keep RNG stream and counters across repeated prepare!
     end
-    _validate_barostat_dynamics(sim, b)
     control = _build_barostat_control(sim, b)
     sim.metadata[:barostat_descriptor] = b
     sim.metadata[:barostat_context] = BarostatContext(control, b.interval, _workflow_time(sim))

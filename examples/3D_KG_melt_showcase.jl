@@ -19,8 +19,11 @@ using ParticleDynamics
 using ParticleDynamics: SimulationCore
 CUDA.allowscalar(false)
 
-const NCH = 100
-const NB = 32
+_env_int(key::AbstractString, default::Int) = haskey(ENV, key) ? parse(Int, ENV[key]) : default
+
+const NB = _env_int("SIM_CHAIN_LEN", 32)
+const NCH = _env_int("SIM_N_CHAINS",
+                     haskey(ENV, "SIM_NPARTICLES") ? max(1, cld(parse(Int, ENV["SIM_NPARTICLES"]), NB)) : 100)
 const N = NCH * NB
 const RHO = 0.85
 const L = cbrt(N / RHO)
@@ -29,27 +32,47 @@ const TEMP = 1.0
 const GAMMA = 1.0
 const DT_PUSH = 1.0e-4
 const DT = 0.005                    # canonical KG timestep (FENE+WCA bonds)
-const PUSH_STEPS = 20_000
-const EQ_STEPS = 200_000
-const PROD_STEPS = 500_000
-const SAMPLE_EVERY = 500
-const FRAME_EVERY = 5_000
+const PUSH_STEPS = _env_int("SIM_WARMUP_STEPS", _env_int("SIM_INIT_STEPS", 20_000))
+const WARMUP_STEPS = _env_int("SIM_WARMUP_STEPS", 10_000)
+const EQ_STEPS = _env_int("SIM_EQUIL_STEPS", _env_int("SIM_RELAX_STEPS", 200_000))
+const PROD_STEPS = _env_int("SIM_STEPS", _env_int("SIM_MAX_STEPS", 500_000))
+const SAMPLE_EVERY = min(max(1, PROD_STEPS), _env_int("SIM_LOG_INTERVAL", 500))
+const FRAME_EVERY = min(max(1, PROD_STEPS), _env_int("SIM_FRAME_INTERVAL", 5_000))
 
-outdir = joinpath(@__DIR__, "kg_out")
+outdir = get(ENV, "SIM_OUTDIR", joinpath(@__DIR__, "kg_out"))
 mkpath(outdir)
 mimg(d) = d - L * round(d / L)
 
-# --- random-walk chains, bond length BOND, wrapped into [-L/2, L/2) ---
+# --- initial chain coordinates, wrapped into [-L/2, L/2) ---
 rng = MersenneTwister(42)
 rx = zeros(N); ry = zeros(N); rz = zeros(N)
-idx = 0
-for c in 1:NCH
-    x = (rand(rng) - 0.5) * L; y = (rand(rng) - 0.5) * L; z = (rand(rng) - 0.5) * L
-    for b in 1:NB
+if PUSH_STEPS > 0
+    # Random-walk chains (deep core overlaps relaxed by the soft-repulsive push-off below).
+    idx = 0
+    for c in 1:NCH
+        x = (rand(rng) - 0.5) * L; y = (rand(rng) - 0.5) * L; z = (rand(rng) - 0.5) * L
+        for b in 1:NB
+            global idx += 1
+            rx[idx] = mimg(x); ry[idx] = mimg(y); rz[idx] = mimg(z)
+            u = randn(rng, 3); u ./= sqrt(sum(abs2, u))
+            x += BOND * u[1]; y += BOND * u[2]; z += BOND * u[3]
+        end
+    end
+else
+    # Smoke mode (SIM_WARMUP_STEPS=0): place chains on a non-overlapping cubic lattice
+    # with valid bond lengths so WCA+FENE can step immediately without push-off.
+    n_side = ceil(Int, cbrt(N))
+    spacing = L / n_side
+    idx = 0
+    for iz in 0:(n_side - 1), iy in 0:(n_side - 1), ix in 0:(n_side - 1)
+        idx >= N && break
         global idx += 1
-        rx[idx] = mimg(x); ry[idx] = mimg(y); rz[idx] = mimg(z)
-        u = randn(rng, 3); u ./= sqrt(sum(abs2, u))
-        x += BOND * u[1]; y += BOND * u[2]; z += BOND * u[3]
+        # Serpentine traversal keeps consecutive beads within one lattice spacing (~1.06 < R0).
+        jy = iseven(iz) ? iy : (n_side - 1 - iy)
+        jx = iseven(iz * n_side + iy) ? ix : (n_side - 1 - ix)
+        rx[idx] = mimg((jx + 0.5) * spacing - 0.5 * L)
+        ry[idx] = mimg((jy + 0.5) * spacing - 0.5 * L)
+        rz[idx] = mimg((iz + 0.5) * spacing - 0.5 * L)
     end
 end
 bonds = Tuple{Int32,Int32}[]
@@ -101,37 +124,40 @@ end
 # --- stage 1: soft-repulsive push-off (bounded potential removes overlaps).
 # Random-walk starts have deep core overlaps: ramp the soft-core strength so
 # every pair is pushed beyond the WCA-safe distance before switching. ---
-st = build(:softrep; dt=DT_PUSH, srp=ParticleDynamics.SoftRepulsiveParams(10.0, 1.0))
-copyto!(st.rx, rx); copyto!(st.ry, ry); copyto!(st.rz, rz)
-ParticleDynamics.sync_unwrapped!(st)
-damped_steps!(5_000, 1.0e-5)
-# ramp strength AND range: inflating the soft core (sigma up to 1.15) drives
-# residual contacts beyond the WCA-safe distance before the switch
-for (eps_push, sig_push, dtp) in ((10.0, 1.0, 1.0e-4), (50.0, 1.05, 1.0e-4),
-                                  (200.0, 1.10, 1.0e-4), (500.0, 1.15, 5.0e-5))
-    st.softrep = ParticleDynamics.SoftRepulsiveParams(eps_push, sig_push)
-    damped_steps!(PUSH_STEPS, dtp)
-    @printf("push-off eps=%5.0f sig=%.2f: min pair dist = %.3f, max bond = %.3f\n",
-            eps_push, sig_push, min_pair_distance(), max_bond_length())
+px = copy(rx); py = copy(ry); pz = copy(rz)
+if PUSH_STEPS > 0
+    global st = build(:softrep; dt=DT_PUSH, srp=ParticleDynamics.SoftRepulsiveParams(10.0, 1.0))
+    copyto!(st.rx, rx); copyto!(st.ry, ry); copyto!(st.rz, rz)
+    ParticleDynamics.sync_unwrapped!(st)
+    damped_steps!(min(5_000, PUSH_STEPS), 1.0e-5)
+    # ramp strength AND range: inflating the soft core (sigma up to 1.15) drives
+    # residual contacts beyond the WCA-safe distance before the switch
+    for (eps_push, sig_push, dtp) in ((10.0, 1.0, 1.0e-4), (50.0, 1.05, 1.0e-4),
+                                      (200.0, 1.10, 1.0e-4), (500.0, 1.15, 5.0e-5))
+        st.softrep = ParticleDynamics.SoftRepulsiveParams(eps_push, sig_push)
+        damped_steps!(PUSH_STEPS, dtp)
+        @printf("push-off eps=%5.0f sig=%.2f: min pair dist = %.3f, max bond = %.3f\n",
+                eps_push, sig_push, min_pair_distance(), max_bond_length())
+    end
+    # The closest pair is an extreme value over all pairs and varies from run to run
+    # with the thermostat noise (about 0.74-0.85 after the ramp). Hold the last rung
+    # until it clears the WCA-safe distance checked below.
+    for hold in 1:20
+        min_pair_distance() >= 0.80 && break
+        damped_steps!(PUSH_STEPS, 5.0e-5)
+        @printf("push-off hold %2d:           min pair dist = %.3f, max bond = %.3f\n",
+                hold, min_pair_distance(), max_bond_length())
+    end
+    mb = max_bond_length()
+    mb < 1.4 || error("push-off left overstretched bonds (max $(mb)); aborting")
+    # WCA pair energy at r=0.80 (~44 eps) is still containable by FENE (~69 eps
+    # to R0); anything closer can snap bonds on switch-on
+    mpd = min_pair_distance()
+    mpd >= 0.80 || error("push-off left deep contacts (min pair $(mpd) < 0.80); aborting")
+    px = Array(st.rx); py = Array(st.ry); pz = Array(st.rz)
 end
-# The closest pair is an extreme value over all pairs and varies from run to run
-# with the thermostat noise (about 0.74-0.85 after the ramp). Hold the last rung
-# until it clears the WCA-safe distance checked below.
-for hold in 1:20
-    min_pair_distance() >= 0.80 && break
-    damped_steps!(PUSH_STEPS, 5.0e-5)
-    @printf("push-off hold %2d:           min pair dist = %.3f, max bond = %.3f\n",
-            hold, min_pair_distance(), max_bond_length())
-end
-mb = max_bond_length()
-mb < 1.4 || error("push-off left overstretched bonds (max $(mb)); aborting")
-# WCA pair energy at r=0.80 (~44 eps) is still containable by FENE (~69 eps
-# to R0); anything closer can snap bonds on switch-on
-mpd = min_pair_distance()
-mpd >= 0.80 || error("push-off left deep contacts (min pair $(mpd) < 0.80); aborting")
 
 # --- stage 2: WCA + FENE melt ---
-px = Array(st.rx); py = Array(st.ry); pz = Array(st.rz)
 st = build(:wca; dt=DT, unwrap=true)
 copyto!(st.rx, px); copyto!(st.ry, py); copyto!(st.rz, pz)
 ParticleDynamics.sync_unwrapped!(st)
@@ -143,14 +169,16 @@ copyto!(st.typeid, Int32[mod(div(i - 1, NB), 6) + 1 for i in 1:N])
 
 # WCA switch-on: residual near-contacts produce huge forces, so start at a
 # very small timestep under strong friction and ramp both toward production
-for (nsteps, dtr, g) in ((10_000, 1.0e-5, 10.0), (10_000, 1.0e-4, 5.0),
-                         (10_000, 5.0e-4, 2.0), (10_000, 2.0e-3, 1.0))
-    damped_steps!(nsteps, dtr; gamma=g)
+if WARMUP_STEPS > 0
+    for (nsteps, dtr, g) in ((WARMUP_STEPS, 1.0e-5, 10.0), (WARMUP_STEPS, 1.0e-4, 5.0),
+                             (WARMUP_STEPS, 5.0e-4, 2.0), (WARMUP_STEPS, 2.0e-3, 1.0))
+        damped_steps!(nsteps, dtr; gamma=g)
+    end
+    mb = max_bond_length()
+    println("WCA warm-up done, max bond = ", round(mb, digits=3))
+    mb < 1.4 || error("WCA warm-up left overstretched bonds (max $(mb)); aborting")
+    ParticleDynamics.sync_unwrapped!(st)
 end
-mb = max_bond_length()
-println("WCA warm-up done, max bond = ", round(mb, digits=3))
-mb < 1.4 || error("WCA warm-up left overstretched bonds (max $(mb)); aborting")
-ParticleDynamics.sync_unwrapped!(st)
 
 spec = SimulationCore.baoab(st; gamma=GAMMA, temperature=TEMP, dt=DT)
 t0 = time()
@@ -223,10 +251,10 @@ open(joinpath(outdir, "kg_bonds.csv"), "w") do io
     println(io, "bond_length"); foreach(l -> println(io, l), ls)
 end
 
-ree2 = ree_acc / nsmp; rg2 = rg_acc / nsmp
-lbar = sum(ls) / length(ls)
+ree2, rg2 = nsmp > 0 ? (ree_acc / nsmp, rg_acc / nsmp) : chain_stats(hx, hy, hz)
+lbar = isempty(ls) ? 0.0 : sum(ls) / length(ls)
 @printf("\nKREMER-GREST MELT RESULTS (%d chains x %d beads, rho=%.2f, T=1)\n", NCH, NB, RHO)
 @printf("<l> = %.4f  (KG ~0.97)\n", lbar)
 @printf("<Ree^2> = %.2f   <Rg^2> = %.2f   ratio = %.2f  (ideal ~6.3)\n", ree2, rg2, ree2 / rg2)
 @printf("C_inf = Ree^2/((N-1)<l>^2) = %.2f  (KG ~1.7-1.8)\n", ree2 / ((NB - 1) * lbar^2))
-println("wrote kg_out/{kg_observables.csv, kg_bonds.csv, kg_melt.gsd}")
+println("wrote ", outdir, "/{kg_observables.csv, kg_bonds.csv, kg_melt.gsd}")

@@ -39,11 +39,12 @@ well inside the window's alias-free band.
     influence::Symbol = :optimal
     alias_order::Int = 2
     lb_switch_fraction::Float64 = 0.85
+    scaled_pairs = ()
 end
 
 """
     DispersionPME(; real_cutoff, beta=nothing, real_space_tolerance=1e-4, mesh=nothing,
-                    mesh_spacing=nothing, order=5)
+                    mesh_spacing=nothing, order=5, scaled_pairs=())
 
 Gaussian (Essmann / Wennberg, GROMACS LJ-PME-style) lattice dispersion with B-spline
 assignment, for cross-checks: `e^{−β²r²}(1 + β²r² + β⁴r⁴/2)/r⁶` in real space.
@@ -55,6 +56,7 @@ assignment, for cross-checks: `e^{−β²r²}(1 + β²r² + β⁴r⁴/2)/r⁶` i
     mesh = nothing
     mesh_spacing = nothing
     order::Int = 5
+    scaled_pairs = ()
 end
 
 function _dispersion_cutoff(f::DispersionForce)
@@ -103,38 +105,48 @@ SimulationCore.attach_dispersion!(st::SimulationState{T}, f::DispersionForce) wh
     SimulationCore.attach_dispersion!(st, dispersion_spec(f, T))
 
 """
-    dispersion_from_settings(record) -> DispersionForce
+    dispersion_from_settings(record, exceptions=()) -> DispersionForce
 
 Rebuild the exact workflow descriptor from a settings record
-(`Electrostatics.dispersion_settings_record`); the stored mesh is used verbatim.
+(`Electrostatics.dispersion_settings_record`) and optional `(i, j, scale)`
+exception triples; the stored mesh is used verbatim.
 """
-function dispersion_from_settings(rec::AbstractVector{<:Real})
+function dispersion_from_settings(rec::AbstractVector{<:Real}, exceptions=())
     length(rec) >= 13 && rec[1] == 1.0 || throw(ArgumentError("Unsupported dispersion settings record."))
     method = Int(rec[2])
     rc = Float64(rec[3])
     mesh = (Int(rec[7]), Int(rec[8]), Int(rec[9]))
+    pairs = isempty(exceptions) ? () :
+        Tuple{Int32,Int32,Float64}[(Int32(e[1]), Int32(e[2]), Float64(e[3])) for e in exceptions]
     if method == 1
         return DispersionPME(; real_cutoff=rc, beta=Float64(rec[4]), real_space_tolerance=nothing,
-                             mesh=mesh, order=Int(rec[5]))
+                             mesh=mesh, order=Int(rec[5]), scaled_pairs=pairs)
     elseif method == 3 || method == 4
         return DispersionESP(; real_cutoff=rc, tolerance=nothing, split_shape=Float64(rec[4]), order=Int(rec[5]),
                              window_shape=Float64(rec[6]), mesh=mesh, alias_order=Int(rec[10]),
                              influence=method == 3 ? :optimal : :deconvolution,
-                             lb_switch_fraction=Float64(rec[13]))
+                             lb_switch_fraction=Float64(rec[13]), scaled_pairs=pairs)
     end
     throw(ArgumentError("Unknown dispersion method code $(method)."))
 end
 
 """
-    dispersion_from_gsd(path; frame=-1) -> DispersionForce or nothing
+    dispersion_from_gsd(path; frame=nothing, step=nothing) -> DispersionForce or nothing
 
-Descriptor of the lattice-dispersion solver recorded in a GSD frame (`nothing` if the
-frame carries no dispersion record).
+Descriptor of the lattice-dispersion solver (and any `log/dispersion/exceptions`)
+recorded in a GSD frame (`nothing` if the frame carries no dispersion record).
+`frame` is a strict 1-based frame index (`-1` or `nothing` = last); `step` selects
+by `configuration/step`.
 """
-function dispersion_from_gsd(path::AbstractString; frame::Integer=-1)
-    rec = read_gsd_log(path, "log/dispersion/settings"; frame=frame)
+function dispersion_from_gsd(path::AbstractString;
+                             frame::Union{Nothing,Integer}=nothing,
+                             step::Union{Nothing,Integer}=nothing)
+    rec = read_gsd_log(path, "log/dispersion/settings"; frame=frame, step=step)
     rec === nothing && return nothing
-    return dispersion_from_settings(rec)
+    exc = read_gsd_log(path, "log/dispersion/exceptions"; frame=frame, step=step)
+    triples = (exc === nothing || isempty(exc)) ? () :
+              Tuple{Int32,Int32,Float64}[(Int32(exc[3k - 2]), Int32(exc[3k - 1]), Float64(exc[3k])) for k in 1:(length(exc) ÷ 3)]
+    return dispersion_from_settings(rec, triples)
 end
 
 """
