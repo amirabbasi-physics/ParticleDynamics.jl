@@ -16,8 +16,8 @@
 #      3D-Morton sort inside tight super-cluster AABB; writes coalesced `posq`,
 #      `orig`, `excl`, `typ_s` (`0` for zero-LJ atoms), `ljp_s`, and `bb4/bb8/sbb`.
 #   4. `_cm_aabb_exact_kernel!`   : 1 CTA/super-cluster (`160` threads = 5 warps,
-#      1 warp per half-shell XY column) with exact atom-pair pruning and close-range
-#      8×8 exclusion screening into `(tile_ent, tile_im16, tile_cnt)`.
+#      1 warp per half-shell XY column) with exact atom-pair pruning and exact
+#      per-(I_8, J_4) exclusion screening into `(tile_ent, tile_im16, tile_sl16, tile_cnt)`.
 #
 # Non-rebuild steps (when `skin > 0`):
 #   `_cm_refresh_check_kernel!` refreshes `posq` in place (`~3–6 µs`) and checks
@@ -138,11 +138,12 @@ mutable struct CellMatrixEngine{T,CP,DP,SW}
     sbb_c::CuVector{NTuple{4,T}}
     sbb_r::CuVector{NTuple{4,T}}
     c8_flags::CuVector{UInt8}
-    # Exact-pruned half-shell tile list (`(cap_t, max_sup)`)
+    # Exact-pruned half-shell tile list (`(cap_t, max_sup)`) with per-subtile slow mask
     tile_ent::CuMatrix{UInt32}
     tile_im16::CuMatrix{UInt16}
+    tile_sl16::CuMatrix{UInt16}
     tile_cnt::CuVector{Int32}
-    # AoS slot force / energy / virial accumulators (`fc_i64` for deterministic Float32)
+    # Coalesced SoA slot force / energy / virial accumulators (`(max_slots, 3/6)`)
     use_fixed64::Bool
     fc::CuMatrix{T}
     fc_i64::CuMatrix{Int64}
@@ -646,11 +647,11 @@ function CellMatrixEngine(::Type{T}, N::Integer, box::NTuple{3,<:Real}; lj=nothi
         CuVector{NTuple{4,T}}(undef, 1), CuVector{NTuple{4,T}}(undef, 1),
         CuVector{NTuple{4,T}}(undef, 1), CuVector{NTuple{4,T}}(undef, 1),
         CuVector{UInt8}(undef, 1),
-        CuMatrix{UInt32}(undef, 1, 1), CuMatrix{UInt16}(undef, 1, 1), CUDA.zeros(Int32, 1),
+        CuMatrix{UInt32}(undef, 1, 1), CuMatrix{UInt16}(undef, 1, 1), CuMatrix{UInt16}(undef, 1, 1), CUDA.zeros(Int32, 1),
         use_fixed64,
-        CUDA.zeros(T, 3, 1), CUDA.zeros(Int64, 3, 1),
+        CUDA.zeros(T, 1, 3), CUDA.zeros(Int64, 1, 3),
         CUDA.zeros(T, 1), CUDA.zeros(Int64, 1),
-        CUDA.zeros(T, 6, 1), CUDA.zeros(Int64, 6, 1),
+        CUDA.zeros(T, 1, 6), CUDA.zeros(Int64, 1, 6),
         T(skin), T(skin), T(rmax) + T(skin),
         CUDA.zeros(T, max(Ni, 1)), CUDA.zeros(T, max(Ni, 1)), CUDA.zeros(T, max(Ni, 1)),
         CuVector{T}([boxT[1], boxT[2], boxT[3]]),
@@ -758,22 +759,23 @@ function setup!(cm::CellMatrixEngine{T}, box::NTuple{3,<:Real};
     cm.c8_flags  = CuVector{UInt8}(undef, max_c8)
     cm.tile_ent  = CuMatrix{UInt32}(undef, req_t, max_sup)
     cm.tile_im16 = CuMatrix{UInt16}(undef, req_t, max_sup)
+    cm.tile_sl16 = CuMatrix{UInt16}(undef, req_t, max_sup)
     cm.tile_cnt  = CUDA.zeros(Int32, max_sup)
 
     if cm.use_fixed64
-        cm.fc_i64 = CUDA.zeros(Int64, 3, max_slots)
+        cm.fc_i64 = CUDA.zeros(Int64, max_slots, 3)
         cm.Ec_i64 = CUDA.zeros(Int64, max_slots)
-        cm.Vc_i64 = CUDA.zeros(Int64, 6, max_slots)
-        cm.fc     = CUDA.zeros(T, 3, 1)
+        cm.Vc_i64 = CUDA.zeros(Int64, max_slots, 6)
+        cm.fc     = CUDA.zeros(T, 1, 3)
         cm.Ec     = CUDA.zeros(T, 1)
-        cm.Vc     = CUDA.zeros(T, 6, 1)
+        cm.Vc     = CUDA.zeros(T, 1, 6)
     else
-        cm.fc     = CUDA.zeros(T, 3, max_slots)
+        cm.fc     = CUDA.zeros(T, max_slots, 3)
         cm.Ec     = CUDA.zeros(T, max_slots)
-        cm.Vc     = CUDA.zeros(T, 6, max_slots)
-        cm.fc_i64 = CUDA.zeros(Int64, 3, 1)
+        cm.Vc     = CUDA.zeros(T, max_slots, 6)
+        cm.fc_i64 = CUDA.zeros(Int64, 1, 3)
         cm.Ec_i64 = CUDA.zeros(Int64, 1)
-        cm.Vc_i64 = CUDA.zeros(Int64, 6, 1)
+        cm.Vc_i64 = CUDA.zeros(Int64, 1, 6)
     end
     fill!(cm.counts, Int32(0))
     fill!(cm.need_rebuild, Int32(1))
@@ -1318,7 +1320,7 @@ function enqueue_prepare!(cm::CellMatrixEngine{T}, rx, ry, rz, q, typ) where {T}
     )
 
     @cuda threads=160 blocks=cm.max_sup _cm_aabb_exact_kernel!(
-        cm.tile_ent, cm.tile_im16, cm.tile_cnt, cm.counts, cm.need_rebuild,
+        cm.tile_ent, cm.tile_im16, cm.tile_sl16, cm.tile_cnt, cm.counts, cm.need_rebuild,
         cm.posq, cm.bb8_c, cm.bb8_r, cm.bb4_c, cm.bb4_r, cm.sbb_c, cm.sbb_r, cm.c8_flags,
         cm.orig, cm.excl, cm.long_exo, cm.long_exj,
         cm.col_sbase, cm.col_nsup, cm.sup_meta, cm.alloc_cnt, cm.geom,

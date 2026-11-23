@@ -1,7 +1,7 @@
 # =========================
 #   CellMatrix Unsort Scatter & Atomic-Free Water / Solute Exclusions
 # =========================
-# 1. `_cm_unsort_scatter_kernel!`: coalesced flat-slot unsort of AoS `fc` (and
+# 1. `_cm_unsort_scatter_kernel!`: coalesced flat-slot unsort of SoA `fc` (and
 #    `Ec`/`Vc` in `:full`, or self-energies in `:scalar`) into storage order
 #    (`set`/`add`), zeroing slot accumulators in the same pass.
 # 2. `_cm_water_excl_kernel!`: 1 thread per rigid water `(O, H1, H2)`, evaluates
@@ -14,8 +14,8 @@
 
 @inline _cm_read_slot(v::AbstractVector{T}, s, ::Type{T}) where {T<:AbstractFloat} = @inbounds v[s]
 @inline _cm_read_slot(v::AbstractVector{Int64}, s, ::Type{Float32}) = (@inbounds Float32(v[s])) * FIXED64_INV_SCALE
-@inline _cm_read_slot(m::AbstractMatrix{T}, d::Integer, s, ::Type{T}) where {T<:AbstractFloat} = @inbounds m[d, s]
-@inline _cm_read_slot(m::AbstractMatrix{Int64}, d::Integer, s, ::Type{Float32}) = (@inbounds Float32(m[d, s])) * FIXED64_INV_SCALE
+@inline _cm_read_soa(m::AbstractMatrix{T}, s, d::Integer, ::Type{T}) where {T<:AbstractFloat} = @inbounds m[s, d]
+@inline _cm_read_soa(m::AbstractMatrix{Int64}, s, d::Integer, ::Type{Float32}) = (@inbounds Float32(m[s, d])) * FIXED64_INV_SCALE
 
 # =========================
 #   1. Coalesced Flat-Slot Unsort Scatter
@@ -42,9 +42,9 @@ function _cm_unsort_scatter_kernel!(fx, fy, fz, Epot, V, E_scalar,
     @inbounds if s <= n_live
         i = orig[s]
         if i != Int32(0)
-            fxs = _read_force(fc, s, 1, T)
-            fys = _read_force(fc, s, 2, T)
-            fzs = _read_force(fc, s, 3, T)
+            fxs = _cm_read_soa(fc, s, 1, T)
+            fys = _cm_read_soa(fc, s, 2, T)
+            fzs = _cm_read_soa(fc, s, 3, T)
             if ADD
                 fx[i] += fxs; fy[i] += fys; fz[i] += fzs
             else
@@ -70,12 +70,12 @@ function _cm_unsort_scatter_kernel!(fx, fy, fz, Epot, V, E_scalar,
                     ei += halfdself * s6i * s6i
                 end
                 Epot[i] = ADD ? (Epot[i] + ei) : ei
-                V[i, 1] = _cm_read_slot(Vc, 1, s, T)
-                V[i, 2] = _cm_read_slot(Vc, 2, s, T)
-                V[i, 3] = _cm_read_slot(Vc, 3, s, T)
-                V[i, 4] = _cm_read_slot(Vc, 4, s, T)
-                V[i, 5] = _cm_read_slot(Vc, 5, s, T)
-                V[i, 6] = _cm_read_slot(Vc, 6, s, T)
+                V[i, 1] = _cm_read_soa(Vc, s, 1, T)
+                V[i, 2] = _cm_read_soa(Vc, s, 2, T)
+                V[i, 3] = _cm_read_soa(Vc, s, 3, T)
+                V[i, 4] = _cm_read_soa(Vc, s, 4, T)
+                V[i, 5] = _cm_read_soa(Vc, s, 5, T)
+                V[i, 6] = _cm_read_soa(Vc, s, 6, T)
             elseif EM === :scalar
                 if CHARGED
                     qi = Float64(q[i])
@@ -96,11 +96,11 @@ function _cm_unsort_scatter_kernel!(fx, fy, fz, Epot, V, E_scalar,
                 end
             end
         end
-        fc[1, s] = zero(Z); fc[2, s] = zero(Z); fc[3, s] = zero(Z)
+        fc[s, 1] = zero(Z); fc[s, 2] = zero(Z); fc[s, 3] = zero(Z)
         if EM === :full
             Ec[s] = zero(Z)
-            Vc[1, s] = zero(Z); Vc[2, s] = zero(Z); Vc[3, s] = zero(Z)
-            Vc[4, s] = zero(Z); Vc[5, s] = zero(Z); Vc[6, s] = zero(Z)
+            Vc[s, 1] = zero(Z); Vc[s, 2] = zero(Z); Vc[s, 3] = zero(Z)
+            Vc[s, 4] = zero(Z); Vc[s, 5] = zero(Z); Vc[s, 6] = zero(Z)
         end
     end
 
