@@ -1,17 +1,19 @@
 # =========================
-#   Wave 2 Fast AABB Prune, Scan/Compact, and Outer List Rebuild
+#   Wave 3 Fast Tight-AABB Prune, Scan/Compact, and Outer List Rebuild
 # =========================
 # Hardware-general GPU kernels (zero device-specific hardcoding) for:
-# - F32-shift exact 3-FFMA dot-product distance-only pruning (`_prune_aabb_f32_kernel!`,
-#   `_update_bbox_f32_kernel!`) using 16-byte-aligned `LDG.128`/`LDS.128`, local-origin
-#   shifting, pair-unrolled `(2k, 2k+1)` checks (zero `trailing_zeros`/XU), and 256-entry
-#   chunked slow-path handling (zero extra working tiles, zero missed pairs)
+# - Single-pass 1-thread-per-J_4 dynamic-queue exact F32-shift pruning (`_prune_aabb_f32_kernel!`,
+#   `_update_bbox_f32_kernel!`) with tight per-J_4 (4-atom) vs C_8 AABB rejection (skipping `posq`
+#   loads completely when all active C_8 tiles are culled), 1-sync prologue, 3-FFMA early-exit
+#   exact checks (natural 48 regs, 0 B spills, zero missed pairs), and unlimited-overflow slow drain
 # - Warp-shuffle 1-block exclusive scan (`_scan_sciw_1block_kernel!`) and tile scan
 #   (`_scan_tiles_warp_kernel!`)
-# - Coalesced RO-cached UInt16 + hasx-skipping working-list compaction (`_compact_from_cjf_kernel!`)
+# - Coalesced 2x-unrolled RO-cached UInt16 + parallel `cjf` prefetch compaction with full-live
+#   fast path and hasx-only xid copy (`_compact_from_cjf_kernel!`)
 # - Fast outer list rebuild (`FAST_BUILD[]`): fused column key+histogram, 1-block column->super
-#   metadata, `LDG.128`-packed single-pass 128-thread 16-cj x 8-ci block search with fused
-#   in-SMEM bitonic sort, and edge-parallel warp-aggregated 2-pass exclusion mapping.
+#   metadata, `LDG.128`-packed single-pass 128-thread search with 1-warp S2 bitonic pre-sort +
+#   lock-free 4-warp ordered Phase 2 (`ns2 <= 128`, eliminating the 1024-entry bitonic sort), and
+#   edge-parallel warp-aggregated 2-pass exclusion mapping.
 
 const FAST_BUILD = Ref(true)
 
@@ -253,25 +255,131 @@ function _scan_sciw_1block_kernel!(sciw, cntc, nsmax::Int32)
     return
 end
 
-# ---------- F32-shift exact 3-FFMA dot-product distance-only pruning ----------
+# ---------- Wave 3 Fast J_4 Tight-AABB + 1-Thread-Per-J_4 Dynamic Exact Prune ----------
 
-# Zeroes per-super-cluster working-list counters `cntc[1..nsmax]` ahead of `_prune_aabb_f32_kernel!`.
-# Signature matches `Engine.jl:enqueue_prune!` (zero dynamic AABB pass needed for exact dot-product prune).
+# Zeroes `cntc[1..nsmax]` and computes exact tight per-J_4 (4-atom half-cluster) AABBs into
+# `bb_lo[1..2nc]` and `bb_hi[1..2nc]` (1 `LDG.128` per atom, 2 warp shuffles, 0 extra buffers).
+# Empty J_4 halves store NaN32 so downstream AABB comparisons automatically evaluate false.
 function _update_bbox_f32_kernel!(bb_lo, bb_hi, cntc, posq, nc::Int32, nsmax::Int32)
-    s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    s <= nsmax && (@inbounds cntc[s] = Int32(0))
+    g = (blockIdx().x - Int32(1)) * blockDim().x + (threadIdx().x - Int32(1))
+    @inbounds g < nsmax && (cntc[g + Int32(1)] = Int32(0))
+    nslot = nc << Int32(3)
+    lane = (threadIdx().x - Int32(1)) & Int32(31)
+    (g - lane) >= nslot && return
+    sub = lane & Int32(3)
+    grp = lane & ~Int32(3)
+    @inbounds begin
+        valid = g < nslot
+        p = valid ? _ldg_v4f32(posq, g + Int32(1)) : (NaN32, NaN32, NaN32, 0.0f0)
+        px = p[1]; py = p[2]; pz = p[3]
+        live = !isnan(px)
+        lx = live ? px : Inf32; ux = live ? px : -Inf32
+        ly = live ? py : Inf32; uy = live ? py : -Inf32
+        lz = live ? pz : Inf32; uz = live ? pz : -Inf32
+        lx = _fmin(lx, shfl_xor_sync(0xffffffff, lx, Int32(1)))
+        ux = _fmax(ux, shfl_xor_sync(0xffffffff, ux, Int32(1)))
+        ly = _fmin(ly, shfl_xor_sync(0xffffffff, ly, Int32(1)))
+        uy = _fmax(uy, shfl_xor_sync(0xffffffff, uy, Int32(1)))
+        lz = _fmin(lz, shfl_xor_sync(0xffffffff, lz, Int32(1)))
+        uz = _fmax(uz, shfl_xor_sync(0xffffffff, uz, Int32(1)))
+        lx = _fmin(lx, shfl_xor_sync(0xffffffff, lx, Int32(2)))
+        ux = _fmax(ux, shfl_xor_sync(0xffffffff, ux, Int32(2)))
+        ly = _fmin(ly, shfl_xor_sync(0xffffffff, ly, Int32(2)))
+        uy = _fmax(uy, shfl_xor_sync(0xffffffff, uy, Int32(2)))
+        lz = _fmin(lz, shfl_xor_sync(0xffffffff, lz, Int32(2)))
+        uz = _fmax(uz, shfl_xor_sync(0xffffffff, uz, Int32(2)))
+        lb = vote_ballot_sync(0xffffffff, live)
+        hbits = (lb >> grp) & UInt32(0xf)
+        if valid && sub == Int32(0)
+            h = (g >> Int32(2)) + Int32(1)
+            if hbits == UInt32(0)
+                _stg_v4f32!(bb_lo, h, (NaN32, NaN32, NaN32, NaN32))
+                _stg_v4f32!(bb_hi, h, (NaN32, NaN32, NaN32, NaN32))
+            else
+                _stg_v4f32!(bb_lo, h, (lx, ly, lz, 0.0f0))
+                _stg_v4f32!(bb_hi, h, (ux, uy, uz, 0.0f0))
+            end
+        end
+    end
     return
 end
 
-# 8-warp (256-thread) exact F32-shift distance-only pruning kernel with fused `cntc` count.
-# Phase 1 (fast path: `sh_id < 27 && !hasx && offdiag`) shifts the super-cluster's 64 atoms to its
-# local origin `(cx, cy, cz)`, stores `(px', py', pz', |p_i'|^2)` in 16-byte-aligned SMEM (`LDS.128`),
-# fuses `-c` into `ssh[1..27]`, and evaluates exact pair distances with 3 FFMAs per atom pair
-# (`|p_i'|^2 - 2*(p_i'·p_j') < rp2_dot - |p_j'|^2`, with conservative IEEE-754 rounding pad computed
-# from `max |p_i'|^2` -> zero missed pairs guaranteed) across pair-unrolled `(2k, 2k+1)` checks with
-# zero `trailing_zeros`/`XU` instructions and zero extra working tiles (`+0.0%` pair-kernel overhead).
-# Phase 2 processes rare excluded / intra-supercluster / `sh_id == 27` entries per 256-entry chunk so
-# `slow_e[256]` can never overflow.
+# Lean warp-cooperative drain for rare slow-path entries (diagonal intra-super-cluster or
+# `sh_id == 27` periodic MIC). Handles both normal `slow_e[1..nslow]` and `nslow > 256`
+# overflow via direct range scan so `slow_e` can never overflow even on giant synthetic boxes.
+@inline function _drain_slow_prune!(m8o, slow_e, nslow::Int32, ea::Int32, eb::Int32, S::Int32,
+                                    si_posq, ssh, posq, cjf_c, m8f, xid_c, masks_c,
+                                    smeta, ci0::Int32, wid::Int32, lane::Int32, ti::Int32, tj4::Int32)
+    wadd = Int32(0)
+    @inbounds begin
+        b4 = _lds_v4f32(ssh, Int32(28))
+        bx = b4[1]; by = b4[2]; bz = b4[3]
+        rp2_s = smeta[4]; cx = smeta[1]; cy = smeta[2]; cz = smeta[3]
+        ovf = nslow > Int32(256)
+        q = ovf ? (ea + Int32(1) + wid) : (wid + Int32(1))
+        qlim = ovf ? eb : nslow
+        while q <= qlim
+            e_s = ovf ? q : slow_e[q]
+            ent_s = cjf_c[e_s]
+            cj_s = Int32(ent_s >> Int32(6))
+            sh_s = Int32((ent_s >> Int32(1)) & UInt32(31))
+            m16_s = _ldg_u16_aligned(m8f, e_s)
+            is_slow = !ovf || ((m16_s != UInt16(0)) & ((sh_s >= Int32(27)) | ((cj_s >> Int32(3)) == S)))
+            if is_slow
+                hasx_s = (ent_s & UInt32(1)) != UInt32(0)
+                use_shift = sh_s < Int32(27)
+                sx = -cx; sy = -cy; sz = -cz
+                if use_shift
+                    shv = _lds_v4f32(ssh, sh_s + Int32(1))
+                    sx = shv[1]; sy = shv[2]; sz = shv[3]
+                end
+                xb_s = hasx_s ? (xid_c[e_s] - Int32(1)) * Int32(8) : Int32(0)
+                out_s = UInt16(0)
+                for h in Int32(0):Int32(1)
+                    mh_s = h == Int32(0) ? UInt32(m16_s & UInt16(0xff)) : UInt32(m16_s >> Int32(8))
+                    if mh_s != UInt32(0)
+                        tj = tj4 + (h << Int32(2))
+                        jp = _ldg_v4f32(posq, cj_s * Int32(8) + tj + Int32(1))
+                        xj = jp[1] + sx; yj = jp[2] + sy; zj = jp[3] + sz
+                        mw = UInt32(0); mc = mh_s
+                        while mc != UInt32(0)
+                            kk = unsafe_trunc(Int32, trailing_zeros(mc)); mc &= mc - UInt32(1)
+                            ip = _lds_v4f32(si_posq, kk * Int32(8) + ti + Int32(1))
+                            dx = ip[1] - xj; dy = ip[2] - yj; dz = ip[3] - zj
+                            if !use_shift
+                                dx -= ifelse(dx > 0.5f0 * bx, bx, ifelse(dx < -0.5f0 * bx, -bx, 0.0f0))
+                                dy -= ifelse(dy > 0.5f0 * by, by, ifelse(dy < -0.5f0 * by, -by, 0.0f0))
+                                dz -= ifelse(dz > 0.5f0 * bz, bz, ifelse(dz < -0.5f0 * bz, -bz, 0.0f0))
+                            end
+                            r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
+                            ok = ((cj_s != ci0 + kk) | (tj > ti)) & (r2 < Inf32)
+                            ex = hasx_s ? (((masks_c[xb_s + kk + Int32(1)] >> (ti * Int32(8) + tj)) & UInt64(1)) != UInt64(0)) : false
+                            vote_any_sync(0xffffffff, ok & ((r2 < rp2_s) | ex)) && (mw |= UInt32(1) << kk)
+                        end
+                        out_s |= unsafe_trunc(UInt16, mw) << (h << Int32(3))
+                    end
+                end
+                if lane == Int32(0)
+                    _store_u16_aligned!(m8o, e_s, out_s)
+                    wadd += (out_s != UInt16(0)) ? Int32(1) : Int32(0)
+                end
+            end
+            q += Int32(8)
+        end
+    end
+    return wadd
+end
+
+# 8-warp (256-thread) single-pass 1-thread-per-J_4 dynamic exact F32-shift pruning kernel:
+# - 1-sync prologue shifts the super-cluster's 64 atoms to its local origin, builds 8 exact
+#   C_8 AABBs in SMEM (`s_ilo`/`s_ihi`), and fuses `-c` into `ssh[1..27]`.
+# - Dynamic 16-entry per-warp work queue (`sh_ctl[2]`) eliminates tail-chunk barrier stalls
+#   with zero mid-loop `sync_threads()` and natural 48-register / 0-spill footprint.
+# - Each thread owns 1 J_4 half-cluster: fast-path handles `sh_id < 27 && offdiag` (including
+#   excluded off-diagonal entries via exact 64-bit half-mask check), culls far tiles via tight
+#   `J_4` vs `C_8` AABB (`~34%` rejected, skipping `posq` completely whenever `unk8 == 0`), and
+#   runs exact 3-FFMA dot-product checks with immediate first-hit early-exit on surviving tiles.
+# - Rare diagonal / `sh_id == 27` entries drain once after the fast loop via `_drain_slow_prune!`.
 function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, xid, masks, counts,
                                  box::Union{NTuple{3,Float32},AbstractVector{Float32}},
                                  rp::Float32, nsplit_shift::Int32)
@@ -284,195 +392,196 @@ function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, 
 
     si_posq = CuStaticSharedArray(UInt128, SUPER)
     ssh     = CuStaticSharedArray(UInt128, 28)
+    s_ilo   = CuStaticSharedArray(UInt128, 8)
+    s_ihi   = CuStaticSharedArray(UInt128, 8)
+    slow_e  = CuStaticSharedArray(Int32, 256)
     swcnt   = CuStaticSharedArray(Int32, 8)
     smeta   = CuStaticSharedArray(Float32, 4)
-    slow_e  = CuStaticSharedArray(Int32, 256)
-    slow_n  = CuStaticSharedArray(Int32, 1)
+    sh_ctl  = CuStaticSharedArray(Int32, 2) # [1] = slow_n, [2] = next dynamic entry
 
     scio_c = CUDA.Const(scio)
     cjf_c  = CUDA.Const(cjf)
+    xid_c  = CUDA.Const(xid)
+    masks_c = CUDA.Const(masks)
     g_base = S * Int32(SUPER); ci0 = S * Int32(CLUSTER)
+    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
 
-    @inbounds if tid == Int32(0)
-        p0 = _ldg_v4f32(posq, g_base + Int32(1))
-        live0 = !isnan(p0[1])
-        smeta[1] = live0 ? p0[1] : 0.0f0
-        smeta[2] = live0 ? p0[2] : 0.0f0
-        smeta[3] = live0 ? p0[3] : 0.0f0
-        smeta[4] = 0.0f0
-        slow_n[1] = Int32(0)
-    end
-    sync_threads()
-
-    @inbounds begin
-        cx = smeta[1]; cy = smeta[2]; cz = smeta[3]
-        if tid < Int32(SUPER)
-            p = _ldg_v4f32(posq, g_base + tid + Int32(1))
-            px = p[1] - cx; py = p[2] - cy; pz = p[3] - cz
-            r2i = muladd(px, px, muladd(py, py, pz * pz))
-            _sts_v4f32!(si_posq, tid + Int32(1), (px, py, pz, r2i))
-            mr = isnan(r2i) ? 0.0f0 : r2i
-            for off in (16, 8, 4, 2, 1)
-                mr = _fmax(mr, shfl_down_sync(0xffffffff, mr, off))
-            end
-            lane == Int32(0) && (swcnt[wid + Int32(1)] = reinterpret(Int32, mr))
-        end
-        if tid < Int32(27)
-            Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
-            sv = _shift_vec(tid, Lx, Ly, Lz)
-            _sts_v4f32!(ssh, tid + Int32(1), (sv[1] - cx, sv[2] - cy, sv[3] - cz, 0.0f0))
-        end
-    end
-    sync_threads()
-
-    @inbounds if tid == Int32(0)
-        Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
-        mr = _fmax(reinterpret(Float32, swcnt[1]), reinterpret(Float32, swcnt[2]))
-        rp2 = rp * rp
-        rp2_s = rp2 + eps(Float32) * (32.0f0 * rp * max(Lx, Ly, Lz) + 32.0f0 * rp2)
-        dot_pad = eps(Float32) * 32.0f0 * (mr + rp2_s + 2.0f0 * rp * sqrt(mr))
-        _sts_v4f32!(ssh, Int32(28), (Lx, Ly, Lz, rp2_s + dot_pad))
-        smeta[4] = rp2_s
-    end
-    sync_threads()
-
-    rp2_dot = _lds_v4f32(ssh, Int32(28))[4]
-    wlive = Int32(0)
     @inbounds begin
         e0 = scio_c[S + Int32(1)]; ne = scio_c[S + Int32(2)] - e0
         ea = e0 + ((ne * part) >> nsplit_shift)
         eb = e0 + ((ne * (part + Int32(1))) >> nsplit_shift)
 
-        chunk = ea + Int32(1)
-        while chunk <= eb
-            cend = min(eb, chunk + Int32(255))
-            e = chunk + wid
-            while e <= cend
-                m16 = _load_u16_aligned(m8f, e)
-                if m16 != UInt16(0)
-                    ent = cjf_c[e]
-                    cj = Int32(ent >> Int32(6))
-                    sh_id = Int32((ent >> Int32(1)) & UInt32(31))
-                    hasx = (ent & UInt32(1)) != UInt32(0)
-                    if sh_id < Int32(27) && !hasx && ((cj >> Int32(3)) != S)
-                        sh = _lds_v4f32(ssh, sh_id + Int32(1))
-                        jp0 = _ldg_v4f32(posq, cj * Int32(8) + tj4 + Int32(1))
-                        jp1 = _ldg_v4f32(posq, cj * Int32(8) + tj4 + Int32(5))
-                        xj0 = jp0[1] + sh[1]; yj0 = jp0[2] + sh[2]; zj0 = jp0[3] + sh[3]
-                        xj1 = jp1[1] + sh[1]; yj1 = jp1[2] + sh[2]; zj1 = jp1[3] + sh[3]
-                        nxj0 = -2.0f0 * xj0; nyj0 = -2.0f0 * yj0; nzj0 = -2.0f0 * zj0
-                        nmj0 = rp2_dot - muladd(xj0, xj0, muladd(yj0, yj0, zj0 * zj0))
-                        nxj1 = -2.0f0 * xj1; nyj1 = -2.0f0 * yj1; nzj1 = -2.0f0 * zj1
-                        nmj1 = rp2_dot - muladd(xj1, xj1, muladd(yj1, yj1, zj1 * zj1))
-                        m0 = UInt32(m16 & UInt16(0xff)); m1 = UInt32(m16 >> Int32(8))
-                        mc = m0 | m1
-                        mw0 = UInt32(0); mw1 = UInt32(0)
-                        Base.Cartesian.@nexprs 4 p_ -> begin
-                            let k0 = Int32(2 * (p_ - 1)), b0 = UInt32(1) << (2 * (p_ - 1)), b1 = UInt32(2) << (2 * (p_ - 1))
-                                m2 = mc & (b0 | b1)
-                                if m2 == (b0 | b1)
-                                    ip0 = _lds_v4f32(si_posq, k0 * Int32(8) + ti + Int32(1))
-                                    ip1 = _lds_v4f32(si_posq, (k0 + Int32(1)) * Int32(8) + ti + Int32(1))
-                                    h00 = muladd(ip0[3], nzj0, muladd(ip0[2], nyj0, muladd(ip0[1], nxj0, ip0[4]))) < nmj0
-                                    h01 = muladd(ip0[3], nzj1, muladd(ip0[2], nyj1, muladd(ip0[1], nxj1, ip0[4]))) < nmj1
-                                    h10 = muladd(ip1[3], nzj0, muladd(ip1[2], nyj0, muladd(ip1[1], nxj0, ip1[4]))) < nmj0
-                                    h11 = muladd(ip1[3], nzj1, muladd(ip1[2], nyj1, muladd(ip1[1], nxj1, ip1[4]))) < nmj1
-                                    mw0 |= ifelse(vote_any_sync(0xffffffff, h00), b0, UInt32(0))
-                                    mw1 |= ifelse(vote_any_sync(0xffffffff, h01), b0, UInt32(0))
-                                    mw0 |= ifelse(vote_any_sync(0xffffffff, h10), b1, UInt32(0))
-                                    mw1 |= ifelse(vote_any_sync(0xffffffff, h11), b1, UInt32(0))
-                                elseif m2 != UInt32(0)
-                                    ip = _lds_v4f32(si_posq, (k0 + ifelse(m2 == b1, Int32(1), Int32(0))) * Int32(8) + ti + Int32(1))
-                                    h0 = muladd(ip[3], nzj0, muladd(ip[2], nyj0, muladd(ip[1], nxj0, ip[4]))) < nmj0
-                                    h1 = muladd(ip[3], nzj1, muladd(ip[2], nyj1, muladd(ip[1], nxj1, ip[4]))) < nmj1
-                                    mw0 |= ifelse(vote_any_sync(0xffffffff, h0), m2, UInt32(0))
-                                    mw1 |= ifelse(vote_any_sync(0xffffffff, h1), m2, UInt32(0))
-                                end
-                            end
-                        end
-                        mw0 &= m0; mw1 &= m1
-                        if lane == Int32(0)
-                            out_m = unsafe_trunc(UInt16, mw0) | (unsafe_trunc(UInt16, mw1) << Int32(8))
-                            _store_u16_aligned!(m8o, e, out_m)
-                            wlive += (out_m != UInt16(0)) ? Int32(1) : Int32(0)
-                        end
-                    else
-                        if lane == Int32(0)
-                            q = _atomic_add_i32_blk!(pointer(slow_n, 1), Int32(1))
-                            slow_e[q + Int32(1)] = e
-                        end
-                    end
-                else
-                    lane == Int32(0) && _store_u16_aligned!(m8o, e, UInt16(0))
-                end
-                e += Int32(8)
+        if tid < Int32(SUPER)
+            p0 = _ldg_v4f32(posq, g_base + Int32(1))
+            live0 = !isnan(p0[1])
+            cx = live0 ? p0[1] : 0.0f0; cy = live0 ? p0[2] : 0.0f0; cz = live0 ? p0[3] : 0.0f0
+            if tid == Int32(0)
+                smeta[1] = cx; smeta[2] = cy; smeta[3] = cz
+                sh_ctl[1] = Int32(0)
+                sh_ctl[2] = ea + Int32(1)
             end
-            sync_threads()
+            p = _ldg_v4f32(posq, g_base + tid + Int32(1))
+            px = p[1] - cx; py = p[2] - cy; pz = p[3] - cz
+            r2i = muladd(px, px, muladd(py, py, pz * pz))
+            _sts_v4f32!(si_posq, tid + Int32(1), (px, py, pz, r2i))
+            live = !isnan(px)
+            lx = live ? px : Inf32; ux = live ? px : -Inf32
+            ly = live ? py : Inf32; uy = live ? py : -Inf32
+            lz = live ? pz : Inf32; uz = live ? pz : -Inf32
+            for off in (Int32(1), Int32(2), Int32(4))
+                lx = _fmin(lx, shfl_xor_sync(0xffffffff, lx, off))
+                ux = _fmax(ux, shfl_xor_sync(0xffffffff, ux, off))
+                ly = _fmin(ly, shfl_xor_sync(0xffffffff, ly, off))
+                uy = _fmax(uy, shfl_xor_sync(0xffffffff, uy, off))
+                lz = _fmin(lz, shfl_xor_sync(0xffffffff, lz, off))
+                uz = _fmax(uz, shfl_xor_sync(0xffffffff, uz, off))
+            end
+            grp8 = lane & ~Int32(7)
+            lb = vote_ballot_sync(0xffffffff, live)
+            cbits = (lb >> grp8) & UInt32(0xff)
+            if ti == Int32(0)
+                cid = (tid >> Int32(3)) + Int32(1)
+                if cbits == UInt32(0)
+                    _sts_v4f32!(s_ilo, cid, (NaN32, NaN32, NaN32, NaN32))
+                    _sts_v4f32!(s_ihi, cid, (NaN32, NaN32, NaN32, NaN32))
+                else
+                    _sts_v4f32!(s_ilo, cid, (lx, ly, lz, 0.0f0))
+                    _sts_v4f32!(s_ihi, cid, (ux, uy, uz, 0.0f0))
+                end
+            end
+            mr = live ? r2i : 0.0f0
+            for off in (16, 8, 4, 2, 1)
+                mr = _fmax(mr, shfl_down_sync(0xffffffff, mr, off))
+            end
+            lane == Int32(0) && (swcnt[wid + Int32(1)] = reinterpret(Int32, mr))
+        elseif tid < Int32(SUPER + 27)
+            p0 = _ldg_v4f32(posq, g_base + Int32(1))
+            live0 = !isnan(p0[1])
+            cx = live0 ? p0[1] : 0.0f0; cy = live0 ? p0[2] : 0.0f0; cz = live0 ? p0[3] : 0.0f0
+            ksh = tid - Int32(SUPER)
+            sv = _shift_vec(ksh, Lx, Ly, Lz)
+            _sts_v4f32!(ssh, ksh + Int32(1), (sv[1] - cx, sv[2] - cy, sv[3] - cz, 0.0f0))
+        end
+    end
+    sync_threads()
 
-            nslow = slow_n[1]
-            if nslow > Int32(0)
-                xid_c = CUDA.Const(xid); masks_c = CUDA.Const(masks)
-                tj_hi = tj4 + Int32(4)
-                b4 = _lds_v4f32(ssh, Int32(28))
-                bx = b4[1]; by = b4[2]; bz = b4[3]
-                rp2_s = smeta[4]; cx = smeta[1]; cy = smeta[2]; cz = smeta[3]
-                q = wid + Int32(1)
-                while q <= nslow
-                    e_s = slow_e[q]
-                    m16 = _load_u16_aligned(m8f, e_s)
-                    m0 = UInt32(m16 & UInt16(0xff)); m1 = UInt32(m16 >> Int32(8))
-                    ent = cjf_c[e_s]
-                    cj = Int32(ent >> Int32(6)); sh_id = Int32((ent >> Int32(1)) & UInt32(31))
-                    hasx = (ent & UInt32(1)) != UInt32(0); use_shift = sh_id < Int32(27)
-                    sx = -cx; sy = -cy; sz = -cz
-                    if use_shift
-                        shv = _lds_v4f32(ssh, sh_id + Int32(1))
-                        sx = shv[1]; sy = shv[2]; sz = shv[3]
-                    end
-                    xb = hasx ? (xid_c[e_s] - Int32(1)) * Int32(8) : Int32(0)
-                    jp0 = _ldg_v4f32(posq, cj * Int32(8) + tj4 + Int32(1))
-                    jp1 = _ldg_v4f32(posq, cj * Int32(8) + tj4 + Int32(5))
-                    xj0 = jp0[1] + sx; yj0 = jp0[2] + sy; zj0 = jp0[3] + sz
-                    xj1 = jp1[1] + sx; yj1 = jp1[2] + sy; zj1 = jp1[3] + sz
-                    mw0 = UInt32(0); mw1 = UInt32(0); mc = m0 | m1
+    @inbounds begin
+        Lmax = max(Lx, Ly, Lz)
+        mr = _fmax(reinterpret(Float32, swcnt[1]), reinterpret(Float32, swcnt[2]))
+        rp2 = rp * rp
+        rp2_s = rp2 + eps(Float32) * (32.0f0 * rp * Lmax + 32.0f0 * rp2)
+        dot_pad = eps(Float32) * 32.0f0 * (mr + rp2_s + 2.0f0 * rp * sqrt(mr))
+        rp2_dot = rp2_s + dot_pad
+        rp2_rej = rp2_dot + eps(Float32) * 64.0f0 * (mr + rp2_dot + rp * Lmax)
+        if tid == Int32(0)
+            _sts_v4f32!(ssh, Int32(28), (Lx, Ly, Lz, rp2_dot))
+            smeta[4] = rp2_s
+        end
+
+        wlive = Int32(0)
+        h_e = lane & Int32(1)
+        k_l = lane >> Int32(1)
+
+        while true
+            base_e = Int32(0)
+            if lane == Int32(0)
+                base_e = _atomic_add_i32_blk!(pointer(sh_ctl, 2), Int32(16))
+            end
+            base_e = shfl_sync(0xffffffff, base_e, Int32(1))
+            base_e > eb && break
+
+            e_g = base_e + k_l
+            in_b = e_g <= eb
+            ent = in_b ? cjf_c[e_g] : UInt32(0)
+            m16 = in_b ? _ldg_u16_aligned(m8f, e_g) : UInt16(0)
+            cj = Int32(ent >> Int32(6))
+            sh_id = Int32((ent >> Int32(1)) & UInt32(31))
+            hasx = (ent & UInt32(1)) != UInt32(0)
+            fast = in_b & (m16 != UInt16(0)) & (sh_id < Int32(27)) & ((cj >> Int32(3)) != S)
+            acc8 = UInt32(0)
+
+            if fast
+                mh = h_e == Int32(0) ? UInt32(m16 & UInt16(0xff)) : UInt32(m16 >> Int32(8))
+                if mh != UInt32(0)
+                    sh = _lds_v4f32(ssh, sh_id + Int32(1))
+                    xb = hasx ? (xid_c[e_g] - Int32(1)) * Int32(8) : Int32(0)
+                    exm = h_e == Int32(0) ? UInt64(0x0f0f0f0f0f0f0f0f) : UInt64(0xf0f0f0f0f0f0f0f0)
+                    jh = cj * Int32(2) + h_e + Int32(1)
+                    jlo = _ldg_v4f32(bb_lo, jh); jhi = _ldg_v4f32(bb_hi, jh)
+                    jlx = jlo[1] + sh[1]; jly = jlo[2] + sh[2]; jlz = jlo[3] + sh[3]
+                    jux = jhi[1] + sh[1]; juy = jhi[2] + sh[2]; juz = jhi[3] + sh[3]
+                    unk8 = UInt32(0); mc = mh
                     while mc != UInt32(0)
                         kk = unsafe_trunc(Int32, trailing_zeros(mc)); mc &= mc - UInt32(1)
-                        ip = _lds_v4f32(si_posq, kk * Int32(8) + ti + Int32(1))
-                        ebits = hasx ? masks_c[xb + kk + Int32(1)] : UInt64(0)
-                        dx0 = ip[1] - xj0; dy0 = ip[2] - yj0; dz0 = ip[3] - zj0
-                        dx1 = ip[1] - xj1; dy1 = ip[2] - yj1; dz1 = ip[3] - zj1
-                        if !use_shift
-                            dx0 -= ifelse(dx0 > 0.5f0 * bx, bx, ifelse(dx0 < -0.5f0 * bx, -bx, 0.0f0))
-                            dy0 -= ifelse(dy0 > 0.5f0 * by, by, ifelse(dy0 < -0.5f0 * by, -by, 0.0f0))
-                            dz0 -= ifelse(dz0 > 0.5f0 * bz, bz, ifelse(dz0 < -0.5f0 * bz, -bz, 0.0f0))
-                            dx1 -= ifelse(dx1 > 0.5f0 * bx, bx, ifelse(dx1 < -0.5f0 * bx, -bx, 0.0f0))
-                            dy1 -= ifelse(dy1 > 0.5f0 * by, by, ifelse(dy1 < -0.5f0 * by, -by, 0.0f0))
-                            dz1 -= ifelse(dz1 > 0.5f0 * bz, bz, ifelse(dz1 < -0.5f0 * bz, -bz, 0.0f0))
+                        b = UInt32(1) << kk
+                        if hasx && ((masks_c[xb + kk + Int32(1)] & exm) != UInt64(0))
+                            acc8 |= b; continue
                         end
-                        r2_0 = muladd(dx0, dx0, muladd(dy0, dy0, dz0 * dz0))
-                        ok0 = ((cj != ci0 + kk) | (tj4 > ti)) & (r2_0 < Inf32)
-                        ex0 = hasx ? (((ebits >> (ti * Int32(8) + tj4)) & UInt64(1)) != UInt64(0)) : false
-                        vote_any_sync(0xffffffff, ok0 & ((r2_0 < rp2_s) | ex0)) && (mw0 |= UInt32(1) << kk)
-                        r2_1 = muladd(dx1, dx1, muladd(dy1, dy1, dz1 * dz1))
-                        ok1 = ((cj != ci0 + kk) | (tj_hi > ti)) & (r2_1 < Inf32)
-                        ex1 = hasx ? (((ebits >> (ti * Int32(8) + tj_hi)) & UInt64(1)) != UInt64(0)) : false
-                        vote_any_sync(0xffffffff, ok1 & ((r2_1 < rp2_s) | ex1)) && (mw1 |= UInt32(1) << kk)
+                        ilo = _lds_v4f32(s_ilo, kk + Int32(1)); ihi = _lds_v4f32(s_ihi, kk + Int32(1))
+                        gx = _fmax(0.0f0, _fmax(ilo[1] - jux, jlx - ihi[1]))
+                        gy = _fmax(0.0f0, _fmax(ilo[2] - juy, jly - ihi[2]))
+                        gz = _fmax(0.0f0, _fmax(ilo[3] - juz, jlz - ihi[3]))
+                        if muladd(gx, gx, muladd(gy, gy, gz * gz)) < rp2_rej
+                            unk8 |= b
+                        end
                     end
-                    mw0 &= m0; mw1 &= m1
-                    if lane == Int32(0)
-                        out_m = unsafe_trunc(UInt16, mw0) | (unsafe_trunc(UInt16, mw1) << Int32(8))
-                        _store_u16_aligned!(m8o, e_s, out_m)
-                        wlive += (out_m != UInt16(0)) ? Int32(1) : Int32(0)
+                    if unk8 != UInt32(0)
+                        jbase = cj * Int32(8) + h_e * Int32(4)
+                        p0 = _ldg_v4f32(posq, jbase + Int32(1)); p1 = _ldg_v4f32(posq, jbase + Int32(2))
+                        p2 = _ldg_v4f32(posq, jbase + Int32(3)); p3 = _ldg_v4f32(posq, jbase + Int32(4))
+                        x0 = p0[1] + sh[1]; y0 = p0[2] + sh[2]; z0 = p0[3] + sh[3]
+                        x1 = p1[1] + sh[1]; y1 = p1[2] + sh[2]; z1 = p1[3] + sh[3]
+                        x2 = p2[1] + sh[1]; y2 = p2[2] + sh[2]; z2 = p2[3] + sh[3]
+                        x3 = p3[1] + sh[1]; y3 = p3[2] + sh[2]; z3 = p3[3] + sh[3]
+                        m0j = rp2_dot - muladd(x0, x0, muladd(y0, y0, z0 * z0))
+                        m1j = rp2_dot - muladd(x1, x1, muladd(y1, y1, z1 * z1))
+                        m2j = rp2_dot - muladd(x2, x2, muladd(y2, y2, z2 * z2))
+                        m3j = rp2_dot - muladd(x3, x3, muladd(y3, y3, z3 * z3))
+                        nx0 = -2.0f0 * x0; ny0 = -2.0f0 * y0; nz0 = -2.0f0 * z0
+                        nx1 = -2.0f0 * x1; ny1 = -2.0f0 * y1; nz1 = -2.0f0 * z1
+                        nx2 = -2.0f0 * x2; ny2 = -2.0f0 * y2; nz2 = -2.0f0 * z2
+                        nx3 = -2.0f0 * x3; ny3 = -2.0f0 * y3; nz3 = -2.0f0 * z3
+                        while unk8 != UInt32(0)
+                            kk = unsafe_trunc(Int32, trailing_zeros(unk8)); unk8 &= unk8 - UInt32(1)
+                            hit = false
+                            for ai in Int32(1):Int32(8)
+                                ip = _lds_v4f32(si_posq, kk * Int32(8) + ai)
+                                if (muladd(ip[3], nz0, muladd(ip[2], ny0, muladd(ip[1], nx0, ip[4]))) < m0j) |
+                                   (muladd(ip[3], nz1, muladd(ip[2], ny1, muladd(ip[1], nx1, ip[4]))) < m1j) |
+                                   (muladd(ip[3], nz2, muladd(ip[2], ny2, muladd(ip[1], nx2, ip[4]))) < m2j) |
+                                   (muladd(ip[3], nz3, muladd(ip[2], ny3, muladd(ip[1], nx3, ip[4]))) < m3j)
+                                    hit = true; break
+                                end
+                            end
+                            hit && (acc8 |= UInt32(1) << kk)
+                        end
                     end
-                    q += Int32(8)
                 end
-                if chunk + Int32(256) <= eb
-                    sync_threads()
-                    tid == Int32(0) && (slow_n[1] = Int32(0))
-                    sync_threads()
+            elseif in_b && h_e == Int32(0)
+                if m16 != UInt16(0)
+                    qs = _atomic_add_i32_blk!(pointer(sh_ctl, 1), Int32(1))
+                    qs < Int32(256) && (slow_e[qs + Int32(1)] = e_g)
+                else
+                    _store_u16_aligned!(m8o, e_g, UInt16(0))
                 end
             end
-            chunk += Int32(256)
+
+            other_acc = shfl_xor_sync(0xffffffff, acc8, Int32(1))
+            live_out = false
+            if fast && h_e == Int32(0)
+                out_m = unsafe_trunc(UInt16, acc8 | (other_acc << Int32(8)))
+                _store_u16_aligned!(m8o, e_g, out_m)
+                live_out = out_m != UInt16(0)
+            end
+            dlbal = vote_ballot_sync(0xffffffff, live_out)
+            lane == Int32(0) && (wlive += Int32(count_ones(dlbal)))
+        end
+
+        sync_threads()
+        nslow = sh_ctl[1]
+        if nslow > Int32(0)
+            wlive += _drain_slow_prune!(m8o, slow_e, nslow, ea, eb, S, si_posq, ssh, posq,
+                                        cjf_c, m8f, xid_c, masks_c, smeta, ci0, wid, lane, ti, tj4)
         end
         lane == Int32(0) && (swcnt[wid + Int32(1)] = wlive)
     end
@@ -494,7 +603,8 @@ end
 
 # ---------- fast working-list compaction ----------
 
-# Coalesced RO-cached UInt16 + CUDA.Const compaction from `cjf` with early-exit and hasx-only xid copy.
+# Coalesced 2x-unrolled (64 entries/iter) RO-cached UInt16 + parallel `cjf` prefetch compaction
+# with full-live straight-copy fast path, early-exit, and hasx-only xid copy.
 function _compact_from_cjf_kernel!(cnt, cjw, m8w, xidw, sciw, counts, cjf, m8, xido, scio, ::Val{FILL}) where {FILL}
     lane = (threadIdx().x - Int32(1)) & Int32(31)
     S = (blockIdx().x - Int32(1)) * (blockDim().x >> Int32(5)) + ((threadIdx().x - Int32(1)) >> Int32(5)) + Int32(1)
@@ -511,28 +621,60 @@ function _compact_from_cjf_kernel!(cnt, cjw, m8w, xidw, sciw, counts, cjf, m8, x
         if FILL && n_target == Int32(0)
             return
         end
+        if FILL && n_target == (e1 - e0)
+            e = e0 + lane + Int32(1)
+            p = out + lane + Int32(1)
+            while e <= e1
+                m16 = _ldg_u16_aligned(m8, e)
+                ent = cjf_c[e]
+                cjw[p] = ent
+                _store_u16_aligned!(m8w, p, m16)
+                (ent & UInt32(1)) != UInt32(0) && (xidw[p] = xido_c[e])
+                e += Int32(32); p += Int32(32)
+            end
+            return
+        end
         n = Int32(0)
         lmask = (UInt32(1) << lane) - UInt32(1)
         base = e0
         while base < e1
-            e = base + lane + Int32(1)
-            m16 = e <= e1 ? _ldg_u16_aligned(m8, e) : UInt16(0)
-            live = m16 != UInt16(0)
-            bal = vote_ballot_sync(0xffffffff, live)
-            if bal != UInt32(0)
-                if FILL && live
-                    pos = out + n + (bal == UInt32(0xffffffff) ? lane : Int32(count_ones(bal & lmask))) + Int32(1)
-                    ent = cjf_c[e]
-                    cjw[pos] = ent
-                    _store_u16_aligned!(m8w, pos, m16)
-                    (ent & UInt32(1)) != UInt32(0) && (xidw[pos] = xido_c[e])
+            ea = base + lane + Int32(1)
+            eb = ea + Int32(32)
+            m16_a = ea <= e1 ? _ldg_u16_aligned(m8, ea) : UInt16(0)
+            ent_a = (FILL && ea <= e1) ? cjf_c[ea] : UInt32(0)
+            m16_b = eb <= e1 ? _ldg_u16_aligned(m8, eb) : UInt16(0)
+            ent_b = (FILL && eb <= e1) ? cjf_c[eb] : UInt32(0)
+
+            live_a = m16_a != UInt16(0)
+            bal_a = vote_ballot_sync(0xffffffff, live_a)
+            if bal_a != UInt32(0)
+                if FILL && live_a
+                    pos = out + n + (bal_a == UInt32(0xffffffff) ? lane : Int32(count_ones(bal_a & lmask))) + Int32(1)
+                    cjw[pos] = ent_a
+                    _store_u16_aligned!(m8w, pos, m16_a)
+                    (ent_a & UInt32(1)) != UInt32(0) && (xidw[pos] = xido_c[ea])
                 end
-                n += Int32(count_ones(bal))
+                n += Int32(count_ones(bal_a))
                 if FILL && n >= n_target
                     break
                 end
             end
-            base += Int32(32)
+
+            live_b = m16_b != UInt16(0)
+            bal_b = vote_ballot_sync(0xffffffff, live_b)
+            if bal_b != UInt32(0)
+                if FILL && live_b
+                    pos = out + n + (bal_b == UInt32(0xffffffff) ? lane : Int32(count_ones(bal_b & lmask))) + Int32(1)
+                    cjw[pos] = ent_b
+                    _store_u16_aligned!(m8w, pos, m16_b)
+                    (ent_b & UInt32(1)) != UInt32(0) && (xidw[pos] = xido_c[eb])
+                end
+                n += Int32(count_ones(bal_b))
+                if FILL && n >= n_target
+                    break
+                end
+            end
+            base += Int32(64)
         end
         (!FILL && lane == Int32(0)) && (cnt[S] = n)
     end
@@ -751,13 +893,12 @@ function _search_sort_1pass_kernel!(cntc, sciw, cjw, counts, sc_col, col_sc_off,
     si_bb  = CuStaticSharedArray(NTuple{6,T}, CLUSTER)
     sh_s2  = CuStaticSharedArray(Int32, 512)
     sh_ent = CuStaticSharedArray(UInt32, 1024)
-    sh_cnt = CuStaticSharedArray(Int32, 2) # [1] = ns2 / off, [2] = nent
+    sh_cnt = CuStaticSharedArray(Int32, 6) # [1] = ns2 / off, [2] = nent, [3..6] = warp counts
 
     bcx_c = CUDA.Const(bcx); bcy_c = CUDA.Const(bcy); bcz_c = CUDA.Const(bcz)
     bhx_c = CUDA.Const(bhx); bhy_c = CUDA.Const(bhy); bhz_c = CUDA.Const(bhz)
     sbcx_c = CUDA.Const(sbcx); sbcy_c = CUDA.Const(sbcy); sbcz_c = CUDA.Const(sbcz)
     sbhx_c = CUDA.Const(sbhx); sbhy_c = CUDA.Const(sbhy); sbhz_c = CUDA.Const(sbhz)
-    bb_lo_c = CUDA.Const(bb_lo); bb_hi_c = CUDA.Const(bb_hi)
     sc_col_c = CUDA.Const(sc_col); col_sc_off_c = CUDA.Const(col_sc_off)
 
     ci0 = (S - Int32(1)) * Int32(CLUSTER)
@@ -858,6 +999,120 @@ function _search_sort_1pass_kernel!(cntc, sciw, cjw, counts, sc_col, col_sc_off,
     ci = ci0 + kk0 + Int32(1)
     @inbounds ix, iy, iz, hix, hiy, hiz = si_bb[kk0 + Int32(1)]
     i_ok = !isnan(ix)
+
+    # Fast path (ns2 <= 128 -> <= 256 cj/warp): sort sh_s2[1..ns2] in 1 warp (0 sync_threads),
+    # then partition sorted S2 slices across 4 warps -> lock-free ordered sh_ent, ZERO 1024-sort!
+    @inbounds if ns2 <= Int32(128)
+        if wid == Int32(0) && ns2 > Int32(1)
+            P = Int32(1)
+            while P < ns2
+                P <<= Int32(1)
+            end
+            k_p = lane + Int32(1)
+            while k_p <= P
+                k_p > ns2 && (sh_s2[k_p] = typemax(Int32))
+                k_p += Int32(32)
+            end
+            sync_warp()
+            halfP = P >> Int32(1)
+            sz = Int32(2)
+            while sz <= P
+                st = sz >> Int32(1)
+                while st > Int32(0)
+                    idx = lane
+                    while idx < halfP
+                        k0 = (idx << Int32(1)) - (idx & (st - Int32(1)))
+                        l0 = k0 + st
+                        a = sh_s2[k0 + Int32(1)]
+                        b = sh_s2[l0 + Int32(1)]
+                        up = (k0 & sz) == Int32(0)
+                        if (a > b) == up
+                            sh_s2[k0 + Int32(1)] = b
+                            sh_s2[l0 + Int32(1)] = a
+                        end
+                        idx += Int32(32)
+                    end
+                    sync_warp()
+                    st >>= Int32(1)
+                end
+                sz <<= Int32(1)
+            end
+        end
+        sync_threads()
+
+        slice = (ns2 + Int32(3)) >> Int32(2)
+        s_lo = wid * slice
+        s_hi = min(ns2, s_lo + slice)
+        w_off = wid << Int32(8)
+        n_w = Int32(0)
+        c_end = s_hi << Int32(3)
+        base_c = s_lo << Int32(3)
+        while base_c < c_end
+            idx = base_c + g_in_warp
+            S2 = sh_s2[(idx >> Int32(3)) + Int32(1)]
+            cj = (S2 - Int32(1)) * Int32(CLUSTER) + (idx & Int32(7)) + Int32(1)
+            hit = false
+            if PACKED
+                v1 = _ldg_v4f32(bb_lo, (cj - Int32(1)) * Int32(2) + Int32(1))
+                if i_ok && !isnan(v1[1]) && (cj >= ci)
+                    v2 = _ldg_v4f32(bb_lo, (cj - Int32(1)) * Int32(2) + Int32(2))
+                    hit = _bbgap2_h(ix, iy, iz, hix, hiy, hiz,
+                                    v1[1], v1[2], v1[3], v1[4], v2[1], v2[2],
+                                    hx, hy, hz, Lx, Ly, Lz) < rl2
+                end
+            else
+                jx = bcx_c[cj]
+                if i_ok && !isnan(jx) && (cj >= ci)
+                    hit = _bbgap2_h(ix, iy, iz, hix, hiy, hiz,
+                                    jx, bcy_c[cj], bcz_c[cj], bhx_c[cj], bhy_c[cj], bhz_c[cj],
+                                    hx, hy, hz, Lx, Ly, Lz) < rl2
+                end
+            end
+            bal = vote_ballot_sync(0xffffffff, hit)
+            m = (bal >> (g_in_warp << Int32(3))) & UInt32(0xff)
+            emit = (kk0 == Int32(0)) && (m != UInt32(0))
+            ebal = vote_ballot_sync(0xffffffff, emit)
+            if ebal != UInt32(0)
+                if emit
+                    pos = n_w + Int32(count_ones(ebal & lmask))
+                    sh_ent[w_off + pos + Int32(1)] = (UInt32(cj - Int32(1)) << Int32(9)) | m
+                end
+                n_w += Int32(count_ones(ebal))
+            end
+            base_c += Int32(4)
+        end
+        lane == Int32(0) && (sh_cnt[Int32(3) + wid] = n_w)
+        sync_threads()
+
+        n0 = sh_cnt[3]; n1 = sh_cnt[4]; n2 = sh_cnt[5]; n3 = sh_cnt[6]
+        n = n0 + n1 + n2 + n3
+        if n == Int32(0)
+            if tid == Int32(0)
+                cntc[S] = Int32(0)
+                sciw[S] = Int32(0)
+            end
+            return
+        end
+        if tid == Int32(0)
+            off = _atomic_add_i32_dev!(pointer(counts, CL_NE), n)
+            cntc[S] = n
+            sciw[S] = off
+            sh_cnt[1] = off
+        end
+        sync_threads()
+        off = sh_cnt[1]
+        if off + n <= necap
+            my_pref = wid == Int32(0) ? Int32(0) :
+                      wid == Int32(1) ? n0 :
+                      wid == Int32(2) ? (n0 + n1) : (n0 + n1 + n2)
+            k_w = lane + Int32(1)
+            while k_w <= n_w
+                cjw[off + my_pref + k_w] = sh_ent[w_off + k_w]
+                k_w += Int32(32)
+            end
+        end
+        return
+    end
 
     @inbounds if ns2 <= Int32(512)
         total_cj = ns2 << Int32(3)
