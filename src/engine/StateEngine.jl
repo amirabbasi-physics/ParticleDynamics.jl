@@ -736,6 +736,7 @@ end
 (`_recover_capacity!`), other latched errors throw here, and the device step
 counter must match the graph launches issued since capture."""
 function SC._engine_boundary!(e::StateEngine,st)
+    CUDA.device_synchronize()
     while true
         status=NL.device_neighbor_status(e.run.neighbors;check=false)
         if status.error==NL.DN_CAPACITY_ERROR
@@ -1206,6 +1207,7 @@ order on the task stream. Otherwise their finalizers run later on other threads 
 land inside a graph capture of the replacing engine, invalidating it (seen 13 Oct once R3
 phase 2 made every first evaluation create an evaluation-only engine)."""
 function _dispose!(e::StateEngine)
+    CUDA.device_synchronize()
     run=e.run
     # the state's cluster list outlives the run: it keeps its own copy of the device box
     if run.cluster!==nothing && CP.engine_geom(run.cluster.eng)===run.neighbors.geom
@@ -1242,6 +1244,7 @@ function _dispose!(e::StateEngine)
     end
     e.plain=nothing; e.sampled=nothing; e.event=nothing; e.virial=nothing; e.fast=nothing; e.sort=nothing; e.tune=nothing
     e.prune=nothing; e.build=nothing; e.mc_step=nothing
+    CUDA.device_synchronize()
     return nothing
 end
 function _free_fields!(x)
