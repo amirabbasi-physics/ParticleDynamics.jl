@@ -1420,6 +1420,7 @@ function _mc_ensure_wlist_save!(bar::DeviceMonteCarloBarostat, L)
         return ws
     end
     if ws !== nothing
+        CUDA.synchronize()
         foreach(CUDA.unsafe_free!, ws)
     end
     ws = (similar(L.sciw), similar(L.cjw), similar(L.m8w), similar(L.xidw))

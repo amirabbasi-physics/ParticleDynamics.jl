@@ -1106,10 +1106,6 @@ function _recapture!(e;warm::Bool=true)
         bar=_baro_ctx(e.run).barostat
         if bar isa DeviceMonteCarloBarostat
             bar.mc_fast_graph[]=nothing
-            if bar.wlist_save[]!==nothing
-                foreach(CUDA.unsafe_free!,bar.wlist_save[])
-                bar.wlist_save[]=nothing
-            end
         end
     end
     warm && (e.build_pending=false)
@@ -1210,6 +1206,7 @@ function _dispose!(e::StateEngine)
         if bar isa DeviceMonteCarloBarostat
             bar.mc_fast_graph[]=nothing
             if bar.wlist_save[]!==nothing
+                CUDA.synchronize()
                 foreach(CUDA.unsafe_free!,bar.wlist_save[])
                 bar.wlist_save[]=nothing
             end
