@@ -38,6 +38,7 @@ export ClusterPairEngine, CellMatrixEngine, CELL_MATRIX, CL_ERR_BAND_CROSS,
 include("clusterpairs/PairFunctor.jl")
 include("clusterpairs/List.jl")
 include("clusterpairs/Kernels.jl")
+include("clusterpairs/FastPrune.jl")
 include("clusterpairs/CellMatrix.jl")
 include("clusterpairs/CellMatrixKernels.jl")
 include("clusterpairs/CellMatrixExclusions.jl")
