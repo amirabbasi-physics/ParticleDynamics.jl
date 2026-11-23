@@ -289,7 +289,7 @@ end
 function _add_or_store_global_virial_kernel!(Vg, acc, geom, zcoef_s6sq::Float64, add::Bool)
     i = threadIdx().x
     if i <= 6
-        L1, L2, L3 = map(Float64, Definitions.box_lengths(geom, Val(3)))
+        @inbounds L1, L2, L3 = map(Float64, Definitions.box_lengths(geom, Val(3)))
         ubg = -zcoef_s6sq / (L1 * L2 * L3)
         val = eltype(Vg)(acc[i + 1] + (i <= 3 ? ubg : 0.0))
         @inbounds Vg[i] = add ? Vg[i] + val : val
@@ -368,18 +368,18 @@ function _gather_disp_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, s6,
                                             grid, box, K1::Int32, K2::Int32, K3::Int32, stencil::S,
                                             zcoef_s6tot::Float64, ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}) where {S,CAP,ENERGY,SET}
     T = eltype(rx)
-    i, s6i, phi, gx, gy, gz, Lx, Ly, Lz = _gather_ad_smem_sums(
+    i, s6i, phi, gx, gy, gz, Lx, Ly, Lz, inv_Lx, inv_Ly, inv_Lz = _gather_ad_smem_sums(
         rx, ry, rz, s6, perm, nsup, grid, box, K1, K2, K3, stencil, Val(CAP), Val(ENERGY))
     bg = ENERGY ? T(-zcoef_s6tot / (Float64(Lx) * Float64(Ly) * Float64(Lz))) : zero(T)
     @inbounds if SET && i != Int32(0)
-        fx[i] = -(s6i * gx * (T(K1) / Lx))
-        fy[i] = -(s6i * gy * (T(K2) / Ly))
-        fz[i] = -(s6i * gz * (T(K3) / Lz))
+        fx[i] = -(s6i * gx * (T(K1) * inv_Lx))
+        fy[i] = -(s6i * gy * (T(K2) * inv_Ly))
+        fz[i] = -(s6i * gz * (T(K3) * inv_Lz))
         ENERGY && (Epot[i] = T(0.5) * s6i * phi + bg * s6i)
     elseif !SET && i != Int32(0) && s6i != zero(T)
-        fx[i] -= s6i * gx * (T(K1) / Lx)
-        fy[i] -= s6i * gy * (T(K2) / Ly)
-        fz[i] -= s6i * gz * (T(K3) / Lz)
+        fx[i] -= s6i * gx * (T(K1) * inv_Lx)
+        fy[i] -= s6i * gy * (T(K2) * inv_Ly)
+        fz[i] -= s6i * gz * (T(K3) * inv_Lz)
         ENERGY && (Epot[i] += T(0.5) * s6i * phi + bg * s6i)
     end
     return
@@ -391,12 +391,11 @@ function mesh_gather!(s::DispersionSolver{T}, rx, ry, rz, s6, fx, fy, fz, Epot, 
     ws = s.ws
     K1, K2, K3 = Int32.(ws.mesh)
     Lb = geom === nothing ? T.(s.box) : geom
-    if GATHER_SMEM[] && perm !== nothing && nsup !== nothing && _stencil_order(s.stencil) <= 8 && _smem_mesh_dense(length(rx), K1, K2, K3, _stencil_order(s.stencil), _gather_tile_cap_int(T))
+    if GATHER_SMEM[] && perm !== nothing && nsup !== nothing && _stencil_order(s.stencil) <= 8 && _smem_mesh_dense(length(rx), K1, K2, K3, _stencil_order(s.stencil), _gather_tile_cap_int(T, _stencil_order(s.stencil)))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
-            @cuda threads=GATHER_SMEM_THREADS blocks=nsmax _gather_disp_ad_lines_smem_kernel!(
-                fx, fy, fz, Epot, rx, ry, rz, s6, perm, nsup, ws.grid_flat, Lb, K1, K2, K3, s.stencil,
-                s.zcoef * s.s6total, _gather_tile_cap(T), Val(compute_energy), Val(set))
+            _launch_gather_supercluster!(fx, fy, fz, Epot, rx, ry, rz, s6, perm, nsup, ws.grid_flat,
+                Lb, K1, K2, K3, s.stencil, -(s.zcoef * s.s6total), nsmax, Val(compute_energy), Val(set))
         end
     else
         @cuda threads=128 blocks=cld(length(rx) * MESH_LANES, 128) _gather_disp_ad_lines_kernel!(

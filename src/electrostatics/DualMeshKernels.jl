@@ -81,9 +81,12 @@ end
 
 function _spread_dual_lines_kernel!(grid_q, grid_d, rx, ry, rz, q, s6, order,
                                     box, K1::Int32, K2::Int32, K3::Int32, stencil::S) where {S}
+    rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz)
+    q = _const_ro(q); s6 = _const_ro(s6); order = _const_ro(order); box = _const_ro(box)
     T = eltype(rx)
     P = _stencil_order(stencil)
-    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
     tid = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x - Int32(1)
     t = tid ÷ Int32(MESH_LANES) + Int32(1); lane = tid % Int32(MESH_LANES)
     active = t <= length(order)
@@ -92,7 +95,7 @@ function _spread_dual_lines_kernel!(grid_q, grid_d, rx, ry, rz, q, s6, order,
         qi = active ? q[i] : zero(T)
         s6i = active ? s6[i] : zero(T)
         xi = rx[i]; yi = ry[i]; zi = rz[i]
-        u1 = _grid_coordinate(xi, Lx, K1); u2 = _grid_coordinate(yi, Ly, K2); u3 = _grid_coordinate(zi, Lz, K3)
+        u1 = _grid_coordinate_inv(xi, inv_Lx, K1); u2 = _grid_coordinate_inv(yi, inv_Ly, K2); u3 = _grid_coordinate_inv(zi, inv_Lz, K3)
         wl, o = _lane_weights_val(stencil, u1, u2, u3, lane)
         k1 = _window_base(stencil, u1); k2 = _window_base(stencil, u2); k3 = _window_base(stencil, u3)
         w3 = ntuple(k -> _lane_shfl(wl[3], o[3] + Int32(k)), Val(P))
@@ -119,13 +122,16 @@ function _spread_dual_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
                                            perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
                                            box, K1::Int32, K2::Int32, K3::Int32,
                                            stencil::S, ::Val{CAP}) where {S,CAP}
+    rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz)
+    q = _const_ro(q); s6 = _const_ro(s6); perm = _const_ro(perm); nsup = _const_ro(nsup); box = _const_ro(box)
     @inbounds ns = nsup[1]
     S_id = blockIdx().x
     S_id > ns && return
 
     T = eltype(rx)
     P = _stencil_order(stencil)
-    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
 
     tid0 = threadIdx().x - Int32(1)
     atom = tid0 >> Int32(2)
@@ -148,9 +154,9 @@ function _spread_dual_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
     end
     active = (i != Int32(0)) & ((qi != zero(T)) | (s6i != zero(T)))
 
-    u1 = active ? _grid_coordinate(xi, Lx, K1) : zero(T)
-    u2 = active ? _grid_coordinate(yi, Ly, K2) : zero(T)
-    u3 = active ? _grid_coordinate(zi, Lz, K3) : zero(T)
+    u1 = active ? _grid_coordinate_inv(xi, inv_Lx, K1) : zero(T)
+    u2 = active ? _grid_coordinate_inv(yi, inv_Ly, K2) : zero(T)
+    u3 = active ? _grid_coordinate_inv(zi, inv_Lz, K3) : zero(T)
     b1 = active ? _wrap_node(_window_base(stencil, u1), K1) : Int32(0)
     b2 = active ? _wrap_node(_window_base(stencil, u2), K2) : Int32(0)
     b3 = active ? _wrap_node(_window_base(stencil, u3), K3) : Int32(0)
@@ -256,25 +262,43 @@ function _spread_dual_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
         oy = _wrap_node(ref2 + dmin2, K2)
         oz = _wrap_node(ref3 + dmin3, K3)
         k1k2_f = K1 * K2
-        inv_nxy = 1.0f0 / Float32(nxy)
-        inv_nx = 1.0f0 / Float32(nx)
+        dx, dy, dz, sdx, sdy, sdz = _init_tile_cursor(tid0, Int32(SPREAD_SMEM_THREADS), nx, nxy)
         idx0 = tid0
-        while idx0 < nvox
-            @inbounds begin
-                vq = tile_q[idx0 + Int32(1)]
-                vd = tile_d[idx0 + Int32(1)]
-            end
-            if (vq != zero(T)) | (vd != zero(T))
-                dz, rem = _fast_divmod_small(idx0, nxy, inv_nxy)
-                dy, dx = _fast_divmod_small(rem, nx, inv_nx)
-                gx = ox + dx; gx = ifelse(gx >= K1, gx - K1, gx)
-                gy = oy + dy; gy = ifelse(gy >= K2, gy - K2, gy)
-                gz = oz + dz; gz = ifelse(gz >= K3, gz - K3, gz)
-                gidx = gx + K1 * gy + k1k2_f * gz + Int32(1)
+        if (ox + nx <= K1) & (oy + ny <= K2) & (oz + nz <= K3)
+            gidx = ox + K1 * oy + k1k2_f * oz + Int32(1) + dx + K1 * dy + k1k2_f * dz
+            gstep = sdx + K1 * sdy + k1k2_f * sdz
+            gx_wrap = K1 - nx; gy_wrap = k1k2_f - K1 * ny
+            while idx0 < nvox
+                @inbounds begin
+                    vq = tile_q[idx0 + Int32(1)]
+                    vd = tile_d[idx0 + Int32(1)]
+                end
                 vq != zero(T) && (Definitions.@red grid_q[gidx] += vq)
                 vd != zero(T) && (Definitions.@red grid_d[gidx] += vd)
+                idx0 += Int32(SPREAD_SMEM_THREADS)
+                gidx += gstep
+                dx += sdx
+                if dx >= nx; dx -= nx; dy += Int32(1); gidx += gx_wrap; end
+                dy += sdy
+                if dy >= ny; dy -= ny; gidx += gy_wrap; end
             end
-            idx0 += Int32(SPREAD_SMEM_THREADS)
+        else
+            while idx0 < nvox
+                @inbounds begin
+                    vq = tile_q[idx0 + Int32(1)]
+                    vd = tile_d[idx0 + Int32(1)]
+                end
+                if (vq != zero(T)) | (vd != zero(T))
+                    gx = ox + dx; gx = ifelse(gx >= K1, gx - K1, gx)
+                    gy = oy + dy; gy = ifelse(gy >= K2, gy - K2, gy)
+                    gz = oz + dz; gz = ifelse(gz >= K3, gz - K3, gz)
+                    gidx = gx + K1 * gy + k1k2_f * gz + Int32(1)
+                    vq != zero(T) && (Definitions.@red grid_q[gidx] += vq)
+                    vd != zero(T) && (Definitions.@red grid_d[gidx] += vd)
+                end
+                idx0 += Int32(SPREAD_SMEM_THREADS)
+                dx, dy, dz = _step_tile_cursor(dx, dy, dz, sdx, sdy, sdz, nx, ny)
+            end
         end
     else
         k1k2_g = K1 * K2
@@ -297,19 +321,22 @@ function _spread_dual_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
 end
 
 # Specialized P = 4 dual-mesh super-cluster SMEM spread (128 threads/block = tpa2,
-# 32-way collision-free warp rotation across (sub, y_rot, z_rot)).
-# Splits charge and dispersion accumulation loops so sparse dispersion species
-# (e.g. water H atoms with s6 == 0) never serialize or predicate charge atomics.
+# 32-way collision-free warp rotation across (sub, y_rot, z_rot), 2-bit C_8 remap so
+# low-4 LJ-bearing atoms group in warps 0..1 and high-4 H atoms group in warps 2..3,
+# 4x unrolled tile zeroing, hoisted scale factors, 40-mul tile spread, incremental NOWRAP flush).
 function _spread_dual_p4_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
                                               perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
                                               box, K1::Int32, K2::Int32, K3::Int32,
                                               stencil::S, ::Val{CAP}) where {S,CAP}
+    rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz)
+    q = _const_ro(q); s6 = _const_ro(s6); perm = _const_ro(perm); nsup = _const_ro(nsup); box = _const_ro(box)
     @inbounds ns = nsup[1]
     S_id = blockIdx().x
     S_id > ns && return
 
     T = eltype(rx)
-    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
 
     tid0 = threadIdx().x - Int32(1)
     atom = tid0 >> Int32(1)
@@ -324,8 +351,8 @@ function _spread_dual_p4_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
     sbb = CuStaticSharedArray(Int32, (6, 4))
     sqm = CuStaticSharedArray(Float32, (2, 4))
 
-    slot = (S_id - Int32(1)) * Int32(64) + atom + Int32(1)
-    @inbounds i = perm[slot]
+    slot_off = _remap_c8(atom)
+    @inbounds i = perm[(S_id - Int32(1)) * Int32(64) + slot_off + Int32(1)]
     xi = zero(T); yi = zero(T); zi = zero(T); qi = zero(T); s6i = zero(T)
     if i != Int32(0)
         @inbounds begin
@@ -336,16 +363,12 @@ function _spread_dual_p4_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
     has_d = (i != Int32(0)) & (s6i != zero(T))
     active = has_q | has_d
 
-    u1 = active ? _grid_coordinate(xi, Lx, K1) : zero(T)
-    u2 = active ? _grid_coordinate(yi, Ly, K2) : zero(T)
-    u3 = active ? _grid_coordinate(zi, Lz, K3) : zero(T)
-    b1 = active ? _wrap_node(_window_base(stencil, u1), K1) : Int32(0)
-    b2 = active ? _wrap_node(_window_base(stencil, u2), K2) : Int32(0)
-    b3 = active ? _wrap_node(_window_base(stencil, u3), K3) : Int32(0)
+    b1, t1 = active ? _grid_cell_p4(stencil, xi, inv_Lx, K1) : (Int32(0), zero(T))
+    b2, t2 = active ? _grid_cell_p4(stencil, yi, inv_Ly, K2) : (Int32(0), zero(T))
+    b3, t3 = active ? _grid_cell_p4(stencil, zi, inv_Lz, K3) : (Int32(0), zero(T))
 
     mask = vote_ballot_sync(0xffffffff, active & (sub == Int32(0)))
-    first_lane = Int32(trailing_zeros(mask))
-    src = ifelse(mask != UInt32(0), first_lane + Int32(1), Int32(1))
+    src = ifelse(mask != UInt32(0), Int32(trailing_zeros(mask)) + Int32(1), Int32(1))
     wb1 = shfl_sync(0xffffffff, b1, src)
     wb2 = shfl_sync(0xffffffff, b2, src)
     wb3 = shfl_sync(0xffffffff, b3, src)
@@ -418,11 +441,22 @@ function _spread_dual_p4_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
     d_ok = (dmax == 0.0f0) | ((dmax > 1.0f-20) & (dmax < 1.0f20))
     scale_ok = T === Float32 ? (q_ok & d_ok) : true
     use_smem = (nx <= K1) & (ny <= K2) & (nz <= K3) & (nvox64 <= Int64(CAP)) & scale_ok
+    scale_q = (T === Float32 && use_smem && (qmax > 0.0f0)) ? (16777216.0f0 / qmax) : 0.0f0
+    scale_d = (T === Float32 && use_smem && (dmax > 0.0f0)) ? (16777216.0f0 / dmax) : 0.0f0
 
     if use_smem
         nvox = unsafe_trunc(Int32, nvox64)
         idx = tid0 + Int32(1)
         z_tile = T === Float32 ? Int32(0) : zero(T)
+        while idx + Int32(384) <= nvox
+            @inbounds begin
+                tile_q[idx] = z_tile; tile_d[idx] = z_tile
+                tile_q[idx + Int32(128)] = z_tile; tile_d[idx + Int32(128)] = z_tile
+                tile_q[idx + Int32(256)] = z_tile; tile_d[idx + Int32(256)] = z_tile
+                tile_q[idx + Int32(384)] = z_tile; tile_d[idx + Int32(384)] = z_tile
+            end
+            idx += Int32(512)
+        end
         while idx <= nvox
             @inbounds begin
                 tile_q[idx] = z_tile
@@ -432,11 +466,7 @@ function _spread_dual_p4_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
         end
     end
 
-    wx_a, wx_b, w2, w3 = _spread_weights2(stencil, u1, u2, u3, sub)
-    y_rot = atom_w & Int32(3)
-    z_rot = (atom_w >> Int32(2)) & Int32(3)
-    w2_r = _rot4(w2, y_rot)
-    w3_r = _rot4(w3, z_rot)
+    wx_a, wx_b, w2, w3 = _spread_weights2_cell(stencil, t1, t2, t3, sub)
     j1a = sub
     j1b = Int32(3) - sub
 
@@ -445,36 +475,29 @@ function _spread_dual_p4_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
         nvox = unsafe_trunc(Int32, nvox64)
         nxy = nx * ny
         if active
-            lx = d1 - dmin1
-            ly = d2 - dmin2
-            lz = d3 - dmin3
-            base_a = (lx + j1a) + nx * (ly + ny * lz) + Int32(1)
+            y_rot = atom_w & Int32(3)
+            z_rot = (atom_w >> Int32(2)) & Int32(3)
+            w2_r = _rot4(w2, y_rot)
+            w3_r = _rot4(w3, z_rot)
+            base_a = (d1 - dmin1 + j1a) + nx * ((d2 - dmin2) + ny * (d3 - dmin3)) + Int32(1)
             dx_ab = j1b - j1a
             yoff = _rot4((Int32(0), nx, nx + nx, Int32(3) * nx), y_rot)
             zoff = _rot4((Int32(0), nxy, nxy + nxy, Int32(3) * nxy), z_rot)
             if T === Float32
                 if has_q
-                    scale_q = 16777216.0f0 / qmax
-                    _spread_p4_tile_i32!(tile_q, base_a, dx_ab,
-                        (qi * scale_q) * wx_a, (qi * scale_q) * wx_b,
-                        w2_r, yoff, w3_r, zoff)
+                    qs = qi * scale_q
+                    _spread_p4_tile_i32!(tile_q, base_a, dx_ab, qs * wx_a, qs * wx_b, w2_r, yoff, w3_r, zoff)
                 end
                 if has_d
-                    scale_d = 16777216.0f0 / dmax
-                    _spread_p4_tile_i32!(tile_d, base_a, dx_ab,
-                        (s6i * scale_d) * wx_a, (s6i * scale_d) * wx_b,
-                        w2_r, yoff, w3_r, zoff)
+                    ds = s6i * scale_d
+                    _spread_p4_tile_i32!(tile_d, base_a, dx_ab, ds * wx_a, ds * wx_b, w2_r, yoff, w3_r, zoff)
                 end
             else
                 if has_q
-                    _spread_p4_tile!(tile_q, base_a, dx_ab,
-                        qi * wx_a, qi * wx_b,
-                        w2_r, yoff, w3_r, zoff)
+                    _spread_p4_tile!(tile_q, base_a, dx_ab, qi * wx_a, qi * wx_b, w2_r, yoff, w3_r, zoff)
                 end
                 if has_d
-                    _spread_p4_tile!(tile_d, base_a, dx_ab,
-                        s6i * wx_a, s6i * wx_b,
-                        w2_r, yoff, w3_r, zoff)
+                    _spread_p4_tile!(tile_d, base_a, dx_ab, s6i * wx_a, s6i * wx_b, w2_r, yoff, w3_r, zoff)
                 end
             end
         end
@@ -484,24 +507,20 @@ function _spread_dual_p4_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
         oy = _wrap_node(ref2 + dmin2, K2)
         oz = _wrap_node(ref3 + dmin3, K3)
         k1k2_f = K1 * K2
-        inv_nxy = 1.0f0 / Float32(nxy)
-        inv_nx = 1.0f0 / Float32(nx)
         inv_scale_q = T === Float32 ? (qmax * 5.9604645f-8) : 1.0f0
         inv_scale_d = T === Float32 ? (dmax * 5.9604645f-8) : 1.0f0
         z_tile = T === Float32 ? Int32(0) : zero(T)
+        dx, dy, dz, sdx, sdy, sdz = _init_tile_cursor(tid0, Int32(SPREAD_P4_SMEM_THREADS), nx, nxy)
         idx0 = tid0
-        while idx0 < nvox
-            @inbounds begin
-                rq = tile_q[idx0 + Int32(1)]
-                rd = tile_d[idx0 + Int32(1)]
-            end
-            if (rq != z_tile) | (rd != z_tile)
-                dz, rem = _fast_divmod_small(idx0, nxy, inv_nxy)
-                dy, dx = _fast_divmod_small(rem, nx, inv_nx)
-                gx = ox + dx; gx = ifelse(gx >= K1, gx - K1, gx)
-                gy = oy + dy; gy = ifelse(gy >= K2, gy - K2, gy)
-                gz = oz + dz; gz = ifelse(gz >= K3, gz - K3, gz)
-                gidx = gx + K1 * gy + k1k2_f * gz + Int32(1)
+        if (ox + nx <= K1) & (oy + ny <= K2) & (oz + nz <= K3)
+            gidx = ox + K1 * oy + k1k2_f * oz + Int32(1) + dx + K1 * dy + k1k2_f * dz
+            gstep = sdx + K1 * sdy + k1k2_f * sdz
+            gx_wrap = K1 - nx; gy_wrap = k1k2_f - K1 * ny
+            while idx0 < nvox
+                @inbounds begin
+                    rq = tile_q[idx0 + Int32(1)]
+                    rd = tile_d[idx0 + Int32(1)]
+                end
                 if rq != z_tile
                     vq = T === Float32 ? (Float32(rq) * inv_scale_q) : rq
                     Definitions.@red grid_q[gidx] += vq
@@ -510,23 +529,45 @@ function _spread_dual_p4_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
                     vd = T === Float32 ? (Float32(rd) * inv_scale_d) : rd
                     Definitions.@red grid_d[gidx] += vd
                 end
+                idx0 += Int32(SPREAD_P4_SMEM_THREADS)
+                gidx += gstep
+                dx += sdx
+                if dx >= nx; dx -= nx; dy += Int32(1); gidx += gx_wrap; end
+                dy += sdy
+                if dy >= ny; dy -= ny; gidx += gy_wrap; end
             end
-            idx0 += Int32(SPREAD_P4_SMEM_THREADS)
+        else
+            while idx0 < nvox
+                @inbounds begin
+                    rq = tile_q[idx0 + Int32(1)]
+                    rd = tile_d[idx0 + Int32(1)]
+                end
+                if (rq != z_tile) | (rd != z_tile)
+                    gx = ox + dx; gx = ifelse(gx >= K1, gx - K1, gx)
+                    gy = oy + dy; gy = ifelse(gy >= K2, gy - K2, gy)
+                    gz = oz + dz; gz = ifelse(gz >= K3, gz - K3, gz)
+                    gidx = gx + K1 * gy + k1k2_f * gz + Int32(1)
+                    if rq != z_tile
+                        vq = T === Float32 ? (Float32(rq) * inv_scale_q) : rq
+                        Definitions.@red grid_q[gidx] += vq
+                    end
+                    if rd != z_tile
+                        vd = T === Float32 ? (Float32(rd) * inv_scale_d) : rd
+                        Definitions.@red grid_d[gidx] += vd
+                    end
+                end
+                idx0 += Int32(SPREAD_P4_SMEM_THREADS)
+                dx, dy, dz = _step_tile_cursor(dx, dy, dz, sdx, sdy, sdz, nx, ny)
+            end
         end
     else
         if active
             k1k2_g = K1 * K2
-            base_a = _wrap_node(b1 + j1a, K1) + Int32(1)
-            base_b = _wrap_node(b1 + j1b, K1) + Int32(1)
-            yoff = _rot4(_gather_offsets(K1, b2, K2, Val(4)), y_rot)
-            zoff = _rot4(_gather_offsets(k1k2_g, b3, K3, Val(4)), z_rot)
             if has_q
-                _spread_p4_glob!(grid_q, base_a, base_b,
-                    qi * wx_a, qi * wx_b, w2_r, yoff, w3_r, zoff)
+                _spread_p4_glob!(grid_q, b1, b2, b3, K1, K2, K3, k1k2_g, j1a, j1b, qi * wx_a, qi * wx_b, w2, w3)
             end
             if has_d
-                _spread_p4_glob!(grid_d, base_a, base_b,
-                    s6i * wx_a, s6i * wx_b, w2_r, yoff, w3_r, zoff)
+                _spread_p4_glob!(grid_d, b1, b2, b3, K1, K2, K3, k1k2_g, j1a, j1b, s6i * wx_a, s6i * wx_b, w2, w3)
             end
         end
     end
@@ -535,6 +576,7 @@ end
 
 function _solve_dual_kernel!(spec_q, spec_d, G_q, Vc_q, G_d, Vc_d, acc::CuDeviceVector{Float64},
                              K1::Int32, K1h::Int32, nmodes::Int32, ::Val{ENERGY}) where {ENERGY}
+    G_q = _const_ro(G_q); Vc_q = _const_ro(Vc_q); G_d = _const_ro(G_d); Vc_d = _const_ro(Vc_d)
     idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     e = 0.0; v1 = 0.0; v2 = 0.0; v3 = 0.0; v4 = 0.0; v5 = 0.0; v6 = 0.0
     if idx <= nmodes
@@ -566,9 +608,13 @@ function _gather_ad_dual_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6, orde
                                        grid_q, grid_d, box, K1::Int32, K2::Int32, K3::Int32,
                                        stencil::S, bgq_v::Float64, bgd_v::Float64,
                                        ::Val{ENERGY}, ::Val{SET}=Val(false)) where {S,ENERGY,SET}
+    rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz)
+    q = _const_ro(q); s6 = _const_ro(s6); order = _const_ro(order)
+    grid_q = _const_ro(grid_q); grid_d = _const_ro(grid_d); box = _const_ro(box)
     T = eltype(rx)
     P = _stencil_order(stencil)
-    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
     tid = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x - Int32(1)
     t = tid ÷ Int32(MESH_LANES) + Int32(1); lane = tid % Int32(MESH_LANES)
     active = t <= length(order)
@@ -577,7 +623,7 @@ function _gather_ad_dual_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6, orde
         i = order[active ? t : Int32(1)]
         qi = active ? q[i] : zero(T)
         s6i = active ? s6[i] : zero(T)
-        u1 = _grid_coordinate(rx[i], Lx, K1); u2 = _grid_coordinate(ry[i], Ly, K2); u3 = _grid_coordinate(rz[i], Lz, K3)
+        u1 = _grid_coordinate_inv(rx[i], inv_Lx, K1); u2 = _grid_coordinate_inv(ry[i], inv_Ly, K2); u3 = _grid_coordinate_inv(rz[i], inv_Lz, K3)
         wl, dl, o = _lane_weights(stencil, u1, u2, u3, lane)
         k1 = _window_base(stencil, u1); k2 = _window_base(stencil, u2); k3 = _window_base(stencil, u3)
         w3 = ntuple(k -> _lane_shfl(wl[3], o[3] + Int32(k)), Val(P))
@@ -721,13 +767,17 @@ function _gather_dual_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6,
                                             grid_q, grid_d, box, K1::Int32, K2::Int32, K3::Int32,
                                             stencil::S, bgq_v::Float64, bgd_v::Float64,
                                             ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}) where {S,CAP,ENERGY,SET}
+    rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz)
+    q = _const_ro(q); s6 = _const_ro(s6); perm = _const_ro(perm); nsup = _const_ro(nsup)
+    grid_q = _const_ro(grid_q); grid_d = _const_ro(grid_d); box = _const_ro(box)
     @inbounds ns = nsup[1]
     S_id = blockIdx().x
     S_id > ns && return
 
     T = eltype(rx)
     P = _stencil_order(stencil)
-    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
 
     tid0 = threadIdx().x - Int32(1)
     warp_id = tid0 >> Int32(5)
@@ -748,9 +798,9 @@ function _gather_dual_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6,
     end
     active = (i != Int32(0)) & ((qi != zero(T)) | (s6i != zero(T)))
 
-    u1 = active ? _grid_coordinate(xi, Lx, K1) : zero(T)
-    u2 = active ? _grid_coordinate(yi, Ly, K2) : zero(T)
-    u3 = active ? _grid_coordinate(zi, Lz, K3) : zero(T)
+    u1 = active ? _grid_coordinate_inv(xi, inv_Lx, K1) : zero(T)
+    u2 = active ? _grid_coordinate_inv(yi, inv_Ly, K2) : zero(T)
+    u3 = active ? _grid_coordinate_inv(zi, inv_Lz, K3) : zero(T)
     b1 = active ? _wrap_node(_window_base(stencil, u1), K1) : Int32(0)
     b2 = active ? _wrap_node(_window_base(stencil, u2), K2) : Int32(0)
     b3 = active ? _wrap_node(_window_base(stencil, u3), K3) : Int32(0)
@@ -828,21 +878,37 @@ function _gather_dual_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6,
         ox = _wrap_node(ref1 + dmin1, K1)
         oy = _wrap_node(ref2 + dmin2, K2)
         oz = _wrap_node(ref3 + dmin3, K3)
-        inv_nxy = 1.0f0 / Float32(nxy)
-        inv_nx = 1.0f0 / Float32(nx)
+        tx, ty, tz, sdx, sdy, sdz = _init_tile_cursor(tid0, Int32(GATHER_SMEM_THREADS), nx, nxy)
         idx0 = tid0
-        while idx0 < nvox
-            tz, rem = _fast_divmod_small(idx0, nxy, inv_nxy)
-            ty, tx = _fast_divmod_small(rem, nx, inv_nx)
-            ix = ox + tx; ix = ifelse(ix >= K1, ix - K1, ix)
-            iy = oy + ty; iy = ifelse(iy >= K2, iy - K2, iy)
-            iz = oz + tz; iz = ifelse(iz >= K3, iz - K3, iz)
-            gidx = ix + K1 * iy + k1k2 * iz + Int32(1)
-            @inbounds begin
-                tile_q[idx0 + Int32(1)] = grid_q[gidx]
-                tile_d[idx0 + Int32(1)] = grid_d[gidx]
+        if (ox + nx <= K1) & (oy + ny <= K2) & (oz + nz <= K3)
+            gidx = ox + K1 * oy + k1k2 * oz + Int32(1) + tx + K1 * ty + k1k2 * tz
+            gstep = sdx + K1 * sdy + k1k2 * sdz
+            gx_wrap = K1 - nx; gy_wrap = k1k2 - K1 * ny
+            while idx0 < nvox
+                @inbounds begin
+                    tile_q[idx0 + Int32(1)] = grid_q[gidx]
+                    tile_d[idx0 + Int32(1)] = grid_d[gidx]
+                end
+                idx0 += Int32(GATHER_SMEM_THREADS)
+                gidx += gstep
+                tx += sdx
+                if tx >= nx; tx -= nx; ty += Int32(1); gidx += gx_wrap; end
+                ty += sdy
+                if ty >= ny; ty -= ny; gidx += gy_wrap; end
             end
-            idx0 += Int32(GATHER_SMEM_THREADS)
+        else
+            while idx0 < nvox
+                ix = ox + tx; ix = ifelse(ix >= K1, ix - K1, ix)
+                iy = oy + ty; iy = ifelse(iy >= K2, iy - K2, iy)
+                iz = oz + tz; iz = ifelse(iz >= K3, iz - K3, iz)
+                gidx = ix + K1 * iy + k1k2 * iz + Int32(1)
+                @inbounds begin
+                    tile_q[idx0 + Int32(1)] = grid_q[gidx]
+                    tile_d[idx0 + Int32(1)] = grid_d[gidx]
+                end
+                idx0 += Int32(GATHER_SMEM_THREADS)
+                tx, ty, tz = _step_tile_cursor(tx, ty, tz, sdx, sdy, sdz, nx, ny)
+            end
         end
     end
 
@@ -872,9 +938,9 @@ function _gather_dual_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6,
     end
 
     @inbounds if i != Int32(0)
-        fmx = -fx_acc * (T(K1) / Lx)
-        fmy = -fy_acc * (T(K2) / Ly)
-        fmz = -fz_acc * (T(K3) / Lz)
+        fmx = -fx_acc * (T(K1) * inv_Lx)
+        fmy = -fy_acc * (T(K2) * inv_Ly)
+        fmz = -fz_acc * (T(K3) * inv_Lz)
         if SET
             fx[i] = fmx; fy[i] = fmy; fz[i] = fmz
         elseif active
@@ -889,44 +955,19 @@ function _gather_dual_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6,
     return
 end
 
-# Interleaved (q, d) 64-bit SMEM reads (LDS.64) for P = 4 tpa2 dual gather:
-# halves LSU instruction count (32 LDS.64/thread vs 128 LDS.32/thread) and doubles
-# SMEM bandwidth while 128 threads/block doubles occupancy to 66.7% on SM86.
-@generated function _xgather_dual_smem_pair(tile, base::Int32, qi::T, s6i::T,
-                                            w1::NTuple{4,T}, d1::NTuple{4,T}) where {T}
-    ex = Expr(:block, Expr(:meta, :inline), :(sx0 = zero(T)), :(sxx = zero(T)))
-    for j in 1:4
-        push!(ex.args,
-              :((qv, dv) = @inbounds tile[base + Int32($(j - 1))]),
-              :(c = muladd(s6i, dv, qi * qv)),
-              :(sx0 = muladd(w1[$j], c, sx0)),
-              :(sxx = muladd(d1[$j], c, sxx)))
-    end
-    push!(ex.args, :(return sx0, sxx))
-    return ex
-end
-
-@generated function _xygather_dual_smem_pair(tile, bz::Int32, nx::Int32, qi::T, s6i::T,
-                                             w1::NTuple{4,T}, dw1::NTuple{4,T},
-                                             w2::NTuple{4,T}, dw2::NTuple{4,T}) where {T}
-    ex = Expr(:block, Expr(:meta, :inline), :(sy0 = zero(T)), :(syx = zero(T)), :(syy = zero(T)))
-    for j2 in 1:4
-        push!(ex.args,
-              :((sx0, sxx) = _xgather_dual_smem_pair(tile, bz + Int32($(j2 - 1)) * nx, qi, s6i, w1, dw1)),
-              :(sy0 = muladd(w2[$j2], sx0, sy0)),
-              :(syx = muladd(w2[$j2], sxx, syx)),
-              :(syy = muladd(dw2[$j2], sx0, syy)))
-    end
-    push!(ex.args, :(return sy0, syx, syy))
-    return ex
-end
-
-@inline function _xygather_dual_glob_p4(grid_q, grid_d, zj::Int32, yoff::NTuple{4,Int32}, xoff::NTuple{4,Int32},
+@inline function _xygather_dual_glob_p4(grid_q, grid_d, zj::Int32, b1::Int32, b2::Int32, K1::Int32, K2::Int32,
                                         qi::T, s6i::T, w1::NTuple{4,T}, dw1::NTuple{4,T},
                                         w2::NTuple{4,T}, dw2::NTuple{4,T}) where {T}
     sy0 = zero(T); syx = zero(T); syy = zero(T)
     for j2 in Int32(0):Int32(3)
-        sx0, sxx = _xgather_dual_glob(grid_q, grid_d, zj + _tsel(yoff, j2), xoff, qi, s6i, w1, dw1)
+        yz = zj + K1 * _wrap_node(b2 + j2, K2)
+        sx0 = zero(T); sxx = zero(T)
+        for j1 in Int32(0):Int32(3)
+            l = yz + _wrap_node(b1 + j1, K1)
+            c = muladd(s6i, (@inbounds grid_d[l]), qi * (@inbounds grid_q[l]))
+            sx0 = muladd(_tsel(w1, j1), c, sx0)
+            sxx = muladd(_tsel(dw1, j1), c, sxx)
+        end
         w2j = _tsel(w2, j2); dw2j = _tsel(dw2, j2)
         sy0 = muladd(w2j, sx0, sy0)
         syx = muladd(w2j, sxx, syx)
@@ -935,17 +976,24 @@ end
     return sy0, syx, syy
 end
 
+# Specialized P = 4 dual-mesh super-cluster SMEM gather (128 threads/block = tpa2, 2 z-planes/thread).
+# Uses 2-bit C_8 remap + separate (tile_q, tile_d) + warp-uniform `vote_any_sync(has_d)` fast path
+# so warps holding s6 == 0 atoms (e.g. water H) read only `tile_q` with zero `tile_d` traffic or FMAs.
 function _gather_dual_p4_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6,
                                                perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
                                                grid_q, grid_d, box, K1::Int32, K2::Int32, K3::Int32,
                                                stencil::S, bgq_v::Float64, bgd_v::Float64,
                                                ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}) where {S,CAP,ENERGY,SET}
+    rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz)
+    q = _const_ro(q); s6 = _const_ro(s6); perm = _const_ro(perm); nsup = _const_ro(nsup)
+    grid_q = _const_ro(grid_q); grid_d = _const_ro(grid_d); box = _const_ro(box)
     @inbounds ns = nsup[1]
     S_id = blockIdx().x
     S_id > ns && return
 
     T = eltype(rx)
-    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
 
     tid0 = threadIdx().x - Int32(1)
     atom = tid0 >> Int32(1)
@@ -953,30 +1001,28 @@ function _gather_dual_p4_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, 
     warp_id = tid0 >> Int32(5)
     lane = tid0 & Int32(31)
 
-    tile = CuStaticSharedArray(NTuple{2,T}, CAP)
+    tile_q = CuStaticSharedArray(T, CAP)
+    tile_d = CuStaticSharedArray(T, CAP)
     sref = CuStaticSharedArray(Int32, (3, 4))
     sbb = CuStaticSharedArray(Int32, (6, 4))
 
-    slot = (S_id - Int32(1)) * Int32(64) + atom + Int32(1)
-    @inbounds i = perm[slot]
+    slot_off = _remap_c8(atom)
+    @inbounds i = perm[(S_id - Int32(1)) * Int32(64) + slot_off + Int32(1)]
     xi = zero(T); yi = zero(T); zi = zero(T); qi = zero(T); s6i = zero(T)
     if i != Int32(0)
         @inbounds begin
             xi = rx[i]; yi = ry[i]; zi = rz[i]; qi = q[i]; s6i = s6[i]
         end
     end
-    active = (i != Int32(0)) & ((qi != zero(T)) | (s6i != zero(T)))
+    has_d = (i != Int32(0)) & (s6i != zero(T))
+    active = (i != Int32(0)) & ((qi != zero(T)) | has_d)
 
-    u1 = active ? _grid_coordinate(xi, Lx, K1) : zero(T)
-    u2 = active ? _grid_coordinate(yi, Ly, K2) : zero(T)
-    u3 = active ? _grid_coordinate(zi, Lz, K3) : zero(T)
-    b1 = active ? _wrap_node(_window_base(stencil, u1), K1) : Int32(0)
-    b2 = active ? _wrap_node(_window_base(stencil, u2), K2) : Int32(0)
-    b3 = active ? _wrap_node(_window_base(stencil, u3), K3) : Int32(0)
+    b1, t1 = active ? _grid_cell_p4(stencil, xi, inv_Lx, K1) : (Int32(0), zero(T))
+    b2, t2 = active ? _grid_cell_p4(stencil, yi, inv_Ly, K2) : (Int32(0), zero(T))
+    b3, t3 = active ? _grid_cell_p4(stencil, zi, inv_Lz, K3) : (Int32(0), zero(T))
 
     mask = vote_ballot_sync(0xffffffff, active & (sub == Int32(0)))
-    first_lane = Int32(trailing_zeros(mask))
-    src = ifelse(mask != UInt32(0), first_lane + Int32(1), Int32(1))
+    src = ifelse(mask != UInt32(0), Int32(trailing_zeros(mask)) + Int32(1), Int32(1))
     wb1 = shfl_sync(0xffffffff, b1, src)
     wb2 = shfl_sync(0xffffffff, b2, src)
     wb3 = shfl_sync(0xffffffff, b3, src)
@@ -1050,47 +1096,79 @@ function _gather_dual_p4_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, 
         ox = _wrap_node(ref1 + dmin1, K1)
         oy = _wrap_node(ref2 + dmin2, K2)
         oz = _wrap_node(ref3 + dmin3, K3)
-        inv_nxy = 1.0f0 / Float32(nxy)
-        inv_nx = 1.0f0 / Float32(nx)
+        tx, ty, tz, sdx, sdy, sdz = _init_tile_cursor(tid0, Int32(GATHER_P4_SMEM_THREADS), nx, nxy)
         idx0 = tid0
-        while idx0 < nvox
-            tz, rem = _fast_divmod_small(idx0, nxy, inv_nxy)
-            ty, tx = _fast_divmod_small(rem, nx, inv_nx)
-            ix = ox + tx; ix = ifelse(ix >= K1, ix - K1, ix)
-            iy = oy + ty; iy = ifelse(iy >= K2, iy - K2, iy)
-            iz = oz + tz; iz = ifelse(iz >= K3, iz - K3, iz)
-            gidx = ix + K1 * iy + k1k2 * iz + Int32(1)
-            @inbounds tile[idx0 + Int32(1)] = (grid_q[gidx], grid_d[gidx])
-            idx0 += Int32(GATHER_P4_SMEM_THREADS)
+        if (ox + nx <= K1) & (oy + ny <= K2) & (oz + nz <= K3)
+            gidx = ox + K1 * oy + k1k2 * oz + Int32(1) + tx + K1 * ty + k1k2 * tz
+            gstep = sdx + K1 * sdy + k1k2 * sdz
+            gx_wrap = K1 - nx; gy_wrap = k1k2 - K1 * ny
+            while idx0 < nvox
+                @inbounds begin
+                    tile_q[idx0 + Int32(1)] = grid_q[gidx]
+                    tile_d[idx0 + Int32(1)] = grid_d[gidx]
+                end
+                idx0 += Int32(GATHER_P4_SMEM_THREADS)
+                gidx += gstep
+                tx += sdx
+                if tx >= nx; tx -= nx; ty += Int32(1); gidx += gx_wrap; end
+                ty += sdy
+                if ty >= ny; ty -= ny; gidx += gy_wrap; end
+            end
+        else
+            while idx0 < nvox
+                ix = ox + tx; ix = ifelse(ix >= K1, ix - K1, ix)
+                iy = oy + ty; iy = ifelse(iy >= K2, iy - K2, iy)
+                iz = oz + tz; iz = ifelse(iz >= K3, iz - K3, iz)
+                gidx = ix + K1 * iy + k1k2 * iz + Int32(1)
+                @inbounds begin
+                    tile_q[idx0 + Int32(1)] = grid_q[gidx]
+                    tile_d[idx0 + Int32(1)] = grid_d[gidx]
+                end
+                idx0 += Int32(GATHER_P4_SMEM_THREADS)
+                tx, ty, tz = _step_tile_cursor(tx, ty, tz, sdx, sdy, sdz, nx, ny)
+            end
         end
     end
 
-    w1, dw1, w2, dw2, w3_lo, w3_hi, dw3_lo, dw3_hi = _gather_weights2(stencil, u1, u2, u3, sub)
+    w1, dw1, w2, dw2, w3_lo, w3_hi, dw3_lo, dw3_hi = _gather_weights2_cell(stencil, t1, t2, t3, sub)
 
     fx_acc = zero(T); fy_acc = zero(T); fz_acc = zero(T); em_acc = zero(T)
-    zshift = sub << Int32(1)
 
     if use_smem
         sync_threads()
-        if active
-            bz0 = (d1 - dmin1) + nx * ((d2 - dmin2) + ny * ((d3 - dmin3) + zshift)) + Int32(1)
-            s0, sx, sy = _xygather_dual_smem_pair(tile, bz0, nx, qi, s6i, w1, dw1, w2, dw2)
-            ENERGY && (em_acc = w3_lo * s0)
-            fx_acc = w3_lo * sx; fy_acc = w3_lo * sy; fz_acc = dw3_lo * s0
-            s0, sx, sy = _xygather_dual_smem_pair(tile, bz0 + nxy, nx, qi, s6i, w1, dw1, w2, dw2)
-            ENERGY && (em_acc = muladd(w3_hi, s0, em_acc))
-            fx_acc = muladd(w3_hi, sx, fx_acc); fy_acc = muladd(w3_hi, sy, fy_acc); fz_acc = muladd(dw3_hi, s0, fz_acc)
+        zshift = sub << Int32(1)
+        bz0 = (d1 - dmin1) + nx * ((d2 - dmin2) + ny * ((d3 - dmin3) + zshift)) + Int32(1)
+        warp_has_d = vote_any_sync(0xffffffff, has_d)
+        if !warp_has_d
+            if active
+                s0, sx, sy = _xygather_smem_p4(tile_q, bz0, nx, w1, dw1, w2, dw2)
+                ENERGY && (em_acc = w3_lo * s0)
+                fx_acc = w3_lo * sx; fy_acc = w3_lo * sy; fz_acc = dw3_lo * s0
+                s0, sx, sy = _xygather_smem_p4(tile_q, bz0 + nxy, nx, w1, dw1, w2, dw2)
+                ENERGY && (em_acc = muladd(w3_hi, s0, em_acc))
+                fx_acc = muladd(w3_hi, sx, fx_acc); fy_acc = muladd(w3_hi, sy, fy_acc); fz_acc = muladd(dw3_hi, s0, fz_acc)
+                ENERGY && (em_acc *= qi)
+                fx_acc *= qi; fy_acc *= qi; fz_acc *= qi
+            end
+        else
+            if active
+                s0, sx, sy = _xygather_dual_smem(tile_q, tile_d, bz0, nx, qi, s6i, w1, dw1, w2, dw2)
+                ENERGY && (em_acc = w3_lo * s0)
+                fx_acc = w3_lo * sx; fy_acc = w3_lo * sy; fz_acc = dw3_lo * s0
+                s0, sx, sy = _xygather_dual_smem(tile_q, tile_d, bz0 + nxy, nx, qi, s6i, w1, dw1, w2, dw2)
+                ENERGY && (em_acc = muladd(w3_hi, s0, em_acc))
+                fx_acc = muladd(w3_hi, sx, fx_acc); fy_acc = muladd(w3_hi, sy, fy_acc); fz_acc = muladd(dw3_hi, s0, fz_acc)
+            end
         end
     else
+        zshift = sub << Int32(1)
         if active
-            xoff = _gather_offsets(Int32(1), b1, K1, Val(4))
-            yoff = _gather_offsets(K1, b2, K2, Val(4))
             z_lo = k1k2 * _wrap_node(b3 + zshift, K3) + Int32(1)
             z_hi = k1k2 * _wrap_node(b3 + zshift + Int32(1), K3) + Int32(1)
-            s0, sx, sy = _xygather_dual_glob_p4(grid_q, grid_d, z_lo, yoff, xoff, qi, s6i, w1, dw1, w2, dw2)
+            s0, sx, sy = _xygather_dual_glob_p4(grid_q, grid_d, z_lo, b1, b2, K1, K2, qi, s6i, w1, dw1, w2, dw2)
             ENERGY && (em_acc = w3_lo * s0)
             fx_acc = w3_lo * sx; fy_acc = w3_lo * sy; fz_acc = dw3_lo * s0
-            s0, sx, sy = _xygather_dual_glob_p4(grid_q, grid_d, z_hi, yoff, xoff, qi, s6i, w1, dw1, w2, dw2)
+            s0, sx, sy = _xygather_dual_glob_p4(grid_q, grid_d, z_hi, b1, b2, K1, K2, qi, s6i, w1, dw1, w2, dw2)
             ENERGY && (em_acc = muladd(w3_hi, s0, em_acc))
             fx_acc = muladd(w3_hi, sx, fx_acc); fy_acc = muladd(w3_hi, sy, fy_acc); fz_acc = muladd(dw3_hi, s0, fz_acc)
         end
@@ -1102,9 +1180,9 @@ function _gather_dual_p4_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, 
     ENERGY && (em_acc += shfl_xor_sync(0xffffffff, em_acc, Int32(1)))
 
     @inbounds if sub == Int32(0) && i != Int32(0)
-        fmx = -fx_acc * (T(K1) / Lx)
-        fmy = -fy_acc * (T(K2) / Ly)
-        fmz = -fz_acc * (T(K3) / Lz)
+        fmx = -fx_acc * (T(K1) * inv_Lx)
+        fmy = -fy_acc * (T(K2) * inv_Ly)
+        fmz = -fz_acc * (T(K3) * inv_Lz)
         if SET
             fx[i] = fmx; fy[i] = fmy; fz[i] = fmz
         elseif active
@@ -1122,7 +1200,7 @@ end
 function _store_dual_global_virial_kernel!(Vg, acc, geom, ubg_v::Float64)
     i = threadIdx().x
     if i <= 6
-        L1, L2, L3 = map(Float64, Definitions.box_lengths(geom, Val(3)))
+        @inbounds L1, L2, L3 = map(Float64, Definitions.box_lengths(geom, Val(3)))
         ubg = ubg_v / (L1 * L2 * L3)
         @inbounds Vg[i] = eltype(Vg)(acc[i + 1] + (i <= 3 ? ubg : 0.0))
     end
