@@ -133,6 +133,10 @@ using .TestUtils
         include("test_w2_npt_superbatch_gpu.jl")
         include("test_w2_direct_pairs_gpu.jl")
         include("test_w2_prune_build_gpu.jl")
+        include("test_w3_direct_pairs_gpu.jl")
+        include("test_w3_fast_prune_gpu.jl")
+        include("test_w3_kspace_gpu.jl")
+        include("test_w3_bonded_integ_gpu.jl")
         include("test_regressions.jl")
     end
 end
