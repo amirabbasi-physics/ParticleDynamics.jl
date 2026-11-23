@@ -534,7 +534,7 @@ on sibling CUDA graph branches (100% disjoint atom sets; zero stream-capture dea
 const RW_CC_PARALLEL=Ref(true)
 
 _rw_cc_parallel(run,event::Bool,resume::Integer)=RW_CC_PARALLEL[] && rw_fast_path(run) &&
-    _cc_feature(run)!==nothing && !event && resume==0 && !any(needs_neighbors,run.features) &&
+    _cc_feature(run)!==nothing && resume==0 && !any(needs_neighbors,run.features) &&
     !(run.thermostat isa BrownianData && run.thermostat.midpoint) && !(run.thermostat isa CSVRData)
 
 # Append one cluster step onto an existing root `graph` starting after `deps`, returning the
@@ -553,21 +553,23 @@ function _append_cluster_step!(graph::CUDA.CuGraph,deps,run,b;energy::Bool=false
     end
     par_cc=_rw_cc_parallel(run,event,resume)
     cc=par_cc ? _cc_feature(run) : nothing
+    is_cm=b.eng isa CP.CellMatrixEngine
     cur=CC.CUgraphNode[deps...]
     firsts=Vector{Vector{CC.CUgraphNode}}()
     build_done=CC.CUgraphNode[]
 
     for (si,(prefix,flags,idx,body)) in enumerate(sections)
+        empty_p1=!event && !is_cm && fast && body===nothing && si==1 && resume==0
         if par_cc && !skip_drift && si==1
             nw=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_rw_drift!(run;solute=false)),cur)
             ns=NL._add_child_graph!(graph,NL.capture_graph(() -> (enqueue_rw_solute_drift!(run); after_position!(run,cc))),cur)
             cur=CC.CUgraphNode[nw,ns]
-            if body===nothing && fast
+            if empty_p1
                 push!(firsts,cur)
                 si==after && (build_done=cur)
                 continue
             end
-        elseif skip_drift && si==1 && body===nothing && fast
+        elseif skip_drift && empty_p1
             push!(firsts,cur)
             si==after && (build_done=cur)
             continue
@@ -737,15 +739,56 @@ function _append_ell_step!(graph::CUDA.CuGraph,deps,run)
     end
 end
 
-"""Capture a single CUDA graph executing `length(kinds)` consecutive plain steps without host
-intervention (`kinds` entries in `(:fast, :prune, :build, :plain)` for cluster runs or `:plain`
-for ELL runs). Every step's nodes and conditional handles live directly on the root `CuGraph`."""
-function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=MESH_PRIORITY[])
+@inline _is_mc_batch_kind(k::Symbol)=k===:mc_step || k===:mc_fast || k===:mc_prune || k===:mc_build
+@inline _is_virial_batch_kind(k::Symbol)=k===:virial || k===:virial_fast || k===:virial_prune || k===:virial_build
+@inline _is_event_batch_kind(k::Symbol)=k===:event || k===:event_fast || k===:event_prune || k===:event_build
+@inline function _batch_kind_schedule(k::Symbol)
+    (k===:fast || k===:mc_fast || k===:virial_fast || k===:event_fast) && return true,:none
+    (k===:prune || k===:mc_prune || k===:virial_prune || k===:event_prune) && return false,:prune
+    (k===:build || k===:mc_build || k===:virial_build || k===:event_build) && return false,:build
+    return false,:none
+end
+
+"""Capture a single CUDA graph executing `length(kinds)` consecutive steps without host
+intervention (`kinds` entries in plain `(:fast, :prune, :build, :plain)`, MC
+`(:mc_fast, :mc_prune, :mc_build, :mc_step)` with inline MC trial, C-rescale virial
+`(:virial_fast, :virial_prune, :virial_build, :virial)`, and C-rescale event
+`(:event_fast, :event_prune, :event_build, :event)` for cluster runs, or `:plain` for ELL runs).
+Every step's nodes and conditional handles live directly on the root `CuGraph`."""
+function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=MESH_PRIORITY[],warm::Bool=true)
     _host_forces(run) && throw(ArgumentError("Host-force runs cannot use batched CUDA graphs"))
     isempty(kinds) && throw(ArgumentError("Batch must contain at least one step"))
     compile_integration!(run)
     @cuda launch=false NL._device_neighbor_advance_kernel!(run.neighbors.state)
     _compile_batch_fused!(run)
+    has_mc=any(_is_mc_batch_kind,kinds)
+    has_virial=any(_is_virial_batch_kind,kinds)
+    has_event=any(_is_event_batch_kind,kinds)
+    if run.cluster!==nothing
+        b=run.cluster
+        if has_mc
+            _compile_mc_step!(run;warm)
+            _compile_mc_fast!(run,b.barostat::DeviceMonteCarloBarostat)
+        end
+        if has_virial
+            if virial_trace_ok(run)
+                enqueue_virial_trace_sample!(run,b;launch=false)
+                if warm
+                    if b.eng isa CP.CellMatrixEngine
+                        CP.enqueue_pairs!(b.eng,Val(:none);trace=true)
+                    else
+                        CP.enqueue_pairs!(b.eng,false,Val(false);trace=true)
+                    end
+                    fill!(b.eng.vtrace,0.0)
+                end
+            else
+                _compile_crescale_virial!(run;warm)
+            end
+        end
+        has_event && enqueue_crescale!(run,b;launch=false)
+    elseif has_mc || has_virial || has_event
+        throw(ArgumentError("ELL batch graphs support only :plain steps"))
+    end
     CUDA.synchronize()
     run.fusion!==nothing && enqueue_csvr_draws_now!(run)
     graph=CUDA.CuGraph()
@@ -753,13 +796,20 @@ function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=M
     use_cc_high=false
     if run.cluster!==nothing
         b=run.cluster
+        is_cm=b.eng isa CP.CellMatrixEngine
+        vtr_ok=has_virial && virial_trace_ok(run)
         K=length(kinds)
         use_fused=K>=2 && _baoab_interstep_fusable(run)
         cc=use_fused ? _cc_feature(run) : nothing
         use_cc_high=use_fused && cc!==nothing
         CC_G=NL.ConditionalCUDA
         for (step_i,kind) in enumerate(kinds)
-            if use_fused && step_i>1
+            is_mc=_is_mc_batch_kind(kind)
+            is_vir=_is_virial_batch_kind(kind)
+            is_ev=_is_event_batch_kind(kind)
+            prev_mc=step_i>1 && _is_mc_batch_kind(kinds[step_i-1])
+            fuse_in=use_fused && step_i>1 && !prev_mc
+            if fuse_in
                 if cc!==nothing
                     nw=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_rw_baoab_fused_step!(run;solute=false)),deps)
                     ns=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_cc_baoab_fused_step!(run,cc);high=true),deps)
@@ -769,10 +819,29 @@ function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=M
                     deps=CC_G.CUgraphNode[nw]
                 end
             end
-            fast=(kind===:fast)
-            known=(kind===:prune || kind===:build) ? kind : :none
-            deps=_append_cluster_step!(graph,deps,run,b;energy=false,resume=0,event=false,virial=false,fast,high,known,
-                skip_drift=(use_fused && step_i>1),defer_kick=(use_fused && step_i<K))
+            fast,known=_batch_kind_schedule(kind)
+            defer=use_fused && step_i<K && !is_mc
+            if is_mc
+                deps=_append_mc_energy_step!(graph,deps,run,b;resume=0,fast,known,high,skip_drift=fuse_in)
+                deps=_append_mc_fast_body!(graph,deps,run,b.barostat::DeviceMonteCarloBarostat;high)
+            elseif is_vir
+                if vtr_ok
+                    deps=_append_cluster_step!(graph,deps,run,b;energy=false,resume=0,event=false,virial=true,fast,high,known,
+                        skip_drift=fuse_in,defer_kick=defer)
+                else
+                    deps=_append_crescale_virial_step!(graph,deps,run,b;fast,known,high,skip_drift=fuse_in,defer_kick=defer)
+                end
+            elseif is_ev
+                ev_fast=is_cm ? false : fast
+                ev_known=is_cm ? :none : known
+                deps=_append_cluster_step!(graph,deps,run,b;energy=false,resume=0,event=true,virial=false,fast=ev_fast,high,known=ev_known,
+                    skip_drift=fuse_in,defer_kick=defer)
+            else
+                (kind===:fast || kind===:prune || kind===:build || kind===:plain) ||
+                    throw(ArgumentError("Unknown cluster batch step kind: $kind"))
+                deps=_append_cluster_step!(graph,deps,run,b;energy=false,resume=0,event=false,virial=false,fast,high,known,
+                    skip_drift=fuse_in,defer_kick=defer)
+            end
         end
     else
         for kind in kinds
@@ -785,24 +854,24 @@ end
 
 """Graph of a step with a device pressure event: the event after the move; no energies
 (the virial it reads comes from the step before)."""
-capture_event_graph(run)=capture_step(run;conditional=true,energy=false,warm=false,event=true)
+capture_event_graph(run;high::Bool=MESH_PRIORITY[])=capture_step(run;conditional=true,energy=false,warm=false,event=true,high)
 """Graph of a plain step between scheduled steps of a host-scheduled run (`HOST_SCHEDULE`): no list decision."""
 capture_fast_graph(run;high::Bool=MESH_PRIORITY[])=capture_step(run;conditional=true,energy=false,warm=false,fast=true,high)
 """Graph of a scheduled plain step of a host-scheduled run (`KNOWN_SCHEDULE`): the pruning pass without a
 conditional node (`known=:prune`; the rebuild stays conditional) or, on a build step, the rebuild and the
 pruning pass without conditional nodes (`known=:build`)."""
-capture_known_graph(run,known::Symbol)=capture_step(run;conditional=true,energy=false,warm=false,known)
+capture_known_graph(run,known::Symbol;high::Bool=MESH_PRIORITY[])=capture_step(run;conditional=true,energy=false,warm=false,known,high)
 """Graph of the step before an event when no energies are requested: pairs in virial-trace mode."""
-capture_virial_graph(run)=capture_step(run;conditional=true,energy=false,warm=false,virial=true)
+capture_virial_graph(run;high::Bool=MESH_PRIORITY[])=capture_step(run;conditional=true,energy=false,warm=false,virial=true,high)
 
 """Regular and observable step graphs of `run` (split steps for host-force runs)."""
-function capture_graphs(run;warm::Bool=true)
+function capture_graphs(run;warm::Bool=true,high::Bool=MESH_PRIORITY[])
     _host_forces(run) && return capture_split_steps(run)
     if run.cluster!==nothing
         # The eager energy evaluation that compiles the sampled kernels may rebuild and
         # grow the cluster list; it runs before either graph captures list storage.
         warm && enqueue_force!(run;energy=true)
-        return capture_step(run;conditional=true,warm=false),capture_step(run;conditional=true,energy=true,warm=false)
+        return capture_step(run;conditional=true,warm=false,high),capture_step(run;conditional=true,energy=true,warm=false,high)
     end
     return capture_step(run;conditional=true),capture_step(run;conditional=true,energy=true)
 end
