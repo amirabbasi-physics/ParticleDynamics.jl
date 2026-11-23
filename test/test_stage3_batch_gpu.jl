@@ -106,11 +106,13 @@ function _s3_snapshot(st)
                                if getfield(run.neighbors.list, f) isa CuArray)
     cl_list = Dict{Symbol,Any}(); cl_eng = Dict{Symbol,Any}()
     if run.cluster !== nothing
-        L = run.cluster.eng.list
-        for f in fieldnames(typeof(L))
-            v = getfield(L, f); v isa CuArray && (cl_list[f] = Array(v))
-        end
         eng = run.cluster.eng
+        if hasproperty(eng, :list)
+            L = eng.list
+            for f in fieldnames(typeof(L))
+                v = getfield(L, f); v isa CuArray && (cl_list[f] = Array(v))
+            end
+        end
         for f in fieldnames(typeof(eng))
             v = getfield(eng, f); v isa CuArray && (cl_eng[f] = Array(v))
         end
@@ -139,9 +141,11 @@ function _s3_restore!(st, snap)
     copyto!(run.neighbors.geom,  snap.nb_geom)
     for (f, v) in snap.nb_list; copyto!(getfield(run.neighbors.list, f), v); end
     if run.cluster !== nothing
-        L = run.cluster.eng.list
-        for (f, v) in snap.cl_list; copyto!(getfield(L, f), v); end
         eng = run.cluster.eng
+        if hasproperty(eng, :list)
+            L = eng.list
+            for (f, v) in snap.cl_list; copyto!(getfield(L, f), v); end
+        end
         for (f, v) in snap.cl_eng; copyto!(getfield(eng, f), v); end
     end
     if run.thermostat isa DE.CSVRData

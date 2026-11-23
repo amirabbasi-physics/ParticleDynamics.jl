@@ -63,10 +63,19 @@ end
             Fno=permutedims(hcat(st.fx,st.fy,st.fz))
             @test norm(Fno-reference.F)/norm(reference.F) < tol
             if backend === :cluster && image === :centered && phase !== :crossing
-                order=Array(st.cluster.list.perm)
-                slots=findall(!iszero,order)
-                for (d,packed) in enumerate((st.cluster.list.xs,st.cluster.list.ys,st.cluster.list.zs))
-                    @test Array(packed)[slots] == Array((st.rx,st.ry,st.rz)[d])[order[slots]]
+                if st.cluster isa ParticleDynamics.ClusterPairs.CellMatrixEngine
+                    order=Array(st.cluster.orig)
+                    slots=findall(!iszero,order)
+                    pq=Array(st.cluster.posq)
+                    for d in 1:3
+                        @test [pq[s][d] for s in slots] == Array((st.rx,st.ry,st.rz)[d])[order[slots]]
+                    end
+                else
+                    order=Array(st.cluster.list.perm)
+                    slots=findall(!iszero,order)
+                    for (d,packed) in enumerate((st.cluster.list.xs,st.cluster.list.ys,st.cluster.list.zs))
+                        @test Array(packed)[slots] == Array((st.rx,st.ry,st.rz)[d])[order[slots]]
+                    end
                 end
             end
         end

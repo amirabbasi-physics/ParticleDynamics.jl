@@ -89,7 +89,7 @@ function Run(r::NTuple{D,CuArray{T,1}},v::NTuple{D,CuArray{T,1}},box::NTuple{D,T
         enqueue_rebuild!(run)
     else
         control_valid!(nb)   # cluster runs keep the ELL workspace as control block only
-        CP.request_build!(cluster.eng.list)
+        CP.request_rebuild!(cluster.eng)
     end
     _host_forces(run) || enqueue_force!(run)   # host-force runs: the state's owner supplies forces
     features_at_boundary!(run)    # feature checks (e.g. FENE domain) report their own errors first
@@ -421,7 +421,11 @@ function capture_step(run::Run{T,G,L,D};conditional::Bool=true,energy::Bool=fals
         energy && enqueue_virial_sample!(run,run.cluster;launch=false)
         if virial   # compile the trace kernels (pairs, scatter) before capture
             enqueue_virial_trace_sample!(run,run.cluster;launch=false)
-            CP.enqueue_pairs!(run.cluster.eng,false,Val(false);trace=true)
+            if run.cluster.eng isa CP.CellMatrixEngine
+                CP.enqueue_pairs!(run.cluster.eng,Val(:none);trace=true)
+            else
+                CP.enqueue_pairs!(run.cluster.eng,false,Val(false);trace=true)
+            end
             fill!(run.cluster.eng.vtrace,0.0)
             CUDA.synchronize()
         end

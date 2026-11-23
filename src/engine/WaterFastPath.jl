@@ -2276,13 +2276,23 @@ function _baoab_interstep_fusable(run)
     return true
 end
 
+@inline function _rw_list_args(::Type{T},eng::ClusterPairs.ClusterPairEngine) where {T}
+    L=eng.list
+    return L.flags,(L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),T(eng.skin/2)^2,T(eng.prune_buffer/2)^2,L.nstlist>0
+end
+@inline function _rw_list_args(::Type{T},cm::ClusterPairs.CellMatrixEngine) where {T}
+    r=(cm.ref_x,cm.ref_y,cm.ref_z)
+    return cm.rw_flags,r,r,zero(T),zero(T),true
+end
+
 """W1 (+ the CSVR bath update unless `bath=false`): the whole drift phase of a fast-path step."""
 function enqueue_rw_drift!(run;launch::Bool=true,bath::Bool=true,solute::Bool=true)
     T=eltype(run.r[1]); ws=run.neighbors; rw=_rw_feature(run); w=rw.ws
     sol=solute && !isempty(rw.solute_ids)
     nw=length(w.atoms); nsol=length(rw.solute_ids)
     ntotal=sol ? nw+nsol : nw
-    eng=run.cluster.eng; L=eng.list; th=run.thermostat
+    eng=run.cluster.eng; th=run.thermostat
+    lflags,lref0,lpref0,tb2,tp2,lfixed=_rw_list_args(T,eng)
     u=_rw_unwrap(run)
     un=u===nothing ? run.r : u
     use_df64=_rw_use_df64(T,w)
@@ -2296,8 +2306,8 @@ function enqueue_rw_drift!(run;launch::Bool=true,bath::Bool=true,solute::Bool=tr
             wdf=_make_water_baoab_df64(th.wconsts)
             lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,wdf,th.dq,th.dU,th.tags,th.seed)
             args=(ws.state,w.atoms,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
-                  dfcfg,lcfg,L.flags,(L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),Float32(eng.skin/2)^2,Float32(eng.prune_buffer/2)^2,
-                  Val(u!==nothing),Val(L.nstlist>0),Val(sol),Val(th.track_thermo),Val(wdf.uniform))
+                  dfcfg,lcfg,lflags,lref0,lpref0,Float32(tb2),Float32(tp2),
+                  Val(u!==nothing),Val(lfixed),Val(sol),Val(th.track_thermo),Val(wdf.uniform))
             mr=RW_DF64_MAXREGS[]
             k=mr>0 ? (@cuda launch=false maxregs=mr NL._device_if_valid!(ws.state,_rw_baoab_drift_df64_kernel!,args...)) :
                      (@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_drift_df64_kernel!,args...))
@@ -2306,10 +2316,10 @@ function enqueue_rw_drift!(run;launch::Bool=true,bath::Bool=true,solute::Bool=tr
         end
         csvr=th isa CSVRData
         csvr && nbaths(th)!=1 && error("Rigid-water fast path: one CSVR bath")
-        bid,kacc,nacc=csvr ? (th.bath_id,th.kacc,th.nacc) : (w.status,L.flags,w.status)
+        bid,kacc,nacc=csvr ? (th.bath_id,th.kacc,th.nacc) : (w.status,lflags,w.status)
         args=(ws.state,w.atoms,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
-              dfcfg,(bid,kacc,nacc),L.flags,(L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),
-              Float32(eng.skin/2)^2,Float32(eng.prune_buffer/2)^2,Val(csvr),Val(u!==nothing),Val(L.nstlist>0),Val(sol))
+              dfcfg,(bid,kacc,nacc),lflags,lref0,lpref0,
+              Float32(tb2),Float32(tp2),Val(csvr),Val(u!==nothing),Val(lfixed),Val(sol))
         mr=RW_DF64_MAXREGS[]
         k=mr>0 ? (@cuda launch=false maxregs=mr NL._device_if_valid!(ws.state,_rw_drift_df64_kernel!,args...)) :
                  (@cuda launch=false NL._device_if_valid!(ws.state,_rw_drift_df64_kernel!,args...))
@@ -2325,19 +2335,19 @@ function enqueue_rw_drift!(run;launch::Bool=true,bath::Bool=true,solute::Bool=tr
     if th isa LangevinData
         lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,th.wconsts,th.dq,th.dU,th.tags,th.seed)
         args=(ws.state,w.atoms,w.inverse_masses,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
-              wcfg,lcfg,L.flags,(L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),T(eng.skin/2)^2,T(eng.prune_buffer/2)^2,
-              Val(u!==nothing),Val(L.nstlist>0),f64,Val(sol),unif,Val(th.track_thermo))
+              wcfg,lcfg,lflags,lref0,lpref0,tb2,tp2,
+              Val(u!==nothing),Val(lfixed),f64,Val(sol),unif,Val(th.track_thermo))
         k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_drift_kernel!,args...)
         launch && k(ws.state,_rw_baoab_drift_kernel!,args...;threads=128,blocks=cld(ntotal,128))
         return nothing
     end
     csvr=th isa CSVRData
     csvr && nbaths(th)!=1 && error("Rigid-water fast path: one CSVR bath")
-    bid,kacc,nacc=csvr ? (th.bath_id,th.kacc,th.nacc) : (w.status,L.flags,w.status)
+    bid,kacc,nacc=csvr ? (th.bath_id,th.kacc,th.nacc) : (w.status,lflags,w.status)
     args=(ws.state,w.atoms,w.inverse_masses,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
-          wcfg,(bid,kacc,nacc),L.flags,(L.rx0,L.ry0,L.rz0),
-          (L.px0,L.py0,L.pz0),T(eng.skin/2)^2,T(eng.prune_buffer/2)^2,Val(csvr),Val(u!==nothing),
-          Val(L.nstlist>0),f64,Val(sol),unif)
+          wcfg,(bid,kacc,nacc),lflags,lref0,
+          lpref0,tb2,tp2,Val(csvr),Val(u!==nothing),
+          Val(lfixed),f64,Val(sol),unif)
     k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_drift_kernel!,args...)
     launch && k(ws.state,_rw_drift_kernel!,args...;threads=128,blocks=cld(ntotal,128))
     if csvr && bath
@@ -2351,21 +2361,22 @@ end
 function enqueue_rw_solute_drift!(run;launch::Bool=true)
     rw=_rw_feature(run); nsol=length(rw.solute_ids)
     nsol==0 && return nothing
-    T=eltype(run.r[1]); ws=run.neighbors; eng=run.cluster.eng; L=eng.list; th=run.thermostat
+    T=eltype(run.r[1]); ws=run.neighbors; eng=run.cluster.eng; th=run.thermostat
+    lflags,lref0,lpref0,tb2,tp2,lfixed=_rw_list_args(T,eng)
     u=_rw_unwrap(run); un=u===nothing ? run.r : u
     dtT=T(run.dt); dt64=Float64(dtT); inv_dt64=inv(dt64)
     if th isa LangevinData
         lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,th.wconsts,th.dq,th.dU,th.tags,th.seed)
         f64=Val(RWC.effective_settle_mode(T)===:f64)
         args=(ws.state,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,dtT,dt64,inv_dt64,
-              lcfg,L.flags,(L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),T(eng.skin/2)^2,T(eng.prune_buffer/2)^2,
-              Val(u!==nothing),Val(L.nstlist>0),f64,Val(th.track_thermo))
+              lcfg,lflags,lref0,lpref0,tb2,tp2,
+              Val(u!==nothing),Val(lfixed),f64,Val(th.track_thermo))
         k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_solute_drift_kernel!,args...)
         launch && k(ws.state,_rw_baoab_solute_drift_kernel!,args...;threads=128,blocks=cld(nsol,128))
     else
         args=(ws.state,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,dtT,
-              L.flags,(L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),T(eng.skin/2)^2,T(eng.prune_buffer/2)^2,
-              Val(u!==nothing),Val(L.nstlist>0))
+              lflags,lref0,lpref0,tb2,tp2,
+              Val(u!==nothing),Val(lfixed))
         k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_solute_drift_kernel!,args...)
         launch && k(ws.state,_rw_solute_drift_kernel!,args...;threads=128,blocks=cld(nsol,128))
     end
@@ -2469,7 +2480,8 @@ function enqueue_rw_baoab_fused_step!(run;launch::Bool=true,solute::Bool=true)
     sol=solute && !isempty(rw.solute_ids)
     nw=length(w.atoms); nsol=length(rw.solute_ids)
     ntotal=sol ? nw+nsol : nw
-    eng=run.cluster.eng; L=eng.list; th=run.thermostat
+    eng=run.cluster.eng; th=run.thermostat
+    lflags,lref0,lpref0,tb2,tp2,lfixed=_rw_list_args(T,eng)
     u=_rw_unwrap(run)
     un=u===nothing ? run.r : u
     dtT=T(run.dt); dt64=Float64(dtT); inv_dt64=inv(dt64)
@@ -2480,8 +2492,8 @@ function enqueue_rw_baoab_fused_step!(run;launch::Bool=true,solute::Bool=true)
         lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,wdf,th.dq,th.dU,th.tags,th.seed)
         bl=_rw_df64_blocks(nw,nsol,sol)
         args=(ws.state,w.atoms,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
-              dfcfg,lcfg,L.flags,(L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),Float32(eng.skin/2)^2,Float32(eng.prune_buffer/2)^2,
-              Val(u!==nothing),Val(L.nstlist>0),Val(sol),Val(th.track_thermo),Val(wdf.uniform))
+              dfcfg,lcfg,lflags,lref0,lpref0,Float32(tb2),Float32(tp2),
+              Val(u!==nothing),Val(lfixed),Val(sol),Val(th.track_thermo),Val(wdf.uniform))
         mr=RW_DF64_MAXREGS[]
         k=mr>0 ? (@cuda launch=false maxregs=mr NL._device_if_valid!(ws.state,_rw_baoab_fused_step_df64_kernel!,args...)) :
                  (@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_fused_step_df64_kernel!,args...))
@@ -2492,8 +2504,8 @@ function enqueue_rw_baoab_fused_step!(run;launch::Bool=true,solute::Bool=true)
     wcfg=(w.lengths2,w.lengths2_f64,w.settle,w.tolerance,w.maxiter,dtT,dt64,inv_dt64)
     lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,th.wconsts,th.dq,th.dU,th.tags,th.seed)
     args=(ws.state,w.atoms,w.inverse_masses,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
-          wcfg,lcfg,L.flags,(L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),T(eng.skin/2)^2,T(eng.prune_buffer/2)^2,
-          Val(u!==nothing),Val(L.nstlist>0),f64,Val(sol),unif,Val(th.track_thermo))
+          wcfg,lcfg,lflags,lref0,lpref0,tb2,tp2,
+          Val(u!==nothing),Val(lfixed),f64,Val(sol),unif,Val(th.track_thermo))
     k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_fused_step_kernel!,args...)
     launch && k(ws.state,_rw_baoab_fused_step_kernel!,args...;threads=128,blocks=cld(ntotal,128))
     return nothing
@@ -2509,7 +2521,8 @@ function enqueue_cc_baoab_fused_step!(run,cc::ConstraintClustersFeature;launch::
     s4,n4=CC.star_range(s,4)
     nfree=length(free_ids)
     (n123==0 && nfree==0 && n4==0) && return nothing
-    T=eltype(run.r[1]); ws=run.neighbors; eng=run.cluster.eng; L=eng.list; th=run.thermostat
+    T=eltype(run.r[1]); ws=run.neighbors; eng=run.cluster.eng; th=run.thermostat
+    lflags,lref0,lpref0,tb2,tp2,lfixed=_rw_list_args(T,eng)
     u=_rw_unwrap(run); un=u===nothing ? run.r : u
     dtT=T(run.dt); dt64=Float64(dtT); inv_dt64=inv(dt64)
     use_f64=CC.CONSTRAINT_F64[] || T===Float64
@@ -2525,22 +2538,21 @@ function enqueue_cc_baoab_fused_step!(run,cc::ConstraintClustersFeature;launch::
     scalar_im=inv(T(run.mass))
     lcfg_cc=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,th.dq,th.dU,th.tags,th.seed)
     topo=CC.star_topo(s)
-    tb2=T(eng.skin/2)^2; tp2=T(eng.prune_buffer/2)^2
-    unw=Val(u!==nothing); fix=Val(L.nstlist>0); f64v=Val(use_f64); sf64v=Val(sol_f64); pmv=Val(per_mass); trk=Val(th.track_thermo)
+    unw=Val(u!==nothing); fix=Val(lfixed); f64v=Val(use_f64); sf64v=Val(sol_f64); pmv=Val(per_mass); trk=Val(th.track_thermo)
     if n123>0 || nfree>0
         pad123=cld(n123,32)*32
         ntot=pad123+nfree
         args=(ws.state,topo,dsqs,invm,cws.status,free_ids,free_imass,im_arr,scalar_im,
-              run.r,run.v,run.f,un,ws.geom,ctrl,lcfg_cc,L.flags,
-              (L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),tb2,tp2,Int32(n123),Int32(pad123),
+              run.r,run.v,run.f,un,ws.geom,ctrl,lcfg_cc,lflags,
+              lref0,lpref0,tb2,tp2,Int32(n123),Int32(pad123),
               f64v,sf64v,pmv,unw,fix,trk)
         k=@cuda launch=false NL._device_if_valid!(ws.state,_cc_baoab_fused_step_kernel!,args...)
         launch && k(ws.state,_cc_baoab_fused_step_kernel!,args...;threads=CC.STAR_THREADS,blocks=cld(ntot,CC.STAR_THREADS))
     end
     if n4>0
         args4=(ws.state,topo,dsqs,invm,cws.status,im_arr,scalar_im,
-               run.r,run.v,run.f,un,ws.geom,ctrl,lcfg_cc,L.flags,
-               (L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),tb2,tp2,Int32(s4),Int32(n4),
+               run.r,run.v,run.f,un,ws.geom,ctrl,lcfg_cc,lflags,
+               lref0,lpref0,tb2,tp2,Int32(s4),Int32(n4),
                f64v,sf64v,pmv,unw,fix,trk)
         k4=@cuda launch=false NL._device_if_valid!(ws.state,_cc_baoab_fused_star4_kernel!,args4...)
         launch && k4(ws.state,_cc_baoab_fused_star4_kernel!,args4...;threads=CC.STAR_THREADS,blocks=cld(n4,CC.STAR_THREADS))

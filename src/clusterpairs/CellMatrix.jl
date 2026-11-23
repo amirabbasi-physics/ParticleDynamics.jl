@@ -24,7 +24,7 @@
 #   triangle-inequality displacement/box guard; Kernels 1–4 early-exit in `< 1 µs`.
 
 """Enable the `CellMatrixEngine` for direct-space nonbonded evaluation."""
-const CELL_MATRIX = Ref(true)
+const CELL_MATRIX = Ref(false)
 
 """Additional `CL_ERR` code latched when NPT box shrinkage drops a column width below `rlist`."""
 const CL_ERR_BAND_CROSS = Int32(3)
@@ -203,6 +203,11 @@ mutable struct CellMatrixEngine{T,CP,DP,SW}
     # Scalar energy & virial trace accumulators (Float64 device 1-vectors)
     E_scalar::CuVector{Float64}
     vtrace::CuVector{Float64}
+    # Host-scheduled list intervals, non-SMEM mesh order, and WaterFastPath scratch flags
+    nstlist::Int32
+    nstprune::Int32
+    order::CuVector{Int32}
+    rw_flags::CuVector{UInt32}
     source::Any
 end
 
@@ -661,7 +666,8 @@ function CellMatrixEngine(::Type{T}, N::Integer, box::NTuple{3,<:Real}; lj=nothi
         coulomb !== nothing, coul, T(selfc), has_disp, disp, T(dselfc), ljsw, T(rmax), same_rc,
         ex.n_waters, ex.water_o, ex.water_h1, ex.water_h2,
         ex.n_sol_atoms, ex.n_sol_excl, ex.sol_atoms, ex.sol_off, ex.sol_j, ex.sol_sc, ex.sol_slj, ex.sol_flags,
-        CUDA.zeros(Float64, 1), CUDA.zeros(Float64, 1), source,
+        CUDA.zeros(Float64, 1), CUDA.zeros(Float64, 1),
+        Int32(0), Int32(0), CuVector{Int32}(Int32.(1:Ni)), CUDA.zeros(UInt32, 2), source,
     )
     setup!(cm, box)
     return cm
@@ -851,6 +857,7 @@ function _cm_refresh_check_kernel!(posq, need_rebuild, counts,
             zn = force_coordinate(rz[a], Lz)
             if !(isfinite(xn) & isfinite(yn) & isfinite(zn))
                 counts[CL_ERR] = CL_ERR_NONFINITE
+                need_rebuild[1] = Int32(1)
                 return
             end
             drx = periodic_delta(xn, ref_x[a], hx, Lx)
@@ -872,14 +879,54 @@ function _cm_refresh_check_kernel!(posq, need_rebuild, counts,
 end
 
 # =========================
+#   Prepare Kernel 0b: Fast In-Place `posq` Refresh (Host-Scheduled / MC Fast Trial)
+# =========================
+function _cm_refresh_posq_only_kernel!(posq, counts, orig, alloc_cnt,
+                                       rx, ry, rz, q, box::Union{NTuple{3,T},AbstractVector{T}},
+                                       ::Val{CHARGED}) where {T,CHARGED}
+    @inbounds begin
+        counts[CL_ERR] != Int32(0) && return
+        n_live = alloc_cnt[1] << Int32(6)
+    end
+    s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    s > n_live && return
+    rx = CUDA.Const(rx); ry = CUDA.Const(ry); rz = CUDA.Const(rz); q = CUDA.Const(q); orig = CUDA.Const(orig)
+    @inbounds begin
+        a = orig[s]
+        if a != Int32(0)
+            Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+            hx = T(0.5) * Lx; hy = T(0.5) * Ly; hz = T(0.5) * Lz
+            xn = force_coordinate(rx[a], Lx)
+            yn = force_coordinate(ry[a], Ly)
+            zn = force_coordinate(rz[a], Lz)
+            if !(isfinite(xn) & isfinite(yn) & isfinite(zn))
+                counts[CL_ERR] = CL_ERR_NONFINITE
+                return
+            end
+            old = posq[s]
+            x = old[1] + periodic_delta(xn, old[1], hx, Lx)
+            y = old[2] + periodic_delta(yn, old[2], hy, Ly)
+            z = old[3] + periodic_delta(zn, old[3], hz, Lz)
+            posq[s] = (x, y, z, CHARGED ? q[a] : zero(T))
+        end
+    end
+    return
+end
+
+function _cm_request_rebuild_kernel!(need_rebuild)
+    @inbounds need_rebuild[1] = Int32(1)
+    return
+end
+
+# =========================
 #   Prepare Kernel 1: 2D-XY Column Binning (`nx × ny`, `h >= rlist`)
 # =========================
 function _cm_bin_kernel!(raw_cnt, col_ids, counts, alloc_cnt, ref_x, ref_y, ref_z, ref_box, need_rebuild,
                          rx, ry, rz, box::Union{NTuple{3,T},AbstractVector{T}},
                          nx::Int32, ny::Int32, cap_col::Int32, rlist::T,
-                         ::Val{SAVE_REF}) where {T,SAVE_REF}
+                         ::Val{SAVE_REF}, ::Val{CHECK_REB}) where {T,SAVE_REF,CHECK_REB}
     @inbounds begin
-        if SAVE_REF && need_rebuild[1] == Int32(0)
+        if CHECK_REB && need_rebuild[1] == Int32(0)
             return
         end
         Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
@@ -1276,6 +1323,102 @@ function _launch_cm_col_zsort!(cm::CellMatrixEngine{T}, rz, check_reb::Val{CR}) 
 end
 
 """
+    enqueue_refresh_posq!(cm::CellMatrixEngine, rx, ry, rz, q)
+
+Fast in-place `posq` coordinate refresh without displacement checks or rebuilds
+(for host-scheduled fast steps and small-move MC trial/reject steps).
+"""
+function enqueue_refresh_posq!(cm::CellMatrixEngine{T}, rx, ry, rz, q) where {T}
+    cm.N == 0 && return nothing
+    charged = cm.coulomb && q !== nothing
+    qq = charged ? q : cm.s6t
+    th_r, bl_r = _launch1(cm.max_slots)
+    @cuda threads=th_r blocks=bl_r _cm_refresh_posq_only_kernel!(
+        cm.posq, cm.counts, cm.orig, cm.alloc_cnt,
+        rx, ry, rz, qq, cm.geom, Val(charged),
+    )
+    return nothing
+end
+
+"""
+    enqueue_refresh_check!(cm::CellMatrixEngine, rx, ry, rz, q)
+
+Refresh `posq` in place when `cm.skin_eff > 0` and latch `cm.need_rebuild[1] = 1`
+if any atom exceeded the triangle-inequality displacement / box-drift threshold.
+When `cm.skin_eff == 0`, unconditionally latches `cm.need_rebuild[1] = 1`.
+"""
+function enqueue_refresh_check!(cm::CellMatrixEngine{T}, rx, ry, rz, q) where {T}
+    cm.N == 0 && return nothing
+    if cm.skin_eff > zero(T)
+        charged = cm.coulomb && q !== nothing
+        qq = charged ? q : cm.s6t
+        th_r, bl_r = _launch1(cm.max_slots)
+        @cuda threads=th_r blocks=bl_r _cm_refresh_check_kernel!(
+            cm.posq, cm.need_rebuild, cm.counts,
+            cm.orig, cm.ref_x, cm.ref_y, cm.ref_z, cm.ref_box, cm.alloc_cnt,
+            rx, ry, rz, qq, cm.geom, cm.nx, cm.ny, cm.rlist, cm.skin_eff,
+            Val(charged),
+        )
+    else
+        @cuda threads=1 blocks=1 _cm_request_rebuild_kernel!(cm.need_rebuild)
+    end
+    return nothing
+end
+
+"""
+    enqueue_request_rebuild!(cm::CellMatrixEngine)
+
+Device-side 1-thread kernel setting `cm.need_rebuild[1] = 1` (CUDA-graph safe).
+"""
+function enqueue_request_rebuild!(cm::CellMatrixEngine)
+    @cuda threads=1 blocks=1 _cm_request_rebuild_kernel!(cm.need_rebuild)
+    return nothing
+end
+
+"""
+    enqueue_build_only!(cm::CellMatrixEngine, rx, ry, rz, q, typ; save_ref=(cm.skin_eff > 0))
+
+Run the 4-stage `CellMatrix` rebuild unconditionally (inside a conditional graph body
+or a host-scheduled `:build` step), skipping per-kernel `need_rebuild` guards.
+"""
+function enqueue_build_only!(cm::CellMatrixEngine{T}, rx, ry, rz, q, typ;
+                             save_ref::Bool=(cm.skin_eff > zero(T))) where {T}
+    cm.N == 0 && return nothing
+    charged = cm.coulomb && q !== nothing
+    qq = charged ? q : cm.s6t
+    tt = typ === nothing ? cm.orig : typ
+
+    th_b, bl_b = _launch1(cm.N)
+    @cuda threads=th_b blocks=bl_b _cm_bin_kernel!(
+        cm.raw_cnt, cm.col_ids, cm.counts, cm.alloc_cnt,
+        cm.ref_x, cm.ref_y, cm.ref_z, cm.ref_box, cm.need_rebuild,
+        rx, ry, rz, cm.geom, cm.nx, cm.ny, cm.cap_col, cm.rlist,
+        Val(save_ref), Val(false),
+    )
+
+    _launch_cm_col_zsort!(cm, rz, Val(false))
+
+    @cuda threads=64 blocks=cm.max_sup _cm_submorton_pack_kernel!(
+        cm.posq, cm.orig, cm.excl, cm.typ_s, cm.ljp_s,
+        cm.bb8_c, cm.bb8_r, cm.bb4_c, cm.bb4_r, cm.sbb_c, cm.sbb_r, cm.c8_flags,
+        cm.sup_ids, cm.alloc_cnt, cm.counts, cm.need_rebuild,
+        rx, ry, rz, qq, tt, cm.has_lj_type, cm.s6t, cm.s12t,
+        cm.excl_mask, cm.atom_is_sol, cm.geom,
+        Val(cm.ljk), Val(charged), Val(false),
+    )
+
+    @cuda threads=160 blocks=cm.max_sup _cm_aabb_exact_kernel!(
+        cm.tile_ent, cm.tile_im16, cm.tile_sl16, cm.tile_cnt, cm.counts, cm.need_rebuild,
+        cm.posq, cm.bb8_c, cm.bb8_r, cm.bb4_c, cm.bb4_r, cm.sbb_c, cm.sbb_r, cm.c8_flags,
+        cm.orig, cm.excl, cm.long_exo, cm.long_exj,
+        cm.col_sbase, cm.col_nsup, cm.sup_meta, cm.alloc_cnt, cm.geom,
+        cm.nx, cm.ny, cm.cap_t, cm.rlist,
+        Val(cm.has_long_excl), Val(false),
+    )
+    return nothing
+end
+
+"""
     enqueue_prepare!(cm::CellMatrixEngine, rx, ry, rz, q, typ)
 
 Enqueue the GPU-side prepare pipeline (zero host synchronization, CUDA-graph safe).
@@ -1305,7 +1448,7 @@ function enqueue_prepare!(cm::CellMatrixEngine{T}, rx, ry, rz, q, typ) where {T}
         cm.raw_cnt, cm.col_ids, cm.counts, cm.alloc_cnt,
         cm.ref_x, cm.ref_y, cm.ref_z, cm.ref_box, cm.need_rebuild,
         rx, ry, rz, cm.geom, cm.nx, cm.ny, cm.cap_col, cm.rlist,
-        Val(use_skin),
+        Val(use_skin), Val(use_skin),
     )
 
     _launch_cm_col_zsort!(cm, rz, Val(use_skin))

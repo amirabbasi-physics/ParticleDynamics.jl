@@ -368,7 +368,7 @@ function _tuned_launch!(t::MeshTune,e)
     CUDA.record(a); CUDA.launch(high ? t.alt : e.fast); CUDA.record(b)
     push!(t.samples,(a,b,high))
     k<2*MESH_TUNE_BLOCK*MESH_TUNE_ROUNDS && return nothing
-    CUDA.synchronize(b)
+    CUDA.device_synchronize()
     med(h)=(x=sort([CUDA.elapsed(s[1],s[2]) for s in t.samples if s[3]==h]); x[cld(length(x),2)])
     t.high=med(true)<med(false)
     t.high && (e.fast=t.alt)
@@ -637,7 +637,7 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
     elseif pc.control isa SC.MonteCarloBarostatSpec
         solver_rc=st.electrostatics===nothing ? 0.0 : 2.0*Float64(st.electrostatics.spec.real_cutoff)
         dsolver_rc=st.dispersion===nothing ? 0.0 : 2.0*Float64(st.dispersion.spec.real_cutoff)
-        min_box=max(2.0*Float64(eng.list.rlist)+1e-4,solver_rc+1e-4,dsolver_rc+1e-4,1e-6)
+        min_box=max(2.0*Float64(CP.engine_rlist(eng))+1e-4,solver_rc+1e-4,dsolver_rc+1e-4,1e-6)
         DeviceMonteCarloBarostat(st,pc.control;min_box_cutoff=min_box,check_grid=true)
     else
         DeviceCRescale(st,pc.control,pc.interval,dt)
@@ -672,7 +672,7 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
         spatial_reorder=false,rebuild_policy=:displacement,fused=false,shared,sample_hook=combine,
         thermostat,features,cluster=backend,allpairs=lap)
     # one device box for the run: the cluster list reads the workspace's geometry
-    eng.list.geom=run.neighbors.geom
+    CP.set_engine_geom!(eng,run.neighbors.geom)
     if keep   # first contact rows (grown here if the estimate is short), then the flags
         ws=run.neighbors
         _wrap_into_box!(st;contact_rows=true)   # rows need centered coordinates; drifts keep them so
@@ -863,25 +863,44 @@ end
 failed step (after its drift). Grow it from the required entries, recapture, redo
 that step from its decision (the drift already ran) and replay the skipped steps."""
 function _recover_cluster!(e::StateEngine,st,status)
-    run=e.run; ws=run.neighbors; L=run.cluster.eng.list
+    run=e.run; ws=run.neighbors; eng=run.cluster.eng
     lost=e.launched-(status.step-e.device_step0)
     1<=lost<=length(e.flags) ||
         error("Device engine capacity recovery: $lost skipped steps, $(length(e.flags)) recorded")
     flags=copy(e.flags[end-lost+1:end]); section=NL.section_of(ws)
-    c=Array(L.counts)
-    if c[CP.CL_ERR]==CP.CL_ERR_CAPACITY   # the cluster outer list overflowed
-        old=L.necap; need=max(Int(status.required),Int(c[CP.CL_REQ]))
-        CP._alloc_entries!(L,ceil(Int,1.25*need)+1024)
-        @info "Device engine: cluster-pair list capacity $old → $(L.necap) entries; replaying $lost step(s)"
-        CP.request_build!(L)
-        control_valid!(ws)
-        _recapture!(e)
-    else                                   # the ELL contact rows (collision counting)
-        old=Int(ws.list.cap); cap=max(ceil(Int,1.3*status.required)+16,ceil(Int,1.25*old))
-        @info "Device engine: contact-row capacity $old → $cap; replaying $lost step(s)"
-        NL.resize_capacity!(ws,cap)
-        _recapture!(e)
-        NL.rearm_capacity_rebuild!(ws)
+    if eng isa CP.CellMatrixEngine
+        c=Array(eng.counts)
+        if c[CP.CL_ERR]==CP.CL_ERR_CAPACITY || c[CP.CL_ERR]==CP.CL_ERR_BAND_CROSS
+            old_sig=CP.engine_capacity_sig(eng)
+            CP.ensure_capacity!(eng)
+            _sync_mesh_perm!(run.cluster)
+            @info "Device engine: CellMatrix capacity/grid $old_sig → $(CP.engine_capacity_sig(eng)); replaying $lost step(s)"
+            control_valid!(ws)
+            _recapture!(e)
+        else                               # the ELL contact rows (collision counting)
+            old=Int(ws.list.cap); cap=max(ceil(Int,1.3*status.required)+16,ceil(Int,1.25*old))
+            @info "Device engine: contact-row capacity $old → $cap; replaying $lost step(s)"
+            NL.resize_capacity!(ws,cap)
+            _recapture!(e)
+            NL.rearm_capacity_rebuild!(ws)
+        end
+    else
+        L=eng.list
+        c=Array(L.counts)
+        if c[CP.CL_ERR]==CP.CL_ERR_CAPACITY   # the cluster outer list overflowed
+            old=L.necap; need=max(Int(status.required),Int(c[CP.CL_REQ]))
+            CP._alloc_entries!(L,ceil(Int,1.25*need)+1024)
+            @info "Device engine: cluster-pair list capacity $old → $(L.necap) entries; replaying $lost step(s)"
+            CP.request_build!(L)
+            control_valid!(ws)
+            _recapture!(e)
+        else                                   # the ELL contact rows (collision counting)
+            old=Int(ws.list.cap); cap=max(ceil(Int,1.3*status.required)+16,ceil(Int,1.25*old))
+            @info "Device engine: contact-row capacity $old → $cap; replaying $lost step(s)"
+            NL.resize_capacity!(ws,cap)
+            _recapture!(e)
+            NL.rearm_capacity_rebuild!(ws)
+        end
     end
     # the failed step resumes at its rebuild section (a pressure event before it already ran)
     if flags[1]==5 && e.mc_step!==nothing
@@ -917,9 +936,9 @@ function _recover_mc_fallback!(e::StateEngine,st,status)
     control_valid!(ws)
     sync_device_box!(e,st)
     _refresh_baro_full_virial!(run)
-    old_necap=run.cluster===nothing ? 0 : run.cluster.eng.list.necap
+    old_sig=run.cluster===nothing ? nothing : CP.engine_capacity_sig(run.cluster.eng)
     enqueue_force!(run;energy=true)
-    if run.cluster!==nothing && run.cluster.eng.list.necap!=old_necap
+    if run.cluster!==nothing && CP.engine_capacity_sig(run.cluster.eng)!=old_sig
         e.stale_storage=true; e.stale=true
     end
     _device_mc_barostat_fallback_core!(e,st;full_virial=false)
@@ -1061,6 +1080,7 @@ function SC._engine_set_box!(e::StateEngine,st,box)
         SC._engine_boundary!(e,st)    # earlier steps settle first (recovery replays them in the old box)
         if e.run.cluster!==nothing   # cluster list geometry; the control block keeps the volume
             realloc=CP.setup!(e.run.cluster.eng,box)
+            realloc && _sync_mesh_perm!(e.run.cluster)
             e.build_pending=true
             bar=e.run.cluster.barostat   # device pressure control: grid reference = this setup
             if bar isa DeviceCRescale
@@ -1156,9 +1176,17 @@ end
 the next rebuild (requested here) overflows and is recovered at the next boundary.
 Graphs are recaptured."""
 function tighten_cluster_capacity!(st)
-    e=st.engine; L=e.run.cluster.eng.list
-    need=Int(Array(L.counts)[CP.CL_NE])
-    CP._alloc_entries!(L,max(1,need÷2)); CP.request_build!(L)
+    e=st.engine; eng=e.run.cluster.eng
+    if eng isa CP.CellMatrixEngine
+        ns=Int(Array(eng.alloc_cnt)[1])
+        mt=ns>0 ? Int(maximum(Array(eng.tile_cnt)[1:ns])) : 16
+        CP.setup!(eng,eng.box;cap_col=Int(eng.cap_col),cap_t=max(1,mt÷2))
+        _sync_mesh_perm!(e.run.cluster)
+    else
+        L=eng.list
+        need=Int(Array(L.counts)[CP.CL_NE])
+        CP._alloc_entries!(L,max(1,need÷2)); CP.request_build!(L)
+    end
     _recapture!(e;warm=false)   # no eager build: the graph overflows
     e.build_pending=true
     return st
@@ -1180,8 +1208,8 @@ phase 2 made every first evaluation create an evaluation-only engine)."""
 function _dispose!(e::StateEngine)
     run=e.run
     # the state's cluster list outlives the run: it keeps its own copy of the device box
-    if run.cluster!==nothing && run.cluster.eng.list.geom===run.neighbors.geom
-        run.cluster.eng.list.geom=copy(run.neighbors.geom)
+    if run.cluster!==nothing && CP.engine_geom(run.cluster.eng)===run.neighbors.geom
+        CP.set_engine_geom!(run.cluster.eng,copy(run.neighbors.geom))
     end
     for x in (run.neighbors,run.neighbors.list,run.traversal,run.observables,run.fusion)
         x===nothing || _free_fields!(x)
@@ -1385,8 +1413,7 @@ function _select_batch_plan(e::StateEngine,avail::Int)
     maxb=max(2,MAX_BATCH_STEPS[])
     run=e.run
     if run.cluster!==nothing && e.fast!==nothing
-        L=run.cluster.eng.list
-        nl=L.nstlist; np=L.nstprune
+        nl=CP.engine_nstlist(run.cluster.eng); np=CP.engine_nstprune(run.cluster.eng)
         dstep=e.device_step0+e.launched
         pl=dstep%nl; pp=dstep%np
         known=e.prune!==nothing

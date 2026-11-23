@@ -122,7 +122,12 @@ using .TestUtils
         include("test_lattice_dispersion_gpu.jl")
         include("test_v080_features_gpu.jl")
         include("test_compact_fft_gpu.jl")
+        include("test_compact_fft_128_gpu.jl")
         include("test_stage3_batch_gpu.jl")
+        include("test_ell_baoab_fusion_gpu.jl")
+        include("test_fused_integ_gpu.jl")
+        include("test_fast_npt_gpu.jl")
+        include("test_cell_matrix_gpu.jl")
         include("test_regressions.jl")
     end
 end

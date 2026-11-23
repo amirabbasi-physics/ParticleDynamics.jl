@@ -89,7 +89,7 @@ compare(A,B;tol)=for name in COMPARED
 end
 advance!(A,sa,n;every=10)=for i in 1:n; SC.step!(A,sa,A.dt;compute_energy=i%every==0); end
 staged_advance!(B,sb,n;every=10)=for i in 1:n; SC.run_integrator_step!(B,sb,B.dt;compute_energy=i%every==0); end
-device_counts(st)=Array(st.cluster.list.counts)
+device_counts(st)=Array(CP.engine_counts(st.cluster))
 
 @testset "cluster-pair states on the device engine" begin
 @golden_testset :engine "Ionic melt: device vs staged golden ($kind, $T)" for (kind,T,tol) in
@@ -100,7 +100,11 @@ device_counts(st)=Array(st.cluster.list.counts)
     DE.synchronize_state!(A)
     @test A.engine isa DE.StateEngine && A.engine.run.cluster!==nothing
     c=device_counts(A)
-    @test c[CP.CL_NBUILD]>=1 && c[CP.CL_NPRUNE]>=c[CP.CL_NBUILD] && c[CP.CL_ERR]==0
+    if A.cluster isa CP.ClusterPairEngine
+        @test c[CP.CL_NBUILD]>=1 && c[CP.CL_NPRUNE]>=c[CP.CL_NBUILD] && c[CP.CL_ERR]==0
+    else
+        @test c[CP.CL_ERR]==0 && Int(Array(A.cluster.alloc_cnt)[1])>=1
+    end
     ref=staged_reference("cluster_ionic_$(kind)_$(T)") do
         sb=spec0(kind,B,T); staged_advance!(B,sb,60); B
     end
@@ -115,7 +119,11 @@ end
     DE.synchronize_state!(A)
     @test A.engine isa DE.StateEngine && A.engine.run.cluster!==nothing
     c=device_counts(A)
-    @test c[CP.CL_ERR]==0 && c[CP.CL_NBUILD]>=1
+    if A.cluster isa CP.ClusterPairEngine
+        @test c[CP.CL_ERR]==0 && c[CP.CL_NBUILD]>=1
+    else
+        @test c[CP.CL_ERR]==0 && Int(Array(A.cluster.alloc_cnt)[1])>=1
+    end
     ref=staged_reference("cluster_ionic_heun") do
         sb=SC.eulerheun(B;gamma=T(5000),temperature=T(0),dt)
         for i in 1:60; SC.run_integrator_step!(B,sb,dt;compute_energy=i%10==0); end
@@ -129,7 +137,7 @@ end
 @golden_testset :engine "Molecular: exclusions and scaled pairs, device vs staged golden" begin
     T=Float64; A,B=molecular_states(T); sa=SC.nve(A)
     advance!(A,sa,40)
-    @test A.engine isa DE.StateEngine && A.cluster.list.npairs>0       # scaled pairs in use
+    @test A.engine isa DE.StateEngine && (A.cluster isa CP.CellMatrixEngine ? A.cluster.n_sol_excl>0 : A.cluster.list.npairs>0)
     ref=staged_reference("cluster_molecular_nve") do
         staged_advance!(B,SC.nve(B),40); B
     end
@@ -152,10 +160,11 @@ end
     T=Float64; A,B=ionic_states(T); sa=SC.nve(A); sb=SC.nve(B)
     advance!(A,sa,5); advance!(B,sb,5)
     DE.tighten_cluster_capacity!(A)
-    n0=A.cluster.list.necap
+    n0=A.cluster isa CP.CellMatrixEngine ? Int(A.cluster.cap_t) : A.cluster.list.necap
     advance!(A,sa,40); advance!(B,sb,40)
     DE.synchronize_state!(A); DE.synchronize_state!(B)
-    @test A.engine.recoveries>=1 && A.cluster.list.necap>n0
+    n1=A.cluster isa CP.CellMatrixEngine ? Int(A.cluster.cap_t) : A.cluster.list.necap
+    @test A.engine.recoveries>=1 && n1>n0
     compare(A,B;tol=1e-10)
 end
 

@@ -8,6 +8,9 @@ using ParticleDynamics
 
 const CP = ParticleDynamics.ClusterPairs
 const ES = ParticleDynamics.Electrostatics
+const SC = ParticleDynamics.SimulationCore
+const DE = ParticleDynamics.DeviceEngine
+const WF = ParticleDynamics.Workflow
 
 _relF(a, b) = norm(a .- b) / max(norm(b), 1e-30)
 _relS(a, b) = abs(a - b) / max(abs(b), 1e-30)
@@ -727,6 +730,85 @@ if isdir(_DHFR_DIR)
                 end
             end
         end
+    end
+end
+
+@testset "CellMatrix: End-to-End SimulationCore & DeviceEngine (NVT, NPT-MC, NPT-CR, baoab_fast, Recovery)" begin
+    old_cm = CP.CELL_MATRIX[]
+    try
+        CP.CELL_MATRIX[] = true
+        sys = _make_water_system(10; L_per_mol=0.312, seed=2026) # 3,000 atoms, L = 3.12 nm > 3.06*0.70
+        N = sys.N; box = sys.box; T = Float32
+        kB = 0.00831446261815324; kT = kB * 300.0; bar = 0.0602214076; comp = 4.5e-5 / bar
+        masses = Float64[sys.typ[i] == 1 ? 15.9994 : 1.008 for i in 1:N]
+        sig_m = T.(sys.sig); eps_m = T.(sys.eps); rc_m = fill(T(0.70), 2, 2)
+        exc_fp1 = Tuple{Int32,Int32,Float64,Float64}[(i, j, s, 0.0) for (i, j, s) in sys.ex_pairs]
+        function make_st()
+            st = SC.build_simulation(; N=N, box=box, nonbonded=:lj, cutoff=T(0.70), skin=T(0.12), cap=Int32(128),
+                                     epsilon=T(0.650194), sigma=T(0.316557), mass=T.(masses), dt=T(0.002),
+                                     precision=:f32, charges=T.(sys.q), spatial_reorder=false,
+                                     nonbonded_backend=:cluster, force_accumulation=:fixed64)
+            copyto!(st.rx, T.(sys.R[1, :])); copyto!(st.ry, T.(sys.R[2, :])); copyto!(st.rz, T.(sys.R[3, :]))
+            copyto!(st.typeid, sys.typ)
+            st.sigma_pair = CuArray(sig_m); st.epsilon_pair = CuArray(eps_m); st.rcut_pair = CuArray(rc_m)
+            SC.set_nonbonded_backend!(st, :cluster; skin=0.12, prune_buffer=0.06, list_intervals=(20, 4))
+            ef = ESP(coulomb_prefactor=138.93545764498226, real_cutoff=0.70, tolerance=5e-4, continuity=:c2)
+            es = WF.electrostatics_spec(ef, T)
+            em = ES.resolve_mesh(es, box)
+            es_m = ES.ElectrostaticsSpec(coulomb_prefactor=es.coulomb_prefactor, relative_permittivity=es.relative_permittivity,
+                                         real_cutoff=es.real_cutoff, split=es.split, window=es.window, mesh=em,
+                                         influence=es.influence, alias_order=es.alias_order, net_charge=es.net_charge,
+                                         boundary=es.boundary, real_space_modifier=es.real_space_modifier)
+            SC.attach_electrostatics!(st, es_m; exceptions=exc_fp1)
+            df = DispersionESP(real_cutoff=0.70, tolerance=1e-3, mesh=em, order=es.window.order, window_shape=es.window.shape)
+            SC.attach_dispersion!(st, WF.dispersion_spec(df, T))
+            SC.attach_rigid_water!(st, sys.waters; oh=0.100, hh=2*0.100*sin(109.47*pi/360), tolerance=T(1e-5), maxiter=200)
+            return st
+        end
+
+        # 1. NVT baoab + baoab_fast + capacity recovery
+        st = make_st()
+        spec = SC.baoab(st; gamma=1.0 .* masses, temperature=kT, dt=0.002)
+        SC.step_many!(st, spec, 0.002f0, 30; compute_energy=false)
+        DE.synchronize_state!(st)
+        @test st.cluster isa CP.CellMatrixEngine
+        @test all(isfinite, Array(st.rx)) && all(isfinite, Array(st.fx))
+        DE.tighten_cluster_capacity!(st)
+        SC.step_many!(st, spec, 0.002f0, 10; compute_energy=false)
+        DE.synchronize_state!(st)
+        @test st.engine.recoveries >= 1
+        spec_f = SC.baoab_fast(st; gamma=1.0 .* masses, temperature=kT, dt=0.002)
+        SC.step_many!(st, spec_f, 0.002f0, 20; compute_energy=false)
+        DE.synchronize_state!(st)
+        @test all(isfinite, Array(st.rx)) && all(isfinite, Array(st.fx))
+        SC._drop_engine!(st.engine, st)
+
+        # 2. NPT-MC async
+        st_mc = make_st()
+        mc = SC.MonteCarloBarostatSpec(st_mc; pressure=1.0*bar, temperature=kT, frequency=10,
+                                       mode=:isotropic, scale=:molecules, max_dV_frac=0.005, seed=0x1234)
+        SC.attach_pressure_control!(st_mc, mc)
+        spec_mc = SC.baoab(st_mc; gamma=1.0 .* masses, temperature=kT, dt=0.002)
+        SC.step_many!(st_mc, spec_mc, 0.002f0, 40; compute_energy=false)
+        DE.synchronize_state!(st_mc)
+        @test st_mc.cluster isa CP.CellMatrixEngine
+        @test mc.attempts == 4
+        @test all(isfinite, Array(st_mc.rx)) && all(isfinite, Array(st_mc.fx))
+        SC._drop_engine!(st_mc.engine, st_mc)
+
+        # 3. NPT-CRescale
+        st_cr = make_st()
+        cr = SC.StochasticCellRescalingState(st_cr; pressure=1.0*bar, kT=kT, compressibility=comp, tau=1.0, seed=0x5678)
+        SC.attach_pressure_control!(st_cr, cr; interval=10)
+        spec_cr = SC.baoab(st_cr; gamma=1.0 .* masses, temperature=kT, dt=0.002)
+        SC.step_many!(st_cr, spec_cr, 0.002f0, 30; compute_energy=false)
+        DE.synchronize_state!(st_cr)
+        @test st_cr.cluster isa CP.CellMatrixEngine
+        @test cr.events == 3
+        @test all(isfinite, Array(st_cr.rx)) && all(isfinite, Array(st_cr.fx))
+        SC._drop_engine!(st_cr.engine, st_cr)
+    finally
+        CP.CELL_MATRIX[] = old_cm
     end
 end
 

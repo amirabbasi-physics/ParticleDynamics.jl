@@ -33,6 +33,9 @@ function compare!(A,B;energy=true)
 end
 
 @testset verbose=true "Distance-only pruning: eager evaluation and graph steps" begin
+    old_cm = CP.CELL_MATRIX[]
+    CP.CELL_MATRIX[] = false
+    try
     @testset "$T, intervals=$intervals" for T in (Float32,Float64), intervals in (nothing,(8,2))
         A = fixture(T,:cluster,intervals); B = fixture(T,:ell,nothing)
         SC.evaluate_forces_into_f!(A,true)
@@ -72,12 +75,18 @@ end
             end
         end
     end
+    finally
+        CP.CELL_MATRIX[] = old_cm
+    end
 end
 
 # Host-scheduled steps whose list decision the host knows (KNOWN_SCHEDULE) launch the same kernels
 # as the conditional step graph: identical trajectories (bitwise with Int64 fixed-point forces) and
 # the same rebuild/prune counts, also when a host rebuild request lands on a prune-only step.
 @testset verbose=true "Known-schedule cluster steps match conditional steps" begin
+    old_cm = CP.CELL_MATRIX[]
+    CP.CELL_MATRIX[] = false
+    try
     @testset "$T" for T in (Float32,Float64)
         old = DE.KNOWN_SCHEDULE[]
         runs = map((true,false)) do known
@@ -113,6 +122,9 @@ end
                 @test maximum(abs.(x.-y)) <= 1e-12 * max(maximum(abs.(y)),1.0)
             end
         end
+    end
+    finally
+        CP.CELL_MATRIX[] = old_cm
     end
 end
 end

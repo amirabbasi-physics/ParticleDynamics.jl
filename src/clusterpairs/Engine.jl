@@ -1408,11 +1408,60 @@ function enqueue_scatter!(eng::ClusterPairEngine{T}, rx, ry, rz, q, fx, fy, fz, 
 end
 
 # =========================
+#   Polymorphic Accessors (`ClusterPairEngine` / `CellMatrixEngine`)
+# =========================
+@inline mesh_order(cm::CellMatrixEngine) = cm.order
+@inline mesh_perm(eng::ClusterPairEngine) = eng.list.perm
+@inline mesh_perm(cm::CellMatrixEngine) = cm.orig
+@inline mesh_nsup_src(eng::ClusterPairEngine) = (eng.list.counts, CL_NS)
+@inline mesh_nsup_src(cm::CellMatrixEngine) = (cm.alloc_cnt, 1)
+@inline engine_geom(eng::ClusterPairEngine) = eng.list.geom
+@inline engine_geom(cm::CellMatrixEngine) = cm.geom
+@inline set_engine_geom!(eng::ClusterPairEngine, g) = (eng.list.geom = g)
+@inline set_engine_geom!(cm::CellMatrixEngine, g) = (cm.geom = g)
+@inline set_engine_box!(eng::ClusterPairEngine, box) = (eng.list.box = box)
+@inline set_engine_box!(cm::CellMatrixEngine, box) = (cm.box = box)
+@inline engine_rlist(eng::ClusterPairEngine) = eng.list.rlist
+@inline engine_rlist(cm::CellMatrixEngine) = cm.rlist
+@inline engine_nstlist(eng::ClusterPairEngine) = eng.list.nstlist
+@inline engine_nstlist(cm::CellMatrixEngine) = cm.nstlist
+@inline engine_nstprune(eng::ClusterPairEngine) = eng.list.nstprune
+@inline engine_nstprune(cm::CellMatrixEngine) = cm.nstprune
+@inline set_intervals!(eng::ClusterPairEngine, nl::Integer, np::Integer) =
+    (eng.list.nstlist = Int32(nl); eng.list.nstprune = Int32(np); nothing)
+@inline set_intervals!(cm::CellMatrixEngine, nl::Integer, np::Integer) =
+    (cm.nstlist = Int32(nl); cm.nstprune = Int32(np); nothing)
+@inline request_rebuild!(eng::ClusterPairEngine) = request_build!(eng.list)
+@inline request_rebuild!(cm::CellMatrixEngine) = (fill!(cm.need_rebuild, Int32(1)); nothing)
+@inline engine_counts(eng::ClusterPairEngine) = eng.list.counts
+@inline engine_counts(cm::CellMatrixEngine) = cm.counts
+@inline engine_capacity_sig(eng::ClusterPairEngine) = (eng.list.necap, 0, 0, 0)
+@inline engine_capacity_sig(cm::CellMatrixEngine) = (Int(cm.cap_col), Int(cm.cap_t), cm.max_sup, cm.ncols)
+
+# =========================
 #   `CellMatrixEngine` Top-Level Dispatch Interface
 # =========================
 """Return `true` when `box` is wide enough for a `>= 3x3x3` zero-skin cell grid at `rmax`."""
 @inline cell_matrix_eligible(box::NTuple{3,<:Real}, rmax::Real) =
     min(Float64(box[1]), Float64(box[2]), Float64(box[3])) >= 3.0 * Float64(rmax)
+
+"""Return `true` when `CellMatrixEngine` can host `N` particles in `box` at `(rmax, skin)`
+within the current device's shared-memory column bitonic-sort limit and `>= 3×3×3` grid."""
+function cell_matrix_eligible(::Type{T}, N::Integer, box::NTuple{3,<:Real}, rmax::Real, skin::Real) where {T}
+    CELL_MATRIX[] || return false
+    rc = Float64(rmax)
+    rc > 0.0 || return false
+    Lx, Ly, Lz = Float64(box[1]), Float64(box[2]), Float64(box[3])
+    Lmin = min(Lx, Ly, Lz)
+    Lmin >= 3.06 * rc || return false
+    skin_eff = min(Float64(skin), max(0.0, Lmin / 3.06 - rc))
+    rlist = rc + skin_eff
+    nx = max(3, floor(Int, GEOMETRY_SHRINK * Lx / rlist))
+    ny = max(3, floor(Int, GEOMETRY_SHRINK * Ly / rlist))
+    avg_c = Int(N) / max(nx * ny, 1)
+    raw_col = ceil(Int, max(1.40 * avg_c + 48.0, avg_c + 64.0))
+    return raw_col <= _cm_max_smem_cap(T)
+end
 
 """
     compute_forces!(cm::CellMatrixEngine, rx, ry, rz, q, typ, fx, fy, fz, Epot, V, em;
