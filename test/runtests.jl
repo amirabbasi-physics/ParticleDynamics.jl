@@ -128,6 +128,11 @@ using .TestUtils
         include("test_fused_integ_gpu.jl")
         include("test_fast_npt_gpu.jl")
         include("test_cell_matrix_gpu.jl")
+        include("test_w2_compact_fft_gpu.jl")
+        include("test_w2_recip_mesh_gpu.jl")
+        include("test_w2_npt_superbatch_gpu.jl")
+        include("test_w2_direct_pairs_gpu.jl")
+        include("test_w2_prune_build_gpu.jl")
         include("test_regressions.jl")
     end
 end

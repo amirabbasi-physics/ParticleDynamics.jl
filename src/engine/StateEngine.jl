@@ -424,7 +424,7 @@ _fingerprint(st,dt)=(map(a->a===nothing ? nothing : pointer(a),_particle_arrays(
     map(a->a===nothing ? nothing : pointer(a),(st.sigma_particle,st.sigma_pair,st.epsilon_pair,st.rcut_pair)),
     (length(st.rx),_box(st),st.pair_lj,st.nb_kind,st.softrep,st.rcut_factor,st.vdw_modifier,st.vdw_switch_distance,
      st.force_accumulation,st.mass,dt,st.reorder_interval,CP.CELL_MATRIX[],CP.LB_SHARED[],CP.INT32_SLOTS[],
-     CP.FAST_PAIR_BODY[],CP.CP4E_OPT[],CP.FAST_PRUNE[],CP.FAST_SEARCH[],Electrostatics.SPREAD_SMEM[],Electrostatics.GATHER_SMEM[],Electrostatics.COMPACT_FFT[],
+     CP.FAST_PAIR_BODY[],CP.CP4E_OPT[],CP.FAST_PRUNE[],CP.FAST_SEARCH[],CP.FAST_BUILD[],CP.ZERO_LJ_SEG[],Electrostatics.SPREAD_SMEM[],Electrostatics.GATHER_SMEM[],Electrostatics.COMPACT_FFT[],
      RWC.SETTLE_F64[],RWC.SETTLE_MODE[],CC.CONSTRAINT_F64[],RW_CC_PARALLEL[],MESH_OVERLAP_BONDED[]),
     _feature_signature(st))
 
