@@ -70,9 +70,18 @@ end
 @inline _acc_force(::AbstractMatrix{T}, v::T) where {T<:AbstractFloat} = v
 @inline _acc_force(::AbstractMatrix{Int64}, v::Float32) = _to_fixed64(v)
 
-@inline _read_force(fc::AbstractMatrix{T}, s, d::Integer, ::Type{T}) where {T<:AbstractFloat} = @inbounds fc[d, s]
+@inline _read_force(fc::AbstractMatrix{T}, s, d::Integer, ::Type{T}) where {T<:AbstractFloat} = @inbounds fc[s, d]
 @inline _read_force(fc::AbstractMatrix{Int64}, s, d::Integer, ::Type{Float32}) =
-    (@inbounds Float32(fc[d, s])) * FIXED64_INV_SCALE
+    (@inbounds Float32(fc[s, d])) * FIXED64_INV_SCALE
+
+@inline function _warp_sum_f64(v::Float64)
+    v += shfl_down_sync(0xffffffff, v, 16)
+    v += shfl_down_sync(0xffffffff, v, 8)
+    v += shfl_down_sync(0xffffffff, v, 4)
+    v += shfl_down_sync(0xffffffff, v, 2)
+    v += shfl_down_sync(0xffffffff, v, 1)
+    return v
+end
 
 # Flush-to-zero Float32 reciprocal square root (`X1`): lowers to a single `MUFU.RSQ`
 # instruction on NVPTX instead of the 5-instruction subnormal-safe wrapper of `CUDA.rsqrt`.
@@ -91,7 +100,7 @@ end
 
 function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractVector{CT}, zs::AbstractVector{CT},
                                qs, ts, s6, s12, sci, cjl, m8, xid, masks, counts,
-                               box::Union{NTuple{3,T},AbstractVector{T}}, ljp, ntypes::Int32, lrc2u::T, irc6::T, coul::CP,
+                               box::Union{NTuple{3,T},AbstractVector{T}}, ljp, lj_u::NTuple{4,T}, ntypes::Int32, lrc2u::T, irc6::T, coul::CP,
                                disp::DPL, ljsw::LJSW, nsplit::Int32, m8out, rp2::T, ::Val{SPLIT}, vlj::Val{LJK}, vljx::Val{LJEXCL},
                                vc::Val{COUL}, ve::Val{E}, ::Val{SHIFT}, ::Val{PRUNE}, vtr,
                                ::Val{VT}, vd::Val{DISP}, vsame::Val{SAME_RC},
@@ -102,8 +111,8 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
     PREFOLD_C = FAST && COUL
     # Prefold 6/12 into SMEM for LJ_SEPARABLE and LJ_TABLE_SHARED when !E && SWM != 2
     # (LJ_LB_SHARED computes c6/c12 dynamically from (hs_i + hs_j)^6 * e4_i * e4_j).
-    PREFOLD_LJ6 = FAST && !E && !DISP && (SWM != 2) && (LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED)
-    PREFOLD_LJ12 = FAST && !E && (SWM != 2) && (LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED)
+    PREFOLD_LJ6 = FAST && !E && !DISP && (SWM != 2) && (LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED || LJK == LJ_UNIFORM)
+    PREFOLD_LJ12 = FAST && !E && (SWM != 2) && (LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED || LJK == LJ_UNIFORM)
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
     tid = threadIdx().x - Int32(1)
     ti = tid & Int32(7); tj = tid >> Int32(3); w = tid >> Int32(5)
@@ -114,8 +123,8 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
     # every block after an outer-list overflow do nothing (uniform per block)
     @inbounds (S >= counts[CL_NS] || counts[CL_ERR] != Int32(0)) && return
     sxq = CuStaticSharedArray(F32S ? NTuple{4,T} : NTuple{4,CT}, SUPER)
-    sab = CuStaticSharedArray(NTuple{2,T}, (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || DISP) ? SUPER : 1)
-    stb = CuStaticSharedArray(Int32, (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL) ? SUPER : 1)
+    sab = CuStaticSharedArray(NTuple{2,T}, (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || (DISP && LJK != LJ_UNIFORM)) ? SUPER : 1)
+    stb = CuStaticSharedArray(Int32, (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL || LJK == LJ_UNIFORM) ? SUPER : 1)
     sljp = CuStaticSharedArray(NTuple{4,T}, LJK == LJ_TABLE_SHARED ? MAX_SHARED_TABLE : 1)
     slb = CuStaticSharedArray(NTuple{2,T}, LJK == LJ_LB_SHARED ? MAX_LB_TYPES : 1)
     sli = CuStaticSharedArray(NTuple{2,T}, LJK == LJ_LB_SHARED ? SUPER : 1)
@@ -140,11 +149,16 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
             sab[tid + 1] = (PREFOLD_LJ6 ? T(6) * s6[a] : s6[a], PREFOLD_LJ12 ? T(12) * s12[a] : s12[a])
         elseif LJK == LJ_MIXED
             sab[tid + 1] = (s6[a], s12[a])
-        elseif DISP
+        elseif DISP && LJK != LJ_UNIFORM
             sab[tid + 1] = (s6[a], zero(T))
         end
         mix4e, _, mixf2, mixsh = LJK == LJ_MIXED ? ljp[1] : (zero(T), zero(T), zero(T), zero(T))
-        (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL) && (stb[tid + 1] = (ts[a] - Int32(1)) * ntypes)
+        if LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL
+            ty_a = ts[a]
+            stb[tid + 1] = ty_a != Int32(0) ? (ty_a - Int32(1)) * ntypes : Int32(-1)
+        elseif LJK == LJ_UNIFORM
+            stb[tid + 1] = ts[a] != Int32(0) ? Int32(1) : Int32(0)
+        end
         if LJK == LJ_TABLE_SHARED
             k = tid + Int32(1)
             while k <= ntypes * ntypes
@@ -157,8 +171,13 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
                 k += Int32(SUPER)
             end
         elseif LJK == LJ_LB_SHARED
-            lia = ljp[ts[a]]
-            sli[tid + 1] = (T(0.5) * lia[1], lia[2])
+            ty_a = ts[a]
+            if ty_a != Int32(0)
+                lia = ljp[ty_a]
+                sli[tid + 1] = (T(0.5) * lia[1], lia[2])
+            else
+                sli[tid + 1] = (zero(T), zero(T))
+            end
             k = tid + Int32(1)
             while k <= ntypes
                 lk = ljp[k]
@@ -209,9 +228,9 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
                 xjr = xj; yjr = yj; zjr = zj
             end
             live_j = (I32 && !COUL) ? !isnan(qj) : true
-            tyj = (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL || LJK == LJ_LB_SHARED) ? ts[js] : Int32(0)
-            hsj, e4j = LJK == LJ_LB_SHARED ? slb[tyj] : (zero(T), zero(T))
-            a6j = (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || DISP) ? s6[js] : zero(T)
+            tyj = (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL || LJK == LJ_LB_SHARED || LJK == LJ_UNIFORM) ? ts[js] : Int32(0)
+            hsj, e4j = (LJK == LJ_LB_SHARED && tyj != Int32(0)) ? slb[tyj] : (zero(T), zero(T))
+            a6j = (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || (DISP && LJK != LJ_UNIFORM)) ? s6[js] : zero(T)
             a12j = LJK == LJ_SEPARABLE ? s12[js] : zero(T)
             fjx = zero(T); fjy = zero(T); fjz = zero(T)
             ej = zero(T); vj1 = zero(T); vj2 = zero(T); vj3 = zero(T); vj4 = zero(T); vj5 = zero(T); vj6 = zero(T)
@@ -257,12 +276,30 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
                         pm |= ifelse(keep, UInt32(1) << (c - 1), UInt32(0))
                     end
                     rinv = (FAST && T === Float32) ? _rsqrt_ftz(r2) : CUDA.rsqrt(r2)
-                    if LJK == LJ_TABLE_SHARED
-                        c6, c12, lrc2, esh = sljp[stb[ii] + tyj]
-                        c6m = DISP ? sab[ii][1] * a6j : c6
+                    if LJK == LJ_UNIFORM
+                        if (stb[ii] != Int32(0)) & (tyj != Int32(0))
+                            c6 = PREFOLD_LJ6 ? T(6) * lj_u[1] : lj_u[1]
+                            c12 = PREFOLD_LJ12 ? T(12) * lj_u[2] : lj_u[2]
+                            lrc2 = lj_u[3]; esh = lj_u[4]; c6m = lj_u[1]
+                        else
+                            c6 = zero(T); c12 = zero(T); lrc2 = zero(T); esh = zero(T); c6m = zero(T)
+                        end
+                    elseif LJK == LJ_TABLE_SHARED
+                        ti_off = stb[ii]
+                        if (ti_off >= Int32(0)) & (tyj != Int32(0))
+                            c6, c12, lrc2, esh = sljp[ti_off + tyj]
+                            c6m = DISP ? sab[ii][1] * a6j : c6
+                        else
+                            c6 = zero(T); c12 = zero(T); lrc2 = zero(T); esh = zero(T); c6m = zero(T)
+                        end
                     elseif LJK == LJ_TABLE_GLOBAL
-                        c6, c12, lrc2, esh = ljp[stb[ii] + tyj]
-                        c6m = DISP ? sab[ii][1] * a6j : c6
+                        ti_off = stb[ii]
+                        if (ti_off >= Int32(0)) & (tyj != Int32(0))
+                            c6, c12, lrc2, esh = ljp[ti_off + tyj]
+                            c6m = DISP ? sab[ii][1] * a6j : c6
+                        else
+                            c6 = zero(T); c12 = zero(T); lrc2 = zero(T); esh = zero(T); c6m = zero(T)
+                        end
                     elseif LJK == LJ_LB_SHARED
                         hsi, e4i = sli[ii]
                         sij = hsi + hsj
@@ -305,22 +342,19 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
             end
             (PRUNE && (tid & Int32(31)) == Int32(0)) && (m8out[Int32(2) * e - Int32(1) + w] = UInt8(pm))
             r = _reduce3(fjx, fjy, fjz, ti)
-            ti < Int32(3) && (Definitions.@red fc[ti + Int32(1), js] += _acc_force(fc, r))
+            (ti < Int32(3)) & (r != zero(T)) && (Definitions.@red fc[js, ti + Int32(1)] += _acc_force(fc, r))
             if E
                 rv1 = _reduce3(vj1, vj2, vj3, ti)
                 rv2 = _reduce3(vj4, vj5, vj6, ti)
                 ej = _sum8(ej)
-                ti < Int32(3) && (Definitions.@red Vc[js, ti + Int32(1)] += rv1)
-                ti < Int32(3) && (Definitions.@red Vc[js, ti + Int32(4)] += rv2)
-                ti == Int32(0) && (Definitions.@red Ec[js] += ej)
+                ti < Int32(3) && rv1 != zero(T) && (Definitions.@red Vc[js, ti + Int32(1)] += rv1)
+                ti < Int32(3) && rv2 != zero(T) && (Definitions.@red Vc[js, ti + Int32(4)] += rv2)
+                ti == Int32(0) && ej != zero(T) && (Definitions.@red Ec[js] += ej)
             end
         end
         lane = tid & Int32(31)
         if VT   # one Float64 atomic per warp
-            w64 = Float64(wt)
-            for off in (16, 8, 4, 2, 1)
-                w64 += shfl_down_sync(0xffffffff, w64, off)
-            end
+            w64 = _warp_sum_f64(Float64(wt))
             lane == Int32(0) && w64 != 0.0 && Definitions.@red vtr[1] += w64
         end
         Base.Cartesian.@nexprs 8 c -> begin
@@ -333,13 +367,17 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
         if lane < Int32(8)
             Base.Cartesian.@nexprs 8 c -> begin
                 ai = S * Int32(SUPER) + Int32((c - 1) * 8) + lane + Int32(1)
-                Definitions.@red fc[1, ai] += _acc_force(fc, fxi_c)
-                Definitions.@red fc[2, ai] += _acc_force(fc, fyi_c)
-                Definitions.@red fc[3, ai] += _acc_force(fc, fzi_c)
+                fxi_c != zero(T) && (Definitions.@red fc[ai, 1] += _acc_force(fc, fxi_c))
+                fyi_c != zero(T) && (Definitions.@red fc[ai, 2] += _acc_force(fc, fyi_c))
+                fzi_c != zero(T) && (Definitions.@red fc[ai, 3] += _acc_force(fc, fzi_c))
                 if E
-                    Definitions.@red Ec[ai] += ei_c
-                    Definitions.@red Vc[ai, 1] += w1i_c; Definitions.@red Vc[ai, 2] += w2i_c; Definitions.@red Vc[ai, 3] += w3i_c
-                    Definitions.@red Vc[ai, 4] += w4i_c; Definitions.@red Vc[ai, 5] += w5i_c; Definitions.@red Vc[ai, 6] += w6i_c
+                    ei_c != zero(T) && (Definitions.@red Ec[ai] += ei_c)
+                    w1i_c != zero(T) && (Definitions.@red Vc[ai, 1] += w1i_c)
+                    w2i_c != zero(T) && (Definitions.@red Vc[ai, 2] += w2i_c)
+                    w3i_c != zero(T) && (Definitions.@red Vc[ai, 3] += w3i_c)
+                    w4i_c != zero(T) && (Definitions.@red Vc[ai, 4] += w4i_c)
+                    w5i_c != zero(T) && (Definitions.@red Vc[ai, 5] += w5i_c)
+                    w6i_c != zero(T) && (Definitions.@red Vc[ai, 6] += w6i_c)
                 end
             end
         end
@@ -383,7 +421,7 @@ function _scatter_kernel!(fx, fy, fz, Epot, V, fc, Ec, Vc, perm, q, halfCself::T
                 end
             end
         end
-        fc[1, s] = zero(Z); fc[2, s] = zero(Z); fc[3, s] = zero(Z)
+        fc[s, 1] = zero(Z); fc[s, 2] = zero(Z); fc[s, 3] = zero(Z)
         if E
             Ec[s] = zero(T)
             for k in 1:6
@@ -433,7 +471,7 @@ function _lj_restore_kernel!(fx, fy, fz, Epot, V, li, lj, ls, lin, rx, ry, rz, t
                 if r2 < lrc2
                     f = (T(12) * c12 * ir6 - T(6) * c6m) * ir6 * rinv2
                     E && (u = (c12 * ir6 * ir6 - esh) - c6m * ir6)
-                    if LJK != LJ_SEPARABLE
+                    if LJK != LJ_SEPARABLE && LJK != LJ_UNIFORM
                         dc6 = c6 - c6m
                         rinv = one(T) / sqrt(r2)
                         t = clamp((r2 * rinv - disp.rsw) * disp.inv_dw, zero(T), one(T))
@@ -665,7 +703,7 @@ const CP4E_OPT = Ref(true)
 
 function _cluster_pair_kernel_skip!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractVector{CT}, zs::AbstractVector{CT},
                                     qs, ts, s6, s12, sci, cjl, m8, xid, masks, counts,
-                                    box::Union{NTuple{3,T},AbstractVector{T}}, ljp, ntypes::Int32, lrc2u::T, irc6::T, coul::CP,
+                                    box::Union{NTuple{3,T},AbstractVector{T}}, ljp, lj_u::NTuple{4,T}, ntypes::Int32, lrc2u::T, irc6::T, coul::CP,
                                     disp::DPL, ljsw::LJSW, nsplit::Int32, m8out, rp2::T, ::Val{SPLIT}, vlj::Val{LJK}, vljx::Val{LJEXCL},
                                     vc::Val{COUL}, ve::Val{E}, ::Val{SHIFT}, vtr,
                                     ::Val{VT}, vd::Val{DISP}, vsame::Val{SAME_RC},
@@ -674,16 +712,16 @@ function _cluster_pair_kernel_skip!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abst
     F32S = (CT === NTuple{4,Float32}) && (T === Float32)
     SWM = _lj_switch_mode(ljsw)
     PREFOLD_C = FAST && COUL
-    PREFOLD_LJ6 = FAST && !E && !DISP && (SWM != 2) && (LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED)
-    PREFOLD_LJ12 = FAST && !E && (SWM != 2) && (LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED)
+    PREFOLD_LJ6 = FAST && !E && !DISP && (SWM != 2) && (LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED || LJK == LJ_UNIFORM)
+    PREFOLD_LJ12 = FAST && !E && (SWM != 2) && (LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED || LJK == LJ_UNIFORM)
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
     tid = threadIdx().x - Int32(1)
     ti = tid & Int32(7); tj = tid >> Int32(3); w = tid >> Int32(5)
     S = SPLIT ? (blockIdx().x - Int32(1)) ÷ nsplit : blockIdx().x - Int32(1)
     @inbounds (S >= counts[CL_NS] || counts[CL_ERR] != Int32(0)) && return
     sxq = CuStaticSharedArray(F32S ? NTuple{4,T} : NTuple{4,CT}, SUPER)
-    sab = CuStaticSharedArray(NTuple{2,T}, (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || DISP) ? SUPER : 1)
-    stb = CuStaticSharedArray(Int32, (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL) ? SUPER : 1)
+    sab = CuStaticSharedArray(NTuple{2,T}, (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || (DISP && LJK != LJ_UNIFORM)) ? SUPER : 1)
+    stb = CuStaticSharedArray(Int32, (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL || LJK == LJ_UNIFORM) ? SUPER : 1)
     sljp = CuStaticSharedArray(NTuple{4,T}, LJK == LJ_TABLE_SHARED ? MAX_SHARED_TABLE : 1)
     slb = CuStaticSharedArray(NTuple{2,T}, LJK == LJ_LB_SHARED ? MAX_LB_TYPES : 1)
     sli = CuStaticSharedArray(NTuple{2,T}, LJK == LJ_LB_SHARED ? SUPER : 1)
@@ -708,11 +746,16 @@ function _cluster_pair_kernel_skip!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abst
             sab[tid + 1] = (PREFOLD_LJ6 ? T(6) * s6[a] : s6[a], PREFOLD_LJ12 ? T(12) * s12[a] : s12[a])
         elseif LJK == LJ_MIXED
             sab[tid + 1] = (s6[a], s12[a])
-        elseif DISP
+        elseif DISP && LJK != LJ_UNIFORM
             sab[tid + 1] = (s6[a], zero(T))
         end
         mix4e, _, mixf2, mixsh = LJK == LJ_MIXED ? ljp[1] : (zero(T), zero(T), zero(T), zero(T))
-        (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL) && (stb[tid + 1] = (ts[a] - Int32(1)) * ntypes)
+        if LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL
+            ty_a = ts[a]
+            stb[tid + 1] = ty_a != Int32(0) ? (ty_a - Int32(1)) * ntypes : Int32(-1)
+        elseif LJK == LJ_UNIFORM
+            stb[tid + 1] = ts[a] != Int32(0) ? Int32(1) : Int32(0)
+        end
         if LJK == LJ_TABLE_SHARED
             k = tid + Int32(1)
             while k <= ntypes * ntypes
@@ -725,8 +768,13 @@ function _cluster_pair_kernel_skip!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abst
                 k += Int32(SUPER)
             end
         elseif LJK == LJ_LB_SHARED
-            lia = ljp[ts[a]]
-            sli[tid + 1] = (T(0.5) * lia[1], lia[2])
+            ty_a = ts[a]
+            if ty_a != Int32(0)
+                lia = ljp[ty_a]
+                sli[tid + 1] = (T(0.5) * lia[1], lia[2])
+            else
+                sli[tid + 1] = (zero(T), zero(T))
+            end
             k = tid + Int32(1)
             while k <= ntypes
                 lk = ljp[k]
@@ -773,9 +821,9 @@ function _cluster_pair_kernel_skip!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abst
                 xjr = xj; yjr = yj; zjr = zj
             end
             live_j = (I32 && !COUL) ? !isnan(qj) : true
-            tyj = (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL || LJK == LJ_LB_SHARED) ? ts[js] : Int32(0)
-            hsj, e4j = LJK == LJ_LB_SHARED ? slb[tyj] : (zero(T), zero(T))
-            a6j = (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || DISP) ? s6[js] : zero(T)
+            tyj = (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL || LJK == LJ_LB_SHARED || LJK == LJ_UNIFORM) ? ts[js] : Int32(0)
+            hsj, e4j = (LJK == LJ_LB_SHARED && tyj != Int32(0)) ? slb[tyj] : (zero(T), zero(T))
+            a6j = (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || (DISP && LJK != LJ_UNIFORM)) ? s6[js] : zero(T)
             a12j = LJK == LJ_SEPARABLE ? s12[js] : zero(T)
             fjx = zero(T); fjy = zero(T); fjz = zero(T)
             ej = zero(T); vj1 = zero(T); vj2 = zero(T); vj3 = zero(T); vj4 = zero(T); vj5 = zero(T); vj6 = zero(T)
@@ -816,12 +864,30 @@ function _cluster_pair_kernel_skip!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abst
                     excluded = hasx ? (((masks[xb + c] >> (ti * Int32(8) + tj)) & UInt64(1)) != UInt64(0)) : false
                     if vote_any_sync(0xffffffff, ok & ((r2 < rp2) | excluded))
                         rinv = (FAST && T === Float32) ? _rsqrt_ftz(r2) : CUDA.rsqrt(r2)
-                        if LJK == LJ_TABLE_SHARED
-                            c6, c12, lrc2, esh = sljp[stb[ii] + tyj]
-                            c6m = DISP ? sab[ii][1] * a6j : c6
+                        if LJK == LJ_UNIFORM
+                            if (stb[ii] != Int32(0)) & (tyj != Int32(0))
+                                c6 = PREFOLD_LJ6 ? T(6) * lj_u[1] : lj_u[1]
+                                c12 = PREFOLD_LJ12 ? T(12) * lj_u[2] : lj_u[2]
+                                lrc2 = lj_u[3]; esh = lj_u[4]; c6m = lj_u[1]
+                            else
+                                c6 = zero(T); c12 = zero(T); lrc2 = zero(T); esh = zero(T); c6m = zero(T)
+                            end
+                        elseif LJK == LJ_TABLE_SHARED
+                            ti_off = stb[ii]
+                            if (ti_off >= Int32(0)) & (tyj != Int32(0))
+                                c6, c12, lrc2, esh = sljp[ti_off + tyj]
+                                c6m = DISP ? sab[ii][1] * a6j : c6
+                            else
+                                c6 = zero(T); c12 = zero(T); lrc2 = zero(T); esh = zero(T); c6m = zero(T)
+                            end
                         elseif LJK == LJ_TABLE_GLOBAL
-                            c6, c12, lrc2, esh = ljp[stb[ii] + tyj]
-                            c6m = DISP ? sab[ii][1] * a6j : c6
+                            ti_off = stb[ii]
+                            if (ti_off >= Int32(0)) & (tyj != Int32(0))
+                                c6, c12, lrc2, esh = ljp[ti_off + tyj]
+                                c6m = DISP ? sab[ii][1] * a6j : c6
+                            else
+                                c6 = zero(T); c12 = zero(T); lrc2 = zero(T); esh = zero(T); c6m = zero(T)
+                            end
                         elseif LJK == LJ_LB_SHARED
                             hsi, e4i = sli[ii]
                             sij = hsi + hsj
@@ -861,22 +927,19 @@ function _cluster_pair_kernel_skip!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abst
                 end
             end
             r = _reduce3(fjx, fjy, fjz, ti)
-            ti < Int32(3) && (Definitions.@red fc[ti + Int32(1), js] += _acc_force(fc, r))
+            (ti < Int32(3)) & (r != zero(T)) && (Definitions.@red fc[js, ti + Int32(1)] += _acc_force(fc, r))
             if E
                 rv1 = _reduce3(vj1, vj2, vj3, ti)
                 rv2 = _reduce3(vj4, vj5, vj6, ti)
                 ej = _sum8(ej)
-                ti < Int32(3) && (Definitions.@red Vc[js, ti + Int32(1)] += rv1)
-                ti < Int32(3) && (Definitions.@red Vc[js, ti + Int32(4)] += rv2)
-                ti == Int32(0) && (Definitions.@red Ec[js] += ej)
+                ti < Int32(3) && rv1 != zero(T) && (Definitions.@red Vc[js, ti + Int32(1)] += rv1)
+                ti < Int32(3) && rv2 != zero(T) && (Definitions.@red Vc[js, ti + Int32(4)] += rv2)
+                ti == Int32(0) && ej != zero(T) && (Definitions.@red Ec[js] += ej)
             end
         end
         lane = tid & Int32(31)
         if VT
-            w64 = Float64(wt)
-            for off in (16, 8, 4, 2, 1)
-                w64 += shfl_down_sync(0xffffffff, w64, off)
-            end
+            w64 = _warp_sum_f64(Float64(wt))
             lane == Int32(0) && w64 != 0.0 && Definitions.@red vtr[1] += w64
         end
         Base.Cartesian.@nexprs 8 c -> begin
@@ -889,13 +952,17 @@ function _cluster_pair_kernel_skip!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abst
         if lane < Int32(8)
             Base.Cartesian.@nexprs 8 c -> begin
                 ai = S * Int32(SUPER) + Int32((c - 1) * 8) + lane + Int32(1)
-                Definitions.@red fc[1, ai] += _acc_force(fc, fxi_c)
-                Definitions.@red fc[2, ai] += _acc_force(fc, fyi_c)
-                Definitions.@red fc[3, ai] += _acc_force(fc, fzi_c)
+                fxi_c != zero(T) && (Definitions.@red fc[ai, 1] += _acc_force(fc, fxi_c))
+                fyi_c != zero(T) && (Definitions.@red fc[ai, 2] += _acc_force(fc, fyi_c))
+                fzi_c != zero(T) && (Definitions.@red fc[ai, 3] += _acc_force(fc, fzi_c))
                 if E
-                    Definitions.@red Ec[ai] += ei_c
-                    Definitions.@red Vc[ai, 1] += w1i_c; Definitions.@red Vc[ai, 2] += w2i_c; Definitions.@red Vc[ai, 3] += w3i_c
-                    Definitions.@red Vc[ai, 4] += w4i_c; Definitions.@red Vc[ai, 5] += w5i_c; Definitions.@red Vc[ai, 6] += w6i_c
+                    ei_c != zero(T) && (Definitions.@red Ec[ai] += ei_c)
+                    w1i_c != zero(T) && (Definitions.@red Vc[ai, 1] += w1i_c)
+                    w2i_c != zero(T) && (Definitions.@red Vc[ai, 2] += w2i_c)
+                    w3i_c != zero(T) && (Definitions.@red Vc[ai, 3] += w3i_c)
+                    w4i_c != zero(T) && (Definitions.@red Vc[ai, 4] += w4i_c)
+                    w5i_c != zero(T) && (Definitions.@red Vc[ai, 5] += w5i_c)
+                    w6i_c != zero(T) && (Definitions.@red Vc[ai, 6] += w6i_c)
                 end
             end
         end
@@ -905,7 +972,7 @@ end
 
 function _cluster_pair_kernel_half4!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractVector{CT}, zs::AbstractVector{CT},
                                      qs, ts, s6, s12, sci, cjl, m8, xid, masks, counts,
-                                     box::Union{NTuple{3,T},AbstractVector{T}}, ljp, ntypes::Int32, lrc2u::T, irc6::T, coul::CP,
+                                     box::Union{NTuple{3,T},AbstractVector{T}}, ljp, lj_u::NTuple{4,T}, ntypes::Int32, lrc2u::T, irc6::T, coul::CP,
                                      disp::DPL, ljsw::LJSW, nsplit::Int32, m8out, rp2::T, ::Val{SPLIT}, vlj::Val{LJK}, vljx::Val{LJEXCL},
                                      vc::Val{COUL}, ve::Val{E}, ::Val{SHIFT}, vtr,
                                      ::Val{VT}, vd::Val{DISP}, vsame::Val{SAME_RC},
@@ -914,8 +981,8 @@ function _cluster_pair_kernel_half4!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abs
     F32S = (CT === NTuple{4,Float32}) && (T === Float32)
     SWM = _lj_switch_mode(ljsw)
     PREFOLD_C = FAST && COUL
-    PREFOLD_LJ6 = FAST && !E && !DISP && (SWM != 2) && (LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED)
-    PREFOLD_LJ12 = FAST && !E && (SWM != 2) && (LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED)
+    PREFOLD_LJ6 = FAST && !E && !DISP && (SWM != 2) && (LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED || LJK == LJ_UNIFORM)
+    PREFOLD_LJ12 = FAST && !E && (SWM != 2) && (LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED || LJK == LJ_UNIFORM)
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
     tid = threadIdx().x - Int32(1)
     half = tid >> Int32(6)
@@ -925,8 +992,8 @@ function _cluster_pair_kernel_half4!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abs
     S = SPLIT ? (blockIdx().x - Int32(1)) ÷ nsplit : blockIdx().x - Int32(1)
     @inbounds (S >= counts[CL_NS] || counts[CL_ERR] != Int32(0)) && return
     sxq = CuStaticSharedArray(F32S ? NTuple{4,T} : NTuple{4,CT}, SUPER)
-    sab = CuStaticSharedArray(NTuple{2,T}, (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || DISP) ? SUPER : 1)
-    stb = CuStaticSharedArray(Int32, (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL) ? SUPER : 1)
+    sab = CuStaticSharedArray(NTuple{2,T}, (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || (DISP && LJK != LJ_UNIFORM)) ? SUPER : 1)
+    stb = CuStaticSharedArray(Int32, (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL || LJK == LJ_UNIFORM) ? SUPER : 1)
     sljp = CuStaticSharedArray(NTuple{4,T}, LJK == LJ_TABLE_SHARED ? MAX_SHARED_TABLE : 1)
     slb = CuStaticSharedArray(NTuple{2,T}, LJK == LJ_LB_SHARED ? MAX_LB_TYPES : 1)
     sli = CuStaticSharedArray(NTuple{2,T}, LJK == LJ_LB_SHARED ? SUPER : 1)
@@ -956,13 +1023,23 @@ function _cluster_pair_kernel_half4!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abs
                 sab[a_loc] = (PREFOLD_LJ6 ? T(6) * s6[a] : s6[a], PREFOLD_LJ12 ? T(12) * s12[a] : s12[a])
             elseif LJK == LJ_MIXED
                 sab[a_loc] = (s6[a], s12[a])
-            elseif DISP
+            elseif DISP && LJK != LJ_UNIFORM
                 sab[a_loc] = (s6[a], zero(T))
             end
-            (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL) && (stb[a_loc] = (ts[a] - Int32(1)) * ntypes)
+            if LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL
+                ty_a = ts[a]
+                stb[a_loc] = ty_a != Int32(0) ? (ty_a - Int32(1)) * ntypes : Int32(-1)
+            elseif LJK == LJ_UNIFORM
+                stb[a_loc] = ts[a] != Int32(0) ? Int32(1) : Int32(0)
+            end
             if LJK == LJ_LB_SHARED
-                lia = ljp[ts[a]]
-                sli[a_loc] = (T(0.5) * lia[1], lia[2])
+                ty_a = ts[a]
+                if ty_a != Int32(0)
+                    lia = ljp[ty_a]
+                    sli[a_loc] = (T(0.5) * lia[1], lia[2])
+                else
+                    sli[a_loc] = (zero(T), zero(T))
+                end
             end
         end
         mix4e, _, mixf2, mixsh = LJK == LJ_MIXED ? ljp[1] : (zero(T), zero(T), zero(T), zero(T))
@@ -1024,9 +1101,9 @@ function _cluster_pair_kernel_half4!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abs
                 xjr = xj; yjr = yj; zjr = zj
             end
             live_j = (I32 && !COUL) ? !isnan(qj) : true
-            tyj = (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL || LJK == LJ_LB_SHARED) ? ts[js] : Int32(0)
-            hsj, e4j = LJK == LJ_LB_SHARED ? slb[tyj] : (zero(T), zero(T))
-            a6j = (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || DISP) ? s6[js] : zero(T)
+            tyj = (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL || LJK == LJ_LB_SHARED || LJK == LJ_UNIFORM) ? ts[js] : Int32(0)
+            hsj, e4j = (LJK == LJ_LB_SHARED && tyj != Int32(0)) ? slb[tyj] : (zero(T), zero(T))
+            a6j = (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || (DISP && LJK != LJ_UNIFORM)) ? s6[js] : zero(T)
             a12j = LJK == LJ_SEPARABLE ? s12[js] : zero(T)
             fjx = zero(T); fjy = zero(T); fjz = zero(T)
             ej = zero(T); vj1 = zero(T); vj2 = zero(T); vj3 = zero(T); vj4 = zero(T); vj5 = zero(T); vj6 = zero(T)
@@ -1068,12 +1145,30 @@ function _cluster_pair_kernel_half4!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abs
                     excluded = hasx ? (((masks[xb + c0 + Int32(1)] >> (ti * Int32(8) + tj)) & UInt64(1)) != UInt64(0)) : false
                     if vote_any_sync(0xffffffff, ok & ((r2 < rp2) | excluded))
                         rinv = (FAST && T === Float32) ? _rsqrt_ftz(r2) : CUDA.rsqrt(r2)
-                        if LJK == LJ_TABLE_SHARED
-                            c6, c12, lrc2, esh = sljp[stb[ii] + tyj]
-                            c6m = DISP ? sab[ii][1] * a6j : c6
+                        if LJK == LJ_UNIFORM
+                            if (stb[ii] != Int32(0)) & (tyj != Int32(0))
+                                c6 = PREFOLD_LJ6 ? T(6) * lj_u[1] : lj_u[1]
+                                c12 = PREFOLD_LJ12 ? T(12) * lj_u[2] : lj_u[2]
+                                lrc2 = lj_u[3]; esh = lj_u[4]; c6m = lj_u[1]
+                            else
+                                c6 = zero(T); c12 = zero(T); lrc2 = zero(T); esh = zero(T); c6m = zero(T)
+                            end
+                        elseif LJK == LJ_TABLE_SHARED
+                            ti_off = stb[ii]
+                            if (ti_off >= Int32(0)) & (tyj != Int32(0))
+                                c6, c12, lrc2, esh = sljp[ti_off + tyj]
+                                c6m = DISP ? sab[ii][1] * a6j : c6
+                            else
+                                c6 = zero(T); c12 = zero(T); lrc2 = zero(T); esh = zero(T); c6m = zero(T)
+                            end
                         elseif LJK == LJ_TABLE_GLOBAL
-                            c6, c12, lrc2, esh = ljp[stb[ii] + tyj]
-                            c6m = DISP ? sab[ii][1] * a6j : c6
+                            ti_off = stb[ii]
+                            if (ti_off >= Int32(0)) & (tyj != Int32(0))
+                                c6, c12, lrc2, esh = ljp[ti_off + tyj]
+                                c6m = DISP ? sab[ii][1] * a6j : c6
+                            else
+                                c6 = zero(T); c12 = zero(T); lrc2 = zero(T); esh = zero(T); c6m = zero(T)
+                            end
                         elseif LJK == LJ_LB_SHARED
                             hsi, e4i = sli[ii]
                             sij = hsi + hsj
@@ -1113,21 +1208,18 @@ function _cluster_pair_kernel_half4!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abs
                 end
             end
             r = _reduce3(fjx, fjy, fjz, ti)
-            ti < Int32(3) && (Definitions.@red fc[ti + Int32(1), js] += _acc_force(fc, r))
+            (ti < Int32(3)) & (r != zero(T)) && (Definitions.@red fc[js, ti + Int32(1)] += _acc_force(fc, r))
             if E
                 rv1 = _reduce3(vj1, vj2, vj3, ti)
                 rv2 = _reduce3(vj4, vj5, vj6, ti)
                 ej = _sum8(ej)
-                ti < Int32(3) && (Definitions.@red Vc[js, ti + Int32(1)] += rv1)
-                ti < Int32(3) && (Definitions.@red Vc[js, ti + Int32(4)] += rv2)
-                ti == Int32(0) && (Definitions.@red Ec[js] += ej)
+                ti < Int32(3) && rv1 != zero(T) && (Definitions.@red Vc[js, ti + Int32(1)] += rv1)
+                ti < Int32(3) && rv2 != zero(T) && (Definitions.@red Vc[js, ti + Int32(4)] += rv2)
+                ti == Int32(0) && ej != zero(T) && (Definitions.@red Ec[js] += ej)
             end
         end
         if VT
-            w64 = Float64(wt)
-            for off in (16, 8, 4, 2, 1)
-                w64 += shfl_down_sync(0xffffffff, w64, off)
-            end
+            w64 = _warp_sum_f64(Float64(wt))
             lane == Int32(0) && w64 != 0.0 && Definitions.@red vtr[1] += w64
         end
         Base.Cartesian.@nexprs 4 c -> begin
@@ -1140,13 +1232,17 @@ function _cluster_pair_kernel_half4!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abs
         if lane < Int32(8)
             Base.Cartesian.@nexprs 4 c -> begin
                 ai = S * Int32(SUPER) + (cbase + Int32(c - 1)) * Int32(8) + lane + Int32(1)
-                Definitions.@red fc[1, ai] += _acc_force(fc, fxi_c)
-                Definitions.@red fc[2, ai] += _acc_force(fc, fyi_c)
-                Definitions.@red fc[3, ai] += _acc_force(fc, fzi_c)
+                fxi_c != zero(T) && (Definitions.@red fc[ai, 1] += _acc_force(fc, fxi_c))
+                fyi_c != zero(T) && (Definitions.@red fc[ai, 2] += _acc_force(fc, fyi_c))
+                fzi_c != zero(T) && (Definitions.@red fc[ai, 3] += _acc_force(fc, fzi_c))
                 if E
-                    Definitions.@red Ec[ai] += ei_c
-                    Definitions.@red Vc[ai, 1] += w1i_c; Definitions.@red Vc[ai, 2] += w2i_c; Definitions.@red Vc[ai, 3] += w3i_c
-                    Definitions.@red Vc[ai, 4] += w4i_c; Definitions.@red Vc[ai, 5] += w5i_c; Definitions.@red Vc[ai, 6] += w6i_c
+                    ei_c != zero(T) && (Definitions.@red Ec[ai] += ei_c)
+                    w1i_c != zero(T) && (Definitions.@red Vc[ai, 1] += w1i_c)
+                    w2i_c != zero(T) && (Definitions.@red Vc[ai, 2] += w2i_c)
+                    w3i_c != zero(T) && (Definitions.@red Vc[ai, 3] += w3i_c)
+                    w4i_c != zero(T) && (Definitions.@red Vc[ai, 4] += w4i_c)
+                    w5i_c != zero(T) && (Definitions.@red Vc[ai, 5] += w5i_c)
+                    w6i_c != zero(T) && (Definitions.@red Vc[ai, 6] += w6i_c)
                 end
             end
         end
@@ -1339,220 +1435,513 @@ end
 
 
 # =========================
-#   v0.9 Stage 2: F32-Shift Razor Direct-Space Pair Kernel & AABB-Guarded 8-Warp Prune
+#   v0.10 Direct-Space Pair Kernel (`T128_reg` 4-Warp + Exact `fast_mask`/`slow_mask` + `LJ_UNIFORM`)
 # =========================
 # Uses packed `posq::CuVector{NTuple{4,Float32}}` (centered `[-L/2, L/2)` coordinates with
-# NaN padding) and the 5-bit periodic image shift `sh ∈ 0..26` already encoded in `cjw`
-# (with sentinel `sh == 27` for periodic wrap on sparse/vapor clusters).
-# Box lengths `(Lx, Ly, Lz)` are stashed in `ssh[28]` so zero box registers stay live across
-# the hot inner loop (`r <= 64, local_bytes == 0` across all LJ models and LJPME dispersion).
-function _cluster_pair_kernel_f32shift!(fc, posq, ts, s6, s12, sci, cjl, m8, xid, masks, counts,
+# NaN padding) and the 5-bit periodic image shift `sh ∈ 0..26` encoded in `cjw` (with sentinel
+# `sh == 27` for periodic wrap on sparse/vapor clusters). `ssh[28]` holds `(0,0,0,0)` for
+# branchless shift lookup and `ssh[29]` holds `(Lx, Ly, Lz, 0)` so zero box registers stay live.
+# 128-thread (`4`-warp) CTAs stride `e += 2` across two `J_4` warp pairs sharing `S`,
+# separate exact per-tile `fast_mask` vs `slow_mask` inline (cutting slow tiles 4.5-5.1x),
+# skip LJ/Disp for warp-uniform zero-LJ `J_4` halves enabled by intra-`C_8` segregation,
+# snap 1-ULP diagonal `dc6` rounding noise in LJPME, and combine `i`-forces via `s_fx/y/z[64,4]`
+# with one `sync_threads()` and `!= 0.0f0` coalesced SoA `fc` atomics (`r=72, local_bytes == 0`).
+
+@inline function _compute_slow_mask_f32(imask::UInt32, ent::UInt32, cj::Int32, sh_id::Int32,
+                                        S::Int32, wj::Int32, lane::Int32, e::Int32,
+                                        xid, masks)
+    hasx = (ent & UInt32(1)) != UInt32(0)
+    offdiag = (cj >> Int32(3)) != S
+    if !hasx && offdiag && (sh_id < Int32(27))
+        return UInt32(0)
+    end
+    sh_id == Int32(27) && return imask
+    sm = offdiag ? UInt32(0) : (UInt32(1) << (cj & Int32(7)))
+    if hasx
+        @inbounds xb = (xid[e] - Int32(1)) * Int32(8)
+        wmask64 = (wj == Int32(0)) ? UInt64(0x0f0f0f0f0f0f0f0f) : UInt64(0xf0f0f0f0f0f0f0f0)
+        has_ex = (lane < Int32(8)) ? ((@inbounds masks[xb + lane + Int32(1)] & wmask64) != UInt64(0)) : false
+        sm |= vote_ballot_sync(0xffffffff, has_ex) & UInt32(0xff)
+    end
+    return imask & sm
+end
+
+# Coulomb-first lean slow-path evaluator (1-register Horner, supports all 7 `LJK` modes,
+# exclusions, `DISP`, `VDWMOD ∈ {0,1,2}`, `SAME_RC`, `FAST`, and `E_SC` scalar energy).
+@inline function _f32_eval_slow(r2::Float32, rinv::Float32, qi::Float32, qj::Float32, excluded::Bool,
+                                ii::Int32, ti_off::Int32, tyj::Int32,
+                                c6_u::Float32, c12_u::Float32, lj_u::NTuple{4,Float32},
+                                a6j::Float32, a12j::Float32, hsj::Float32, e4j::Float32,
+                                mix4e::Float32, mixf2::Float32, mixsh::Float32,
+                                lrc2u::Float32, irc6::Float32,
+                                sljp2, sljp4, ljp, sli, sab, ss6, ss6t,
+                                coul::CP, disp::DPL, ljsw::LJSW,
+                                vlj::Val{LJK}, vljx::Val{LJEXCL}, vc::Val{COUL}, vd::Val{DISP},
+                                vsh::Val{SHIFT}, vsljp2::Val{SLJP2}, vpc::Val{PREFOLD_C},
+                                vp6::Val{PREFOLD_LJ6}, vp12::Val{PREFOLD_LJ12},
+                                vsame::Val{SAME_RC}, vfast::Val{FAST},
+                                vesc::Val{E_SC}) where {CP,DPL,LJSW,LJK,LJEXCL,COUL,DISP,SHIFT,SLJP2,PREFOLD_C,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC,FAST,E_SC}
+    ir2 = rinv * rinv
+    f = 0.0f0
+    en = 0.0f0
+    inr_c = COUL ? (r2 < coul.rc2) : false
+    x_c = 0.0f0
+    if COUL
+        x_c = muladd(r2, coul.sx, -1.0f0)
+        pf = poly_eval(coul, coul.pf, x_c, Val(false))
+        r3 = rinv * ir2
+        fx = ifelse(inr_c, ifelse(excluded, -pf, r3 - pf),
+                    ifelse(excluded & coul.has_mesh, -r3, 0.0f0))
+        cq = PREFOLD_C ? (qi * qj) : (coul.C * (qi * qj))
+        f = cq * fx
+        if E_SC
+            pe = poly_eval(coul, coul.pe, x_c, Val(false))
+            ex = ifelse(inr_c, ifelse(excluded, pe, rinv + pe - coul.eshift),
+                        ifelse(excluded & coul.has_mesh, -rinv, 0.0f0))
+            en = cq * ex
+        end
+    end
+    if LJK != LJ_NONE
+        if (LJK == LJ_MIXED) || ((ti_off >= Int32(0)) & (tyj != Int32(0)))
+            exl = LJEXCL & excluded
+            if DISP
+                @inbounds begin
+                    if LJK == LJ_UNIFORM
+                        c6 = lj_u[1]; c12 = c12_u; lrc2 = lj_u[3]; esh = lj_u[4]; c6m = lj_u[1]
+                    elseif LJK == LJ_TABLE_SHARED
+                        idx = ti_off + tyj
+                        if SLJP2
+                            c6, c12 = sljp2[idx]; lrc2 = lrc2u; esh = 0.0f0
+                        else
+                            c6, c12, lrc2, esh = sljp4[idx]
+                        end
+                        c6m = ss6[ii] * ss6t[tyj]
+                    elseif LJK == LJ_TABLE_GLOBAL
+                        c6, c12, lrc2, esh = ljp[ti_off + tyj]
+                        c6m = ss6[ii] * a6j
+                    elseif LJK == LJ_LB_SHARED
+                        hsi, e4i = sli[ii]
+                        sij = hsi + hsj; s2 = sij * sij; s6v = s2 * s2 * s2
+                        c6 = (e4i * e4j) * s6v; c12 = c6 * s6v
+                        c6m = ss6[ii] * a6j; lrc2 = lrc2u
+                        esh = E_SC ? (c12 * irc6 * irc6) : 0.0f0
+                    else
+                        a6i, a12i = sab[ii]
+                        c6 = a6i * a6j; c12 = a12i * a12j
+                        c6m = c6; lrc2 = lrc2u
+                        esh = E_SC ? (c12 * irc6 * irc6) : 0.0f0
+                    end
+                end
+                inr6 = (SAME_RC && COUL) ? inr_c : (r2 < disp.rc2)
+                use = ((SAME_RC && COUL) ? inr_c : (r2 < lrc2)) & !exl
+                if (c6m != 0.0f0) | (c12 != 0.0f0) | (c6 != 0.0f0)
+                    ir6 = ir2 * ir2 * ir2; ir8 = ir6 * ir2
+                    x6 = (SAME_RC && COUL) ? x_c : muladd(r2, disp.sx, -1.0f0)
+                    pf6 = poly_eval(disp, disp.pf, x6, Val(false))
+                    f12 = PREFOLD_LJ12 ? (c12 * ir6 * ir8) : (12.0f0 * c12 * ir6 * ir8)
+                    f += ifelse(use, f12, 0.0f0)
+                    f += ifelse(exl, ifelse(inr6, c6m * pf6, 6.0f0 * c6m * ir8),
+                                ifelse(inr6, -c6m * muladd(6.0f0, ir8, -pf6), 0.0f0))
+                    if E_SC
+                        pe6 = poly_eval(disp, disp.pe, x6, Val(false))
+                        en += ifelse(use, c12 * ir6 * ir6 - esh, 0.0f0)
+                        en += ifelse(exl, ifelse(inr6, c6m * pe6, c6m * ir6),
+                                     ifelse(inr6, -c6m * (ir6 - pe6), 0.0f0))
+                    end
+                    if LJK != LJ_SEPARABLE && LJK != LJ_UNIFORM && (use & inr6)
+                        dc6 = c6 - c6m
+                        if abs(dc6) > 5.0f-7 * c6m
+                            t = clamp((r2 * rinv - disp.rsw) * disp.inv_dw, 0.0f0, 1.0f0)
+                            t2 = t * t; om = 1.0f0 - t
+                            sw = 1.0f0 + (t2 * t) * muladd(t, muladd(-6.0f0, t, 15.0f0), -10.0f0)
+                            dsw = -30.0f0 * t2 * om * om * disp.inv_dw
+                            f += sw * (-6.0f0 * dc6 * ir8) - (dsw * rinv) * (-dc6 * ir6)
+                            E_SC && (en += sw * (-dc6 * ir6))
+                        end
+                    end
+                end
+            elseif !exl
+                if !(SAME_RC && COUL) || inr_c
+                    @inbounds begin
+                        if LJK == LJ_UNIFORM
+                            c6 = c6_u; c12 = c12_u; lrc2 = lj_u[3]; esh = lj_u[4]
+                        elseif LJK == LJ_TABLE_SHARED
+                            idx = ti_off + tyj
+                            if SLJP2
+                                c6, c12 = sljp2[idx]; lrc2 = lrc2u; esh = 0.0f0
+                            else
+                                c6, c12, lrc2, esh = sljp4[idx]
+                            end
+                        elseif LJK == LJ_TABLE_GLOBAL
+                            c6, c12, lrc2, esh = ljp[ti_off + tyj]
+                        elseif LJK == LJ_LB_SHARED
+                            hsi, e4i = sli[ii]
+                            sij = hsi + hsj; s2 = sij * sij; s6v = s2 * s2 * s2
+                            c6 = (e4i * e4j) * s6v; c12 = c6 * s6v; lrc2 = lrc2u
+                            esh = E_SC ? (SHIFT ? (c12 * irc6 - c6) * irc6 : 0.0f0) : 0.0f0
+                        elseif LJK == LJ_SEPARABLE
+                            a6i, a12i = sab[ii]
+                            c6 = a6i * a6j; c12 = a12i * a12j; lrc2 = lrc2u
+                            esh = E_SC ? (SHIFT ? (c12 * irc6 - c6) * irc6 : 0.0f0) : 0.0f0
+                        else
+                            sij = 0.5f0 * (sab[ii][1] + a6j); s2 = sij * sij; s6v = s2 * s2 * s2
+                            c6 = mix4e * s6v; c12 = c6 * s6v; lrc2 = mixf2 * s2; esh = mixsh
+                        end
+                    end
+                    if (SAME_RC && COUL) || (r2 < lrc2)
+                        SWM = _lj_switch_mode(ljsw)
+                        if SWM == 0
+                            ir6 = ir2 * ir2 * ir2
+                            f = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
+                                muladd(muladd(c12, ir6, -c6), ir6 * ir2, f) :
+                                muladd(muladd(12.0f0 * c12, ir6, -6.0f0 * c6), ir6 * ir2, f)
+                            E_SC && (en += muladd(c12, ir6, -c6) * ir6 - esh)
+                        else
+                            flj, elj = pair_force_lj_plain(r2, rinv, ir2, x_c, c6, c12, lrc2, esh,
+                                                           vlj, vc, disp, Val(false), c6, ljsw,
+                                                           vp6, vp12, vsame, vfast, vesc)
+                            f += flj
+                            E_SC && (en += elj)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return f, en
+end
+
+function _cluster_pair_kernel_f32shift!(fc, E_scalar, posq, ts, s6, s12, sci, cjl, m8, xid, masks, counts,
                                         box::Union{NTuple{3,Float32},AbstractVector{Float32}},
-                                        ljp, ntypes::Int32, lrc2u::Float32, irc6::Float32,
+                                        ljp, s6t, lj_u::NTuple{4,Float32}, ntypes::Int32, lrc2u::Float32, irc6::Float32,
                                         coul::CP, disp::DPL, ljsw::LJSW, nsplit_shift::Int32, rp2::Float32,
-                                        vlj::Val{LJK}, vljx::Val{LJEXCL}, vc::Val{COUL}, ::Val{SHIFT},
+                                        vlj::Val{LJK}, vljx::Val{LJEXCL}, vc::Val{COUL}, vsh::Val{SHIFT},
                                         vtr, ::Val{VT}, vd::Val{DISP}, vsame::Val{SAME_RC},
-                                        vfast::Val{FAST}) where {CP,DPL,LJSW,LJK,LJEXCL,COUL,SHIFT,VT,DISP,SAME_RC,FAST}
+                                        vfast::Val{FAST}, ::Val{EM}) where {CP,DPL,LJSW,LJK,LJEXCL,COUL,SHIFT,VT,DISP,SAME_RC,FAST,EM}
+    E_SC = (EM === :scalar)
     SWM = _lj_switch_mode(ljsw)
     PREFOLD_C = FAST && COUL
-    PREFOLD_LJ6 = FAST && !DISP && (SWM != 2) && (LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED)
-    PREFOLD_LJ12 = FAST && (SWM != 2) && (LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED)
+    PREFOLD_LJ6 = FAST && !E_SC && !DISP && (SWM != 2) && (LJK == LJ_UNIFORM || LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED)
+    PREFOLD_LJ12 = FAST && !E_SC && (SWM != 2) && (LJK == LJ_UNIFORM || LJK == LJ_SEPARABLE || LJK == LJ_TABLE_SHARED)
+    SLJP2 = FAST && !E_SC && SAME_RC && COUL && (SWM != 2) && (LJK == LJ_TABLE_SHARED)
+    NEED_SS6_TAB = DISP && (LJK == LJ_TABLE_SHARED)
+    NEED_SS6_GLB = DISP && (LJK == LJ_TABLE_GLOBAL || LJK == LJ_LB_SHARED)
+    NEED_SAB = (LJK == LJ_SEPARABLE || LJK == LJ_MIXED)
+    NEED_TYJ = (LJK != LJ_NONE && LJK != LJ_MIXED)
+    NEED_STB = NEED_TYJ
+
     S = blockIdx().x - Int32(1)
     part = blockIdx().y - Int32(1)
-    @inbounds (S >= counts[CL_NS] || counts[CL_ERR] != Int32(0)) && return
-    tid = threadIdx().x - Int32(1)
-    ti = tid & Int32(7); tj = tid >> Int32(3); w = tid >> Int32(5); lane = tid & Int32(31)
+    @inbounds begin
+        (S >= counts[CL_NS] || counts[CL_ERR] != Int32(0)) && return
+        e0 = sci[S + Int32(1)]
+        ne = sci[S + Int32(2)] - e0
+    end
+    ea = e0 + ((ne * part) >> nsplit_shift)
+    eb = e0 + ((ne * (part + Int32(1))) >> nsplit_shift)
+    ea >= eb && return
 
-    sxq  = CuStaticSharedArray(NTuple{4,Float32}, SUPER)
-    sab  = CuStaticSharedArray(NTuple{2,Float32}, (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || DISP) ? SUPER : 1)
-    stb  = CuStaticSharedArray(Int32, (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL) ? SUPER : 1)
-    sljp = CuStaticSharedArray(NTuple{4,Float32}, LJK == LJ_TABLE_SHARED ? MAX_SHARED_TABLE : 1)
-    slb  = CuStaticSharedArray(NTuple{2,Float32}, LJK == LJ_LB_SHARED ? MAX_LB_TYPES : 1)
-    sli  = CuStaticSharedArray(NTuple{2,Float32}, LJK == LJ_LB_SHARED ? SUPER : 1)
-    ssh  = CuStaticSharedArray(NTuple{4,Float32}, 28)
+    tid = threadIdx().x - Int32(1)
+    wid = tid >> Int32(5); lane = tid & Int32(31)
+    ti = lane & Int32(7); tj_loc = lane >> Int32(3)
+    wp = wid >> Int32(1); wj = wid & Int32(1)
+    tj = (wj << Int32(2)) + tj_loc
+
+    sxq   = CuStaticSharedArray(NTuple{4,Float32}, SUPER)
+    sab   = CuStaticSharedArray(NTuple{2,Float32}, NEED_SAB ? SUPER : 1)
+    ss6   = CuStaticSharedArray(Float32, (NEED_SS6_TAB || NEED_SS6_GLB) ? SUPER : 1)
+    ss6t  = CuStaticSharedArray(Float32, NEED_SS6_TAB ? 16 : 1)
+    stb   = CuStaticSharedArray(Int32, NEED_STB ? SUPER : 1)
+    sljp2 = CuStaticSharedArray(NTuple{2,Float32}, SLJP2 ? MAX_SHARED_TABLE : 1)
+    sljp4 = CuStaticSharedArray(NTuple{4,Float32}, (LJK == LJ_TABLE_SHARED && !SLJP2) ? MAX_SHARED_TABLE : 1)
+    slb   = CuStaticSharedArray(NTuple{2,Float32}, LJK == LJ_LB_SHARED ? MAX_LB_TYPES : 1)
+    sli   = CuStaticSharedArray(NTuple{2,Float32}, LJK == LJ_LB_SHARED ? SUPER : 1)
+    ssh   = CuStaticSharedArray(NTuple{4,Float32}, 29)
+    s_fx  = CuStaticSharedArray(Float32, (SUPER, 4))
+    s_fy  = CuStaticSharedArray(Float32, (SUPER, 4))
+    s_fz  = CuStaticSharedArray(Float32, (SUPER, 4))
+
     posq = CUDA.Const(posq); ts = CUDA.Const(ts); s6 = CUDA.Const(s6); s12 = CUDA.Const(s12)
-    ljp = CUDA.Const(ljp); cjl = CUDA.Const(cjl); m8 = CUDA.Const(m8); masks = CUDA.Const(masks); xid = CUDA.Const(xid)
+    ljp = CUDA.Const(ljp); s6t = CUDA.Const(s6t); cjl = CUDA.Const(cjl); m8 = CUDA.Const(m8)
+    masks = CUDA.Const(masks); xid = CUDA.Const(xid)
 
     @inbounds begin
-        if tid < Int32(28)
+        if tid < Int32(29)
             Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
-            ssh[tid + Int32(1)] = tid < Int32(27) ? _shift_vec(tid, Lx, Ly, Lz) : (0.0f0, 0.0f0, 0.0f0, 0.0f0)
+            ssh[tid + Int32(1)] = tid < Int32(27) ? _shift_vec(tid, Lx, Ly, Lz) :
+                                  (tid == Int32(27) ? (0.0f0, 0.0f0, 0.0f0, 0.0f0) : (Lx, Ly, Lz, 0.0f0))
         end
-        a = S * Int32(SUPER) + tid + Int32(1)
-        pq = posq[a]
-        sxq[tid + Int32(1)] = (pq[1], pq[2], pq[3], PREFOLD_C ? coul.C * pq[4] : pq[4])
-        if LJK == LJ_SEPARABLE
-            sab[tid + Int32(1)] = (PREFOLD_LJ6 ? 6.0f0 * s6[a] : s6[a], PREFOLD_LJ12 ? 12.0f0 * s12[a] : s12[a])
-        elseif LJK == LJ_MIXED
-            sab[tid + Int32(1)] = (s6[a], s12[a])
-        elseif DISP
-            sab[tid + Int32(1)] = (s6[a], 0.0f0)
+        if tid < Int32(SUPER)
+            a = S * Int32(SUPER) + tid + Int32(1)
+            pq = posq[a]
+            sxq[tid + Int32(1)] = (pq[1], pq[2], pq[3], PREFOLD_C ? coul.C * pq[4] : pq[4])
+            if NEED_STB
+                ty_a = ts[a]
+                if LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL
+                    stb[tid + Int32(1)] = ty_a != Int32(0) ? (ty_a - Int32(1)) * ntypes : Int32(-1)
+                else
+                    stb[tid + Int32(1)] = ty_a != Int32(0) ? Int32(0) : Int32(-1)
+                end
+            end
+            if LJK == LJ_SEPARABLE
+                sab[tid + Int32(1)] = (PREFOLD_LJ6 ? 6.0f0 * s6[a] : s6[a], PREFOLD_LJ12 ? 12.0f0 * s12[a] : s12[a])
+            elseif LJK == LJ_MIXED
+                sab[tid + Int32(1)] = (s6[a], s12[a])
+            end
+            (NEED_SS6_TAB || NEED_SS6_GLB) && (ss6[tid + Int32(1)] = s6[a])
+            if LJK == LJ_LB_SHARED
+                ty_a = ts[a]
+                if ty_a != Int32(0)
+                    lia = ljp[ty_a]
+                    sli[tid + Int32(1)] = (0.5f0 * lia[1], lia[2])
+                else
+                    sli[tid + Int32(1)] = (0.0f0, 0.0f0)
+                end
+            end
         end
         mix4e, _, mixf2, mixsh = LJK == LJ_MIXED ? ljp[1] : (0.0f0, 0.0f0, 0.0f0, 0.0f0)
-        (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL) && (stb[tid + Int32(1)] = (ts[a] - Int32(1)) * ntypes)
         if LJK == LJ_TABLE_SHARED
             k = tid + Int32(1)
-            while k <= ntypes * ntypes
-                if PREFOLD_LJ6 || PREFOLD_LJ12
-                    c6e, c12e, rc2e, eshe = ljp[k]
-                    sljp[k] = (PREFOLD_LJ6 ? 6.0f0 * c6e : c6e, PREFOLD_LJ12 ? 12.0f0 * c12e : c12e, rc2e, eshe)
+            nn = ntypes * ntypes
+            while k <= nn
+                c6e, c12e, rc2e, eshe = ljp[k]
+                if SLJP2
+                    sljp2[k] = (PREFOLD_LJ6 ? 6.0f0 * c6e : c6e, PREFOLD_LJ12 ? 12.0f0 * c12e : c12e)
+                elseif PREFOLD_LJ6 || PREFOLD_LJ12
+                    sljp4[k] = (PREFOLD_LJ6 ? 6.0f0 * c6e : c6e, PREFOLD_LJ12 ? 12.0f0 * c12e : c12e, rc2e, eshe)
                 else
-                    sljp[k] = ljp[k]
+                    sljp4[k] = (c6e, c12e, rc2e, eshe)
                 end
-                k += Int32(SUPER)
+                k += Int32(2 * SUPER)
+            end
+            if NEED_SS6_TAB && tid < ntypes
+                ss6t[tid + Int32(1)] = s6t[tid + Int32(1)]
             end
         elseif LJK == LJ_LB_SHARED
-            lia = ljp[ts[a]]
-            sli[tid + Int32(1)] = (0.5f0 * lia[1], lia[2])
             k = tid + Int32(1)
             while k <= ntypes
                 lk = ljp[k]
                 slb[k] = (0.5f0 * lk[1], lk[2])
-                k += Int32(SUPER)
+                k += Int32(2 * SUPER)
             end
         end
-        sync_threads()
+    end
+    sync_threads()
 
-        Base.Cartesian.@nexprs 8 c -> (fxi_c = 0.0f0; fyi_c = 0.0f0; fzi_c = 0.0f0)
-        wt = 0.0f0
-        e0 = sci[S + Int32(1)]; ne = sci[S + Int32(2)] - e0
-        ea = e0 + ((ne * part) >> nsplit_shift)
-        eb = e0 + ((ne * (part + Int32(1))) >> nsplit_shift)
-        S8 = S * Int32(8)
-        rp2_fast = SAME_RC ? coul.rc2 : rp2
-        for e in (ea + Int32(1)):eb
-            imask = UInt32(m8[Int32(2) * e - Int32(1) + w])
-            imask == UInt32(0) && continue
-            ent = cjl[e]
-            cj = Int32(ent >> Int32(6))
-            sh_id = Int32((ent >> Int32(1)) & UInt32(31))
-            hasx = (ent & UInt32(1)) != UInt32(0)
-            offdiag = (cj >> Int32(3)) != S
-            sh = ssh[sh_id + Int32(1)]
-            js = cj * Int32(CLUSTER) + tj + Int32(1)
-            jpq = posq[js]
-            xj = jpq[1] + sh[1]; yj = jpq[2] + sh[2]; zj = jpq[3] + sh[3]; qj = jpq[4]
-            tyj = (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL || LJK == LJ_LB_SHARED) ? ts[js] : Int32(0)
-            hsj, e4j = LJK == LJ_LB_SHARED ? slb[tyj] : (0.0f0, 0.0f0)
-            a6j = (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || DISP) ? s6[js] : 0.0f0
-            a12j = LJK == LJ_SEPARABLE ? s12[js] : 0.0f0
-            fjx = 0.0f0; fjy = 0.0f0; fjz = 0.0f0
+    c6_u = PREFOLD_LJ6 ? 6.0f0 * lj_u[1] : lj_u[1]
+    c12_u = PREFOLD_LJ12 ? 12.0f0 * lj_u[2] : lj_u[2]
+    c6m_u = lj_u[1]
+    rp2_fast = (SAME_RC && COUL) ? coul.rc2 : rp2
+    Base.Cartesian.@nexprs 8 c -> (fxi_c = 0.0f0; fyi_c = 0.0f0; fzi_c = 0.0f0)
+    e_acc = 0.0
+    wt_acc = 0.0
 
-            if !hasx && offdiag && (sh_id < Int32(27))
-                Base.Cartesian.@nexprs 8 c -> begin
-                    if ((imask >> (c - 1)) & UInt32(1)) != UInt32(0)
-                        ii = Int32((c - 1) * 8) + ti + Int32(1)
+    @inbounds begin
+        e = ea + Int32(1) + wp
+        while e <= eb
+            imask = UInt32(m8[Int32(2) * e - Int32(1) + wj])
+            if imask != UInt32(0)
+                ent = cjl[e]
+                cj = Int32(ent >> Int32(6))
+                sh_id = Int32((ent >> Int32(1)) & UInt32(31))
+                js = cj * Int32(CLUSTER) + tj + Int32(1)
+                jpq = posq[js]
+                sh = ssh[sh_id + Int32(1)]
+                tyj = NEED_TYJ ? ts[js] : Int32(0)
+                sm = _compute_slow_mask_f32(imask, ent, cj, sh_id, S, wj, lane, e, xid, masks)
+                fmask = imask & (~sm)
+
+                xj = jpq[1] + sh[1]; yj = jpq[2] + sh[2]; zj = jpq[3] + sh[3]; qj = jpq[4]
+                a6j = (NEED_SAB || NEED_SS6_GLB) ? s6[js] : 0.0f0
+                a12j = (LJK == LJ_SEPARABLE) ? s12[js] : 0.0f0
+                hsj, e4j = (LJK == LJ_LB_SHARED && tyj != Int32(0)) ? slb[tyj] : (0.0f0, 0.0f0)
+                fjx = 0.0f0; fjy = 0.0f0; fjz = 0.0f0
+                e_tile = 0.0f0
+                wt_tile = 0.0f0
+
+                if fmask != UInt32(0)
+                    Base.Cartesian.@nexprs 8 c -> begin
+                        if ((fmask >> (c - 1)) & UInt32(1)) != UInt32(0)
+                            ii = Int32((c - 1) * 8) + ti + Int32(1)
+                            xi, yi, zi, qi = sxq[ii]
+                            dx = xi - xj; dy = yi - yj; dz = zi - zj
+                            r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
+                            if r2 < rp2_fast
+                                rinv = FAST ? _rsqrt_ftz(r2) : CUDA.rsqrt(r2)
+                                ir2 = rinv * rinv
+                                f = 0.0f0; en = 0.0f0; x_c = 0.0f0
+                                if COUL && (SAME_RC || r2 < coul.rc2)
+                                    x_c = muladd(r2, coul.sx, -1.0f0)
+                                    pf = poly_eval(coul, coul.pf, x_c, Val(FAST))
+                                    cq = PREFOLD_C ? (qi * qj) : (coul.C * (qi * qj))
+                                    f = cq * muladd(rinv, ir2, -pf)
+                                    if E_SC
+                                        pe = poly_eval(coul, coul.pe, x_c, Val(FAST))
+                                        en = cq * (rinv + pe - coul.eshift)
+                                    end
+                                end
+                                if LJK != LJ_NONE
+                                    ti_off = NEED_STB ? stb[ii] : Int32(0)
+                                    if (LJK == LJ_MIXED) || ((ti_off >= Int32(0)) & (tyj != Int32(0)))
+                                        if !E_SC && LJK == LJ_UNIFORM && SWM == 0 && ((SAME_RC && COUL) || !COUL)
+                                            if (SAME_RC && COUL) || (r2 < lj_u[3])
+                                                ir6 = ir2 * ir2 * ir2
+                                                if DISP
+                                                    ir8 = ir6 * ir2
+                                                    x6 = (SAME_RC && COUL) ? x_c : muladd(r2, disp.sx, -1.0f0)
+                                                    pf6 = poly_eval(disp, disp.pf, x6, Val(FAST))
+                                                    f = muladd(c12_u * ir6, ir8, muladd(-c6m_u, muladd(6.0f0, ir8, -pf6), f))
+                                                else
+                                                    f = muladd(muladd(c12_u, ir6, -c6_u), ir6 * ir2, f)
+                                                end
+                                            end
+                                        elseif !E_SC && SLJP2 && SWM == 0
+                                            c6, c12 = sljp2[ti_off + tyj]
+                                            ir6 = ir2 * ir2 * ir2
+                                            if DISP
+                                                c6m = ss6[ii] * ss6t[tyj]
+                                                ir8 = ir6 * ir2
+                                                pf6 = poly_eval(disp, disp.pf, x_c, Val(FAST))
+                                                f = muladd(c12 * ir6, ir8, muladd(-c6m, muladd(6.0f0, ir8, -pf6), f))
+                                                dc6 = c6 - c6m
+                                                if abs(dc6) > 5.0f-7 * c6m
+                                                    t = clamp((r2 * rinv - disp.rsw) * disp.inv_dw, 0.0f0, 1.0f0)
+                                                    t2 = t * t; om = 1.0f0 - t
+                                                    sw = 1.0f0 + (t2 * t) * muladd(t, muladd(-6.0f0, t, 15.0f0), -10.0f0)
+                                                    dsw = -30.0f0 * t2 * om * om * disp.inv_dw
+                                                    f += sw * (-6.0f0 * dc6 * ir8) - (dsw * rinv) * (-dc6 * ir6)
+                                                end
+                                            else
+                                                f = muladd(muladd(c12, ir6, -c6), ir6 * ir2, f)
+                                            end
+                                        else
+                                            c6 = 0.0f0; c12 = 0.0f0; lrc2 = lrc2u; esh = 0.0f0; c6m = 0.0f0
+                                            if LJK == LJ_UNIFORM
+                                                c6 = c6_u; c12 = c12_u; lrc2 = lj_u[3]; esh = lj_u[4]; c6m = c6m_u
+                                            elseif LJK == LJ_TABLE_SHARED
+                                                if SLJP2
+                                                    c6, c12 = sljp2[ti_off + tyj]
+                                                else
+                                                    c6, c12, lrc2, esh = sljp4[ti_off + tyj]
+                                                end
+                                                c6m = DISP ? (ss6[ii] * ss6t[tyj]) : c6
+                                            elseif LJK == LJ_TABLE_GLOBAL
+                                                c6, c12, lrc2, esh = ljp[ti_off + tyj]
+                                                c6m = DISP ? (ss6[ii] * a6j) : c6
+                                            elseif LJK == LJ_LB_SHARED
+                                                hsi, e4i = sli[ii]
+                                                sij = hsi + hsj; s2 = sij * sij; s6v = s2 * s2 * s2
+                                                c6 = (e4i * e4j) * s6v; c12 = c6 * s6v
+                                                c6m = DISP ? (ss6[ii] * a6j) : c6
+                                                esh = E_SC ? (DISP ? c12 * irc6 * irc6 : (SHIFT ? (c12 * irc6 - c6) * irc6 : 0.0f0)) : 0.0f0
+                                            elseif LJK == LJ_SEPARABLE
+                                                a6i, a12i = sab[ii]
+                                                c6 = a6i * a6j; c12 = a12i * a12j; c6m = c6
+                                                esh = E_SC ? (DISP ? c12 * irc6 * irc6 : (SHIFT ? (c12 * irc6 - c6) * irc6 : 0.0f0)) : 0.0f0
+                                            else
+                                                sij = 0.5f0 * (sab[ii][1] + a6j); s2 = sij * sij; s6v = s2 * s2 * s2
+                                                c6 = mix4e * s6v; c12 = c6 * s6v; lrc2 = mixf2 * s2; esh = mixsh; c6m = c6
+                                            end
+                                            flj, elj = pair_force_lj_plain(r2, rinv, ir2, x_c, c6, c12, lrc2, esh,
+                                                                           vlj, vc, disp, vd, c6m, ljsw,
+                                                                           Val(PREFOLD_LJ6), Val(PREFOLD_LJ12),
+                                                                           vsame, vfast, Val(E_SC))
+                                            f += flj
+                                            E_SC && (en += elj)
+                                        end
+                                    end
+                                end
+                                E_SC && (e_tile += en)
+                                VT && (wt_tile = muladd(f, r2, wt_tile))
+                                fxp = f * dx; fyp = f * dy; fzp = f * dz
+                                fxi_c += fxp; fyi_c += fyp; fzi_c += fzp
+                                fjx -= fxp; fjy -= fyp; fjz -= fzp
+                            end
+                        end
+                    end
+                end
+
+                if sm != UInt32(0)
+                    # Reload `ent` from L1 so zero extra registers stay live across `fmask`.
+                    ent2 = cjl[e]
+                    cj2 = Int32(ent2 >> Int32(6))
+                    sh2 = Int32((ent2 >> Int32(1)) & UInt32(31))
+                    hasx2 = (ent2 & UInt32(1)) != UInt32(0)
+                    xb = hasx2 ? (xid[e] - Int32(1)) * Int32(8) : Int32(0)
+                    S8 = S * Int32(8)
+                    while sm != UInt32(0)
+                        c0 = unsafe_trunc(Int32, trailing_zeros(sm))
+                        sm &= sm - UInt32(1)
+                        ii = (c0 << Int32(3)) + ti + Int32(1)
                         xi, yi, zi, qi = sxq[ii]
                         dx = xi - xj; dy = yi - yj; dz = zi - zj
+                        if sh2 == Int32(27)
+                            bx, by, bz, _ = ssh[29]
+                            dx = muladd(-bx, round(dx / bx), dx)
+                            dy = muladd(-by, round(dy / by), dy)
+                            dz = muladd(-bz, round(dz / bz), dz)
+                        end
                         r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
-                        if r2 < rp2_fast
+                        ok = ((cj2 != S8 + c0) | (tj > ti)) & (r2 < Inf32)
+                        excluded = hasx2 ? (((masks[xb + c0 + Int32(1)] >> (ti * Int32(8) + tj)) & UInt64(1)) != UInt64(0)) : false
+                        if ok & ((r2 < rp2) | excluded)
                             rinv = FAST ? _rsqrt_ftz(r2) : CUDA.rsqrt(r2)
-                            if LJK == LJ_TABLE_SHARED
-                                c6, c12, lrc2, _ = sljp[stb[ii] + tyj]
-                                c6m = DISP ? sab[ii][1] * a6j : c6
-                            elseif LJK == LJ_TABLE_GLOBAL
-                                c6, c12, lrc2, _ = ljp[stb[ii] + tyj]
-                                c6m = DISP ? sab[ii][1] * a6j : c6
-                            elseif LJK == LJ_LB_SHARED
-                                hsi, e4i = sli[ii]
-                                sij = hsi + hsj
-                                s2 = sij * sij; s6v = s2 * s2 * s2
-                                e4 = e4i * e4j
-                                c6 = e4 * s6v; c12 = c6 * s6v
-                                lrc2 = lrc2u
-                                c6m = DISP ? sab[ii][1] * a6j : c6
-                            elseif LJK == LJ_SEPARABLE
-                                a6i, a12i = sab[ii]
-                                c6 = a6i * a6j; c12 = a12i * a12j; lrc2 = lrc2u; c6m = c6
-                            elseif LJK == LJ_MIXED
-                                sij = 0.5f0 * (sab[ii][1] + a6j); s2 = sij * sij; s6v = s2 * s2 * s2
-                                c6 = mix4e * s6v; c12 = c6 * s6v; lrc2 = mixf2 * s2; c6m = c6
-                            else
-                                c6 = 0.0f0; c12 = 0.0f0; lrc2 = 0.0f0; c6m = 0.0f0
-                            end
-                            f = pair_force_plain(r2, rinv, qi, qj, c6, c12, lrc2, coul, vlj, vc, disp, vd,
-                                                 c6m, ljsw, Val(PREFOLD_C), Val(PREFOLD_LJ6), Val(PREFOLD_LJ12),
-                                                 vsame, vfast)
-                            VT && (wt = muladd(f, r2, wt))
+                            ti_off = NEED_STB ? stb[ii] : Int32(-1)
+                            f, en = _f32_eval_slow(r2, rinv, qi, qj, excluded, ii, ti_off, tyj,
+                                                   c6_u, c12_u, lj_u, a6j, a12j, hsj, e4j,
+                                                   mix4e, mixf2, mixsh, lrc2u, irc6,
+                                                   sljp2, sljp4, ljp, sli, sab, ss6, ss6t,
+                                                   coul, disp, ljsw, vlj, vljx, vc, vd, vsh,
+                                                   Val(SLJP2), Val(PREFOLD_C), Val(PREFOLD_LJ6),
+                                                   Val(PREFOLD_LJ12), vsame, vfast, Val(E_SC))
+                            E_SC && (e_tile += en)
+                            VT && (wt_tile = muladd(f, r2, wt_tile))
                             fxp = f * dx; fyp = f * dy; fzp = f * dz
-                            fxi_c += fxp; fyi_c += fyp; fzi_c += fzp
+                            Base.Cartesian.@nif 8 d -> (c0 == Int32(d - 1)) d -> (fxi_d += fxp; fyi_d += fyp; fzi_d += fzp)
                             fjx -= fxp; fjy -= fyp; fjz -= fzp
                         end
                     end
                 end
-            else
-                xb = hasx ? (xid[e] - Int32(1)) * Int32(8) : Int32(0)
-                while imask != UInt32(0)
-                    c0 = unsafe_trunc(Int32, trailing_zeros(imask))
-                    imask &= imask - UInt32(1)
-                    ii = c0 * Int32(8) + ti + Int32(1)
-                    xi, yi, zi, qi = sxq[ii]
-                    dx = xi - xj; dy = yi - yj; dz = zi - zj
-                    if sh_id == Int32(27)
-                        bx, by, bz = Definitions.box_lengths(box, Val(3))
-                        dx -= ifelse(dx > 0.5f0 * bx, bx, ifelse(dx < -0.5f0 * bx, -bx, 0.0f0))
-                        dy -= ifelse(dy > 0.5f0 * by, by, ifelse(dy < -0.5f0 * by, -by, 0.0f0))
-                        dz -= ifelse(dz > 0.5f0 * bz, bz, ifelse(dz < -0.5f0 * bz, -bz, 0.0f0))
-                    end
-                    r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
-                    ok = ((cj != S8 + c0) | (tj > ti)) & (r2 < Inf32)
-                    excluded = hasx ? (((masks[xb + c0 + Int32(1)] >> (ti * Int32(8) + tj)) & UInt64(1)) != UInt64(0)) : false
-                    if ok & ((r2 < rp2) | excluded)
-                        rinv = FAST ? _rsqrt_ftz(r2) : CUDA.rsqrt(r2)
-                        qq = COUL ? qi * qj : 0.0f0
-                        if LJK == LJ_TABLE_SHARED
-                            c6, c12, lrc2, esh = sljp[stb[ii] + tyj]
-                            c6m = DISP ? sab[ii][1] * a6j : c6
-                        elseif LJK == LJ_TABLE_GLOBAL
-                            c6, c12, lrc2, esh = ljp[stb[ii] + tyj]
-                            c6m = DISP ? sab[ii][1] * a6j : c6
-                        elseif LJK == LJ_LB_SHARED
-                            hsi, e4i = sli[ii]
-                            sij = hsi + hsj
-                            s2 = sij * sij; s6v = s2 * s2 * s2
-                            e4 = e4i * e4j
-                            c6 = e4 * s6v; c12 = c6 * s6v
-                            lrc2 = lrc2u; esh = 0.0f0
-                            c6m = DISP ? sab[ii][1] * a6j : c6
-                        elseif LJK == LJ_SEPARABLE
-                            a6i, a12i = sab[ii]
-                            c6 = a6i * a6j; c12 = a12i * a12j; lrc2 = lrc2u; esh = 0.0f0; c6m = c6
-                        elseif LJK == LJ_MIXED
-                            sij = 0.5f0 * (sab[ii][1] + a6j); s2 = sij * sij; s6v = s2 * s2 * s2
-                            c6 = mix4e * s6v; c12 = c6 * s6v; lrc2 = mixf2 * s2; esh = mixsh; c6m = c6
-                        else
-                            c6 = 0.0f0; c12 = 0.0f0; lrc2 = 0.0f0; esh = 0.0f0; c6m = 0.0f0
-                        end
-                        f, _ = pair_force(r2, rinv, qq, c6, c12, lrc2, esh, excluded, coul, vlj, vljx, vc, Val(false),
-                                          disp, vd, c6m, ljsw, Val(PREFOLD_C), Val(PREFOLD_LJ6), Val(PREFOLD_LJ12),
-                                          vsame, vfast)
-                        VT && (wt = muladd(f, r2, wt))
-                        fxp = f * dx; fyp = f * dy; fzp = f * dz
-                        Base.Cartesian.@nif 8 d -> (c0 == Int32(d - 1)) d -> (fxi_d += fxp; fyi_d += fyp; fzi_d += fzp)
-                        fjx -= fxp; fjy -= fyp; fjz -= fzp
-                    end
+
+                E_SC && (e_acc += Float64(e_tile))
+                VT && (wt_acc += Float64(wt_tile))
+                r = _reduce3(fjx, fjy, fjz, ti)
+                if (ti < Int32(3)) & (r != 0.0f0)
+                    Definitions.@red fc[js, ti + Int32(1)] += _acc_force(fc, r)
                 end
             end
-            r = _reduce3(fjx, fjy, fjz, ti)
-            ti < Int32(3) && (Definitions.@red fc[ti + Int32(1), js] += _acc_force(fc, r))
+            e += Int32(2)
+        end
+
+        if E_SC
+            e64 = _warp_sum_f64(e_acc)
+            lane == Int32(0) && e64 != 0.0 && (Definitions.@red E_scalar[1] += e64)
         end
         if VT
-            w64 = Float64(wt)
-            for off in (16, 8, 4, 2, 1)
-                w64 += shfl_down_sync(0xffffffff, w64, off)
-            end
-            lane == Int32(0) && w64 != 0.0 && Definitions.@red vtr[1] += w64
+            w64 = _warp_sum_f64(wt_acc)
+            lane == Int32(0) && w64 != 0.0 && (Definitions.@red vtr[1] += w64)
         end
+
         Base.Cartesian.@nexprs 8 c -> begin
             fxi_c = _reduce_i(fxi_c); fyi_c = _reduce_i(fyi_c); fzi_c = _reduce_i(fzi_c)
         end
         if lane < Int32(8)
             Base.Cartesian.@nexprs 8 c -> begin
-                ai = S * Int32(SUPER) + Int32((c - 1) * 8) + lane + Int32(1)
-                Definitions.@red fc[1, ai] += _acc_force(fc, fxi_c)
-                Definitions.@red fc[2, ai] += _acc_force(fc, fyi_c)
-                Definitions.@red fc[3, ai] += _acc_force(fc, fzi_c)
+                ii = Int32((c - 1) * 8) + lane + Int32(1)
+                s_fx[ii, wid + Int32(1)] = fxi_c
+                s_fy[ii, wid + Int32(1)] = fyi_c
+                s_fz[ii, wid + Int32(1)] = fzi_c
             end
+        end
+        sync_threads()
+        if tid < Int32(SUPER)
+            ai = S * Int32(SUPER) + tid + Int32(1)
+            fx_t = (s_fx[tid + Int32(1), 1] + s_fx[tid + Int32(1), 2]) + (s_fx[tid + Int32(1), 3] + s_fx[tid + Int32(1), 4])
+            fy_t = (s_fy[tid + Int32(1), 1] + s_fy[tid + Int32(1), 2]) + (s_fy[tid + Int32(1), 3] + s_fy[tid + Int32(1), 4])
+            fz_t = (s_fz[tid + Int32(1), 1] + s_fz[tid + Int32(1), 2]) + (s_fz[tid + Int32(1), 3] + s_fz[tid + Int32(1), 4])
+            fx_t != 0.0f0 && (Definitions.@red fc[ai, 1] += _acc_force(fc, fx_t))
+            fy_t != 0.0f0 && (Definitions.@red fc[ai, 2] += _acc_force(fc, fy_t))
+            fz_t != 0.0f0 && (Definitions.@red fc[ai, 3] += _acc_force(fc, fz_t))
         end
     end
     return

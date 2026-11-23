@@ -384,7 +384,7 @@ end
                     e += ifelse(use, c12 * ir6 * ir6 - esh, zero(T))
                     e += ifelse(exl, ifelse(inr6, c6m * pe6, c6m * ir6), ifelse(inr6, -c6m * (ir6 - pe6), zero(T)))
                 end
-                if LJK != LJ_SEPARABLE
+                if LJK != LJ_SEPARABLE && LJK != LJ_UNIFORM
                     dc6 = c6 - c6m
                     if dc6 != zero(T)
                         t = clamp((r2 * rinv - disp.rsw) * disp.inv_dw, zero(T), one(T))
@@ -482,7 +482,7 @@ end
                 f12 = PREFOLD_LJ12 ? (c12 * ir6 * ir8) : (T(12) * c12 * ir6 * ir8)
                 f = SAME_RC ? muladd(f12, one(T), -c6m * muladd(T(6), ir8, -pf6)) :
                     (ifelse(r2 < lrc2, f12, zero(T)) + ifelse(r2 < disp.rc2, -c6m * muladd(T(6), ir8, -pf6), zero(T)))
-                if LJK != LJ_SEPARABLE
+                if LJK != LJ_SEPARABLE && LJK != LJ_UNIFORM
                     dc6 = c6 - c6m
                     if dc6 != zero(T)
                         t = clamp((r2 * rinv - disp.rsw) * disp.inv_dw, zero(T), one(T))
@@ -531,6 +531,90 @@ end
         f = muladd(cq, fx, f)
     end
     return f
+end
+
+# LJ/dispersion-only force (and optional scalar energy) for non-excluded active LJ pairs,
+# sharing `rinv`, `rinv2`, and (when `SAME_RC && COUL`) `x_c` already computed for Coulomb.
+@inline function pair_force_lj_plain(r2::T, rinv::T, rinv2::T, x_c::T, c6::T, c12::T, lrc2::T, esh::T,
+                                     ::Val{LJK}, ::Val{COUL}, disp::DispersionPolynomial{T}, ::Val{DISP},
+                                     c6m::T, ljsw::LJClusterSwitch{T,VDWMOD},
+                                     ::Val{PREFOLD_LJ6}, ::Val{PREFOLD_LJ12},
+                                     ::Val{SAME_RC}, ::Val{FAST}, ::Val{E}) where {T,LJK,COUL,DISP,VDWMOD,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC,FAST,E}
+    f = zero(T)
+    en = zero(T)
+    if DISP
+        in_lj = (SAME_RC && COUL) ? true : (r2 < lrc2)
+        in_d = (SAME_RC && COUL) ? true : (r2 < disp.rc2)
+        if (in_lj | in_d) && ((c6m != zero(T)) | (c12 != zero(T)) | (c6 != zero(T)))
+            ir6 = rinv2 * rinv2 * rinv2
+            ir8 = ir6 * rinv2
+            x6 = (SAME_RC && COUL) ? x_c : muladd(r2, disp.sx, -one(T))
+            if in_lj
+                f12 = PREFOLD_LJ12 ? (c12 * ir6 * ir8) : (T(12) * c12 * ir6 * ir8)
+                f += f12
+                E && (en += c12 * ir6 * ir6 - esh)
+            end
+            if in_d
+                pf6 = poly_eval(disp, disp.pf, x6, Val(FAST))
+                f = muladd(-c6m, muladd(T(6), ir8, -pf6), f)
+                if E
+                    pe6 = poly_eval(disp, disp.pe, x6, Val(FAST))
+                    en += -c6m * (ir6 - pe6)
+                end
+            end
+            if LJK != LJ_SEPARABLE && LJK != LJ_UNIFORM && (in_lj & in_d)
+                dc6 = c6 - c6m
+                if dc6 != zero(T)
+                    t = clamp((r2 * rinv - disp.rsw) * disp.inv_dw, zero(T), one(T))
+                    t2 = t * t
+                    sw = one(T) + (t2 * t) * muladd(t, muladd(T(-6), t, T(15)), T(-10))
+                    om = one(T) - t
+                    dsw = T(-30) * t2 * om * om * disp.inv_dw
+                    u0_dc = -dc6 * ir6
+                    f0_dc = -T(6) * dc6 * ir8
+                    f += sw * f0_dc - (dsw * rinv) * u0_dc
+                    E && (en += sw * u0_dc)
+                end
+            end
+        end
+    elseif (SAME_RC && COUL) || (r2 < lrc2)
+        ir6 = rinv2 * rinv2 * rinv2
+        if VDWMOD == 1
+            r = r2 * rinv
+            xs = max(r - ljsw.rsw, zero(T))
+            xs2 = xs * xs; xs3 = xs2 * xs
+            f0 = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
+                 (muladd(c12, ir6, -c6) * ir6 * rinv2) :
+                 ((T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2)
+            df = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
+                 (c12 * muladd(ljsw.B12, xs3, ljsw.A12 * xs2) - c6 * muladd(ljsw.B6, xs3, ljsw.A6 * xs2)) :
+                 (c12 * T(12) * muladd(ljsw.B12, xs3, ljsw.A12 * xs2) - c6 * T(6) * muladd(ljsw.B6, xs3, ljsw.A6 * xs2))
+            f = f0 - df * rinv
+            if E
+                xs4 = xs2 * xs2
+                u0 = c12 * (ir6 * ir6 - ljsw.C12) - c6 * (ir6 - ljsw.C6)
+                du = c12 * T(12) * muladd(ljsw.B12 / T(4), xs4, (ljsw.A12 / T(3)) * xs3) -
+                     c6 * T(6) * muladd(ljsw.B6 / T(4), xs4, (ljsw.A6 / T(3)) * xs3)
+                en = u0 + du
+            end
+        elseif VDWMOD == 2
+            t = clamp((r2 * rinv - ljsw.rsw) * ljsw.inv_d, zero(T), one(T))
+            t2 = t * t
+            sw = one(T) + (t2 * t) * muladd(t, muladd(T(-6), t, T(15)), T(-10))
+            om = one(T) - t
+            dsw = T(-30) * t2 * om * om * ljsw.inv_d
+            f0 = (T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2
+            u0 = (c12 * ir6 - c6) * ir6
+            f = sw * f0 - (dsw * rinv) * u0
+            E && (en = sw * u0)
+        else
+            f = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
+                (muladd(c12, ir6, -c6) * ir6 * rinv2) :
+                ((T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2)
+            E && (en = (c12 * ir6 - c6) * ir6 - esh)
+        end
+    end
+    return f, en
 end
 
 """
