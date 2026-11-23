@@ -2588,6 +2588,7 @@ function _append_mc_energy_step!(graph::CUDA.CuGraph, deps, run, b;
             NL.mark_section!(ws, 1)
             CP.enqueue_build!(eng, r...)
             CP._pack_static!(eng, b.q, b.typ)
+            _validate_static_14!(b)
             @cuda threads=1 blocks=1 _cluster_error_kernel!(ws.state, L.counts)
             features_after_rebuild!(run)
         end
@@ -2776,7 +2777,8 @@ end
 function _append_crescale_virial_step!(graph::CUDA.CuGraph, deps, run, cb;
                                        fast::Bool=false, known::Symbol=:none,
                                        high::Bool=MESH_PRIORITY[],
-                                       skip_drift::Bool=false, defer_kick::Bool=false)
+                                       skip_drift::Bool=false, defer_kick::Bool=false,
+                                       skip_pack::Bool=false)
     CCm = NL.ConditionalCUDA
     eng = cb.eng; is_cm = eng isa CP.CellMatrixEngine; L = is_cm ? nothing : eng.list
     ws = run.neighbors; r = run.r; th = run.thermostat
@@ -2790,6 +2792,8 @@ function _append_crescale_virial_step!(graph::CUDA.CuGraph, deps, run, cb;
     sidebath = RW_BATH_SIDE[] && rw_fast_path(run) && th isa CSVRData
     par_cc = _rw_cc_parallel(run, false, 0)
     cc = par_cc ? _cc_feature(run) : nothing
+    self_pack = !skip_drift && !skip_pack && _can_fuse_posq(run, cb) && _cc_feature(run) === nothing && known !== :build
+    do_skip_pack = skip_pack || self_pack
     hstep = hs ? (ws.state, NL.DN_STEP) : nothing
     if is_cm
         decide = () -> (CP.enqueue_refresh_check!(eng, r..., cb.q); nothing)
@@ -2818,20 +2822,23 @@ function _append_crescale_virial_step!(graph::CUDA.CuGraph, deps, run, cb;
             NL.mark_section!(ws, 1)
             CP.enqueue_build!(eng, r...)
             CP._pack_static!(eng, cb.q, cb.typ)
+            do_skip_pack && CP._pack_coords!(eng, r..., cb.q)
+            _validate_static_14!(cb)
             @cuda threads=1 blocks=1 _cluster_error_kernel!(ws.state, L.counts)
             features_after_rebuild!(run)
         end
         pack1 = () -> begin
             features_position_sample!(run)
-            CP._pack_coords!(eng, r..., cb.q)
+            do_skip_pack || CP._pack_coords!(eng, r..., cb.q)
         end
         prune1 = () -> CP.enqueue_prune!(eng, r...)
         sections = Any[
-            (() -> (enqueue_drift!(run; csvr=!sidebath); dstep()),
+            (() -> (enqueue_drift!(run; csvr=!sidebath, pack_posq=self_pack); dstep()),
              known === :build ? nothing : L.counts, CP.CL_BUILD, fast ? nothing : build1),
             (pack1, known === :none ? L.counts : nothing, CP.CL_PRUNE, fast ? nothing : prune1),
         ]
     end
+    in_rlist = _exclusions_within_rlist(run, cb)
     overlap_bonded_v = MESH_OVERLAP_BONDED[] && early && MESH_PARALLEL[]
     pairs_fn = () -> begin
         @cuda threads=1 blocks=1 _baro_zero_vtr_kernel!(eng.vtrace)
@@ -2843,7 +2850,10 @@ function _append_crescale_virial_step!(graph::CUDA.CuGraph, deps, run, cb;
             end
         else
             CP.enqueue_pairs!(eng, false, Val(false); trace=true)
-            early || CP.enqueue_scatter!(eng, r..., cb.q, run.f..., run.energy, run.virial, false; trace=true, add=false)
+            if !early
+                _enqueue_scatter_only!(eng, r..., cb.q, run.f..., run.energy, run.virial, false; add=false)
+                _enqueue_exceptions!(eng, r..., cb.q, cb.typ, run.f..., run.energy, run.virial, false; trace=true, in_rlist, static14=cb.static14)
+            end
         end
     end
     mesh_fn = !_has_mesh(cb) ? nothing : () -> begin
@@ -2859,7 +2869,8 @@ function _append_crescale_virial_step!(graph::CUDA.CuGraph, deps, run, cb;
                 CP.enqueue_unsort_scatter!(eng, r..., cb.q, run.f..., run.energy, run.virial, Val(:none); add=true)
                 CP.enqueue_exclusions!(eng, r..., cb.q, cb.typ, run.f..., run.energy, run.virial, Val(:none); trace=true)
             else
-                CP.enqueue_scatter!(eng, r..., cb.q, run.f..., run.energy, run.virial, false; trace=true, add=true)
+                _enqueue_scatter_only!(eng, r..., cb.q, run.f..., run.energy, run.virial, false; add=true)
+                _enqueue_exceptions!(eng, r..., cb.q, cb.typ, run.f..., run.energy, run.virial, false; trace=true, in_rlist, static14=cb.static14)
             end
         elseif _has_mesh(cb)
             _mesh_gather!(cb, r, run.f, run.energy, false, cb.order; geom)
@@ -2867,8 +2878,7 @@ function _append_crescale_virial_step!(graph::CUDA.CuGraph, deps, run, cb;
         if _has_mesh(cb)
             _store_trace_virial!(cb; geom)
             if !(fold && fast)
-                is_cm || CP.kcopy!(cb.order, CP.mesh_order(eng))
-                (ES.SPREAD_SMEM[] || ES.GATHER_SMEM[]) && _kcopy_mesh_perm!(cb)
+                _kcopy_mesh_order_perm!(cb, known === :build)
             end
         end
         overlap_bonded_v || features_after_force!(run; energy=true)
@@ -3497,6 +3507,7 @@ function _device_mc_barostat_fallback_core!(e, st; full_virial::Bool=true)
                     while CP.ensure_capacity!(L)
                         CP.enqueue_build!(eng, run.r...)
                     end
+                    _validate_static_14!(run.cluster)
                     if CP.engine_capacity_sig(eng) != old_sig
                         e.stale_storage = true; e.stale = true
                     end

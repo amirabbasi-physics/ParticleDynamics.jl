@@ -425,7 +425,8 @@ _fingerprint(st,dt)=(map(a->a===nothing ? nothing : pointer(a),_particle_arrays(
     (length(st.rx),_box(st),st.pair_lj,st.nb_kind,st.softrep,st.rcut_factor,st.vdw_modifier,st.vdw_switch_distance,
      st.force_accumulation,st.mass,dt,st.reorder_interval,CP.CELL_MATRIX[],CP.LB_SHARED[],CP.INT32_SLOTS[],
      CP.FAST_PAIR_BODY[],CP.CP4E_OPT[],CP.FAST_PRUNE[],CP.FAST_SEARCH[],CP.FAST_BUILD[],CP.ZERO_LJ_SEG[],Electrostatics.SPREAD_SMEM[],Electrostatics.GATHER_SMEM[],Electrostatics.COMPACT_FFT[],
-     RWC.SETTLE_F64[],RWC.SETTLE_MODE[],CC.CONSTRAINT_F64[],RW_CC_PARALLEL[],MESH_OVERLAP_BONDED[]),
+     RWC.SETTLE_F64[],RWC.SETTLE_MODE[],CC.CONSTRAINT_F64[],RW_CC_PARALLEL[],MESH_OVERLAP_BONDED[],FUSED_14[],
+     RW_WARP_F32[],CC_WARP_FUSE[],FUSED_POSQ[],CC_BRANCH_HIGH[]),
     _feature_signature(st))
 
 # Everything `engine_supported` inspects besides coefficients: attaching any of
@@ -1245,6 +1246,12 @@ function _dispose!(e::StateEngine)
         run.cluster.order===nothing || CUDA.unsafe_free!(run.cluster.order)
         run.cluster.perm===nothing || CUDA.unsafe_free!(run.cluster.perm)
         run.cluster.nsup===nothing || CUDA.unsafe_free!(run.cluster.nsup)
+        if run.cluster.static14!==nothing
+            s14=run.cluster.static14
+            CUDA.unsafe_free!(s14.ij); CUDA.unsafe_free!(s14.c0)
+            CUDA.unsafe_free!(s14.ce); CUDA.unsafe_free!(s14.static_ok)
+            run.cluster.static14=nothing
+        end
     end
     empty!(e.batches)
     if _has_barostat(run)

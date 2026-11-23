@@ -34,8 +34,18 @@ arity(::RyckaertBellemansKind) = 4
 # Relative degeneracy threshold for sines of bond/plane angles.
 @inline _degenerate_tol(::Type{T}) where {T<:AbstractFloat} = T(16) * eps(T)
 
+@inline function _cross3(a::SVector{3,T}, b::SVector{3,T}) where {T}
+    return SVector{3,T}(
+        fma(a[2], b[3], -a[3] * b[2]),
+        fma(a[3], b[1], -a[1] * b[3]),
+        fma(a[1], b[2], -a[2] * b[1]),
+    )
+end
 @inline _cross_norm(u::SVector{2,T}, v::SVector{2,T}) where {T} = abs(u[1] * v[2] - u[2] * v[1])
-@inline _cross_norm(u::SVector{3,T}, v::SVector{3,T}) where {T} = norm(cross(u, v))
+@inline _cross_norm(u::SVector{3,T}, v::SVector{3,T}) where {T} = norm(_cross3(u, v))
+
+# Portable inverse-square-root helper (overridden with NVVM rsqrt+NR inside GPU kernels).
+@inline _cpu_rsqrt(x::T) where {T<:AbstractFloat} = inv(sqrt(x))
 
 # ---------------------------- pairs ----------------------------------
 
@@ -44,19 +54,24 @@ arity(::RyckaertBellemansKind) = 4
 
 `d = r2 - r1` in the local image; `c` holds this interaction's coefficients.
 """
-@inline function pair_forces(::HarmonicBondKind, c::NTuple{2,T}, d::SVector{D,T}) where {D,T}
+@inline function _harmonic_pair_forces(c::NTuple{2,T}, d::SVector{D,T}, rsqrt_fn) where {D,T}
     k, r0 = c
-    r = norm(d)
-    if !(r > zero(T))
+    r2 = dot(d, d)
+    if !(r2 > zero(T))
         # Zero length: the direction is undefined unless r0 == 0.
         ok = r0 == zero(T)
         z = zero(d)
         return z, z, (ok ? zero(T) : T(NaN)), ok
     end
+    inv_r = rsqrt_fn(r2)
+    r = r2 * inv_r
     diff = r - r0
-    F2 = (-k * diff / r) * d
+    F2 = (-k * diff * inv_r) * d
     return -F2, F2, T(0.5) * k * diff * diff, isfinite(r)
 end
+
+@inline pair_forces(::HarmonicBondKind, c::NTuple{2,T}, d::SVector{D,T}) where {D,T} =
+    _harmonic_pair_forces(c, d, _cpu_rsqrt)
 
 @inline function pair_forces(::FENEBondKind, c::NTuple{2,T}, d::SVector{D,T}) where {D,T}
     k, R0 = c
@@ -75,14 +90,40 @@ end
 # ---------------------------- angles ---------------------------------
 
 # Shared cosine geometry: a = ri - rj, b = rk - rj.
-@inline function _angle_frame(a::SVector{D,T}, b::SVector{D,T}) where {D,T}
-    A = norm(a); B = norm(b)
-    ok = A > zero(T) && B > zero(T) && isfinite(A) && isfinite(B)
-    Ainv = ok ? inv(A) : zero(T)
-    Binv = ok ? inv(B) : zero(T)
+@inline function _angle_frame_rsqrt(a::SVector{2,T}, b::SVector{2,T}, rsqrt_fn) where {T}
+    a2 = dot(a, a); b2 = dot(b, b)
+    ok = a2 > zero(T) && b2 > zero(T) && isfinite(a2) && isfinite(b2)
+    Ainv = ok ? rsqrt_fn(a2) : zero(T)
+    Binv = ok ? rsqrt_fn(b2) : zero(T)
     u = a * Ainv; v = b * Binv
     c = clamp(dot(u, v), -one(T), one(T))
-    s = _cross_norm(u, v)
+    s = abs(u[1] * v[2] - u[2] * v[1])
+    inv_s = s > _degenerate_tol(T) ? inv(s) : zero(T)
+    return u, v, Ainv, Binv, c, s, inv_s, ok
+end
+
+@inline function _angle_frame_rsqrt(a::SVector{3,T}, b::SVector{3,T}, rsqrt_fn) where {T}
+    a2 = dot(a, a); b2 = dot(b, b)
+    ok = a2 > zero(T) && b2 > zero(T) && isfinite(a2) && isfinite(b2)
+    Ainv = ok ? rsqrt_fn(a2) : zero(T)
+    Binv = ok ? rsqrt_fn(b2) : zero(T)
+    u = a * Ainv; v = b * Binv
+    c = clamp(dot(u, v), -one(T), one(T))
+    w = _cross3(u, v)
+    s2 = dot(w, w)
+    tol = _degenerate_tol(T)
+    if s2 > tol * tol
+        inv_s = rsqrt_fn(s2)
+        s = s2 * inv_s
+    else
+        s = Base.sqrt_llvm(s2)
+        inv_s = zero(T)
+    end
+    return u, v, Ainv, Binv, c, s, inv_s, ok
+end
+
+@inline function _angle_frame(a::SVector{D,T}, b::SVector{D,T}) where {D,T}
+    u, v, Ainv, Binv, c, s, _, ok = _angle_frame_rsqrt(a, b, _cpu_rsqrt)
     return u, v, Ainv, Binv, c, s, ok
 end
 
@@ -100,19 +141,31 @@ end
     return Fi, -Fi - Fk, Fk
 end
 
-# x / sin(x) for small |x|, used for the linear-equilibrium limit.
-@inline _x_over_sin(x::T) where {T} = abs(x) < T(1e-4) ? one(T) + x * x / T(6) : x / sin(x)
+# x / sin(x) for small |x|, reusing already-computed `inv_s = 1/sin(θ) = 1/sin(π-θ)` for |x| >= 1e-4
+# (eliminates libdevice `sin` and its 28-byte `.local` trig-reduction slowpath from GPU kernels).
+@inline _x_over_sin_invs(x::T, inv_s::T) where {T} =
+    abs(x) < T(1e-4) ? fma(x * x, inv(T(6)), one(T)) : x * inv_s
 
 # (dU/dθ)/sinθ for k(θ-θ0)²/2. θ0 exactly π (linear chains) or 0 has a finite
 # limit at the collinear geometry; any other θ0 is singular there.
-@inline function _harmonic_angle_g(k::T, θ0::T, θ::T, s::T) where {T}
+@inline function _harmonic_angle_g(k::T, θ0::T, θ::T, s::T, inv_s::T) where {T}
     if θ0 == T(π)
-        return -k * _x_over_sin(T(π) - θ), true
+        return -k * _x_over_sin_invs(T(π) - θ, inv_s), true
     elseif θ0 == zero(T)
-        return k * _x_over_sin(θ), true
+        return k * _x_over_sin_invs(θ, inv_s), true
     end
     ok = s > _degenerate_tol(T)
-    return (ok ? k * (θ - θ0) / s : T(NaN)), ok
+    return (ok ? k * (θ - θ0) * inv_s : T(NaN)), ok
+end
+
+@inline function _harmonic_angle_forces_rsqrt(c::NTuple{2,T}, a::SVector{D,T}, b::SVector{D,T}, rsqrt_fn) where {D,T}
+    k, θ0 = c
+    u, v, Ainv, Binv, cθ, s, inv_s, ok = _angle_frame_rsqrt(a, b, rsqrt_fn)
+    θ = atan(s, cθ)
+    g, okg = _harmonic_angle_g(k, θ0, θ, s, inv_s)
+    Fi, Fj, Fk = _angle_forces_from_g(g, u, v, Ainv, Binv, cθ)
+    dθ = θ - θ0
+    return Fi, Fj, Fk, T(0.5) * k * dθ * dθ, ok & okg
 end
 
 """
@@ -120,43 +173,38 @@ end
 
 `a = ri - rj`, `b = rk - rj` (vertex j) in the local image.
 """
-@inline function angle_forces(::HarmonicAngleKind, c::NTuple{2,T}, a::SVector{D,T}, b::SVector{D,T}) where {D,T}
-    k, θ0 = c
-    u, v, Ainv, Binv, cθ, s, ok = _angle_frame(a, b)
-    θ = atan(s, cθ)
-    g, okg = _harmonic_angle_g(k, θ0, θ, s)
-    Fi, Fj, Fk = _angle_forces_from_g(g, u, v, Ainv, Binv, cθ)
-    dθ = θ - θ0
-    return Fi, Fj, Fk, T(0.5) * k * dθ * dθ, ok & okg
-end
+@inline angle_forces(::HarmonicAngleKind, c::NTuple{2,T}, a::SVector{D,T}, b::SVector{D,T}) where {D,T} =
+    _harmonic_angle_forces_rsqrt(c, a, b, _cpu_rsqrt)
 
-@inline function angle_forces(::CosineSquaredAngleKind, c::NTuple{2,T}, a::SVector{D,T}, b::SVector{D,T}) where {D,T}
+@inline function _cosine_angle_forces_rsqrt(c::NTuple{2,T}, a::SVector{D,T}, b::SVector{D,T}, rsqrt_fn) where {D,T}
     k, c0 = c
-    u, v, Ainv, Binv, cθ, s, ok = _angle_frame(a, b)
+    u, v, Ainv, Binv, cθ, _, _, ok = _angle_frame_rsqrt(a, b, rsqrt_fn)
     dc = cθ - c0
     Fi, Fj, Fk = _angle_forces_from_dUdc(k * dc, u, v, Ainv, Binv, cθ)
     return Fi, Fj, Fk, T(0.5) * k * dc * dc, ok
 end
 
-@inline function angle_forces(::UreyBradleyKind, c::NTuple{4,T}, a::SVector{D,T}, b::SVector{D,T}) where {D,T}
+@inline angle_forces(::CosineSquaredAngleKind, c::NTuple{2,T}, a::SVector{D,T}, b::SVector{D,T}) where {D,T} =
+    _cosine_angle_forces_rsqrt(c, a, b, _cpu_rsqrt)
+
+@inline function _urey_bradley_forces_rsqrt(c::NTuple{4,T}, a::SVector{D,T}, b::SVector{D,T}, rsqrt_fn) where {D,T}
     kθ, θ0, kr, r130 = c
-    Fi, Fj, Fk, U, ok = angle_forces(HarmonicAngleKind(), (kθ, θ0), a, b)
+    Fi, Fj, Fk, U, ok = _harmonic_angle_forces_rsqrt((kθ, θ0), a, b, rsqrt_fn)
     # 1–3 distance term on i and k: d = rk - ri = b - a.
-    Fa, Fb, Ur, okr = pair_forces(HarmonicBondKind(), (kr, r130), b - a)
+    Fa, Fb, Ur, okr = _harmonic_pair_forces((kr, r130), b - a, rsqrt_fn)
     return Fi + Fa, Fj, Fk + Fb, U + Ur, ok & okr
 end
 
+@inline angle_forces(::UreyBradleyKind, c::NTuple{4,T}, a::SVector{D,T}, b::SVector{D,T}) where {D,T} =
+    _urey_bradley_forces_rsqrt(c, a, b, _cpu_rsqrt)
+
 # ---------------------------- torsions --------------------------------
 
-"""
-    torsion_angle_gradient(b1, b2, b3) -> (φ, G1, G2, G3, G4, ok)
-
-Signed dihedral `φ = atan2(h·(n1×n2), n1·n2)` with `n1 = b1×b2`,
-`n2 = b2×b3`, `h = b2/|b2|`, and its gradients `∂φ/∂r_a`.
-"""
-@inline function torsion_angle_gradient(b1::SVector{3,T}, b2::SVector{3,T}, b3::SVector{3,T}) where {T}
-    n1 = cross(b1, b2)
-    n2 = cross(b2, b3)
+# Blondel & Karplus (1996) 2-cross-product dihedral geometry.
+# Computes n1 = b1×b2, n2 = b2×b3, |b2|, 1/|b2|², 1/|n1|, 1/|n2|, x = n1·n2, y = |b2|(n1·b3).
+@inline function _torsion_bk_geom(b1::SVector{3,T}, b2::SVector{3,T}, b3::SVector{3,T}, rsqrt_fn) where {T}
+    n1 = _cross3(b1, b2)
+    n2 = _cross3(b2, b3)
     b2sq = dot(b2, b2)
     n1sq = dot(n1, n1)
     n2sq = dot(n2, n2)
@@ -165,19 +213,49 @@ Signed dihedral `φ = atan2(h·(n1×n2), n1·n2)` with `n1 = b1×b2`,
          n1sq > tol * dot(b1, b1) * b2sq &&
          n2sq > tol * dot(b3, b3) * b2sq &&
          isfinite(n1sq) && isfinite(n2sq)
-    b2n = sqrt(b2sq)
-    h = ok ? b2 / b2n : zero(b2)
+    if !ok
+        z = zero(b1)
+        return n1, n2, zero(T), zero(T), zero(T), zero(T), zero(T), zero(T), false
+    end
+    inv_b2n = rsqrt_fn(b2sq)
+    b2n = b2sq * inv_b2n
+    inv_b2sq = inv_b2n * inv_b2n
+    inv_n1 = rsqrt_fn(n1sq)
+    inv_n2 = rsqrt_fn(n2sq)
     x = dot(n1, n2)
-    y = dot(h, cross(n1, n2))
+    y = b2n * dot(n1, b3)
+    return n1, n2, b2n, inv_b2sq, inv_n1, inv_n2, x, y, true
+end
+
+# Blondel-Karplus atomic forces from scalar torque s = -dU/dφ.
+@inline function _torsion_bk_forces(s::T, b1::SVector{3,T}, b2::SVector{3,T}, b3::SVector{3,T},
+                                    n1::SVector{3,T}, n2::SVector{3,T},
+                                    b2n::T, inv_b2sq::T, inv_n1::T, inv_n2::T) where {T}
+    F1 = ((-s * b2n) * (inv_n1 * inv_n1)) * n1
+    F4 = (( s * b2n) * (inv_n2 * inv_n2)) * n2
+    p1 = dot(b1, b2) * inv_b2sq
+    p3 = dot(b3, b2) * inv_b2sq
+    dF = p1 * F1 - p3 * F4
+    F2 = -F1 - dF
+    F3 = -F4 + dF
+    return F1, F2, F3, F4
+end
+
+"""
+    torsion_angle_gradient(b1, b2, b3) -> (φ, G1, G2, G3, G4, ok)
+
+Signed dihedral `φ = atan2(h·(n1×n2), n1·n2)` with `n1 = b1×b2`,
+`n2 = b2×b3`, `h = b2/|b2|`, and its gradients `∂φ/∂r_a`.
+"""
+@inline function torsion_angle_gradient(b1::SVector{3,T}, b2::SVector{3,T}, b3::SVector{3,T}) where {T}
+    n1, n2, b2n, inv_b2sq, inv_n1, inv_n2, x, y, ok = _torsion_bk_geom(b1, b2, b3, _cpu_rsqrt)
+    if !ok
+        z = zero(b1)
+        return zero(T), z, z, z, z, false
+    end
     φ = atan(y, x)
-    Dinv = ok ? inv(x * x + y * y) : zero(T)
-    g1 = (x * cross(n2, h) - y * n2) * Dinv
-    g2 = (x * cross(h, n1) - y * n1) * Dinv
-    gh = (x * Dinv) * cross(n1, n2)
-    gb1 = cross(b2, g1)
-    gb2 = cross(g1, b1) + cross(b3, g2) + (ok ? (gh - h * dot(h, gh)) / b2n : zero(b2))
-    gb3 = cross(g2, b2)
-    return φ, -gb1, gb1 - gb2, gb2 - gb3, gb3, ok
+    G1, G2, G3, G4 = _torsion_bk_forces(one(T), b1, b2, b3, n1, n2, b2n, inv_b2sq, inv_n1, inv_n2)
+    return φ, G1, G2, G3, G4, true
 end
 
 # dU/dφ and U for each torsion-style kind.
@@ -187,39 +265,117 @@ end
     return T(0.5) * k * d * d, k * d
 end
 
-@inline function _torsion_energy(::RyckaertBellemansKind, c::NTuple{6,T}, φ::T) where {T}
-    # U = Σ Cn cos(ψ)^n with ψ = φ - π, so cosψ = -cosφ.
-    cψ = -cos(φ)
+@inline function _rb_energy_cs(c::NTuple{6,T}, c1::T, s1::T) where {T}
+    # U = Σ Cn cos(ψ)^n with ψ = φ - π, so cosψ = -cosφ = -c1, dcosψ/dφ = sinφ = s1.
+    cψ = -c1
     U = c[6]; dUdc = zero(T)
     for n in 5:-1:1
         dUdc = muladd(dUdc, cψ, U)
         U = muladd(U, cψ, c[n])
     end
-    # dcosψ/dφ = sinφ
-    return U, dUdc * sin(φ)
+    return U, dUdc * s1
+end
+
+@inline function _torsion_energy(::RyckaertBellemansKind, c::NTuple{6,T}, φ::T) where {T}
+    return _rb_energy_cs(c, cos(φ), sin(φ))
+end
+
+@inline function _torsion_forces_rsqrt(::HarmonicImproperKind, c::NTuple{2,T},
+                                       b1::SVector{3,T}, b2::SVector{3,T}, b3::SVector{3,T}, rsqrt_fn) where {T}
+    n1, n2, b2n, inv_b2sq, inv_n1, inv_n2, x, y, ok = _torsion_bk_geom(b1, b2, b3, rsqrt_fn)
+    if !ok
+        z = zero(b1)
+        return z, z, z, z, zero(T), false
+    end
+    φ = atan(y, x)
+    U, dUdφ = _torsion_energy(HarmonicImproperKind(), c, φ)
+    F1, F2, F3, F4 = _torsion_bk_forces(-dUdφ, b1, b2, b3, n1, n2, b2n, inv_b2sq, inv_n1, inv_n2)
+    return F1, F2, F3, F4, U, true
+end
+
+@inline function _torsion_forces_rsqrt(::RyckaertBellemansKind, c::NTuple{6,T},
+                                       b1::SVector{3,T}, b2::SVector{3,T}, b3::SVector{3,T}, rsqrt_fn) where {T}
+    n1, n2, b2n, inv_b2sq, inv_n1, inv_n2, x, y, ok = _torsion_bk_geom(b1, b2, b3, rsqrt_fn)
+    if !ok
+        z = zero(b1)
+        return z, z, z, z, zero(T), false
+    end
+    invR = inv_n1 * inv_n2
+    c1 = clamp(x * invR, -one(T), one(T))
+    s1 = clamp(y * invR, -one(T), one(T))
+    U, dUdφ = _rb_energy_cs(c, c1, s1)
+    F1, F2, F3, F4 = _torsion_bk_forces(-dUdφ, b1, b2, b3, n1, n2, b2n, inv_b2sq, inv_n1, inv_n2)
+    return F1, F2, F3, F4, U, true
 end
 
 """
     torsion_forces(kind, c, b1, b2, b3) -> (F1, F2, F3, F4, U, ok)
 """
-@inline function torsion_forces(kind::BondedPotential, c, b1::SVector{3,T}, b2::SVector{3,T}, b3::SVector{3,T}) where {T}
-    φ, G1, G2, G3, G4, ok = torsion_angle_gradient(b1, b2, b3)
-    U, dUdφ = _torsion_energy(kind, c, φ)
-    s = -dUdφ
-    return s * G1, s * G2, s * G3, s * G4, U, ok
-end
+@inline torsion_forces(kind::Union{HarmonicImproperKind,RyckaertBellemansKind}, c,
+                       b1::SVector{3,T}, b2::SVector{3,T}, b3::SVector{3,T}) where {T} =
+    _torsion_forces_rsqrt(kind, c, b1, b2, b3, _cpu_rsqrt)
 
-# Fourier sum over this interaction's terms; `kf, nf, δf` are indexable.
-@inline function fourier_torsion_forces(kf, nf, δf, first::Int, count::Int,
-                                        b1::SVector{3,T}, b2::SVector{3,T}, b3::SVector{3,T}) where {T}
-    φ, G1, G2, G3, G4, ok = torsion_angle_gradient(b1, b2, b3)
+# Fourier sum over this interaction's terms; `kf, nf, δf` are indexable (general fallback).
+@inline function _fourier_torsion_forces_rsqrt(kf, nf, δf, first::Int, count::Int,
+                                               b1::SVector{3,T}, b2::SVector{3,T}, b3::SVector{3,T}, rsqrt_fn) where {T}
+    n1, n2, b2n, inv_b2sq, inv_n1, inv_n2, x, y, ok = _torsion_bk_geom(b1, b2, b3, rsqrt_fn)
+    if !ok
+        z = zero(b1)
+        return z, z, z, z, zero(T), false
+    end
+    φ = atan(y, x)
     U = zero(T); dUdφ = zero(T)
-    for m in first:(first + count - 1)
+    @inbounds for m in first:(first + count - 1)
         km = kf[m]; nm = nf[m]; δm = δf[m]
         arg = nm * φ - δm
-        U += km * (one(T) + cos(arg))
-        dUdφ -= km * nm * sin(arg)
+        sn, cn = sincos(arg)
+        U += km * (one(T) + cn)
+        dUdφ -= km * nm * sn
     end
-    s = -dUdφ
-    return s * G1, s * G2, s * G3, s * G4, U, ok
+    F1, F2, F3, F4 = _torsion_bk_forces(-dUdφ, b1, b2, b3, n1, n2, b2n, inv_b2sq, inv_n1, inv_n2)
+    return F1, F2, F3, F4, U, true
+end
+
+@inline fourier_torsion_forces(kf, nf, δf, first::Int, count::Int,
+                               b1::SVector{3,T}, b2::SVector{3,T}, b3::SVector{3,T}) where {T} =
+    _fourier_torsion_forces_rsqrt(kf, nf, δf, first, count, b1, b2, b3, _cpu_rsqrt)
+
+# Exact Chebyshev Fourier torsion evaluation: zero `atan2`, zero `sin`, zero `cos`.
+# `terms[m]` holds `(k*cos(δ), k*sin(δ), k, T(n))` sorted ascending by integer `n >= 0`.
+@inline function fourier_torsion_chebyshev_forces(terms, first::Int, count::Int,
+                                                  b1::SVector{3,T}, b2::SVector{3,T}, b3::SVector{3,T},
+                                                  rsqrt_fn) where {T}
+    n1, n2, b2n, inv_b2sq, inv_n1, inv_n2, x, y, ok = _torsion_bk_geom(b1, b2, b3, rsqrt_fn)
+    if !ok
+        z = zero(b1)
+        return z, z, z, z, zero(T), false
+    end
+    invR = inv_n1 * inv_n2
+    c1 = clamp(x * invR, -one(T), one(T))
+    s1 = clamp(y * invR, -one(T), one(T))
+    two_c1 = T(2) * c1
+    c_prev = one(T); c_cur = c1
+    s_prev = zero(T); s_cur = s1
+    cur_n = Int32(1)
+    U = zero(T); s_neg_dU = zero(T)
+    @inbounds for m in first:(first + count - 1)
+        t4 = terms[m]
+        kc = t4[1].value; ks = t4[2].value; km = t4[3].value; nm_f = t4[4].value
+        nm = unsafe_trunc(Int32, nm_f)
+        if nm == Int32(0)
+            U += km + kc
+        else
+            while cur_n < nm
+                cn_next = fma(two_c1, c_cur, -c_prev)
+                sn_next = fma(two_c1, s_cur, -s_prev)
+                c_prev = c_cur; c_cur = cn_next
+                s_prev = s_cur; s_cur = sn_next
+                cur_n += Int32(1)
+            end
+            U += km + fma(kc, c_cur, ks * s_cur)
+            s_neg_dU = fma(nm_f, fma(kc, s_cur, -ks * c_cur), s_neg_dU)
+        end
+    end
+    F1, F2, F3, F4 = _torsion_bk_forces(s_neg_dU, b1, b2, b3, n1, n2, b2n, inv_b2sq, inv_n1, inv_n2)
+    return F1, F2, F3, F4, U, true
 end

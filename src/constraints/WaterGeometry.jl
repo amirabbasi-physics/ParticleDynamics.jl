@@ -1029,3 +1029,181 @@ end
     return SVector{3,FloatFloat}(nx, ny, nz),
            SVector{3,FloatFloat}(FloatFloat(dxx, 0.0f0), FloatFloat(dxy, 0.0f0), FloatFloat(dxz, 0.0f0)), ok
 end
+
+# Fast 24-bit IEEE Float32 inverse square root via hardware SFU rsqrt.approx + 1 Newton step.
+@inline _rsqrt_approx_f32(x::Float32) = ccall("llvm.nvvm.rsqrt.approx.ftz.f", llvmcall, Cfloat, (Cfloat,), x)
+@inline function _rsqrt_f32_nr(x::Float32)
+    y = _rsqrt_approx_f32(x)
+    return y * fma(-0.5f0 * x, y * y, 1.5f0)
+end
+
+# 3-lane warp-cooperative Float32 RATTLE on local water coordinates (~0.1 nm, 1 ULP ≈ 6e-9 nm):
+# matches Float32 velocity storage precision with half the shuffles and ~8x fewer FP32 ops than df64.
+@inline function rattle_water_warp_f32_s(rx::Float32, ry::Float32, rz::Float32,
+                                         ux::Float32, uy::Float32, uz::Float32,
+                                         sc_df::SettleDF64, sub::Int32, L0::Int32)
+    L1 = L0 + Int32(1)
+    L2 = L0 + Int32(2)
+    src_a = sub == Int32(2) ? L1 : L0
+    src_b = sub == Int32(0) ? L1 : L2
+    dax = CUDA.shfl_sync(0xffffffff, rx, src_a) - CUDA.shfl_sync(0xffffffff, rx, src_b)
+    day = CUDA.shfl_sync(0xffffffff, ry, src_a) - CUDA.shfl_sync(0xffffffff, ry, src_b)
+    daz = CUDA.shfl_sync(0xffffffff, rz, src_a) - CUDA.shfl_sync(0xffffffff, rz, src_b)
+    dvx = CUDA.shfl_sync(0xffffffff, ux, src_a) - CUDA.shfl_sync(0xffffffff, ux, src_b)
+    dvy = CUDA.shfl_sync(0xffffffff, uy, src_a) - CUDA.shfl_sync(0xffffffff, uy, src_b)
+    dvz = CUDA.shfl_sync(0xffffffff, uz, src_a) - CUDA.shfl_sync(0xffffffff, uz, src_b)
+    r_my = -fma(dax, dvx, fma(day, dvy, daz * dvz))
+    r1 = CUDA.shfl_sync(0xffffffff, r_my, L0)
+    r2 = CUDA.shfl_sync(0xffffffff, r_my, L1)
+    r3 = CUDA.shfl_sync(0xffffffff, r_my, L2)
+    a1 = sub == Int32(0) ? sc_df.rm11.hi : (sub == Int32(1) ? sc_df.rm12.hi : sc_df.rm13.hi)
+    a2 = sub == Int32(0) ? sc_df.rm12.hi : (sub == Int32(1) ? sc_df.rm11.hi : sc_df.rm13.hi)
+    a3 = sub == Int32(2) ? sc_df.rm33.hi : sc_df.rm13.hi
+    l_my = fma(a1, r1, fma(a2, r2, a3 * r3))
+    px = l_my * dax; py = l_my * day; pz = l_my * daz
+    pax = CUDA.shfl_sync(0xffffffff, px, src_a)
+    pay = CUDA.shfl_sync(0xffffffff, py, src_a)
+    paz = CUDA.shfl_sync(0xffffffff, pz, src_a)
+    pbx = CUDA.shfl_sync(0xffffffff, px, src_b)
+    pby = CUDA.shfl_sync(0xffffffff, py, src_b)
+    pbz = CUDA.shfl_sync(0xffffffff, pz, src_b)
+    pax_s = sub == Int32(0) ? pax : -pax
+    pay_s = sub == Int32(0) ? pay : -pay
+    paz_s = sub == Int32(0) ? paz : -paz
+    pbx_s = sub == Int32(2) ? -pbx : pbx
+    pby_s = sub == Int32(2) ? -pby : pby
+    pbz_s = sub == Int32(2) ? -pbz : pbz
+    w_my = sub == Int32(0) ? sc_df.wO.hi : sc_df.wH.hi
+    unx = fma(w_my, pax_s + pbx_s, ux)
+    uny = fma(w_my, pay_s + pby_s, uy)
+    unz = fma(w_my, paz_s + pbz_s, uz)
+    ok_l = isfinite(l_my) & isfinite(unx) & isfinite(uny) & isfinite(unz)
+    ok_i = CUDA.shfl_sync(0xffffffff, Int32(ok_l), L0) &
+           CUDA.shfl_sync(0xffffffff, Int32(ok_l), L1) &
+           CUDA.shfl_sync(0xffffffff, Int32(ok_l), L2)
+    ok = ok_i != Int32(0)
+    return (ok ? unx : ux), (ok ? uny : uy), (ok ? unz : uz), ok
+end
+
+# 3-lane warp-cooperative Float32 SETTLE in exact local water coordinates with zero-COM-impulse
+# projection (~4e-8 nm local bond error, ~40 regs/thread, 2x occupancy vs FloatFloat).
+@inline function settle_water_warp_f32_s(ox::Float32, oy::Float32, oz::Float32,
+                                         tx::Float32, ty::Float32, tz::Float32,
+                                         sc_df::SettleDF64, sub::Int32, L0::Int32)
+    L1 = L0 + Int32(1)
+    L2 = L0 + Int32(2)
+    fA = sc_df.fA.hi; fB = sc_df.fB.hi
+    f_my = sub == Int32(0) ? fA : fB
+
+    wtx = f_my * tx; wty = f_my * ty; wtz = f_my * tz
+    d0x = CUDA.shfl_sync(0xffffffff, wtx, L0) + CUDA.shfl_sync(0xffffffff, wtx, L1) + CUDA.shfl_sync(0xffffffff, wtx, L2)
+    d0y = CUDA.shfl_sync(0xffffffff, wty, L0) + CUDA.shfl_sync(0xffffffff, wty, L1) + CUDA.shfl_sync(0xffffffff, wty, L2)
+    d0z = CUDA.shfl_sync(0xffffffff, wtz, L0) + CUDA.shfl_sync(0xffffffff, wtz, L1) + CUDA.shfl_sync(0xffffffff, wtz, L2)
+    x1px = tx - d0x; x1py = ty - d0y; x1pz = tz - d0z
+
+    b0x = CUDA.shfl_sync(0xffffffff, ox, L1); b0y = CUDA.shfl_sync(0xffffffff, oy, L1); b0z = CUDA.shfl_sync(0xffffffff, oz, L1)
+    c0x = CUDA.shfl_sync(0xffffffff, ox, L2); c0y = CUDA.shfl_sync(0xffffffff, oy, L2); c0z = CUDA.shfl_sync(0xffffffff, oz, L2)
+    x0px = fma(-fB, b0x + c0x, ox)
+    x0py = fma(-fB, b0y + c0y, oy)
+    x0pz = fma(-fB, b0z + c0z, oz)
+
+    zvx = fma(b0y, c0z, -b0z * c0y)
+    zvy = fma(b0z, c0x, -b0x * c0z)
+    zvz = fma(b0x, c0y, -b0y * c0x)
+    zn2 = fma(zvx, zvx, fma(zvy, zvy, zvz * zvz))
+    ok_zn = isfinite(zn2) & (zn2 > 1.0f-12)
+    izn = _rsqrt_f32_nr(ok_zn ? zn2 : 1.0f0)
+    ezx = zvx * izn; ezy = zvy * izn; ezz = zvz * izn
+
+    a1px = CUDA.shfl_sync(0xffffffff, x1px, L0)
+    a1py = CUDA.shfl_sync(0xffffffff, x1py, L0)
+    a1pz = CUDA.shfl_sync(0xffffffff, x1pz, L0)
+    xvx = fma(a1py, ezz, -a1pz * ezy)
+    xvy = fma(a1pz, ezx, -a1px * ezz)
+    xvz = fma(a1px, ezy, -a1py * ezx)
+    xn2 = fma(xvx, xvx, fma(xvy, xvy, xvz * xvz))
+    ok_xn = isfinite(xn2) & (xn2 > 1.0f-12)
+    ixn = _rsqrt_f32_nr(ok_xn ? xn2 : 1.0f0)
+    exx = xvx * ixn; exy = xvy * ixn; exz = xvz * ixn
+
+    eyx = fma(ezy, exz, -ezz * exy)
+    eyy = fma(ezz, exx, -ezx * exz)
+    eyz = fma(ezx, exy, -ezy * exx)
+
+    X0 = fma(x0px, exx, fma(x0py, exy, x0pz * exz))
+    Y0 = fma(x0px, eyx, fma(x0py, eyy, x0pz * eyz))
+    X1 = sub == Int32(0) ? 0.0f0 : fma(x1px, exx, fma(x1py, exy, x1pz * exz))
+    Y1 = fma(x1px, eyx, fma(x1py, eyy, x1pz * eyz))
+    Z1 = fma(x1px, ezx, fma(x1py, ezy, x1pz * ezz))
+
+    ZA1 = CUDA.shfl_sync(0xffffffff, Z1, L0)
+    ZB1 = CUDA.shfl_sync(0xffffffff, Z1, L1)
+    ZC1 = CUDA.shfl_sync(0xffffffff, Z1, L2)
+
+    sphi = ZA1 * sc_df.inv_ra.hi
+    cphi2 = fma(-sphi, sphi, 1.0f0)
+    ok_phi = isfinite(cphi2) & (cphi2 > 1.0f-6)
+    inv_cphi = _rsqrt_f32_nr(ok_phi ? cphi2 : 1.0f0)
+    cphi = cphi2 * inv_cphi
+
+    spsi = (ZB1 - ZC1) * sc_df.inv_2rc.hi * inv_cphi
+    cpsi2 = fma(-spsi, spsi, 1.0f0)
+    ok_psi = isfinite(cpsi2) & (cpsi2 > 1.0f-6)
+    cpsi = Base.sqrt_llvm(ok_psi ? cpsi2 : 1.0f0)
+
+    rc = sc_df.rc.hi; rb = sc_df.rb.hi
+    x2 = sub == Int32(0) ? 0.0f0 : (sub == Int32(1) ? (-rc * cpsi) : (rc * cpsi))
+    y2 = if sub == Int32(0)
+        sc_df.ra.hi * cphi
+    elseif sub == Int32(1)
+        fma(-rb, cphi, -rc * spsi * sphi)
+    else
+        fma(-rb, cphi,  rc * spsi * sphi)
+    end
+
+    a_i = f_my * fma(X0, x2, Y0 * y2)
+    b_i = f_my * fma(X0, y2, -Y0 * x2)
+    g_i = f_my * fma(X0, Y1, -Y0 * X1)
+    alpha = CUDA.shfl_sync(0xffffffff, a_i, L0) + CUDA.shfl_sync(0xffffffff, a_i, L1) + CUDA.shfl_sync(0xffffffff, a_i, L2)
+    beta  = CUDA.shfl_sync(0xffffffff, b_i, L0) + CUDA.shfl_sync(0xffffffff, b_i, L1) + CUDA.shfl_sync(0xffffffff, b_i, L2)
+    gamma = CUDA.shfl_sync(0xffffffff, g_i, L0) + CUDA.shfl_sync(0xffffffff, g_i, L1) + CUDA.shfl_sync(0xffffffff, g_i, L2)
+
+    a2 = alpha * alpha
+    D = fma(beta, beta, a2)
+    S2 = fma(beta - gamma, beta + gamma, a2)
+    ok_DS = isfinite(D) & isfinite(S2) & (D > 1.0f-12) & (S2 >= 0.0f0)
+    S = Base.sqrt_llvm(ok_DS ? S2 : 0.0f0)
+    invD = inv(ok_DS ? D : 1.0f0)
+    sth = fma(alpha, gamma, -beta * S) * invD
+    cth = fma(beta, gamma, alpha * S) * invD
+
+    X3 = fma(x2, cth, -y2 * sth)
+    Y3 = fma(x2, sth,  y2 * cth)
+
+    nx0 = fma(X3, exx, fma(Y3, eyx, fma(Z1, ezx, d0x)))
+    ny0 = fma(X3, exy, fma(Y3, eyy, fma(Z1, ezy, d0y)))
+    nz0 = fma(X3, exz, fma(Y3, eyz, fma(Z1, ezz, d0z)))
+
+    dX = X3 - X1; dY = Y3 - Y1
+    dx0 = fma(dX, exx, dY * eyx)
+    dy0 = fma(dX, exy, dY * eyy)
+    dz0 = fma(dX, exz, dY * eyz)
+
+    # Exact zero net COM impulse projection (preserves all three bond lengths identically).
+    wdx = f_my * dx0; wdy = f_my * dy0; wdz = f_my * dz0
+    cmx = CUDA.shfl_sync(0xffffffff, wdx, L0) + CUDA.shfl_sync(0xffffffff, wdx, L1) + CUDA.shfl_sync(0xffffffff, wdx, L2)
+    cmy = CUDA.shfl_sync(0xffffffff, wdy, L0) + CUDA.shfl_sync(0xffffffff, wdy, L1) + CUDA.shfl_sync(0xffffffff, wdy, L2)
+    cmz = CUDA.shfl_sync(0xffffffff, wdz, L0) + CUDA.shfl_sync(0xffffffff, wdz, L1) + CUDA.shfl_sync(0xffffffff, wdz, L2)
+
+    nx = nx0 - cmx; ny = ny0 - cmy; nz = nz0 - cmz
+    dxx = dx0 - cmx; dxy = dy0 - cmy; dxz = dz0 - cmz
+
+    ok_l = ok_zn & ok_xn & ok_phi & ok_psi & ok_DS &
+           isfinite(nx) & isfinite(ny) & isfinite(nz)
+    ok_i = CUDA.shfl_sync(0xffffffff, Int32(ok_l), L0) &
+           CUDA.shfl_sync(0xffffffff, Int32(ok_l), L1) &
+           CUDA.shfl_sync(0xffffffff, Int32(ok_l), L2)
+    ok = ok_i != Int32(0)
+    return (ok ? nx : tx), (ok ? ny : ty), (ok ? nz : tz),
+           (ok ? dxx : 0.0f0), (ok ? dxy : 0.0f0), (ok ? dxz : 0.0f0), ok
+end

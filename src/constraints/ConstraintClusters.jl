@@ -32,15 +32,19 @@ coordinates ~0.1 nm where 1 ULP ≈ 6e-9 nm, 40× finer than Float32 global coor
 storage; `Float64` states always run in Float64)."""
 const CONSTRAINT_F64 = Ref(false)
 
+@inline function _fma3(a::P, b::SVector{3,P}, c::SVector{3,P}) where {P<:AbstractFloat}
+    return SVector{3,P}(fma(a, b[1], c[1]), fma(a, b[2], c[2]), fma(a, b[3], c[3]))
+end
+
 @inline function _dot3(a::SVector{3,P}, b::SVector{3,P}) where {P<:AbstractFloat}
-    return muladd(a[1], b[1], muladd(a[2], b[2], a[3] * b[3]))
+    return fma(a[1], b[1], fma(a[2], b[2], a[3] * b[3]))
 end
 
 @inline function _cross3(a::SVector{3,P}, b::SVector{3,P}) where {P<:AbstractFloat}
     return SVector{3,P}(
-        a[2] * b[3] - a[3] * b[2],
-        a[3] * b[1] - a[1] * b[3],
-        a[1] * b[2] - a[2] * b[1],
+        fma(a[2], b[3], -(a[3] * b[2])),
+        fma(a[3], b[1], -(a[1] * b[3])),
+        fma(a[1], b[2], -(a[2] * b[1])),
     )
 end
 
@@ -49,7 +53,7 @@ end
 end
 
 @inline function _mic_inv(dx::P, L::P, invL::P) where {P<:AbstractFloat}
-    return dx - round(dx * invL) * L
+    return fma(-round(dx * invL), L, dx)
 end
 
 @inline function _mic3(v::SVector{3,Float64}, box::NTuple{3,Float64})
@@ -97,24 +101,24 @@ end
 end
 
 @inline function _det_well_conditioned(det::Float64, scale2::Float64)
-    return isfinite(det) && isfinite(scale2) &&
-           ((scale2 > 1e-250 && scale2 < 1e250) ? (det * det > 1e-28 * scale2) : (abs(det) > 1e-14 * sqrt(scale2)))
+    return isfinite(det) && isfinite(scale2) && scale2 >= 0.0 &&
+           ((scale2 > 1e-250 && scale2 < 1e250) ? (det * det > 1e-28 * scale2) : (abs(det) > 1e-14 * Base.sqrt_llvm(scale2 >= 0.0 ? scale2 : 0.0)))
 end
 
 @inline function _det_well_conditioned(det::Float32, scale2::Float32)
-    return isfinite(det) && isfinite(scale2) &&
-           ((scale2 > 1f-30 && scale2 < 1f30) ? (det * det > 1f-12 * scale2) : (abs(det) > 1f-6 * sqrt(scale2)))
+    return isfinite(det) && isfinite(scale2) && scale2 >= 0.0f0 &&
+           ((scale2 > 1f-30 && scale2 < 1f30) ? (det * det > 1f-12 * scale2) : (abs(det) > 1f-6 * Base.sqrt_llvm(scale2 >= 0.0f0 ? scale2 : 0.0f0)))
 end
 
 @inline function _solve2(a11::P, a12::P, a21::P, a22::P,
                          r1::P, r2::P) where {P<:AbstractFloat}
-    det = a11 * a22 - a12 * a21
-    scale2 = (a11 * a11 + a12 * a12) * (a21 * a21 + a22 * a22)
+    det = fma(a11, a22, -(a12 * a21))
+    scale2 = fma(a11, a11, a12 * a12) * fma(a21, a21, a22 * a22)
     ok = _det_well_conditioned(det, scale2)
     ok || return zero(P), zero(P), false
     invdet = inv(det)
-    x1 = (a22 * r1 - a12 * r2) * invdet
-    x2 = (a11 * r2 - a21 * r1) * invdet
+    x1 = fma(a22, r1, -(a12 * r2)) * invdet
+    x2 = fma(a11, r2, -(a21 * r1)) * invdet
     return x1, x2, isfinite(x1) && isfinite(x2)
 end
 
@@ -193,15 +197,15 @@ end
     a = _dot3(b1, b1)
     p = _dot3(d0, b1)
     q = _dot3(d0, d0) - d1_sq
-    disc = p * p - a * q
+    disc = fma(p, p, -(a * q))
     if !(isfinite(disc) && disc >= zero(P) && p > zero(P) && a > zero(P))
         return tc, th1, false
     end
-    s = -q / (p + sqrt(disc))
+    s = -q / (p + Base.sqrt_llvm(disc >= zero(P) ? disc : zero(P)))
     lam1 = s / (wc + w1)
     isfinite(lam1) || return tc, th1, false
-    xc = tc + (wc * lam1) * b1
-    xh1 = th1 - (w1 * lam1) * b1
+    xc = _fma3(wc * lam1, b1, tc)
+    xh1 = _fma3(-(w1 * lam1), b1, th1)
     return xc, xh1, true
 end
 
@@ -225,9 +229,9 @@ end
         a21 = wc * _dot3(d2, b1);        a22 = (wc + w2) * _dot3(d2, b2)
         lam1, lam2, ok = _solve2(a11, a12, a21, a22, rhs1, rhs2)
         ok || return tc, th1, th2, false
-        xc  = xc  + wc * (lam1 * b1 + lam2 * b2)
-        xh1 = xh1 - (w1 * lam1) * b1
-        xh2 = xh2 - (w2 * lam2) * b2
+        xc  = _fma3(wc, _fma3(lam2, b2, lam1 * b1), xc)
+        xh1 = _fma3(-(w1 * lam1), b1, xh1)
+        xh2 = _fma3(-(w2 * lam2), b2, xh2)
     end
     return tc, th1, th2, false
 end
@@ -253,10 +257,10 @@ end
         row3 = SVector{3,P}(wc * _dot3(d3, b1), wc * _dot3(d3, b2), (wc + w3) * _dot3(d3, b3))
         lam, ok = _solve3(row1, row2, row3, rhs)
         ok || return tc, th1, th2, th3, false
-        xc  = xc  + wc * (lam[1] * b1 + lam[2] * b2 + lam[3] * b3)
-        xh1 = xh1 - (w1 * lam[1]) * b1
-        xh2 = xh2 - (w2 * lam[2]) * b2
-        xh3 = xh3 - (w3 * lam[3]) * b3
+        xc  = _fma3(wc, _fma3(lam[3], b3, _fma3(lam[2], b2, lam[1] * b1)), xc)
+        xh1 = _fma3(-(w1 * lam[1]), b1, xh1)
+        xh2 = _fma3(-(w2 * lam[2]), b2, xh2)
+        xh3 = _fma3(-(w3 * lam[3]), b3, xh3)
     end
     return tc, th1, th2, th3, false
 end
@@ -308,7 +312,7 @@ end
     end
     mu1 = -_dot3(d1, vc - vh1) / denom
     isfinite(mu1) || return vc, vh1, false
-    return vc + (wc * mu1) * d1, vh1 - (w1 * mu1) * d1, true
+    return _fma3(wc * mu1, d1, vc), _fma3(-(w1 * mu1), d1, vh1), true
 end
 
 @inline function rattle_star2(d1::SVector{3,P}, d2::SVector{3,P},
@@ -319,9 +323,9 @@ end
     a22 = (wc + w2) * _dot3(d2, d2)
     mu1, mu2, ok = _solve2(a11, a12, a12, a22, -_dot3(d1, vc - vh1), -_dot3(d2, vc - vh2))
     ok || return vc, vh1, vh2, false
-    return vc + wc * (mu1 * d1 + mu2 * d2),
-           vh1 - (w1 * mu1) * d1,
-           vh2 - (w2 * mu2) * d2, true
+    return _fma3(wc, _fma3(mu2, d2, mu1 * d1), vc),
+           _fma3(-(w1 * mu1), d1, vh1),
+           _fma3(-(w2 * mu2), d2, vh2), true
 end
 
 @inline function rattle_star3(d1::SVector{3,P}, d2::SVector{3,P}, d3::SVector{3,P},
@@ -335,10 +339,10 @@ end
     rhs = SVector{3,P}(-_dot3(d1, vc - vh1), -_dot3(d2, vc - vh2), -_dot3(d3, vc - vh3))
     mu, ok = _solve3(row1, row2, row3, rhs)
     ok || return vc, vh1, vh2, vh3, false
-    return vc + wc * (mu[1] * d1 + mu[2] * d2 + mu[3] * d3),
-           vh1 - (w1 * mu[1]) * d1,
-           vh2 - (w2 * mu[2]) * d2,
-           vh3 - (w3 * mu[3]) * d3, true
+    return _fma3(wc, _fma3(mu[3], d3, _fma3(mu[2], d2, mu[1] * d1)), vc),
+           _fma3(-(w1 * mu[1]), d1, vh1),
+           _fma3(-(w2 * mu[2]), d2, vh2),
+           _fma3(-(w3 * mu[3]), d3, vh3), true
 end
 
 @inline function rattle_star4(d1::SVector{3,P}, d2::SVector{3,P},
@@ -914,9 +918,9 @@ end
     @inbounds begin
         rx[j] = T(p[1]); ry[j] = T(p[2]); rz[j] = T(p[3])
         if UPDATE_V
-            vx[j] = T(P(vx[j]) + dx[1] * inv_h)
-            vy[j] = T(P(vy[j]) + dx[2] * inv_h)
-            vz[j] = T(P(vz[j]) + dx[3] * inv_h)
+            vx[j] = T(fma(dx[1], inv_h, P(vx[j])))
+            vy[j] = T(fma(dx[2], inv_h, P(vy[j])))
+            vz[j] = T(fma(dx[3], inv_h, P(vz[j])))
         end
         if UNWRAP
             rxu[j] = T(P(rxu[j]) + dx[1])
