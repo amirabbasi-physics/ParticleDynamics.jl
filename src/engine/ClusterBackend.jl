@@ -254,6 +254,7 @@ end
 
 function _cluster_error_kernel!(state,counts)
     @inbounds begin
+        state[NL.DN_ERROR]!=Int64(0) && return nothing
         err=counts[CP.CL_ERR]
         if err==CP.CL_ERR_CAPACITY || err==CP.CL_ERR_BAND_CROSS
             state[NL.DN_ERROR]=NL.DN_CAPACITY_ERROR
@@ -341,8 +342,8 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     # it also rebuilds (`:build`); those bodies run without conditional nodes. A `:prune` step keeps the
     # rebuild conditional for host requests and non-finite motion.
     known in (:none,:prune,:build) || throw(ArgumentError("known must be :none, :prune or :build"))
-    (known!==:none && !(hs && !fast && !event && !virial && resume==0 && !heun && !keep)) &&
-        throw(ArgumentError("known-schedule cluster steps need plain host-scheduled steps"))
+    (known!==:none && !(hs && !fast && resume==0 && !heun && !keep)) &&
+        throw(ArgumentError("known-schedule cluster steps need host-scheduled steps"))
     hstep=hs ? (ws.state,NL.DN_STEP) : nothing
     decide=is_cm ?
         (() -> (CP.enqueue_refresh_check!(eng,r...,b.q); nothing)) :
