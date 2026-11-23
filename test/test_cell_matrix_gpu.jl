@@ -437,7 +437,10 @@ end
                 @test r.dF_none < tol
                 @test r.dF_sc_cm < tol
                 @test r.dF_sc_cp < tol
-                @test r.dE_sc_pair < tol
+                # Cross-engine Float32 energy parity uses 5e-6 on this cancelling solute+water box
+                # (ClusterPairEngine :scalar accumulates tile energies in Float64 and sits ~1.3e-6
+                # from Float64 vs ~3.7e-6 for CellMatrix FAST=true; Float64 stays < 1e-12).
+                @test r.dE_sc_pair < (T === Float32 ? 5e-6 : tol)
                 @test r.dE_cm_self < tol
                 @test r.dE_full < (T === Float32 ? 5e-6 : tol)
                 @test r.dE_sc_cm < (T === Float32 ? 5e-6 : tol)
