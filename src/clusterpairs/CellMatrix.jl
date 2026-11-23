@@ -720,7 +720,7 @@ function setup!(cm::CellMatrixEngine{T}, box::NTuple{3,<:Real};
     # Estimate tiles per super-cluster from local number density (minimum 256)
     rho = cm.N / max(Lx * Ly * Lz, 1e-9)
     est_t = ceil(Int, 1.8 * (4.0 / 3.0) * pi * (rlist + 0.45)^3 * rho / 16.0 + 96.0)
-    req_t = cap_t > 0 ? max(cap_t, 16) : max(256, min(2048, cld(est_t, 32) * 32))
+    req_t = cap_t > 0 ? max(cap_t, 1) : max(256, min(2048, cld(est_t, 32) * 32))
 
     cm.box = (T(Lx), T(Ly), T(Lz))
     copyto!(cm.geom, T[T(Lx), T(Ly), T(Lz)])
@@ -728,8 +728,9 @@ function setup!(cm::CellMatrixEngine{T}, box::NTuple{3,<:Real};
     cm.rlist = T(rlist)
 
     same_grid = (cm.nx == nx && cm.ny == ny && cm.ncols == ncols &&
-                 Int(cm.cap_col) >= req_col && cm.smem_cap >= smem_cap &&
-                 cm.max_sup >= max_sup && Int(cm.cap_t) >= req_t &&
+                 (cap_col > 0 ? Int(cm.cap_col) == req_col : Int(cm.cap_col) >= req_col) &&
+                 cm.smem_cap >= smem_cap && cm.max_sup >= max_sup &&
+                 (cap_t > 0 ? Int(cm.cap_t) == req_t : Int(cm.cap_t) >= req_t) &&
                  length(cm.raw_cnt) == ncols)
     if same_grid
         fill!(cm.raw_cnt, Int32(0))
