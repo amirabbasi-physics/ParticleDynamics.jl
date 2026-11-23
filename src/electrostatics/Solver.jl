@@ -395,12 +395,11 @@ function mesh_gather!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, fx, fy, fz, Epo
         @cuda threads=pthreads blocks=pblocks _gather_ik_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order,
             ff[1], ff[2], ff[3], ws.grid_flat, Lb, K1, K2, K3, s.stencil, bg_v,
             Val(compute_energy))
-    elseif GATHER_SMEM[] && perm !== nothing && nsup !== nothing && _stencil_order(s.stencil) <= 8 && _smem_mesh_dense(length(rx), K1, K2, K3, _stencil_order(s.stencil), _gather_tile_cap_int(T))
+    elseif GATHER_SMEM[] && perm !== nothing && nsup !== nothing && _stencil_order(s.stencil) <= 8 && _smem_mesh_dense(length(rx), K1, K2, K3, _stencil_order(s.stencil), _gather_tile_cap_int(T, _stencil_order(s.stencil)))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
-            @cuda threads=GATHER_SMEM_THREADS blocks=nsmax _gather_ad_lines_smem_kernel!(
-                fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, ws.grid_flat, Lb, K1, K2, K3,
-                s.stencil, bg_v, _gather_tile_cap(T), Val(compute_energy), Val(set))
+            _launch_gather_supercluster!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, ws.grid_flat,
+                Lb, K1, K2, K3, s.stencil, bg_v, nsmax, Val(compute_energy), Val(set))
         end
     else
         @cuda threads=128 blocks=cld(length(rx) * MESH_LANES, 128) _gather_ad_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz,
@@ -417,7 +416,7 @@ function _store_global_virial_kernel!(Vg, acc, geom, ubg_v::Float64)
     if i <= 6
         ubg = 0.0
         if i <= 3 && ubg_v != 0.0
-            L1, L2, L3 = map(Float64, Definitions.box_lengths(geom, Val(3)))
+            @inbounds L1, L2, L3 = map(Float64, Definitions.box_lengths(geom, Val(3)))
             ubg = ubg_v / (L1 * L2 * L3)
         end
         @inbounds Vg[i] = eltype(Vg)(acc[i + 1] + ubg)
