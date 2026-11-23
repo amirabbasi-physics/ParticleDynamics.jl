@@ -315,6 +315,7 @@ const LJ_TABLE_GLOBAL = 3
 const LJ_MIXED = 4   # per-particle σ: σij = (σi + σj)/2, rc = factor·σij, one ε
 const LJ_LB_SHARED = 5
 const MAX_SHARED_TABLE = 256
+const MAX_SHARED_TABLE_ACT = 1024
 const MAX_LB_TYPES = 256
 const LB_SHARED = Ref(true)
 
