@@ -333,6 +333,12 @@ function _super_meta_kernel!(sc_first, sc_n, sc_col, colstart, cnt, col_sc_off)
     return
 end
 
+"""Zero-LJ intra-`C_8` segregation toggle inside `_cluster_assign_lj_kernel!`:
+`0` = disabled, `1` = intra-`C_8` (`0.000 nm` AABB inflation: LJ-active atoms occupy low
+slots `0..k-1` and zero-LJ atoms occupy high slots `k..7`, maximizing warp-uniform
+zero-LJ `J_4` halves for both direct-space pair kernels and LJPME reciprocal meshes)."""
+const ZERO_LJ_SEG = Ref(1)
+
 # One block of 64 threads per super-cluster: x halves, y halves, z halves.
 function _cluster_assign_kernel!(perm, slot_of, order, sc_first, sc_n, counts, rx, ry, rz, box::Union{NTuple{3,T},AbstractVector{T}}) where {T}
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
@@ -386,6 +392,89 @@ function _cluster_assign_kernel!(perm, slot_of, order, sc_first, sc_n, counts, r
             hz = r >= m0 ? Int32(1) : Int32(0)
             pos = r - hz * m0
             slot = (S - Int32(1)) * Int32(SUPER) + (hx * Int32(4) + hy * Int32(2) + hz) * Int32(CLUSTER) + pos
+            perm[slot + 1] = i
+            slot_of[i] = slot
+        end
+    end
+    return
+end
+
+# Zero-LJ-segregated intra-C8 cluster assignment: preserves exact 2x2x2 C8 membership
+# (0.000 nm AABB inflation), then partitions each C8 so `has_lj == 1` occupies low slots
+# `0..k-1` and `has_lj == 0` occupies high slots `k..7` (sorted by z within each group).
+function _cluster_assign_lj_kernel!(perm, slot_of, order, sc_first, sc_n, counts, rx, ry, rz,
+                                    typ, has_lj_t, box::Union{NTuple{3,T},AbstractVector{T}}) where {T}
+    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    S = blockIdx().x
+    t = threadIdx().x - Int32(1)
+    sx = CuStaticSharedArray(T, SUPER); sy = CuStaticSharedArray(T, SUPER); sz = CuStaticSharedArray(T, SUPER)
+    shx = CuStaticSharedArray(Int32, SUPER); shy = CuStaticSharedArray(Int32, SUPER)
+    slj = CuStaticSharedArray(Int32, SUPER)
+    soct = CuStaticSharedArray(Int32, SUPER)
+    @inbounds S > counts[CL_NS] && return
+    typ = CUDA.Const(typ); has_lj_t = CUDA.Const(has_lj_t)
+    @inbounds begin
+        n = sc_n[S]
+        i = Int32(0)
+        lj_t = Int32(0)
+        if t < n
+            i = Int32(order[sc_first[S] + t + Int32(1)])
+            sx[t + 1] = _build_wrap(rx[i], Lx); sy[t + 1] = _build_wrap(ry[i], Ly); sz[t + 1] = _build_wrap(rz[i], Lz)
+            lj_t = Int32(has_lj_t[typ[i]])
+            slj[t + 1] = lj_t
+        end
+        sync_threads()
+        hx = Int32(0); hy = Int32(0)
+        if t < n
+            xt = sx[t + 1]; r = Int32(0)
+            for u in Int32(0):(n - Int32(1))
+                xu = sx[u + 1]
+                r += ((xu < xt) | ((xu == xt) & (u < t))) ? Int32(1) : Int32(0)
+            end
+            hx = r >= (n + Int32(1)) >> 1 ? Int32(1) : Int32(0)
+            shx[t + 1] = hx
+        end
+        sync_threads()
+        if t < n
+            m = Int32(0); r = Int32(0); yt = sy[t + 1]
+            for u in Int32(0):(n - Int32(1))
+                if shx[u + 1] == hx
+                    m += Int32(1)
+                    yu = sy[u + 1]
+                    r += ((yu < yt) | ((yu == yt) & (u < t))) ? Int32(1) : Int32(0)
+                end
+            end
+            hy = r >= (m + Int32(1)) >> 1 ? Int32(1) : Int32(0)
+            shy[t + 1] = hy
+        end
+        sync_threads()
+        coct = Int32(0)
+        if t < n
+            m = Int32(0); r = Int32(0); zt = sz[t + 1]
+            for u in Int32(0):(n - Int32(1))
+                if (shx[u + 1] == hx) & (shy[u + 1] == hy)
+                    m += Int32(1)
+                    zu = sz[u + 1]
+                    r += ((zu < zt) | ((zu == zt) & (u < t))) ? Int32(1) : Int32(0)
+                end
+            end
+            m0 = (m + Int32(1)) >> 1
+            hz = r >= m0 ? Int32(1) : Int32(0)
+            coct = hx * Int32(4) + hy * Int32(2) + hz
+            soct[t + 1] = coct
+        end
+        sync_threads()
+        if t < n
+            pos = Int32(0); zt = sz[t + 1]
+            for u in Int32(0):(n - Int32(1))
+                if soct[u + 1] == coct
+                    lju = slj[u + 1]
+                    zu = sz[u + 1]
+                    before = (lju > lj_t) | ((lju == lj_t) & ((zu < zt) | ((zu == zt) & (u < t))))
+                    pos += before ? Int32(1) : Int32(0)
+                end
+            end
+            slot = (S - Int32(1)) * Int32(SUPER) + coct * Int32(CLUSTER) + pos
             perm[slot + 1] = i
             slot_of[i] = slot
         end
@@ -468,8 +557,11 @@ function _pack_kernel!(xs, ys, zs, posq, bcx_f, bcy_f, bcz_f, qs, ts, s6s, s12s,
 end
 
 # Static per-slot parameter pack (runs only on list rebuilds when `perm` changes).
-function _pack_static_kernel!(qs, ts, s6s, s12s, perm, q, typ, s6t, s12t,
-                              ::Val{CHARGED}, ::Val{SEP}, ::Val{MIX}, ::Val{DISPTAB}) where {CHARGED,SEP,MIX,DISPTAB}
+# When `MASK_ZLJ == true`, zero-LJ and padding slots receive `ts[s] = Int32(0)` so pair kernels
+# can skip LJ/dispersion loads and compute warp-uniform pure-Coulomb masks directly from `ts`.
+function _pack_static_kernel!(qs, ts, s6s, s12s, perm, q, typ, s6t, s12t, has_lj_t,
+                              ::Val{CHARGED}, ::Val{SEP}, ::Val{MIX}, ::Val{DISPTAB},
+                              ::Val{MASK_ZLJ}) where {CHARGED,SEP,MIX,DISPTAB,MASK_ZLJ}
     s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     s > length(perm) && return
     T = eltype(qs)
@@ -477,14 +569,69 @@ function _pack_static_kernel!(qs, ts, s6s, s12s, perm, q, typ, s6t, s12t,
         i = perm[s]
         if i == Int32(0)
             qs[s] = zero(T)
-            ts[s] = Int32(1)
+            ts[s] = MASK_ZLJ ? Int32(0) : Int32(1)
             if SEP || MIX || DISPTAB
                 s6s[s] = zero(T); s12s[s] = zero(T)
             end
         else
             ty = typ[i]
             qs[s] = CHARGED ? q[i] : zero(T)
-            ts[s] = ty
+            ts[s] = MASK_ZLJ ? (has_lj_t[ty] != UInt8(0) ? ty : Int32(0)) : ty
+            if SEP
+                s6s[s] = s6t[ty]; s12s[s] = s12t[ty]
+            elseif DISPTAB
+                s6s[s] = s6t[ty]
+            elseif MIX
+                s6s[s] = s6t[i]
+            end
+        end
+    end
+    return
+end
+
+function _pack_lj_kernel!(xs, ys, zs, posq, bcx_f, bcy_f, bcz_f, qs, ts, s6s, s12s, perm, rx, ry, rz, q, typ, s6t, s12t,
+                          has_lj_t, box::Union{NTuple{3,T},AbstractVector{T}}, ::Val{CHARGED}, ::Val{SEP}, ::Val{BUILD},
+                          ::Val{MIX}, ::Val{DISPTAB}, ::Val{F32S}, ::Val{MASK_ZLJ}) where {T,CHARGED,SEP,BUILD,MIX,DISPTAB,F32S,MASK_ZLJ}
+    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    iLx = F32S && !BUILD ? inv(Lx) : zero(T)
+    iLy = F32S && !BUILD ? inv(Ly) : zero(T)
+    iLz = F32S && !BUILD ? inv(Lz) : zero(T)
+    s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    s > length(perm) && return
+    @inbounds begin
+        i = perm[s]
+        if i == Int32(0)
+            xs[s] = T(NaN); ys[s] = T(NaN); zs[s] = T(NaN)
+            if F32S && !BUILD
+                posq[s] = (T(NaN), T(NaN), T(NaN), zero(T))
+            end
+            qs[s] = zero(T)
+            ts[s] = MASK_ZLJ ? Int32(0) : Int32(1)
+            if SEP || MIX || DISPTAB
+                s6s[s] = zero(T); s12s[s] = zero(T)
+            end
+        else
+            x = rx[i]; y = ry[i]; z = rz[i]
+            if BUILD
+                xs[s] = _build_wrap(x, Lx)
+                ys[s] = _build_wrap(y, Ly)
+                zs[s] = _build_wrap(z, Lz)
+            else
+                xs[s] = force_coordinate(x, Lx)
+                ys[s] = force_coordinate(y, Ly)
+                zs[s] = force_coordinate(z, Lz)
+            end
+            qi = CHARGED ? q[i] : zero(T)
+            if F32S && !BUILD
+                c = ((s - Int32(1)) >> Int32(3)) + Int32(1)
+                kx = round((x - bcx_f[c] * Lx) * iLx)
+                ky = round((y - bcy_f[c] * Ly) * iLy)
+                kz = round((z - bcz_f[c] * Lz) * iLz)
+                posq[s] = (muladd(-kx, Lx, x), muladd(-ky, Ly, y), muladd(-kz, Lz, z), qi)
+            end
+            ty = typ[i]
+            qs[s] = qi
+            ts[s] = MASK_ZLJ ? (has_lj_t[ty] != UInt8(0) ? ty : Int32(0)) : ty
             if SEP
                 s6s[s] = s6t[ty]; s12s[s] = s12t[ty]
             elseif DISPTAB
@@ -1414,7 +1561,8 @@ and record the reference coordinates. Device work only, at the geometry of
 the last [`setup!`](@ref); an outer-list overflow latches `counts[CL_ERR]`.
 """
 function build!(L::ClusterPairList{T}, rx, ry, rz; exo=nothing, exj=nothing, exs=nothing,
-                exlj=nothing, disp::Bool=false, coul::Bool=true, safe_pad::T=T(2.5) * L.rlist) where {T}
+                exlj=nothing, disp::Bool=false, coul::Bool=true, safe_pad::T=T(2.5) * L.rlist,
+                typ=nothing, has_lj_t=nothing, seg_mode::Int=0) where {T}
     N = L.N
     g = L.geom   # device box
     c = L.counts
@@ -1439,8 +1587,13 @@ function build!(L::ClusterPairList{T}, rx, ry, rz; exo=nothing, exj=nothing, exs
     @cuda threads=tc blocks=bc _super_offsets_kernel!(L.col_sc_off, incl, c)
     @cuda threads=tc blocks=bc _super_meta_kernel!(L.sc_first, L.sc_n, L.sc_col, L.colstart, L.cnt, L.col_sc_off)
     kfill!(L.perm, Int32(0))
-    @cuda threads=SUPER blocks=L.NSmax _cluster_assign_kernel!(L.perm, L.slot_of, L.border, L.sc_first, L.sc_n, c,
-                                                               rx, ry, rz, g)
+    if seg_mode != 0 && typ !== nothing && has_lj_t !== nothing
+        @cuda threads=SUPER blocks=L.NSmax _cluster_assign_lj_kernel!(L.perm, L.slot_of, L.border, L.sc_first, L.sc_n, c,
+                                                                      rx, ry, rz, typ, has_lj_t, g)
+    else
+        @cuda threads=SUPER blocks=L.NSmax _cluster_assign_kernel!(L.perm, L.slot_of, L.border, L.sc_first, L.sc_n, c,
+                                                                   rx, ry, rz, g)
+    end
     ts, bs = _launch1(L.nslot)
     @cuda threads=ts blocks=bs _occupancy_kernel!(L.occ, L.perm)
     rank = scan!(L.scan_slot, L.occ)
