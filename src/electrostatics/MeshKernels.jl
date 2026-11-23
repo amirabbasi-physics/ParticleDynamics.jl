@@ -489,6 +489,36 @@ end
     return dx, dy, dz
 end
 
+const _MESH_SMEM_CONFIGURED = Dict{UInt,Bool}()
+
+# Prefer maximum shared-memory carveout once per compiled super-cluster tile kernel so
+# multi-block SMEM occupancy is not capped by the default split carveout (hardware-general,
+# one-time driver attribute before kernel launch -> 100% CUDA-graph safe).
+@inline function _configure_mesh_smem!(k)
+    key = UInt(k.fun.handle)
+    haskey(_MESH_SMEM_CONFIGURED, key) && return nothing
+    CUDA.attributes(k.fun)[CUDA.FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT] = 100
+    _MESH_SMEM_CONFIGURED[key] = true
+    return nothing
+end
+
+# Branchless incremental global grid index step for NOWRAP 3D SMEM tile loops.
+@inline function _step_nowrap_gidx(gidx::Int32, dx::Int32, dy::Int32,
+                                   gstep::Int32, sdx::Int32, sdy::Int32,
+                                   nx::Int32, ny::Int32, gx_wrap::Int32, gy_wrap::Int32)
+    gidx += gstep
+    dx += sdx
+    cx = dx >= nx
+    dx = ifelse(cx, dx - nx, dx)
+    dy += ifelse(cx, Int32(1), Int32(0))
+    gidx += ifelse(cx, gx_wrap, Int32(0))
+    dy += sdy
+    cy = dy >= ny
+    dy = ifelse(cy, dy - ny, dy)
+    gidx += ifelse(cy, gy_wrap, Int32(0))
+    return gidx, dx, dy
+end
+
 # Cyclic 4-tuple rotation by r in 0..3 (branchless 2-stage select).
 @inline function _rot4(t::NTuple{4,T}, r::Int32) where {T}
     t = (r & Int32(1)) != Int32(0) ? (t[2], t[3], t[4], t[1]) : t
@@ -870,15 +900,17 @@ function _spread_p4_tpa1_supercluster_kernel!(grid, rx, ry, rz, q,
         dx, dy, dz, sdx, sdy, sdz = _init_tile_cursor(tid0, Int32(SPREAD_P4_SINGLE_SMEM_THREADS), nx, nxy)
         idx0 = tid0
         if (ox + nx <= K1) & (oy + ny <= K2) & (oz + nz <= K3)
-            gbase = ox + K1 * oy + k1k2 * oz + Int32(1)
+            gidx = ox + K1 * oy + k1k2 * oz + Int32(1) + dx + K1 * dy + k1k2 * dz
+            gstep = sdx + K1 * sdy + k1k2 * sdz
+            gx_wrap = K1 - nx; gy_wrap = k1k2 - K1 * ny
             while idx0 < nvox
                 @inbounds raw = tile[idx0 + Int32(1)]
                 if raw != z_tile
                     val = T === Float32 ? (Float32(raw) * inv_scale_q) : raw
-                    Definitions.@red grid[gbase + dx + K1 * dy + k1k2 * dz] += val
+                    Definitions.@red grid[gidx] += val
                 end
                 idx0 += Int32(SPREAD_P4_SINGLE_SMEM_THREADS)
-                dx, dy, dz = _step_tile_cursor(dx, dy, dz, sdx, sdy, sdz, nx, ny)
+                gidx, dx, dy = _step_nowrap_gidx(gidx, dx, dy, gstep, sdx, sdy, nx, ny, gx_wrap, gy_wrap)
             end
         else
             while idx0 < nvox
@@ -1113,22 +1145,39 @@ function _launch_spread_supercluster!(grid, rx, ry, rz, q, perm, nsup, box,
         if T === Float32
             tier = _p4_single_tile_tier(length(rx), K1, K2, K3)
             if tier == 1
-                @cuda threads=SPREAD_P4_SINGLE_SMEM_THREADS blocks=nsmax _spread_p4_tpa1_supercluster_kernel!(
+                k = @cuda launch=false _spread_p4_tpa1_supercluster_kernel!(
                     grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, Val(SPREAD_P4_SMALL_TILE_CAP_F32))
+                _configure_mesh_smem!(k)
+                k(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, Val(SPREAD_P4_SMALL_TILE_CAP_F32);
+                  threads=SPREAD_P4_SINGLE_SMEM_THREADS, blocks=nsmax)
             elseif tier == 2
-                @cuda threads=SPREAD_P4_SINGLE_SMEM_THREADS blocks=nsmax _spread_p4_tpa1_supercluster_kernel!(
+                k = @cuda launch=false _spread_p4_tpa1_supercluster_kernel!(
                     grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, Val(SPREAD_P4_TILE_CAP_F32))
+                _configure_mesh_smem!(k)
+                k(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, Val(SPREAD_P4_TILE_CAP_F32);
+                  threads=SPREAD_P4_SINGLE_SMEM_THREADS, blocks=nsmax)
             else
-                @cuda threads=SPREAD_P4_SINGLE_SMEM_THREADS blocks=nsmax _spread_p4_tpa1_supercluster_kernel!(
+                k = @cuda launch=false _spread_p4_tpa1_supercluster_kernel!(
                     grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, Val(SPREAD_P4_LARGE_TILE_CAP_F32))
+                _configure_mesh_smem!(k)
+                k(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, Val(SPREAD_P4_LARGE_TILE_CAP_F32);
+                  threads=SPREAD_P4_SINGLE_SMEM_THREADS, blocks=nsmax)
             end
         else
-            @cuda threads=SPREAD_P4_SINGLE_SMEM_THREADS blocks=nsmax _spread_p4_tpa1_supercluster_kernel!(
-                grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, _spread_tile_cap(T, Val(4)))
+            cap = _spread_tile_cap(T, Val(4))
+            k = @cuda launch=false _spread_p4_tpa1_supercluster_kernel!(
+                grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, cap)
+            _configure_mesh_smem!(k)
+            k(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, cap;
+              threads=SPREAD_P4_SINGLE_SMEM_THREADS, blocks=nsmax)
         end
     else
-        @cuda threads=SPREAD_SMEM_THREADS blocks=nsmax _spread_supercluster_kernel!(
-            grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, _spread_tile_cap(T))
+        cap = _spread_tile_cap(T)
+        k = @cuda launch=false _spread_supercluster_kernel!(
+            grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, cap)
+        _configure_mesh_smem!(k)
+        k(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, cap;
+          threads=SPREAD_SMEM_THREADS, blocks=nsmax)
     end
     return nothing
 end
@@ -1618,14 +1667,25 @@ end
             gidx = ox + K1 * oy + k1k2 * oz + Int32(1) + tx + K1 * ty + k1k2 * tz
             gstep = sdx + K1 * sdy + k1k2 * sdz
             gx_wrap = K1 - nx; gy_wrap = k1k2 - K1 * ny
+            step = Int32(GATHER_SMEM_THREADS)
+            while idx0 + Int32(3) * step < nvox
+                g0 = gidx; gidx, tx, ty = _step_nowrap_gidx(gidx, tx, ty, gstep, sdx, sdy, nx, ny, gx_wrap, gy_wrap)
+                g1 = gidx; gidx, tx, ty = _step_nowrap_gidx(gidx, tx, ty, gstep, sdx, sdy, nx, ny, gx_wrap, gy_wrap)
+                g2 = gidx; gidx, tx, ty = _step_nowrap_gidx(gidx, tx, ty, gstep, sdx, sdy, nx, ny, gx_wrap, gy_wrap)
+                g3 = gidx; gidx, tx, ty = _step_nowrap_gidx(gidx, tx, ty, gstep, sdx, sdy, nx, ny, gx_wrap, gy_wrap)
+                @inbounds begin
+                    v0 = grid[g0]; v1 = grid[g1]; v2 = grid[g2]; v3 = grid[g3]
+                    tile[idx0 + Int32(1)] = v0
+                    tile[idx0 + step + Int32(1)] = v1
+                    tile[idx0 + Int32(2) * step + Int32(1)] = v2
+                    tile[idx0 + Int32(3) * step + Int32(1)] = v3
+                end
+                idx0 += Int32(4) * step
+            end
             while idx0 < nvox
                 @inbounds tile[idx0 + Int32(1)] = grid[gidx]
-                idx0 += Int32(GATHER_SMEM_THREADS)
-                gidx += gstep
-                tx += sdx
-                if tx >= nx; tx -= nx; ty += Int32(1); gidx += gx_wrap; end
-                ty += sdy
-                if ty >= ny; ty -= ny; gidx += gy_wrap; end
+                idx0 += step
+                gidx, tx, ty = _step_nowrap_gidx(gidx, tx, ty, gstep, sdx, sdy, nx, ny, gx_wrap, gy_wrap)
             end
         else
             while idx0 < nvox
@@ -1688,22 +1748,39 @@ function _launch_gather_supercluster!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsu
     if _stencil_order(stencil) == 4 && T === Float32
         tier = _p4_single_tile_tier(length(rx), K1, K2, K3)
         if tier == 1
-            @cuda threads=GATHER_SMEM_THREADS blocks=nsmax _gather_ad_lines_smem_kernel!(
+            k = @cuda launch=false _gather_ad_lines_smem_kernel!(
                 fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
                 stencil, bg_v, Val(GATHER_P4_SMALL_TILE_CAP_F32), Val(ENERGY), Val(SET))
+            _configure_mesh_smem!(k)
+            k(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
+              stencil, bg_v, Val(GATHER_P4_SMALL_TILE_CAP_F32), Val(ENERGY), Val(SET);
+              threads=GATHER_SMEM_THREADS, blocks=nsmax)
         elseif tier == 2
-            @cuda threads=GATHER_SMEM_THREADS blocks=nsmax _gather_ad_lines_smem_kernel!(
+            k = @cuda launch=false _gather_ad_lines_smem_kernel!(
                 fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
                 stencil, bg_v, Val(GATHER_TILE_CAP_F32), Val(ENERGY), Val(SET))
+            _configure_mesh_smem!(k)
+            k(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
+              stencil, bg_v, Val(GATHER_TILE_CAP_F32), Val(ENERGY), Val(SET);
+              threads=GATHER_SMEM_THREADS, blocks=nsmax)
         else
-            @cuda threads=GATHER_SMEM_THREADS blocks=nsmax _gather_ad_lines_smem_kernel!(
+            k = @cuda launch=false _gather_ad_lines_smem_kernel!(
                 fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
                 stencil, bg_v, Val(GATHER_P4_LARGE_TILE_CAP_F32), Val(ENERGY), Val(SET))
+            _configure_mesh_smem!(k)
+            k(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
+              stencil, bg_v, Val(GATHER_P4_LARGE_TILE_CAP_F32), Val(ENERGY), Val(SET);
+              threads=GATHER_SMEM_THREADS, blocks=nsmax)
         end
     else
-        @cuda threads=GATHER_SMEM_THREADS blocks=nsmax _gather_ad_lines_smem_kernel!(
+        cap = _gather_tile_cap(T)
+        k = @cuda launch=false _gather_ad_lines_smem_kernel!(
             fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
-            stencil, bg_v, _gather_tile_cap(T), Val(ENERGY), Val(SET))
+            stencil, bg_v, cap, Val(ENERGY), Val(SET))
+        _configure_mesh_smem!(k)
+        k(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
+          stencil, bg_v, cap, Val(ENERGY), Val(SET);
+          threads=GATHER_SMEM_THREADS, blocks=nsmax)
     end
     return nothing
 end

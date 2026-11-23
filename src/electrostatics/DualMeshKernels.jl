@@ -530,11 +530,7 @@ function _spread_dual_p4_supercluster_kernel!(grid_q, grid_d, rx, ry, rz, q, s6,
                     Definitions.@red grid_d[gidx] += vd
                 end
                 idx0 += Int32(SPREAD_P4_SMEM_THREADS)
-                gidx += gstep
-                dx += sdx
-                if dx >= nx; dx -= nx; dy += Int32(1); gidx += gx_wrap; end
-                dy += sdy
-                if dy >= ny; dy -= ny; gidx += gy_wrap; end
+                gidx, dx, dy = _step_nowrap_gidx(gidx, dx, dy, gstep, sdx, sdy, nx, ny, gx_wrap, gy_wrap)
             end
         else
             while idx0 < nvox
@@ -1108,11 +1104,7 @@ function _gather_dual_p4_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, 
                     tile_d[idx0 + Int32(1)] = grid_d[gidx]
                 end
                 idx0 += Int32(GATHER_P4_SMEM_THREADS)
-                gidx += gstep
-                tx += sdx
-                if tx >= nx; tx -= nx; ty += Int32(1); gidx += gx_wrap; end
-                ty += sdy
-                if ty >= ny; ty -= ny; gidx += gy_wrap; end
+                gidx, tx, ty = _step_nowrap_gidx(gidx, tx, ty, gstep, sdx, sdy, nx, ny, gx_wrap, gy_wrap)
             end
         else
             while idx0 < nvox
@@ -1220,13 +1212,23 @@ function dual_mesh_transform!(dw::DualMeshWorkspace{T}, sq::ElectrostaticsSolver
         nsmax = length(perm) ÷ 64
         if nsmax > 0
             if P == 4
-                @cuda threads=SPREAD_P4_SMEM_THREADS blocks=nsmax _spread_dual_p4_supercluster_kernel!(
+                cap = _spread_dual_tile_cap(T, Val(4))
+                k = @cuda launch=false _spread_dual_p4_supercluster_kernel!(
                     dw.grid_q_flat, dw.grid_d_flat, rx, ry, rz, q, s6, perm, nsup,
-                    Lb, K1, K2, K3, sq.stencil, _spread_dual_tile_cap(T, Val(4)))
+                    Lb, K1, K2, K3, sq.stencil, cap)
+                _configure_mesh_smem!(k)
+                k(dw.grid_q_flat, dw.grid_d_flat, rx, ry, rz, q, s6, perm, nsup,
+                  Lb, K1, K2, K3, sq.stencil, cap;
+                  threads=SPREAD_P4_SMEM_THREADS, blocks=nsmax)
             else
-                @cuda threads=SPREAD_SMEM_THREADS blocks=nsmax _spread_dual_supercluster_kernel!(
+                cap = _spread_dual_tile_cap(T)
+                k = @cuda launch=false _spread_dual_supercluster_kernel!(
                     dw.grid_q_flat, dw.grid_d_flat, rx, ry, rz, q, s6, perm, nsup,
-                    Lb, K1, K2, K3, sq.stencil, _spread_dual_tile_cap(T))
+                    Lb, K1, K2, K3, sq.stencil, cap)
+                _configure_mesh_smem!(k)
+                k(dw.grid_q_flat, dw.grid_d_flat, rx, ry, rz, q, s6, perm, nsup,
+                  Lb, K1, K2, K3, sq.stencil, cap;
+                  threads=SPREAD_SMEM_THREADS, blocks=nsmax)
             end
         end
     else
@@ -1271,15 +1273,27 @@ function dual_mesh_gather!(dw::DualMeshWorkspace{T}, sq::ElectrostaticsSolver{T}
         nsmax = length(perm) ÷ 64
         if nsmax > 0
             if P == 4
-                @cuda threads=GATHER_P4_SMEM_THREADS blocks=nsmax _gather_dual_p4_ad_lines_smem_kernel!(
+                cap = _gather_dual_tile_cap(T, Val(4))
+                k = @cuda launch=false _gather_dual_p4_ad_lines_smem_kernel!(
                     fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup, dw.grid_q_flat, dw.grid_d_flat,
                     Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v,
-                    _gather_dual_tile_cap(T, Val(4)), Val(compute_energy), Val(set))
+                    cap, Val(compute_energy), Val(set))
+                _configure_mesh_smem!(k)
+                k(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup, dw.grid_q_flat, dw.grid_d_flat,
+                  Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v,
+                  cap, Val(compute_energy), Val(set);
+                  threads=GATHER_P4_SMEM_THREADS, blocks=nsmax)
             else
-                @cuda threads=GATHER_SMEM_THREADS blocks=nsmax _gather_dual_ad_lines_smem_kernel!(
+                cap = _gather_dual_tile_cap(T)
+                k = @cuda launch=false _gather_dual_ad_lines_smem_kernel!(
                     fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup, dw.grid_q_flat, dw.grid_d_flat,
                     Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v,
-                    _gather_dual_tile_cap(T), Val(compute_energy), Val(set))
+                    cap, Val(compute_energy), Val(set))
+                _configure_mesh_smem!(k)
+                k(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup, dw.grid_q_flat, dw.grid_d_flat,
+                  Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v,
+                  cap, Val(compute_energy), Val(set);
+                  threads=GATHER_SMEM_THREADS, blocks=nsmax)
             end
         end
     else
