@@ -1,27 +1,6 @@
 # =========================
-#   Particle–grid assignment windows
+#   Prolate & C²-Prolate (ESP / C²-ESP) particle–grid assignment windows
 # =========================
-# A window maps a particle at fractional grid coordinate u ∈ [0, K) onto P
-# consecutive grid nodes k0, …, k0 + P − 1 (taken modulo K) with weights
-# W(u − k) and derivatives dW/du. The same window is used for spreading and
-# for interpolation/gathering.
-
-abstract type AbstractWindow end
-
-"""
-    BSplineWindow(order)
-
-Cardinal B-spline `M_P` (Essmann et al. 1995) of order `P` = stencil width;
-order 4 is cubic interpolation. Node `k` receives `M_P(u − k)`, so the support
-is `floor(u) − P + 1 … floor(u)`.
-"""
-struct BSplineWindow <: AbstractWindow
-    order::Int
-    function BSplineWindow(order::Integer)
-        3 <= order <= 12 || throw(ArgumentError("B-spline assignment order must be between 3 and 12; got $(order)."))
-        return new(Int(order))
-    end
-end
 
 """
     ProlateWindow(order, shape)
@@ -135,8 +114,7 @@ function _c2_p4_node_polynomials(shape::Float64)
     nfree = size(N, 2)
 
     function eval_pieces(v::AbstractVector{Float64}, t::Float64, const_part::Bool)
-        w0 = 0.0
-        w0m = 0.0
+        w0 = 0.0; w0m = 0.0
         for m in 0:(na - 1)
             w0 += v[m + 1] * (1.0 - t)^3 * t^m
             w0m += v[m + 1] * t^3 * (1.0 - t)^m
@@ -208,13 +186,9 @@ end
 
 const AnyProlateWindow = Union{ProlateWindow,C2ProlateWindow}
 
-window_order(w::AbstractWindow) = w.order
-
 # -------------------------
-# Device stencils
+# Device stencils & polynomial builders
 # -------------------------
-struct BSplineStencil{P} end
-
 struct ProlateStencil{P,T,N,M}
     c::NTuple{N,T}
     dc::NTuple{M,T}
@@ -279,8 +253,7 @@ function prolate_node_polynomials(w::AnyProlateWindow, ::Type{T}) where {T<:Abst
         end
         # odd P: the centre node is its own mirror image, ψ(−2τ/P), an even function of τ
         isodd(P) && (C[H, 2:2:end] .= 0.0)
-        ew = 0.0
-        ed = 0.0
+        ew = 0.0; ed = 0.0
         for h in 1:H, (n, tau) in enumerate(check)
             p = C[h, d + 1]
             dp = 0.0
@@ -296,7 +269,6 @@ function prolate_node_polynomials(w::AnyProlateWindow, ::Type{T}) where {T<:Abst
     return nothing
 end
 
-device_stencil(w::BSplineWindow, ::Type{T}) where {T} = BSplineStencil{w.order}()
 # Prolate window: per-node polynomials (`:polynomial`, the solver's evaluation) or one series of
 # `ψ` on `[-1, 1]` (`:chebyshev`, the reference, also used where no polynomial meets the bounds).
 function device_stencil(w::AnyProlateWindow, ::Type{T}; evaluator::Symbol=:polynomial) where {T}
@@ -326,160 +298,79 @@ end
     end
 end
 
-# p(σ) and p'(σ) of node polynomial h by one Horner pass. `Val(h)`: 1-based and static;
-# integer h: 0-based and thread-dependent, taken by unrolled selects (`_tsel`).
-@generated function _node_poly(c::NTuple{D,NTuple{H,T}}, sigma::T, ::Val{h}) where {D,H,T,h}
-    ex = Expr(:block, Expr(:meta, :inline), :(p = c[$D][$h]), :(dp = zero(T)))
-    for k in D - 1:-1:1
-        push!(ex.args, :(dp = muladd(dp, sigma, p)), :(p = muladd(p, sigma, c[$k][$h])))
+# Compile-time Horner AST builders for static, dynamic (`_tsel`), and lockstep branchless pair evaluation.
+function _gen_node_poly_expr(D::Int, ::Type{T}, coeff_expr, with_deriv::Bool) where {T}
+    ex = Expr(:block, Expr(:meta, :inline), :(p = $(coeff_expr(D))))
+    with_deriv && push!(ex.args, :(dp = zero($T)))
+    for k in (D - 1):-1:1
+        with_deriv && push!(ex.args, :(dp = muladd(dp, sigma, p)))
+        push!(ex.args, :(p = muladd(p, sigma, $(coeff_expr(k)))))
     end
-    push!(ex.args, :(return p, dp))
-    return ex
-end
-@generated function _node_poly(c::NTuple{D,NTuple{H,T}}, sigma::T, h::Integer) where {D,H,T}
-    ex = Expr(:block, Expr(:meta, :inline), :(p = _tsel(c[$D], h)), :(dp = zero(T)))
-    for k in D - 1:-1:1
-        push!(ex.args, :(dp = muladd(dp, sigma, p)), :(p = muladd(p, sigma, _tsel(c[$k], h))))
-    end
-    push!(ex.args, :(return p, dp))
+    push!(ex.args, with_deriv ? :(return p, dp) : :(return p))
     return ex
 end
 
+function _gen_node_poly_pair_expr(D::Int, ::Type{T}, coeff_expr, with_deriv::Bool) where {T}
+    ke = isodd(D) ? D : D - 1
+    ko = iseven(D) ? D : D - 1
+    ex = Expr(:block, Expr(:meta, :inline), :(t2 = tau * tau), :(pe = $(coeff_expr(ke))))
+    with_deriv && push!(ex.args, :(dpe = zero($T)))
+    for k in (ke - 2):-2:1
+        with_deriv && push!(ex.args, :(dpe = muladd(dpe, t2, pe)))
+        push!(ex.args, :(pe = muladd(pe, t2, $(coeff_expr(k)))))
+    end
+    push!(ex.args, :(po = $(coeff_expr(ko))))
+    with_deriv && push!(ex.args, :(dpo = zero($T)))
+    for k in (ko - 2):-2:2
+        with_deriv && push!(ex.args, :(dpo = muladd(dpo, t2, po)))
+        push!(ex.args, :(po = muladd(po, t2, $(coeff_expr(k)))))
+    end
+    if with_deriv
+        push!(ex.args,
+              :(ed = (tau + tau) * dpe),
+              :(od = muladd(t2 + t2, dpo, po)),
+              :(return muladd(tau, po, pe), od + ed, muladd(-tau, po, pe), ed - od))
+    else
+        push!(ex.args, :(return muladd(tau, po, pe), muladd(-tau, po, pe)))
+    end
+    return ex
+end
+
+# p(σ) and p'(σ) of node polynomial h by one Horner pass. `Val(h)`: 1-based static;
+# integer h: 0-based thread-dependent via unrolled selects (`_tsel`).
+@generated _node_poly(c::NTuple{D,NTuple{H,T}}, sigma::T, ::Val{h}) where {D,H,T,h} =
+    _gen_node_poly_expr(D, T, k -> :(c[$k][$h]), true)
+@generated _node_poly(c::NTuple{D,NTuple{H,T}}, sigma::T, h::Integer) where {D,H,T} =
+    _gen_node_poly_expr(D, T, k -> :(_tsel(c[$k], h)), true)
+
 # Weight-only node polynomial evaluation (for spread kernels that do not need dW/du).
-@generated function _node_poly_val(c::NTuple{D,NTuple{H,T}}, sigma::T, ::Val{h}) where {D,H,T,h}
-    ex = Expr(:block, Expr(:meta, :inline), :(p = c[$D][$h]))
-    for k in D - 1:-1:1
-        push!(ex.args, :(p = muladd(p, sigma, c[$k][$h])))
-    end
-    push!(ex.args, :(return p))
-    return ex
-end
-@generated function _node_poly_val(c::NTuple{D,NTuple{H,T}}, sigma::T, h::Integer) where {D,H,T}
-    ex = Expr(:block, Expr(:meta, :inline), :(p = _tsel(c[$D], h)))
-    for k in D - 1:-1:1
-        push!(ex.args, :(p = muladd(p, sigma, _tsel(c[$k], h))))
-    end
-    push!(ex.args, :(return p))
-    return ex
-end
+@generated _node_poly_val(c::NTuple{D,NTuple{H,T}}, sigma::T, ::Val{h}) where {D,H,T,h} =
+    _gen_node_poly_expr(D, T, k -> :(c[$k][$h]), false)
+@generated _node_poly_val(c::NTuple{D,NTuple{H,T}}, sigma::T, h::Integer) where {D,H,T} =
+    _gen_node_poly_expr(D, T, k -> :(_tsel(c[$k], h)), false)
 
 # Even/odd Horner pair evaluation of mirror nodes (p(+τ), p(−τ)) in τ²:
 # halves dependency depth and shares the even/odd polynomials across both mirror nodes.
-@generated function _node_poly_val_pair(c::NTuple{D,NTuple{H,T}}, tau::T, ::Val{h}) where {D,H,T,h}
-    ke = isodd(D) ? D : D - 1
-    ko = iseven(D) ? D : D - 1
-    ex = Expr(:block, Expr(:meta, :inline), :(t2 = tau * tau), :(pe = c[$ke][$h]))
-    for k in (ke - 2):-2:1
-        push!(ex.args, :(pe = muladd(pe, t2, c[$k][$h])))
-    end
-    push!(ex.args, :(po = c[$ko][$h]))
-    for k in (ko - 2):-2:2
-        push!(ex.args, :(po = muladd(po, t2, c[$k][$h])))
-    end
-    push!(ex.args, :(return muladd(tau, po, pe), muladd(-tau, po, pe)))
-    return ex
-end
+@generated _node_poly_val_pair(c::NTuple{D,NTuple{H,T}}, tau::T, ::Val{h}) where {D,H,T,h} =
+    _gen_node_poly_pair_expr(D, T, k -> :(c[$k][$h]), false)
 
 # Lockstep branchless even/odd pair evaluation for H = 2 (P = 4, tpa2 spread):
 # lane sub=0 selects node polynomial 1, sub=1 selects node polynomial 2 with zero divergence.
-@generated function _node_poly_val2_pair(c::NTuple{D,NTuple{2,T}}, tau::T, is0::Bool) where {D,T}
-    ke = isodd(D) ? D : D - 1
-    ko = iseven(D) ? D : D - 1
-    ex = Expr(:block, Expr(:meta, :inline), :(t2 = tau * tau), :(pe = ifelse(is0, c[$ke][1], c[$ke][2])))
-    for k in (ke - 2):-2:1
-        push!(ex.args, :(pe = muladd(pe, t2, ifelse(is0, c[$k][1], c[$k][2]))))
-    end
-    push!(ex.args, :(po = ifelse(is0, c[$ko][1], c[$ko][2])))
-    for k in (ko - 2):-2:2
-        push!(ex.args, :(po = muladd(po, t2, ifelse(is0, c[$k][1], c[$k][2]))))
-    end
-    push!(ex.args, :(return muladd(tau, po, pe), muladd(-tau, po, pe)))
-    return ex
-end
+@generated _node_poly_val2_pair(c::NTuple{D,NTuple{2,T}}, tau::T, is0::Bool) where {D,T} =
+    _gen_node_poly_pair_expr(D, T, k -> :(ifelse(is0, c[$k][1], c[$k][2])), false)
 
 # Even/odd Horner pair evaluation of mirror nodes and derivatives:
 # returns (p(+τ), +p'(+τ), p(−τ), −p'(−τ)) = (W_j, dW_j/du, W_{P-1-j}, dW_{P-1-j}/du).
-@generated function _node_poly_pair(c::NTuple{D,NTuple{H,T}}, tau::T, ::Val{h}) where {D,H,T,h}
-    ke = isodd(D) ? D : D - 1
-    ko = iseven(D) ? D : D - 1
-    ex = Expr(:block, Expr(:meta, :inline), :(t2 = tau * tau),
-              :(pe = c[$ke][$h]), :(dpe = zero(T)))
-    for k in (ke - 2):-2:1
-        push!(ex.args, :(dpe = muladd(dpe, t2, pe)), :(pe = muladd(pe, t2, c[$k][$h])))
-    end
-    push!(ex.args, :(po = c[$ko][$h]), :(dpo = zero(T)))
-    for k in (ko - 2):-2:2
-        push!(ex.args, :(dpo = muladd(dpo, t2, po)), :(po = muladd(po, t2, c[$k][$h])))
-    end
-    push!(ex.args,
-          :(ed = (tau + tau) * dpe),
-          :(od = muladd(t2 + t2, dpo, po)),
-          :(return muladd(tau, po, pe), od + ed, muladd(-tau, po, pe), ed - od))
-    return ex
-end
+@generated _node_poly_pair(c::NTuple{D,NTuple{H,T}}, tau::T, ::Val{h}) where {D,H,T,h} =
+    _gen_node_poly_pair_expr(D, T, k -> :(c[$k][$h]), true)
 
 # Lockstep branchless even/odd pair + derivative evaluation for H = 2 (P = 4, tpa2 gather):
 # sub=0 selects node polynomial 1 (nodes 0, 3); sub=1 selects node polynomial 2 (nodes 1, 2).
-@generated function _node_poly_pair2(c::NTuple{D,NTuple{2,T}}, tau::T, is0::Bool) where {D,T}
-    ke = isodd(D) ? D : D - 1
-    ko = iseven(D) ? D : D - 1
-    ex = Expr(:block, Expr(:meta, :inline), :(t2 = tau * tau),
-              :(pe = ifelse(is0, c[$ke][1], c[$ke][2])), :(dpe = zero(T)))
-    for k in (ke - 2):-2:1
-        push!(ex.args, :(dpe = muladd(dpe, t2, pe)), :(pe = muladd(pe, t2, ifelse(is0, c[$k][1], c[$k][2]))))
-    end
-    push!(ex.args, :(po = ifelse(is0, c[$ko][1], c[$ko][2])), :(dpo = zero(T)))
-    for k in (ko - 2):-2:2
-        push!(ex.args, :(dpo = muladd(dpo, t2, po)), :(po = muladd(po, t2, ifelse(is0, c[$k][1], c[$k][2]))))
-    end
-    push!(ex.args,
-          :(ed = (tau + tau) * dpe),
-          :(od = muladd(t2 + t2, dpo, po)),
-          :(return muladd(tau, po, pe), od + ed, muladd(-tau, po, pe), ed - od))
-    return ex
-end
-
-# One B-spline order step: from a[j+1] = M_n(t + j), j = 0..n−1, to M_{n+1}.
-@inline function _bspline_step(a::NTuple{N,T}, t::T) where {N,T}
-    inv = one(T) / T(N)
-    return ntuple(Val(N + 1)) do jj
-        j = T(jj - 1)
-        left = jj <= N ? a[jj] : zero(T)
-        right = jj >= 2 ? a[jj - 1] : zero(T)
-        ((t + j) * left + (T(N + 1) - t - j) * right) * inv
-    end
-end
-
-@inline _bspline_upto(a::NTuple{N,T}, t::T, ::Val{N}) where {N,T} = a
-@inline _bspline_upto(a::NTuple{N,T}, t::T, v::Val{Q}) where {N,Q,T} =
-    _bspline_upto(_bspline_step(a, t), t, v)
-
-"""
-    window_stencil(stencil, u) -> (k0, w, dw)
-
-First node `k0` (may be negative; callers wrap modulo `K`) and the `P` weights
-`w[j] = W(u − (k0 + j − 1))` and derivatives `dw[j] = dW/du` in ascending node
-order.
-"""
-@inline function window_stencil(::BSplineStencil{P}, u::T) where {P,T<:AbstractFloat}
-    fl = floor(u)
-    t = u - fl
-    a = _bspline_upto((t, one(T) - t), t, Val(P - 1))          # M_{P−1}(t + j)
-    full = _bspline_step(a, t)                                  # M_P(t + j)
-    # node floor(u) − j carries M_P(t + j); reverse into ascending node order
-    w = ntuple(i -> full[P + 1 - i], Val(P))
-    dw = ntuple(Val(P)) do i
-        j = P - i                                               # 0-based j for this node
-        left = j + 1 <= P - 1 ? a[j + 1] : zero(T)
-        right = j >= 1 ? a[j] : zero(T)
-        left - right
-    end
-    return unsafe_trunc(Int32, fl) - Int32(P - 1), w, dw
-end
+@generated _node_poly_pair2(c::NTuple{D,NTuple{2,T}}, tau::T, is0::Bool) where {D,T} =
+    _gen_node_poly_pair_expr(D, T, k -> :(ifelse(is0, c[$k][1], c[$k][2])), true)
 
 @inline function window_stencil(s::ProlateStencil{P,T}, u::T) where {P,T<:AbstractFloat}
-    k0 = iseven(P) ? unsafe_trunc(Int32, floor(u)) - Int32(P ÷ 2 - 1) :
-                     unsafe_trunc(Int32, floor(u + T(0.5))) - Int32((P - 1) ÷ 2)
+    k0 = first(_prolate_cell(Val(P), u))
     scale = T(2) / T(P)
     w = ntuple(Val(P)) do i
         y = (T(k0 + Int32(i - 1)) - u) * scale
@@ -514,13 +405,8 @@ end
     return ex
 end
 
-@inline function window_weights(s::BSplineStencil{P}, u::T) where {P,T<:AbstractFloat}
-    k0, w, _ = window_stencil(s, u)
-    return k0, w
-end
 @inline function window_weights(s::ProlateStencil{P,T}, u::T) where {P,T<:AbstractFloat}
-    k0 = iseven(P) ? unsafe_trunc(Int32, floor(u)) - Int32(P ÷ 2 - 1) :
-                     unsafe_trunc(Int32, floor(u + T(0.5))) - Int32((P - 1) ÷ 2)
+    k0 = first(_prolate_cell(Val(P), u))
     scale = T(2) / T(P)
     w = ntuple(Val(P)) do i
         y = (T(k0 + Int32(i - 1)) - u) * scale
@@ -528,6 +414,7 @@ end
     end
     return k0, w
 end
+
 @generated function window_weights(s::ProlatePolyStencil{P,T,D,H}, u::T) where {P,T<:AbstractFloat,D,H}
     ex = Expr(:block, Expr(:meta, :inline), :((k0, tau) = _prolate_cell(Val($P), u)))
     w_syms = Vector{Symbol}(undef, P)
@@ -550,53 +437,33 @@ end
 end
 
 # -------------------------
-# Host-side window transforms
+# Host-side prolate window transforms & Nyquist resolution checks
 # -------------------------
-
-# M_P at the integers 0..P−1 (Float64).
-function _bspline_integer_values(P::Int)
-    a = (0.0, 1.0)
-    while length(a) < P
-        a = _bspline_step(a, 0.0)
-    end
-    return collect(a)
-end
-
-@inline _signed_mode(m::Integer, K::Integer) = m <= K ÷ 2 ? m : m - K
-
-"""
-    window_deconvolution(window, K) -> Vector{Float64}
-
-Per-dimension correction `D(m)`, `m = 0..K−1`, multiplying the influence
-function: SPME's exact discrete B-spline factor `1/|Σ_j M_P(j) e^{2πimj/K}|²`,
-or `1/φ̂(2πm/K)²` with the continuum transform of the prolate window in grid
-units for ESP.
-"""
-function window_deconvolution(w::BSplineWindow, K::Integer)
-    P = w.order
-    P <= K || throw(ArgumentError("Mesh dimension $(K) is smaller than the assignment order $(P)."))
-    M = _bspline_integer_values(P)
-    D = Vector{Float64}(undef, K)
-    for m in 0:(K - 1)
-        re = 0.0
-        im = 0.0
-        for j in 0:(P - 1)
-            s, c = sincos(2pi * m * j / K)
-            re += M[j + 1] * c
-            im += M[j + 1] * s
-        end
-        den = re^2 + im^2
-        D[m + 1] = den > 1e-12 ? 1.0 / den : NaN
-    end
-    # odd orders vanish at the Nyquist mode: use the neighbour average (Essmann)
-    for m in 0:(K - 1)
-        if isnan(D[m + 1])
-            l = D[mod(m - 1, K) + 1]
-            r = D[mod(m + 1, K) + 1]
-            D[m + 1] = 0.5 * (l + r)
+function _prolate_ft_evaluator(w::AnyProlateWindow, nq_poly::Int, nq_pf::Int)
+    if w isa C2ProlateWindow && w.node_polys !== nothing
+        C = w.node_polys::Matrix{Float64}
+        xq, wq = gauss_legendre(nq_poly; a=-0.5, b=0.5)
+        v0 = [_eval_node_poly_host(C, 1, t) for t in xq]
+        v1 = [_eval_node_poly_host(C, 2, t) for t in xq]
+        return function (theta::Float64)
+            acc = 0.0
+            @inbounds for q in eachindex(xq)
+                t = xq[q]
+                acc += wq[q] * (v1[q] * cos(theta * (0.5 + t)) + v0[q] * cos(theta * (1.5 + t)))
+            end
+            return 2.0 * acc
         end
     end
-    return D
+    x, wq = gauss_legendre(nq_pf)
+    wvals = wq .* (w.pf.(x) .- w.edge)
+    half = 0.5 * w.order
+    return function (theta::Float64)
+        acc = 0.0
+        @inbounds for q in eachindex(x)
+            acc += wvals[q] * cos(theta * half * x[q])
+        end
+        return half * acc
+    end
 end
 
 """
@@ -606,23 +473,8 @@ Continuum Fourier transform of the prolate window in grid units,
 `φ̂(θ) = (P/2) ∫_{-1}^{1} (ψ(t) − ψ(1)) cos(θ P t / 2) dt`.
 """
 function prolate_window_transform(w::AnyProlateWindow, theta::Real; nquad::Integer=192)
-    if w isa C2ProlateWindow && w.node_polys !== nothing
-        xq, wq = gauss_legendre(max(Int(nquad) ÷ 2, 64); a=-0.5, b=0.5)
-        C = w.node_polys::Matrix{Float64}
-        th = Float64(theta)
-        acc = 0.0
-        @inbounds for q in eachindex(xq)
-            t = xq[q]
-            v0 = _eval_node_poly_host(C, 1, t)
-            v1 = _eval_node_poly_host(C, 2, t)
-            acc += wq[q] * (v1 * cos(th * (0.5 + t)) + v0 * cos(th * (1.5 + t)))
-        end
-        return 2.0 * acc
-    end
-    x, wq = gauss_legendre(nquad)
-    vals = w.pf.(x) .- w.edge
-    half = 0.5 * w.order
-    return half * sum(wq .* vals .* cos.(theta * half .* x))
+    f = _prolate_ft_evaluator(w, max(Int(nquad) ÷ 2, 64), Int(nquad))
+    return f(Float64(theta))
 end
 
 """
@@ -649,28 +501,8 @@ function window_nyquist_attenuation(w::AnyProlateWindow)
     return window_nyquist_attenuation(w.order, w.pf, w.edge)
 end
 
-"""
-    min_nyquist_attenuation(T) -> Float64
-
-Smallest `window_nyquist_attenuation` that a mesh solve in precision `T`
-resolves: `0.02 eps(T)^(2/3)` (4.8e-7 in Float32, 7.3e-13 in Float64). For a
-smaller attenuation `a` the round-off of the charge mesh and of the assignment
-weights, amplified by the deconvolution, enters the forces. Measured in both
-precisions, that noise is the split tolerance times a factor that grows as
-`eps(T)²/a³`; at the bound the factor is below 0.1.
-"""
-min_nyquist_attenuation(::Type{T}) where {T<:AbstractFloat} = 0.02 * Float64(eps(T))^(2 / 3)
-
-"""
-    window_resolved(window, T) -> Bool
-    window_resolved(order, shape, T) -> Bool
-
-Whether a mesh solve in precision `T` resolves the window (always true for
-B-splines, whose transform decays only algebraically).
-"""
 window_resolved(w::AnyProlateWindow, ::Type{T}) where {T<:AbstractFloat} =
     window_nyquist_attenuation(w) >= min_nyquist_attenuation(T)
-window_resolved(::AbstractWindow, ::Type{T}) where {T<:AbstractFloat} = true
 window_resolved(order::Integer, shape::Real, ::Type{T}) where {T<:AbstractFloat} =
     window_nyquist_attenuation(order, shape) >= min_nyquist_attenuation(T)
 function c2_window_resolved(order::Integer, shape::Real, ::Type{T}) where {T<:AbstractFloat}
@@ -682,82 +514,21 @@ end
 
 function window_deconvolution(w::AnyProlateWindow, K::Integer)
     w.order <= K || throw(ArgumentError("Mesh dimension $(K) is smaller than the window width $(w.order)."))
-    if w isa C2ProlateWindow && w.node_polys !== nothing
-        xq, wq = gauss_legendre(96; a=-0.5, b=0.5)
-        C = w.node_polys::Matrix{Float64}
-        v0 = [_eval_node_poly_host(C, 1, t) for t in xq]
-        v1 = [_eval_node_poly_host(C, 2, t) for t in xq]
-        D = Vector{Float64}(undef, K)
-        for m in 0:(K - 1)
-            theta = 2pi * _signed_mode(m, K) / K
-            acc = 0.0
-            @inbounds for q in eachindex(xq)
-                t = xq[q]
-                acc += wq[q] * (v1[q] * cos(theta * (0.5 + t)) + v0[q] * cos(theta * (1.5 + t)))
-            end
-            phat = 2.0 * acc
-            phat > 0 || throw(ArgumentError("Prolate window transform vanishes inside the mesh band; increase the window shape or width."))
-            D[m + 1] = 1.0 / phat^2
-        end
-        return D
-    end
-    x, wq = gauss_legendre(192)
-    vals = w.pf.(x) .- w.edge
-    half = 0.5 * w.order
+    ft = _prolate_ft_evaluator(w, 96, 192)
     D = Vector{Float64}(undef, K)
     for m in 0:(K - 1)
-        theta = 2pi * _signed_mode(m, K) / K
-        phat = half * sum(wq .* vals .* cos.(theta * half .* x))
+        phat = ft(2pi * _signed_mode(m, K) / K)
         phat > 0 || throw(ArgumentError("Prolate window transform vanishes inside the mesh band; increase the window shape or width."))
         D[m + 1] = 1.0 / phat^2
     end
     return D
 end
 
-"""
-    window_alias_table(window, K, nmax) -> Matrix{Float64}
-
-Window transform at the alias frequencies used by optimal influence
-functions: entry `[n + nmax + 1, m + 1]` is `U(θ_m + 2πn)` with
-`θ_m = 2π m′/K` (signed mode `m′`). B-spline: `(sin(θ/2)/(θ/2))^P`
-(transform of `M_P` up to a phase). Prolate: the continuum transform
-`φ̂(θ)` of the truncated prolate window in grid units.
-"""
-function window_alias_table(w::BSplineWindow, K::Integer, nmax::Integer)
-    U = Matrix{Float64}(undef, 2nmax + 1, K)
-    for m in 0:(K - 1), n in -nmax:nmax
-        x = pi * (_signed_mode(m, K) + K * n) / K
-        s = abs(x) < 1e-12 ? 1.0 : sin(x) / x
-        U[n + nmax + 1, m + 1] = s^w.order
-    end
-    return U
-end
-
 function window_alias_table(w::AnyProlateWindow, K::Integer, nmax::Integer)
-    if w isa C2ProlateWindow && w.node_polys !== nothing
-        xq, wq = gauss_legendre(128; a=-0.5, b=0.5)
-        C = w.node_polys::Matrix{Float64}
-        v0 = [_eval_node_poly_host(C, 1, t) for t in xq]
-        v1 = [_eval_node_poly_host(C, 2, t) for t in xq]
-        U = Matrix{Float64}(undef, 2nmax + 1, K)
-        for m in 0:(K - 1), n in -nmax:nmax
-            theta = 2pi * (_signed_mode(m, K) + K * n) / K
-            acc = 0.0
-            @inbounds for q in eachindex(xq)
-                t = xq[q]
-                acc += wq[q] * (v1[q] * cos(theta * (0.5 + t)) + v0[q] * cos(theta * (1.5 + t)))
-            end
-            U[n + nmax + 1, m + 1] = 2.0 * acc
-        end
-        return U
-    end
-    x, wq = gauss_legendre(256)
-    vals = w.pf.(x) .- w.edge
-    half = 0.5 * w.order
+    ft = _prolate_ft_evaluator(w, 128, 256)
     U = Matrix{Float64}(undef, 2nmax + 1, K)
     for m in 0:(K - 1), n in -nmax:nmax
-        theta = 2pi * (_signed_mode(m, K) + K * n) / K
-        U[n + nmax + 1, m + 1] = half * sum(wq .* vals .* cos.(theta * half .* x))
+        U[n + nmax + 1, m + 1] = ft(2pi * (_signed_mode(m, K) + K * n) / K)
     end
     return U
 end
