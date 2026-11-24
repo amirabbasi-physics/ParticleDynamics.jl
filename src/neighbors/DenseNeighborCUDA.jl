@@ -13,6 +13,8 @@
 # is nondeterministic (atomic cursor), which is physically irrelevant but
 # changes floating-point summation order between runs.
 
+import ..Definitions
+
 function _kernel_cell_ids2!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
                             Lx::T, Ly::T, inv_cs::T,
                             nx::Int32, ny::Int32,
@@ -22,8 +24,8 @@ function _kernel_cell_ids2!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
     @inbounds begin
         x = rx[i] + T(0.5)*Lx; x -= floor(x/Lx)*Lx
         y = ry[i] + T(0.5)*Ly; y -= floor(y/Ly)*Ly
-        cx = Int32(floor(x * inv_cs)); cx = cx >= nx ? (nx-1) : cx
-        cy = Int32(floor(y * inv_cs)); cy = cy >= ny ? (ny-1) : cy
+        cx = clamp(unsafe_trunc(Int32, floor(x * inv_cs)), Int32(0), nx - Int32(1))
+        cy = clamp(unsafe_trunc(Int32, floor(y * inv_cs)), Int32(0), ny - Int32(1))
         cell_of_particle[i] = cy*nx + cx
     end
     return
@@ -39,9 +41,9 @@ function _kernel_cell_ids3!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::Cu
         x = rx[i] + T(0.5)*Lx; x -= floor(x/Lx)*Lx
         y = ry[i] + T(0.5)*Ly; y -= floor(y/Ly)*Ly
         z = rz[i] + T(0.5)*Lz; z -= floor(z/Lz)*Lz
-        cx = Int32(floor(x * inv_cs)); cx = cx >= nx ? (nx-1) : cx
-        cy = Int32(floor(y * inv_cs)); cy = cy >= ny ? (ny-1) : cy
-        cz = Int32(floor(z * inv_cs)); cz = cz >= nz ? (nz-1) : cz
+        cx = clamp(unsafe_trunc(Int32, floor(x * inv_cs)), Int32(0), nx - Int32(1))
+        cy = clamp(unsafe_trunc(Int32, floor(y * inv_cs)), Int32(0), ny - Int32(1))
+        cz = clamp(unsafe_trunc(Int32, floor(z * inv_cs)), Int32(0), nz - Int32(1))
         cell_of_particle[i] = (cz*ny + cy)*nx + cx
     end
     return
@@ -53,7 +55,7 @@ function _kernel_cell_histogram!(cell_of_particle::CuDeviceVector{Int32},
     N = length(cell_of_particle); if i > N; return; end
     @inbounds begin
         c = cell_of_particle[i]
-        CUDA.@atomic cell_counts[c+1] += Int32(1)
+        Definitions.@red cell_counts[c+1] += Int32(1)
     end
     return
 end

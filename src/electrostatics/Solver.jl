@@ -85,6 +85,7 @@ mutable struct ElectrostaticsSolver{T,KR,ST,W<:MeshWorkspace}
     qsq::Float64
     bg::T
     ubg::Float64
+    bg_buf::CuArray{Float64,1}       # device [bg_v, ubg_v] kept live across set_solver_charges!
     box::NTuple{3,Float64}
     kernel::KR
     stencil::ST
@@ -153,7 +154,7 @@ function ElectrostaticsSolver(spec::ElectrostaticsSpec, ::Type{T}, box::NTuple{3
                                   typeof(stencil),typeof(ws)}(
         spec, T(C), T(spec.real_cutoff^2), T(self_coefficient(spec.split)),
         spec.real_space_modifier === :potential_shift ? T(cutoff_energy(spec.split, spec.real_cutoff)) : zero(T),
-        background_coefficient(spec.split), 0.0, 0.0, zero(T), 0.0, boxF,
+        background_coefficient(spec.split), 0.0, 0.0, zero(T), 0.0, CUDA.zeros(Float64, 2), boxF,
         device_pair_kernel(spec.split, T), stencil, ws,
         exceptions, lj_exceptions, exo, exj, exs, CuArray(Int32.(1:N)))
     set_solver_charges!(solver, charges)
@@ -187,9 +188,12 @@ end
 
 function _refresh_background!(s::ElectrostaticsSolver{T}) where {T}
     V = prod(s.box)
+    bg_v = _bg_v(s)
+    ubg_v = _ubg_v(s)
     s.bg = s.spec.net_charge === :background ?
-           T(_bg_v(s) / V) : zero(T)
+           T(bg_v / V) : zero(T)
     s.ubg = background_energy(s)
+    copyto!(s.bg_buf, Float64[bg_v, ubg_v])
     return s
 end
 
@@ -411,10 +415,14 @@ end
 
 # Global virial = mesh tensor plus the uniform-background term, whose
 # configurational virial at fixed α is U_bg(V) = ubg_v / V on the diagonal.
-function _store_global_virial_kernel!(Vg, acc, geom, ubg_v::Float64)
+@inline _read_ubg_v(v::Float64) = v
+@inline _read_ubg_v(buf::AbstractVector{Float64}) = @inbounds buf[2]
+
+function _store_global_virial_kernel!(Vg, acc, geom, ubg_src)
     i = threadIdx().x
     if i <= 6
         ubg = 0.0
+        ubg_v = _read_ubg_v(ubg_src)
         if i <= 3 && ubg_v != 0.0
             @inbounds L1, L2, L3 = map(Float64, Definitions.box_lengths(geom, Val(3)))
             ubg = ubg_v / (L1 * L2 * L3)
@@ -424,14 +432,14 @@ function _store_global_virial_kernel!(Vg, acc, geom, ubg_v::Float64)
     return
 end
 
-function _store_global_virial!(Vglobal, acc, geom, ubg_v::Float64)
-    @cuda threads=6 blocks=1 _store_global_virial_kernel!(Vglobal, acc, geom, ubg_v)
+function _store_global_virial!(Vglobal, acc, geom, ubg_src)
+    @cuda threads=6 blocks=1 _store_global_virial_kernel!(Vglobal, acc, geom, ubg_src)
     return nothing
 end
 
 function _store_global_virial!(Vglobal, s::ElectrostaticsSolver, geom)
     Lb = geom === nothing ? s.box : geom
-    return _store_global_virial!(Vglobal, s.ws.acc, Lb, _ubg_v(s))
+    return _store_global_virial!(Vglobal, s.ws.acc, Lb, s.bg_buf)
 end
 
 """

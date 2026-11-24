@@ -1472,8 +1472,7 @@ function _shake_general_kernel!(gtopo, gbufs, status, status_offset::Int32,
             lz[a0 + k] = oz[a0 + k] + _mic64(Float64(rz[j]) - ref_z[a0 + k], L64[3])
         end
         ok = false
-        g_maxiter = max(maxiter, Int32(200))
-        for it in Int32(0):g_maxiter
+        for it in Int32(0):maxiter
             max_err = 0.0
             for e in 1:ne
                 uu = a0 + Int(e1[e0 + e]); vv = a0 + Int(e2[e0 + e])
@@ -1491,7 +1490,7 @@ function _shake_general_kernel!(gtopo, gbufs, status, status_offset::Int32,
                 ok = true
                 break
             end
-            it == g_maxiter && break
+            it == maxiter && break
             step_ok = true
             for e in 1:ne
                 uu = a0 + Int(e1[e0 + e]); vv = a0 + Int(e2[e0 + e])
@@ -1566,10 +1565,9 @@ function _rattle_general_kernel!(gtopo, gbufs, status, status_offset::Int32,
             vm = sqrt(vxk * vxk + vyk * vyk + vzk * vzk)
             vm > vmax && (vmax = vm)
         end
-        vtol = tol * max(vmax, 1.0)
+        vtol = tol * vmax
         ok = false
-        g_maxiter = max(maxiter, Int32(200))
-        for it in Int32(0):g_maxiter
+        for it in Int32(0):maxiter
             max_err = 0.0
             for e in 1:ne
                 uu = a0 + Int(e1[e0 + e]); vv = a0 + Int(e2[e0 + e])
@@ -1588,7 +1586,7 @@ function _rattle_general_kernel!(gtopo, gbufs, status, status_offset::Int32,
                 ok = true
                 break
             end
-            it == g_maxiter && break
+            it == maxiter && break
             step_ok = true
             for e in 1:ne
                 uu = a0 + Int(e1[e0 + e]); vv = a0 + Int(e2[e0 + e])
@@ -1645,9 +1643,22 @@ function _virial_general_kernel!(out, out_offset::Int32, gtopo, gbufs,
             ly[a0 + k] = w * Float64(fy[j])
             lz[a0 + k] = w * Float64(fz[j])
         end
+        cluster_sc = 0.0
+        for e in 1:ne
+            uu = a0 + Int(e1[e0 + e]); vv = a0 + Int(e2[e0 + e])
+            gu = atoms[uu]; gv = atoms[vv]
+            dx = ox[uu] - ox[vv]; dy = oy[uu] - oy[vv]; dz = oz[uu] - oz[vv]
+            dax = lx[uu] - lx[vv]; day = ly[uu] - ly[vv]; daz = lz[uu] - lz[vv]
+            dvx = Float64(vx[gu]) - Float64(vx[gv])
+            dvy = Float64(vy[gu]) - Float64(vy[gv])
+            dvz = Float64(vz[gu]) - Float64(vz[gv])
+            r_norm = sqrt(dx * dx + dy * dy + dz * dz)
+            da_norm = sqrt(dax * dax + day * day + daz * daz)
+            sc_e = r_norm * da_norm + (dvx * dvx + dvy * dvy + dvz * dvz)
+            sc_e > cluster_sc && (cluster_sc = sc_e)
+        end
         ok = false
-        g_maxiter = max(maxiter, Int32(200))
-        for it in Int32(0):g_maxiter
+        for it in Int32(0):maxiter
             max_rel = 0.0
             for e in 1:ne
                 uu = a0 + Int(e1[e0 + e]); vv = a0 + Int(e2[e0 + e])
@@ -1658,8 +1669,9 @@ function _virial_general_kernel!(out, out_offset::Int32, gtopo, gbufs,
                 dvy = Float64(vy[gu]) - Float64(vy[gv])
                 dvz = Float64(vz[gu]) - Float64(vz[gv])
                 res = -(dx * dax + dy * day + dz * daz + dvx * dvx + dvy * dvy + dvz * dvz)
-                sc = abs(dx * dax + dy * day + dz * daz) + (dvx * dvx + dvy * dvy + dvz * dvz) + 1.0
-                rel = abs(res) / sc
+                sc = max(sqrt(dx * dx + dy * dy + dz * dz) * sqrt(dax * dax + day * day + daz * daz) +
+                         (dvx * dvx + dvy * dvy + dvz * dvz), cluster_sc)
+                rel = sc > 0.0 ? (abs(res) / sc) : (res == 0.0 ? 0.0 : Inf)
                 if !isfinite(rel)
                     max_rel = Inf
                     break
@@ -1671,7 +1683,7 @@ function _virial_general_kernel!(out, out_offset::Int32, gtopo, gbufs,
                 ok = true
                 break
             end
-            it == g_maxiter && break
+            it == maxiter && break
             step_ok = true
             for e in 1:ne
                 uu = a0 + Int(e1[e0 + e]); vv = a0 + Int(e2[e0 + e])

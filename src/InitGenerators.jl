@@ -36,10 +36,9 @@ function box_from_phi_2d(N::Integer, ϕ::Real, σ::Real; T=Float32, aspect::Real
     @assert ϕ > 0 "Area fraction must be positive"
     @assert σ > 0 "σ must be positive"
     @assert aspect > 0 "aspect must be positive"
-    A = N * (π * (σ^2) / 4) / ϕ
-    aspectT = T(aspect)
-    Ly = T(sqrt(A / aspectT))
-    Lx = aspectT * Ly
+    A = Float64(N) * (π * (Float64(σ)^2) / 4.0) / Float64(ϕ)
+    Ly = T(sqrt(A / Float64(aspect)))
+    Lx = T(Float64(aspect) * sqrt(A / Float64(aspect)))
     return (Lx, Ly)::Box2{T}
 end
 
@@ -54,10 +53,10 @@ function box_from_phi_3d(N::Integer, ϕ::Real, σ::Real; T=Float32, aspect::Real
     @assert ϕ > 0 "Volume fraction must be positive"
     @assert σ > 0 "σ must be positive"
     @assert aspect > 0 "aspect must be positive"
-    V = N * (π * (σ^3) / 6) / ϕ
-    aspectT = T(aspect)
-    Ly = T(cbrt(V / aspectT))
-    Lx = aspectT * Ly
+    V = Float64(N) * (π * (Float64(σ)^3) / 6.0) / Float64(ϕ)
+    Ly64 = cbrt(V / Float64(aspect))
+    Ly = T(Ly64)
+    Lx = T(Float64(aspect) * Ly64)
     return (Lx, Ly, Ly)::Box3{T}
 end
 
@@ -241,9 +240,8 @@ function hex_circle_plus_random_2d(N::Integer, σ::Real, ϕ::Real, frac_circle::
     dist2 = map(p -> (p[1]^2 + p[2]^2), sites)
     order = sortperm(dist2)
     circle_idx = order[1:Nc]
-    # threshold radius^2 so we can exclude the circular set
-    r2_thr = Nc > 0 ? dist2[circle_idx[end]] : -one(T)
-    outside_idx = [i for i in eachindex(sites) if dist2[i] > r2_thr]
+    # Exclude only the selected circle indices so tied sites on the boundary shell stay available
+    outside_idx = order[(Nc + 1):end]
     @assert length(outside_idx) >= (N - Nc) "Not enough sites outside the circle to place remaining particles"
     rand_idx = if N - Nc > 0
         _choose_indices_without_replacement(length(outside_idx), N - Nc; rng=rng)
@@ -274,7 +272,7 @@ function hex_circle_in_box_2d(N::Integer, box::Box2{T}; margin::T=zero(T)) where
     R <= zero(T) && error("Circle radius non-positive; increase box or reduce margin")
 
     # Solve for triangular lattice spacing a from N ≈ ρ π R^2, ρ=2/(√3 a^2)
-    a = sqrt((2π * R^2) / (sqrt(T(3)) * N)) * T(0.98)
+    a = T(sqrt((2π * Float64(R)^2) / (sqrt(3.0) * Float64(N))) * 0.98)
     sites = hex_sites_in_box_2d((T(Lx), T(Ly)), a)
     r2 = R^2
     inside = [p for p in sites if (p[1]*p[1] + p[2]*p[2]) <= r2]
@@ -317,9 +315,8 @@ function hex_slab_coexistence_2d(N::Integer, σ::Real, ϕ::Real, slab_height::Re
     Ly > zero(T) || error("slab_height must be positive")
 
     sigmaT = T(σ)
-    phiT = T(ϕ)
-    area = T(N) * (π * sigmaT^2 / T(4)) / phiT
-    Lx = area / Ly
+    area = Float64(N) * (π * Float64(σ)^2 / 4.0) / Float64(ϕ)
+    Lx = T(area / Float64(Ly))
     box = (Lx, Ly)::Box2{T}
 
     sites = if fit_box
@@ -502,9 +499,8 @@ function fcc_slab_coexistence_3d(N::Integer, σ::Real, ϕ::Real, slab_height::Re
     Lz = Ly
 
     sigmaT = T(σ)
-    phiT = T(ϕ)
-    volume = T(N) * (π * sigmaT^3 / T(6)) / phiT
-    Lx = volume / (Ly * Lz)
+    volume = Float64(N) * (π * Float64(σ)^3 / 6.0) / Float64(ϕ)
+    Lx = T(volume / (Float64(Ly) * Float64(Lz)))
     box = (Lx, Ly, Lz)::Box3{T}
 
     sites = fcc_sites_in_box_3d(box, sigmaT)

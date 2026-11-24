@@ -62,8 +62,11 @@ end
 function detach_dispersion!(st::SimulationState{T}) where {T}
     st.dispersion = nothing
     st.dispersion_s6 = nothing
+    cfg = st.cluster_config
+    (cfg !== nothing && get(cfg, :auto, false) && st.electrostatics === nothing && isempty(st.lj_exceptions)) &&
+        set_nonbonded_backend!(st, :ell)
+    st.electrostatics === nothing && (fill!(st.virial_global, zero(T)); fill!(st.virial_global_accum, zero(T)))
     st.cluster = nothing
-    st.electrostatics === nothing && fill!(st.virial_global, zero(T))
     invalidate_forces!(st)
     return st
 end

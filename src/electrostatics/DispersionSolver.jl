@@ -137,52 +137,68 @@ end
 
 const _DISP_INFLUENCE_CACHE = WeakKeyDict{Any,Any}()
 
+function _build_dispersion_influence_entry(s::DispersionSolver{T}, box_ref::NTuple{3,Float64},
+                                           shrink_margin::Float64) where {T}
+    spec = s.spec; K1, K2, K3 = s.ws.mesh
+    ewald = spec.influence in (:spme, :c2_esp_deconvolution)
+    c2fast = !ewald && _use_c2fast_alias(spec, T)
+    nmax = ewald ? 0 : (c2fast ? 2 : spec.alias_order)
+    keep = Any[]
+    kmax_table = Inf
+    spectral = if spec.split isa GaussianDispersionSplit
+        GaussianDispersionSpectral(spec.split.beta)
+    else
+        sp = spec.split::C2ProlateDispersionSplit
+        rq = CuArray(sp.rq); wd = CuArray(sp.w_dphi)
+        exact = ProlateDispersionSpectral(sp.beta_ref, cudaconvert(rq), cudaconvert(wd))
+        if T === Float32
+            du = 0.05
+            lmin = ntuple(d -> min(box_ref[d], max(2.0 * sp.cutoff, shrink_margin * box_ref[d])), 3)
+            kmax = _spectral_kmax_for_box(s.ws.mesh, nmax, lmin)
+            n = ceil(Int, sp.cutoff * kmax / du) + 4
+            gd = CuVector{NTuple{2,Float32}}(undef, n); push!(keep, gd)
+            @cuda threads=128 blocks=cld(n, 128) _dispersion_table_f32_kernel!(gd, exact, sp.cutoff, du)
+            CUDA.synchronize()
+            CUDA.unsafe_free!(rq); CUDA.unsafe_free!(wd)
+            gpk0 = _phi6_hat_gauss_host(0.0, sp.beta_ref)[2] -
+                   sum(sp.w_dphi[q] * (sp.rq[q]^2) for q in eachindex(sp.rq)) / 3.0
+            kmax_table = (n - 2) * du / sp.cutoff
+            FastTabulatedDispersionSpectral32(Float32(sp.cutoff), Float32(1.0 / du),
+                                              Float32(sp.cutoff / du), Float32(gpk0), cudaconvert(gd))
+        else
+            # Float64: exact quadrature preserves full ~1e-15 accuracy across arbitrary NPT box changes.
+            push!(keep, rq, wd)
+            exact
+        end
+    end
+    tables = if ewald
+        (CuArray(T.(window_deconvolution(spec.window, K1))),
+         CuArray(T.(window_deconvolution(spec.window, K2))),
+         CuArray(T.(window_deconvolution(spec.window, K3))))
+    else
+        (CuArray(T.(window_alias_table(spec.window, K1, nmax))),
+         CuArray(T.(window_alias_table(spec.window, K2, nmax))),
+         CuArray(T.(window_alias_table(spec.window, K3, nmax))))
+    end
+    return (spectral=spectral, tables=tables, nmax=Int32(nmax), c2fast=c2fast, kmax_table=kmax_table, keep=keep)
+end
+
 function _dispersion_influence_tables(s::DispersionSolver{T}) where {T}
     get!(_DISP_INFLUENCE_CACHE, s) do
-        spec = s.spec; K1, K2, K3 = s.ws.mesh
-        ewald = spec.influence in (:spme, :c2_esp_deconvolution)
-        c2fast = !ewald && _use_c2fast_alias(spec, T)
-        nmax = ewald ? 0 : (c2fast ? 2 : spec.alias_order)
-        keep = Any[]
-        spectral = if spec.split isa GaussianDispersionSplit
-            GaussianDispersionSpectral(spec.split.beta)
-        else
-            sp = spec.split::C2ProlateDispersionSplit
-            rq = CuArray(sp.rq); wd = CuArray(sp.w_dphi)
-            exact = ProlateDispersionSpectral(sp.beta_ref, cudaconvert(rq), cudaconvert(wd))
-            du = 0.05
-            if T === Float32
-                kmax = 2pi * sqrt(sum(((s.ws.mesh[d] ÷ 2 + nmax * s.ws.mesh[d]) / (0.70 * s.box[d]))^2 for d in 1:3))
-                n = ceil(Int, sp.cutoff * kmax / du) + 4
-                gd = CuVector{NTuple{2,Float32}}(undef, n); push!(keep, gd)
-                @cuda threads=128 blocks=cld(n, 128) _dispersion_table_f32_kernel!(gd, exact, sp.cutoff, du)
-                CUDA.synchronize()
-                CUDA.unsafe_free!(rq); CUDA.unsafe_free!(wd)
-                gpk0 = _phi6_hat_gauss_host(0.0, sp.beta_ref)[2] -
-                       sum(sp.w_dphi[q] * (sp.rq[q]^2) for q in eachindex(sp.rq)) / 3.0
-                FastTabulatedDispersionSpectral32(Float32(sp.cutoff), Float32(1.0 / du),
-                                                  Float32(sp.cutoff / du), Float32(gpk0), cudaconvert(gd))
-            else
-                push!(keep, rq, wd)
-                kmax = 2pi * sqrt(sum(((s.ws.mesh[d] ÷ 2 + nmax * s.ws.mesh[d]) / (0.9 * s.box[d]))^2 for d in 1:3))
-                n = ceil(Int, sp.cutoff * kmax / du) + 3
-                gt = CUDA.zeros(Float64, n); dgt = CUDA.zeros(Float64, n); push!(keep, gt, dgt)
-                @cuda threads=128 blocks=cld(n, 128) _dispersion_table_kernel!(gt, dgt, exact, sp.cutoff, du)
-                CUDA.synchronize()
-                TabulatedDispersionSpectral(sp.cutoff, du, cudaconvert(gt), cudaconvert(dgt), exact)
-            end
-        end
-        tables = if ewald
-            (CuArray(T.(window_deconvolution(spec.window, K1))),
-             CuArray(T.(window_deconvolution(spec.window, K2))),
-             CuArray(T.(window_deconvolution(spec.window, K3))))
-        else
-            (CuArray(T.(window_alias_table(spec.window, K1, nmax))),
-             CuArray(T.(window_alias_table(spec.window, K2, nmax))),
-             CuArray(T.(window_alias_table(spec.window, K3, nmax))))
-        end
-        (spectral=spectral, tables=tables, nmax=Int32(nmax), c2fast=c2fast, keep=keep)
+        _build_dispersion_influence_entry(s, s.box, 0.45)
     end
+end
+
+"""Ensure the cached device dispersion spectral table covers `box`; rebuilds on host if an
+anisotropic NPT compression shrank any axis past the table domain. Returns `true` if rebuilt."""
+function ensure_dispersion_influence_table!(s::DispersionSolver, box::NTuple{3,<:Real})
+    c = _dispersion_influence_tables(s)
+    isinf(c.kmax_table) && return false
+    boxF = ntuple(d -> Float64(box[d]), 3)
+    kneed = _spectral_kmax_for_box(s.ws.mesh, Int(c.nmax), boxF)
+    1.02 * kneed <= c.kmax_table && return false
+    _DISP_INFLUENCE_CACHE[s] = _build_dispersion_influence_entry(s, boxF, 0.70)
+    return true
 end
 
 """
@@ -194,7 +210,16 @@ at the box in the device vector `geom`. `virial_mode` selects `:none` (G only),
 """
 function device_dispersion_influence!(s::DispersionSolver, geom; launch::Bool=true, virial_mode::Symbol=:full)
     virial_mode in (:none, :trace, :full) || throw(ArgumentError("virial_mode must be :none, :trace, or :full; got $(virial_mode)."))
-    c = _dispersion_influence_tables(s); spec = s.spec; K1, K2, K3 = s.ws.mesh
+    c = _dispersion_influence_tables(s)
+    if launch && !isinf(c.kmax_table) && !_stream_is_capturing()
+        if geom isa Tuple
+            ensure_dispersion_influence_table!(s, geom) && (c = _dispersion_influence_tables(s))
+        else
+            b = Array(view(geom, 1:3))
+            ensure_dispersion_influence_table!(s, (Float64(b[1]), Float64(b[2]), Float64(b[3]))) && (c = _dispersion_influence_tables(s))
+        end
+    end
+    spec = s.spec; K1, K2, K3 = s.ws.mesh
     nmodes = (K1 ÷ 2 + 1) * K2 * K3; threads = 256; blocks = cld(nmodes, threads)
     D1, D2, D3 = c.tables
     R = eltype(s.ws.G)

@@ -26,16 +26,34 @@ end
 Construct an `AllPairsNeighborMatrix` sentinel. Arguments mirror the dense
 builders to keep call-sites uniform.
 """
+function _validate_allpairs_args(N::Int, box::NTuple{D,T}, cutoff::T, skin::T) where {D,T<:AbstractFloat}
+    0 <= N < typemax(Int32) || throw(ArgumentError("All-pairs neighbor list requires 0 <= N < typemax(Int32); got N=$(N)."))
+    all(x -> isfinite(x) && x > zero(T), box) ||
+        throw(ArgumentError("All-pairs neighbor box lengths must be finite and positive; got box=$(box)."))
+    isfinite(cutoff) && cutoff >= zero(T) ||
+        throw(ArgumentError("All-pairs neighbor cutoff must be finite and nonnegative; got cutoff=$(cutoff)."))
+    isfinite(skin) && skin >= zero(T) ||
+        throw(ArgumentError("All-pairs neighbor skin must be finite and nonnegative; got skin=$(skin)."))
+    minimum(box) >= T(2) * cutoff ||
+        throw(ArgumentError("All-pairs neighbor list requires minimum(box) >= 2 * cutoff for minimum-image convention; got cutoff=$(cutoff) for box=$(box)."))
+    return nothing
+end
+
 function build_neighbors_allpairs!(rx::CuArray{T,1}, ry::CuArray{T,1};
                                    box::NTuple{2,T}, cutoff::T, cap::Int32, skin::T) where {T<:AbstractFloat}
-    N = Int32(length(rx))
-    return AllPairsNeighborMatrix{T}(skin, N, Int32(2))
+    N = length(rx)
+    length(ry) == N || throw(DimensionMismatch("Coordinate arrays rx and ry must have equal length."))
+    _validate_allpairs_args(N, box, cutoff, skin)
+    return AllPairsNeighborMatrix{T}(skin, Int32(N), Int32(2))
 end
 
 function build_neighbors_allpairs!(rx::CuArray{T,1}, ry::CuArray{T,1}, rz::CuArray{T,1};
                                    box::NTuple{3,T}, cutoff::T, cap::Int32, skin::T) where {T<:AbstractFloat}
-    N = Int32(length(rx))
-    return AllPairsNeighborMatrix{T}(skin, N, Int32(3))
+    N = length(rx)
+    (length(ry) == N && length(rz) == N) ||
+        throw(DimensionMismatch("Coordinate arrays rx, ry, and rz must have equal length."))
+    _validate_allpairs_args(N, box, cutoff, skin)
+    return AllPairsNeighborMatrix{T}(skin, Int32(N), Int32(3))
 end
 
 # No-op update hooks so existing NL maintenance code paths remain valid

@@ -40,8 +40,9 @@ end
 
 @inline function spectral_g_only(s::FastTabulatedSpectral32, k::Float32)
     t = k * s.rc_inv_du
+    !(t >= 0.0f0) && return 0.0f0
     j = unsafe_trunc(Int32, t)
-    j >= Int32(length(s.cd) - 1) && return 0.0f0
+    (j < Int32(0) || j >= Int32(length(s.cd) - 1)) && return 0.0f0
     θ = t - Float32(j)
     @inbounds begin
         p0 = s.cd[j + Int32(1)]
@@ -58,8 +59,9 @@ end
 
 @inline function spectral_g(s::FastTabulatedSpectral32, k::Float32)
     t = k * s.rc_inv_du
+    !(t >= 0.0f0) && return 0.0f0, 0.0f0
     j = unsafe_trunc(Int32, t)
-    j >= Int32(length(s.cd) - 1) && return 0.0f0, 0.0f0
+    (j < Int32(0) || j >= Int32(length(s.cd) - 1)) && return 0.0f0, 0.0f0
     θ = t - Float32(j)
     @inbounds begin
         p0 = s.cd[j + Int32(1)]
@@ -111,8 +113,9 @@ end
 end
 
 @inline function _eval_hermite_f32(tbl, t::Float32)
+    !(t >= 0.0f0) && return 0.0f0, 0.0f0
     j = unsafe_trunc(Int32, t)
-    j >= Int32(length(tbl) - 1) && return 0.0f0, 0.0f0
+    (j < Int32(0) || j >= Int32(length(tbl) - 1)) && return 0.0f0, 0.0f0
     θ = t - Float32(j)
     @inbounds begin
         p0 = tbl[j + Int32(1)]
@@ -129,8 +132,9 @@ end
 end
 
 @inline function _eval_hermite_val_f32(tbl, t::Float32)
+    !(t >= 0.0f0) && return 0.0f0
     j = unsafe_trunc(Int32, t)
-    j >= Int32(length(tbl) - 1) && return 0.0f0
+    (j < Int32(0) || j >= Int32(length(tbl) - 1)) && return 0.0f0
     θ = t - Float32(j)
     @inbounds begin
         p0 = tbl[j + Int32(1)]
@@ -693,56 +697,84 @@ end
 # the host and can be captured in a step graph.
 const _INFLUENCE_CACHE = WeakKeyDict{Any,Any}()
 
+@inline function _stream_is_capturing()
+    if isdefined(CUDA, :is_capturing)
+        return CUDA.is_capturing(CUDA.stream())
+    elseif isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore, :is_capturing)
+        return CUDA.CUDACore.is_capturing(CUDA.stream())
+    end
+    return false
+end
+
+@inline function _spectral_kmax_for_box(mesh::NTuple{3,Int}, nmax::Int, box::NTuple{3,Float64})
+    return 2pi * sqrt(sum(((mesh[d] ÷ 2 + nmax * mesh[d]) / box[d])^2 for d in 1:3))
+end
+
+function _build_influence_entry(s, box_ref::NTuple{3,Float64}, shrink_margin::Float64)
+    spec = s.spec; K1, K2, K3 = s.ws.mesh
+    T = eltype(s.ws.G)
+    ewald = spec.influence in (:spme, :esp_deconvolution, :c2_esp_deconvolution)
+    c2fast = !ewald && _use_c2fast_alias(spec, T)
+    nmax = ewald ? 0 : (c2fast ? 2 : spec.alias_order)
+    keep = Any[]
+    kmax_table = Inf
+    spectral = if spec.split isa GaussianSplit
+        if T === Float32
+            a = spec.split.alpha
+            FastGaussianSpectral32(Float32(1.0 / (4.0 * a * a)), Float32(1.0 / (2.0 * a * a)))
+        else
+            GaussianSpectral(spec.split.alpha)
+        end
+    else
+        sp = spec.split::AnyProlateSplit
+        xq = CuArray(sp.xq); wchi = CuArray(sp.wchi)
+        if T === Float32
+            du = 0.05
+            lmin = ntuple(d -> min(box_ref[d], max(2.0 * sp.cutoff, shrink_margin * box_ref[d])), 3)
+            kmax = _spectral_kmax_for_box(s.ws.mesh, nmax, lmin)
+            n = ceil(Int, sp.cutoff * kmax / du) + 4
+            cd = CuVector{NTuple{2,Float32}}(undef, n); push!(keep, cd)
+            @cuda threads=128 blocks=cld(n, 128) _prolate_table_f32_kernel!(cd, xq, wchi, du)
+            CUDA.synchronize()
+            CUDA.unsafe_free!(xq); CUDA.unsafe_free!(wchi)
+            kmax_table = (n - 2) * du / sp.cutoff
+            FastTabulatedSpectral32(Float32(sp.cutoff), Float32(1.0 / du),
+                                    Float32(sp.cutoff / du), cudaconvert(cd))
+        else
+            # Float64: exact quadrature preserves full ~1e-15 accuracy across arbitrary NPT box changes.
+            push!(keep, xq, wchi)
+            ProlateSpectral(sp.cutoff, cudaconvert(xq), cudaconvert(wchi))
+        end
+    end
+    tables = if ewald
+        (CuArray(T.(window_deconvolution(spec.window, K1))),
+         CuArray(T.(window_deconvolution(spec.window, K2))),
+         CuArray(T.(window_deconvolution(spec.window, K3))))
+    else
+        (CuArray(T.(window_alias_table(spec.window, K1, nmax))),
+         CuArray(T.(window_alias_table(spec.window, K2, nmax))),
+         CuArray(T.(window_alias_table(spec.window, K3, nmax))))
+    end
+    return (spectral=spectral, tables=tables, nmax=Int32(nmax), c2fast=c2fast, kmax_table=kmax_table, keep=keep)
+end
+
 function _influence_tables(s)
     get!(_INFLUENCE_CACHE, s) do
-        spec = s.spec; K1, K2, K3 = s.ws.mesh
-        T = eltype(s.ws.G)
-        ewald = spec.influence in (:spme, :esp_deconvolution, :c2_esp_deconvolution)
-        c2fast = !ewald && _use_c2fast_alias(spec, T)
-        nmax = ewald ? 0 : (c2fast ? 2 : spec.alias_order)
-        keep = Any[]
-        spectral = if spec.split isa GaussianSplit
-            if T === Float32
-                a = spec.split.alpha
-                FastGaussianSpectral32(Float32(1.0 / (4.0 * a * a)), Float32(1.0 / (2.0 * a * a)))
-            else
-                GaussianSpectral(spec.split.alpha)
-            end
-        else
-            sp = spec.split::AnyProlateSplit
-            xq = CuArray(sp.xq); wchi = CuArray(sp.wchi)
-            du = 0.05
-            if T === Float32
-                kmax = 2pi * sqrt(sum(((s.ws.mesh[d] ÷ 2 + nmax * s.ws.mesh[d]) / (0.70 * s.box[d]))^2 for d in 1:3))
-                n = ceil(Int, sp.cutoff * kmax / du) + 4
-                cd = CuVector{NTuple{2,Float32}}(undef, n); push!(keep, cd)
-                @cuda threads=128 blocks=cld(n, 128) _prolate_table_f32_kernel!(cd, xq, wchi, du)
-                CUDA.synchronize()
-                CUDA.unsafe_free!(xq); CUDA.unsafe_free!(wchi)
-                FastTabulatedSpectral32(Float32(sp.cutoff), Float32(1.0 / du),
-                                        Float32(sp.cutoff / du), cudaconvert(cd))
-            else
-                push!(keep, xq, wchi)
-                exact = ProlateSpectral(sp.cutoff, cudaconvert(xq), cudaconvert(wchi))
-                kmax = 2pi * sqrt(sum(((s.ws.mesh[d] ÷ 2 + nmax * s.ws.mesh[d]) / (0.9 * s.box[d]))^2 for d in 1:3))
-                n = ceil(Int, sp.cutoff * kmax / du) + 3
-                ct = CUDA.zeros(Float64, n); dct = CUDA.zeros(Float64, n); push!(keep, ct, dct)
-                @cuda threads=128 blocks=cld(n, 128) _prolate_table_kernel!(ct, dct, xq, wchi, du)
-                CUDA.synchronize()
-                TabulatedSpectral(sp.cutoff, du, cudaconvert(ct), cudaconvert(dct), exact)
-            end
-        end
-        tables = if ewald
-            (CuArray(T.(window_deconvolution(spec.window, K1))),
-             CuArray(T.(window_deconvolution(spec.window, K2))),
-             CuArray(T.(window_deconvolution(spec.window, K3))))
-        else
-            (CuArray(T.(window_alias_table(spec.window, K1, nmax))),
-             CuArray(T.(window_alias_table(spec.window, K2, nmax))),
-             CuArray(T.(window_alias_table(spec.window, K3, nmax))))
-        end
-        (spectral=spectral, tables=tables, nmax=Int32(nmax), c2fast=c2fast, keep=keep)
+        _build_influence_entry(s, s.box, 0.45)
     end
+end
+
+"""Ensure the cached device spectral table covers `box`; rebuilds on host if an
+anisotropic NPT compression shrank any axis past the table domain. Returns `true`
+if the table was rebuilt (captured CUDA graphs should be refreshed)."""
+function ensure_influence_table!(s, box::NTuple{3,<:Real})
+    c = _influence_tables(s)
+    isinf(c.kmax_table) && return false
+    boxF = ntuple(d -> Float64(box[d]), 3)
+    kneed = _spectral_kmax_for_box(s.ws.mesh, Int(c.nmax), boxF)
+    1.02 * kneed <= c.kmax_table && return false
+    _INFLUENCE_CACHE[s] = _build_influence_entry(s, boxF, 0.70)
+    return true
 end
 
 function _launch_influence_ewald!(G, Vc, D1, D2, D3, K1::Int32, K2::Int32, K3::Int32,
@@ -772,7 +804,16 @@ in the device vector `geom`, written into the solver's mesh workspace on the dev
 """
 function device_influence!(s, geom; launch::Bool=true, virial_mode::Symbol=:full)
     virial_mode in (:none, :trace, :full) || throw(ArgumentError("virial_mode must be :none, :trace, or :full; got $(virial_mode)."))
-    c = _influence_tables(s); spec = s.spec; K1, K2, K3 = s.ws.mesh
+    c = _influence_tables(s)
+    if launch && !isinf(c.kmax_table) && !_stream_is_capturing()
+        if geom isa Tuple
+            ensure_influence_table!(s, geom) && (c = _influence_tables(s))
+        else
+            b = Array(view(geom, 1:3))
+            ensure_influence_table!(s, (Float64(b[1]), Float64(b[2]), Float64(b[3]))) && (c = _influence_tables(s))
+        end
+    end
+    spec = s.spec; K1, K2, K3 = s.ws.mesh
     nmodes = (K1 ÷ 2 + 1) * K2 * K3; threads = 256; blocks = cld(nmodes, threads)
     D1, D2, D3 = c.tables
     R = eltype(s.ws.G)
