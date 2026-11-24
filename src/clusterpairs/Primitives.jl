@@ -1,15 +1,18 @@
 # =========================
 #   Shared GPU Primitives for ClusterPairs
 # =========================
-# Single source of truth for device scalar zeroing, warp-level Float64 reductions,
-# relaxed (monotonic) device/block atomics, and 16B/8B/2B aligned NVPTX loads/stores
-# (`LDG.128`/`STG.128`/`LDS.128`/`STS.128`, `LDG.64`/`LDS.64`/`STS.64`, `LDG.16`/`STG.16`).
+# Single source of truth for device scalar zeroing, warp-level reductions,
+# relaxed (monotonic) device/block atomics, 16B/8B/2B aligned NVPTX loads/stores
+# (`LDG.128`/`STG.128`/`LDS.128`/`STS.128`, `LDG.64`/`LDS.64`/`STS.64`, `LDG.16`/`STG.16`),
+# FTZ rsqrt, periodic shift/MIC helpers, and graph-safe fill/copy kernels.
 
 # Device 1-thread zero helper for Float64 accumulators (CUDA-graph safe).
 function _zero_f64_kernel!(v)
     @inbounds v[1] = 0.0
     return
 end
+
+# ---------- warp-level reductions ----------
 
 # Warp-level Float64 sum reduction using warp shuffles (0 SMEM).
 @inline function _warp_sum_f64(v::Float64)
@@ -18,6 +21,40 @@ end
     v += shfl_down_sync(0xffffffff, v, 4)
     v += shfl_down_sync(0xffffffff, v, 2)
     v += shfl_down_sync(0xffffffff, v, 1)
+    return v
+end
+
+@inline function _warp_max(v::Float32)
+    for off in (16, 8, 4, 2, 1)
+        v = max(v, shfl_down_sync(0xffffffff, v, off))
+    end
+    return v
+end
+
+@inline function _sum8(v)
+    v += shfl_down_sync(0xffffffff, v, 4)
+    v += shfl_down_sync(0xffffffff, v, 2)
+    v += shfl_down_sync(0xffffffff, v, 1)
+    return v
+end
+
+# (x, y, z) summed over the 8 lanes of a ti group; lanes ti = 0, 1, 2 return
+# the x, y, z totals.
+@inline function _reduce3(fx::T, fy::T, fz::T, ti::Int32) where {T}
+    fx += shfl_down_sync(0xffffffff, fx, 1)
+    fy += shfl_up_sync(0xffffffff, fy, 1)
+    fz += shfl_down_sync(0xffffffff, fz, 1)
+    fx = ifelse((ti & Int32(1)) != Int32(0), fy, fx)
+    fx += shfl_down_sync(0xffffffff, fx, 2)
+    fz += shfl_up_sync(0xffffffff, fz, 2)
+    fx = ifelse((ti & Int32(2)) != Int32(0), fz, fx)
+    fx += shfl_down_sync(0xffffffff, fx, 4)
+    return fx
+end
+
+@inline function _reduce_i(v)
+    v += shfl_down_sync(0xffffffff, v, 16)
+    v += shfl_down_sync(0xffffffff, v, 8)
     return v
 end
 
@@ -213,7 +250,88 @@ end
     return nothing
 end
 
-# ---------- IEEE-754 Float32 minnum/maxnum intrinsics ----------
+# ---------- math, geometry & periodic helpers ----------
 
+# IEEE-754 Float32 minnum/maxnum intrinsics
 @inline _fmax(a::Float32, b::Float32) = ccall("llvm.maxnum.f32", llvmcall, Float32, (Float32, Float32), a, b)
 @inline _fmin(a::Float32, b::Float32) = ccall("llvm.minnum.f32", llvmcall, Float32, (Float32, Float32), a, b)
+
+# Flush-to-zero Float32 reciprocal square root (`X1`): lowers to a single `MUFU.RSQ`
+# instruction on NVPTX instead of the 5-instruction subnormal-safe wrapper of `CUDA.rsqrt`.
+# Identical for every normal `r² ≥ 1.18e-38`; Float64 continues to use `CUDA.rsqrt`.
+@inline _rsqrt_ftz(x::Float32) = ccall("llvm.nvvm.rsqrt.approx.ftz.f", llvmcall, Cfloat, (Cfloat,), x)
+@inline _rsqrt_ftz(x::Float64) = CUDA.rsqrt(x)
+
+# Division-free periodic shift decode for 0..26 (avoids integer ÷/% DivideError stack frames).
+@inline function _shift_vec(k::Int32, Lx::T, Ly::T, Lz::T) where {T}
+    iz = k >= Int32(18) ? Int32(1) : (k >= Int32(9) ? Int32(0) : Int32(-1))
+    rem = k - (iz + Int32(1)) * Int32(9)
+    iy = rem >= Int32(6) ? Int32(1) : (rem >= Int32(3) ? Int32(0) : Int32(-1))
+    ix = rem - (iy + Int32(1)) * Int32(3) - Int32(1)
+    return (T(ix) * Lx, T(iy) * Ly, T(iz) * Lz, zero(T))
+end
+
+@inline _launch1(n::Integer, threads::Integer=256) = (threads, cld(max(Int(n), 1), threads))
+
+@inline _wrapc(x::T, L::T) where {T} = x - L * floor(x / L)
+@inline _build_wrap(x::T, L::T) where {T} = T === Float32 ? force_coordinate(x, L) : _wrapc(x, L)
+
+@inline function _mic(d::T, L::T) where {T}
+    h = T(0.5) * L
+    d -= (d > h) * L
+    d += (d < -h) * L
+    return d
+end
+
+@inline function _mic_h(d::T, h::T, L::T) where {T}
+    d -= (d > h) * L
+    d += (d < -h) * L
+    return d
+end
+
+@inline function _shift_of(d::T, h::T) where {T}
+    return ifelse(d > h, Int32(1), ifelse(d < -h, Int32(-1), Int32(0)))
+end
+
+@inline function _bbgap2_h(c1x::T, c1y::T, c1z::T, h1x::T, h1y::T, h1z::T,
+                           c2x::T, c2y::T, c2z::T, h2x::T, h2y::T, h2z::T,
+                           hx::T, hy::T, hz::T, Lx::T, Ly::T, Lz::T) where {T}
+    gx = max(abs(_mic_h(c1x - c2x, hx, Lx)) - h1x - h2x, zero(T))
+    gy = max(abs(_mic_h(c1y - c2y, hy, Ly)) - h1y - h2y, zero(T))
+    gz = max(abs(_mic_h(c1z - c2z, hz, Lz)) - h1z - h2z, zero(T))
+    return muladd(gx, gx, muladd(gy, gy, gz * gz))
+end
+
+@inline _ratio(d2::T, thr2::T) where {T} = thr2 > zero(T) ? d2 / thr2 : ifelse(d2 > zero(T), T(Inf), zero(T))
+
+# ---------- graph-safe fill and copy kernels ----------
+# Fills and copies as kernels: build and prune run inside conditional graph bodies,
+# where memset/memcpy nodes are avoided (the ELL engine's bodies are kernels only;
+# Nsight's per-node graph tracing failed on the memset/memcpy form, 13 Oct).
+
+function _fill_kernel!(a, v)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i <= length(a) && (@inbounds a[i] = v)
+    return
+end
+
+function _copy_kernel!(dst, src)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i <= length(dst) && (@inbounds dst[i] = src[i])
+    return
+end
+
+function _copy3_kernel!(d1, d2, d3, s1, s2, s3)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i > length(d1) && return
+    s1_c = CUDA.Const(s1); s2_c = CUDA.Const(s2); s3_c = CUDA.Const(s3)
+    @inbounds begin
+        d1[i] = s1_c[i]
+        d2[i] = s2_c[i]
+        d3[i] = s3_c[i]
+    end
+    return
+end
+
+kfill!(a, v) = (@cuda threads=256 blocks=cld(max(length(a), 1), 256) _fill_kernel!(a, convert(eltype(a), v)); a)
+kcopy!(dst, src) = (@cuda threads=256 blocks=cld(max(length(dst), 1), 256) _copy_kernel!(dst, src); dst)

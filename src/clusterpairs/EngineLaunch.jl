@@ -1,0 +1,527 @@
+# =========================
+#   ClusterPairEngine Kernel Launch Wrappers, Heuristics & Device-Decided Enqueue
+# =========================
+
+# ---------- slot packing launchers ----------
+
+function _pack!(eng::ClusterPairEngine{T}, rx, ry, rz, q, typ) where {T}
+    L = eng.list
+    th, bl = _launch1(L.nslot)
+    charged = eng.coulomb && q !== nothing
+    qq = charged ? q : L.qs
+    disptab = eng.dispersion && (eng.ljk == LJ_UNIFORM || eng.ljk == LJ_TABLE_SHARED || eng.ljk == LJ_TABLE_GLOBAL || eng.ljk == LJ_LB_SHARED)
+    mask_zlj = eng.ljk != LJ_NONE && eng.ljk != LJ_MIXED
+    use_f32s = _use_f32_shift_active(eng)
+    @cuda threads=th blocks=bl _pack_lj_compact_kernel!(L.xs, L.ys, L.zs, L.posq, L.bcx_f, L.bcy_f, L.bcz_f,
+                                                        L.qs, L.ts, L.s6, L.s12, L.perm,
+                                                        rx, ry, rz, qq, typ, eng.s6t, eng.s12t, eng.typ_map,
+                                                        L.geom, Val(charged), Val(eng.ljk == LJ_SEPARABLE), Val(false),
+                                                        Val(eng.ljk == LJ_MIXED), Val(disptab), Val(use_f32s), Val(mask_zlj))
+    return nothing
+end
+
+# Static per-slot parameters (qs, ts, s6, s12): runs only when `perm` changes on list rebuilds.
+function _pack_static!(eng::ClusterPairEngine{T}, q, typ) where {T}
+    L = eng.list
+    th, bl = _launch1(L.nslot)
+    charged = eng.coulomb && q !== nothing
+    qq = charged ? q : L.qs
+    disptab = eng.dispersion && (eng.ljk == LJ_UNIFORM || eng.ljk == LJ_TABLE_SHARED || eng.ljk == LJ_TABLE_GLOBAL || eng.ljk == LJ_LB_SHARED)
+    mask_zlj = eng.ljk != LJ_NONE && eng.ljk != LJ_MIXED
+    @cuda threads=th blocks=bl _pack_static_compact_kernel!(L.qs, L.ts, L.s6, L.s12, L.perm, qq, typ, eng.s6t, eng.s12t,
+                                                            eng.typ_map, Val(charged), Val(eng.ljk == LJ_SEPARABLE),
+                                                            Val(eng.ljk == LJ_MIXED), Val(disptab), Val(mask_zlj))
+    return nothing
+end
+
+# Fast coordinates-only pack for graph steps (avoids rewriting immutable ts/s6/s12 every step).
+function _pack_coords!(eng::ClusterPairEngine{T}, rx, ry, rz, q) where {T}
+    L = eng.list
+    th, bl = _launch1(L.nslot)
+    charged = eng.coulomb && q !== nothing
+    qq = charged ? q : L.qs
+    if _use_f32_shift_active(eng)
+        @cuda threads=th blocks=bl _pack_posq_f32_kernel!(L.posq, L.bcx_f, L.bcy_f, L.bcz_f, L.perm,
+                                                          rx, ry, rz, qq, L.geom, Val(charged))
+    else
+        @cuda threads=th blocks=bl _pack_coords_only_kernel!(L.xs, L.ys, L.zs, L.qs, L.perm,
+                                                             rx, ry, rz, qq, L.geom, Val(charged))
+    end
+    return nothing
+end
+
+# ---------- launch heuristics & F32-shift / general pair launchers ----------
+
+# Consistent compacted LJ arguments for fallback (`Val(:full)`, `PRUNE=true`, `Float64`, non-f32shift)
+# pair kernels whose `sljp` static shared table has capacity `MAX_SHARED_TABLE` (256).
+function _fallback_lj_args(eng::ClusterPairEngine{T}) where {T}
+    if eng.ljk == LJ_TABLE_SHARED || eng.ljk == LJ_LB_SHARED || eng.ljk == LJ_TABLE_GLOBAL
+        na = Int(eng.n_act)
+        if na > 0 && na * na <= MAX_SHARED_TABLE
+            return LJ_TABLE_SHARED, eng.ljp_act, eng.n_act
+        elseif eng.ljk == LJ_LB_SHARED
+            return LJ_LB_SHARED, eng.lb_ljp_act, eng.n_act
+        else
+            return LJ_TABLE_GLOBAL, eng.ljp_act, eng.n_act
+        end
+    end
+    return eng.ljk, eng.ljp, eng.ntypes
+end
+
+# Blocks per super-cluster: enough blocks for about two full waves of
+# 64-thread blocks (at most 16 per SM), never more than 32 per super-cluster.
+function _split_factor(NS::Integer)
+    nsm = _device_caps()[1]
+    return Int32(clamp(cld(32 * nsm, max(NS, 1)), 1, 32))
+end
+
+function _split_factor_prune(NS::Integer)
+    nsm = _device_caps()[1]
+    return Int32(clamp(cld(8 * nsm, max(NS, 1)), 1, 16))
+end
+
+function _launch_f32shift_fast_k!(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
+                                  ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2,
+                                  ns::Int, ks::Int, mr::Int, high_carve::Bool,
+                                  vlj::Val{LJK}, vljx::Val{LJEXCL}, vd::Val{DISP},
+                                  vcap::Val{CAP}) where {LJK,LJEXCL,DISP,CAP}
+    if high_carve
+        kobj = mr == 72 ? (@cuda launch=false maxregs=72 _cluster_pair_kernel_f32shift_fast!(
+                              fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
+                              ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)) :
+               mr > 0   ? (@cuda launch=false maxregs=mr _cluster_pair_kernel_f32shift_fast!(
+                              fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
+                              ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)) :
+                          (@cuda launch=false _cluster_pair_kernel_f32shift_fast!(
+                              fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
+                              ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap))
+        _configure_f32shift_carveout!(kobj)
+        kobj(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
+             ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap;
+             threads=2*SUPER, blocks=(ks, ns))
+    elseif mr == 72
+        @cuda threads=2*SUPER blocks=(ks, ns) maxregs=72 _cluster_pair_kernel_f32shift_fast!(
+            fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
+            ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)
+    elseif mr > 0
+        @cuda threads=2*SUPER blocks=(ks, ns) maxregs=mr _cluster_pair_kernel_f32shift_fast!(
+            fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
+            ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)
+    else
+        @cuda threads=2*SUPER blocks=(ks, ns) _cluster_pair_kernel_f32shift_fast!(
+            fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
+            ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)
+    end
+    return nothing
+end
+
+function _launch_f32shift_fast_disp!(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
+                                     ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2,
+                                     ns::Int, ks::Int, mr::Int, high_carve::Bool,
+                                     vlj::Val{LJK}, ljx::Bool, is_disp::Bool, vcap::Val{CAP}) where {LJK,CAP}
+    if ljx
+        if is_disp
+            _launch_f32shift_fast_k!(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
+                                     ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2,
+                                     ns, ks, mr, high_carve, vlj, Val(true), Val(true), vcap)
+        else
+            _launch_f32shift_fast_k!(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
+                                     ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2,
+                                     ns, ks, mr, high_carve, vlj, Val(true), Val(false), vcap)
+        end
+    else
+        if is_disp
+            _launch_f32shift_fast_k!(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
+                                     ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2,
+                                     ns, ks, mr, high_carve, vlj, Val(false), Val(true), vcap)
+        else
+            _launch_f32shift_fast_k!(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
+                                     ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2,
+                                     ns, ks, mr, high_carve, vlj, Val(false), Val(false), vcap)
+        end
+    end
+    return nothing
+end
+
+function _launch_f32shift_v3_cap!(args, ns::Int, ks::Int, mr::Int, ::Val{CAP}, high_carve::Bool) where {CAP}
+    if high_carve
+        kobj = mr == 72 ? (@cuda launch=false maxregs=72 _cluster_pair_kernel_f32shift_v3!(args..., Val(CAP))) :
+               mr > 0   ? (@cuda launch=false maxregs=mr _cluster_pair_kernel_f32shift_v3!(args..., Val(CAP))) :
+                          (@cuda launch=false _cluster_pair_kernel_f32shift_v3!(args..., Val(CAP)))
+        _configure_f32shift_carveout!(kobj)
+        kobj(args..., Val(CAP); threads=2*SUPER, blocks=(ks, ns))
+    elseif mr == 72
+        @cuda threads=2*SUPER blocks=(ks, ns) maxregs=72 _cluster_pair_kernel_f32shift_v3!(args..., Val(CAP))
+    elseif mr > 0
+        @cuda threads=2*SUPER blocks=(ks, ns) maxregs=mr _cluster_pair_kernel_f32shift_v3!(args..., Val(CAP))
+    else
+        @cuda threads=2*SUPER blocks=(ks, ns) _cluster_pair_kernel_f32shift_v3!(args..., Val(CAP))
+    end
+    return nothing
+end
+
+function _launch_f32shift_pairs!(eng::ClusterPairEngine{Float32}, lst, rp2::Float32,
+                                 trace::Bool, same_rc::Bool, ::Val{EM}) where {EM}
+    L = eng.list
+    L.NSmax == 0 && return nothing
+    ks = Int(_split_factor_128(L.NSmax))
+    ks_sh = Int32(trailing_zeros(ks))
+    is_mono = (!eng.coulomb || _is_mono_poly(eng.coul)) && (!eng.dispersion || _is_mono_poly(eng.disp))
+    mr = is_mono ? _f32shift_maxregs() : 0
+
+    ljk_use = eng.ljk_act
+    ljp_arg = eng.ljp_act
+    n_arg = eng.n_act
+    cap = 256
+    high_carve = false
+    if ljk_use == LJ_TABLE_SHARED
+        nn = Int(eng.n_act) * Int(eng.n_act)
+        cap = nn <= 256 ? 256 : (nn <= 400 ? 400 : (nn <= 576 ? 576 : 1024))
+        sljp2_on = (EM === :none) && same_rc && eng.coulomb && (_lj_switch_mode(eng.ljsw) != 2)
+        est_smem = 5200 + cap * (sljp2_on ? 8 : 16)
+        max_smem_blk = _device_caps()[3]
+        if est_smem <= max_smem_blk
+            high_carve = (cap >= 576)
+        else
+            ljk_use = eng.ljk == LJ_LB_SHARED ? LJ_LB_SHARED : LJ_TABLE_GLOBAL
+            ljp_arg = eng.ljk == LJ_LB_SHARED ? eng.lb_ljp_act : eng.ljp_act
+            cap = 256
+        end
+    elseif ljk_use == LJ_LB_SHARED
+        ljp_arg = eng.lb_ljp_act
+    elseif ljk_use == LJ_TABLE_GLOBAL
+        ljp_arg = eng.ljp_act
+    else
+        ljp_arg = eng.ljp
+        n_arg = eng.ntypes
+    end
+
+    # Ultra-lean dedicated production force path (zero dead args, zero dynamic dispatch, r=72, 0 B spill)
+    if EM === :none && !trace && same_rc && eng.coulomb && _lj_switch_mode(eng.ljsw) == 0 &&
+       (ljk_use == LJ_UNIFORM || ljk_use == LJ_TABLE_SHARED)
+        fc = _slot_forces(eng)
+        sciw, cjw, m8w, xidw = lst
+        if ljk_use == LJ_UNIFORM
+            _launch_f32shift_fast_disp!(fc, L.posq, L.ts, L.s6, sciw, cjw, m8w, xidw, L.masks, L.counts, L.geom,
+                                        eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, eng.coul, eng.disp,
+                                        ks_sh, rp2, L.NSmax, ks, mr, false,
+                                        Val(LJ_UNIFORM), eng.lj_excluded, eng.dispersion, Val(256))
+        elseif cap == 256
+            _launch_f32shift_fast_disp!(fc, L.posq, L.ts, L.s6, sciw, cjw, m8w, xidw, L.masks, L.counts, L.geom,
+                                        eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, eng.coul, eng.disp,
+                                        ks_sh, rp2, L.NSmax, ks, mr, false,
+                                        Val(LJ_TABLE_SHARED), eng.lj_excluded, eng.dispersion, Val(256))
+        elseif cap == 400
+            _launch_f32shift_fast_disp!(fc, L.posq, L.ts, L.s6, sciw, cjw, m8w, xidw, L.masks, L.counts, L.geom,
+                                        eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, eng.coul, eng.disp,
+                                        ks_sh, rp2, L.NSmax, ks, mr, false,
+                                        Val(LJ_TABLE_SHARED), eng.lj_excluded, eng.dispersion, Val(400))
+        elseif cap == 576
+            _launch_f32shift_fast_disp!(fc, L.posq, L.ts, L.s6, sciw, cjw, m8w, xidw, L.masks, L.counts, L.geom,
+                                        eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, eng.coul, eng.disp,
+                                        ks_sh, rp2, L.NSmax, ks, mr, high_carve,
+                                        Val(LJ_TABLE_SHARED), eng.lj_excluded, eng.dispersion, Val(576))
+        else
+            _launch_f32shift_fast_disp!(fc, L.posq, L.ts, L.s6, sciw, cjw, m8w, xidw, L.masks, L.counts, L.geom,
+                                        eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, eng.coul, eng.disp,
+                                        ks_sh, rp2, L.NSmax, ks, mr, high_carve,
+                                        Val(LJ_TABLE_SHARED), eng.lj_excluded, eng.dispersion, Val(1024))
+        end
+        return nothing
+    end
+
+    f32_args = (_slot_forces(eng), eng.E_scalar, L.posq, L.ts, L.s6, L.s12, lst..., L.masks, L.counts,
+                L.geom, ljp_arg, eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, eng.lrc2u, eng.irc6,
+                eng.coul, eng.disp, eng.ljsw, ks_sh, rp2,
+                Val(ljk_use), Val(eng.lj_excluded), Val(eng.coulomb), Val(eng.irc6 != 0.0f0),
+                eng.vtrace, Val(trace), Val(eng.dispersion), Val(same_rc), Val(EM))
+    if cap == 256
+        _launch_f32shift_v3_cap!(f32_args, L.NSmax, ks, mr, Val(256), high_carve)
+    elseif cap == 400
+        _launch_f32shift_v3_cap!(f32_args, L.NSmax, ks, mr, Val(400), high_carve)
+    elseif cap == 576
+        _launch_f32shift_v3_cap!(f32_args, L.NSmax, ks, mr, Val(576), high_carve)
+    else
+        _launch_f32shift_v3_cap!(f32_args, L.NSmax, ks, mr, Val(1024), high_carve)
+    end
+    return nothing
+end
+
+function _launch_cluster_kernel!(args, m8out, rp2::T, vlj::Val{LJK}, vljx, vc, ve::Val{E}, vs, vp::Val{PRUNE},
+                                 NS, vtr, vt, vd::Val{DISP}, vsame) where {T,LJK,E,PRUNE,DISP}
+    NS == 0 && return nothing
+    if !PRUNE
+        if E
+            k = max(Int32(1), _split_factor(NS) ÷ Int32(2))
+            if T === Float32
+                if k == 1
+                    @cuda threads=2*SUPER blocks=NS maxregs=96 _cluster_pair_kernel_half4!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame)
+                else
+                    @cuda threads=2*SUPER blocks=NS * k maxregs=96 _cluster_pair_kernel_half4!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame)
+                end
+            else
+                if k == 1
+                    @cuda threads=2*SUPER blocks=NS _cluster_pair_kernel_half4!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame)
+                else
+                    @cuda threads=2*SUPER blocks=NS * k _cluster_pair_kernel_half4!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame)
+                end
+            end
+        else
+            k = _split_factor(NS)
+            if T === Float32 && !(DISP && LJK == LJ_TABLE_SHARED)
+                if k == 1
+                    @cuda threads=SUPER blocks=NS maxregs=64 _cluster_pair_kernel!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, Val(false), vtr, vt, vd, vsame)
+                else
+                    @cuda threads=SUPER blocks=NS * k maxregs=64 _cluster_pair_kernel!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, Val(false), vtr, vt, vd, vsame)
+                end
+            else
+                if k == 1
+                    @cuda threads=SUPER blocks=NS _cluster_pair_kernel!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, Val(false), vtr, vt, vd, vsame)
+                else
+                    @cuda threads=SUPER blocks=NS * k _cluster_pair_kernel!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, Val(false), vtr, vt, vd, vsame)
+                end
+            end
+        end
+        return nothing
+    end
+    k = _split_factor(NS)
+    if k == 1
+        @cuda threads=SUPER blocks=NS _cluster_pair_kernel!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vp, vtr, vt, vd, vsame)
+    else
+        @cuda threads=SUPER blocks=NS * k _cluster_pair_kernel!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vp, vtr, vt, vd, vsame)
+    end
+    return nothing
+end
+
+# ---------- enqueue_pairs! & enqueue_scatter! ----------
+
+function enqueue_pairs!(eng::ClusterPairEngine{T}, compute_energy::Bool, ::Val{PRUNE};
+                        trace::Bool=false) where {T,PRUNE}
+    L = eng.list
+    rp2 = PRUNE ? (eng.rmax + eng.prune_buffer)^2 :
+          nextfloat(max(T(Float64(eng.rmax)^2), eng.lrc2u, eng.coul.rc2, eng.disp.rc2))
+    lst = PRUNE ? (L.scio, L.cjf, L.m8f, L.xido) : (L.sciw, L.cjw, L.m8w, L.xidw)
+    same_rc = eng.same_rc
+    use_f32s = _use_f32_shift_active(eng)
+    if use_f32s && !PRUNE && !compute_energy
+        _launch_f32shift_pairs!(eng, lst, rp2, trace, same_rc, Val(:none))
+        return nothing
+    end
+    ljk_fb, ljp_fb, n_fb = _fallback_lj_args(eng)
+    cx, cy, cz = use_f32s ? (L.posq, L.posq, L.posq) : (L.xs, L.ys, L.zs)
+    args = (_slot_forces(eng), eng.Ec, eng.Vc, cx, cy, cz, L.qs, L.ts, L.s6, L.s12, lst..., L.masks,
+            L.counts, L.geom, ljp_fb, eng.lj_uniform, n_fb, eng.lrc2u, eng.irc6, eng.coul, eng.disp, eng.ljsw)
+    _launch_cluster_kernel!(args, L.m8o, rp2, Val(ljk_fb), Val(eng.lj_excluded), Val(eng.coulomb),
+                            Val(compute_energy), Val(eng.irc6 != zero(T)), Val(PRUNE), L.NSmax, eng.vtrace, Val(trace),
+                            Val(eng.dispersion), Val(same_rc))
+    return nothing
+end
+
+# Unified `Val{EM}` (`:none`, `:scalar`, `:full`) dispatch on `ClusterPairEngine`
+function enqueue_pairs!(eng::ClusterPairEngine{T}, ::Val{EM}, vp::Val{PRUNE}=Val(false);
+                        trace::Bool=false) where {T,EM,PRUNE}
+    EM === :none && return enqueue_pairs!(eng, false, vp; trace)
+    EM === :full && return enqueue_pairs!(eng, true, vp; trace)
+    EM === :scalar || throw(ArgumentError("ClusterPairEngine energy mode must be :none, :scalar or :full (got :$EM)."))
+    L = eng.list
+    @cuda threads=1 blocks=1 _zero_f64_kernel!(eng.E_scalar)
+    L.NSmax == 0 && return nothing
+    rp2 = PRUNE ? (eng.rmax + eng.prune_buffer)^2 :
+          nextfloat(max(T(Float64(eng.rmax)^2), eng.lrc2u, eng.coul.rc2, eng.disp.rc2))
+    lst = PRUNE ? (L.scio, L.cjf, L.m8f, L.xido) : (L.sciw, L.cjw, L.m8w, L.xidw)
+    same_rc = eng.same_rc
+    use_f32s = _use_f32_shift_active(eng)
+    if use_f32s && !PRUNE
+        _launch_f32shift_pairs!(eng, lst, rp2, trace, same_rc, Val(:scalar))
+        return nothing
+    end
+    ljk_fb, ljp_fb, n_fb = _fallback_lj_args(eng)
+    cx, cy, cz = use_f32s ? (L.posq, L.posq, L.posq) : (L.xs, L.ys, L.zs)
+    k = _split_factor(L.NSmax)
+    args = (_slot_forces(eng), eng.E_scalar, cx, cy, cz, L.qs, L.ts, L.s6, L.s12, lst..., L.masks,
+            L.counts, L.geom, ljp_fb, eng.lj_uniform, n_fb, eng.lrc2u, eng.irc6, eng.coul, eng.disp, eng.ljsw,
+            k, L.m8o, rp2, Val(k != Int32(1)), Val(ljk_fb), Val(eng.lj_excluded), Val(eng.coulomb),
+            Val(eng.irc6 != zero(T)), vp, eng.vtrace, Val(trace), Val(eng.dispersion), Val(same_rc))
+    @cuda threads=SUPER blocks=(L.NSmax * Int(k)) _cluster_pair_kernel_scalar!(args...)
+    return nothing
+end
+
+# Slot buffers → storage order (overwriting the force slot), self energy, the
+# scaled/out-of-list exception pairs and the bond-exclusion corrections.
+function enqueue_scatter!(eng::ClusterPairEngine{T}, rx, ry, rz, q, fx, fy, fz, Epot, V, compute_energy::Bool;
+                          trace::Bool=false, add::Bool=false) where {T}
+    L = eng.list
+    th, bl = _launch1(L.nslot, 128)
+    charged = eng.coulomb && q !== nothing
+    @cuda threads=th blocks=bl _scatter_kernel!(fx, fy, fz, Epot, V, _slot_forces(eng), eng.Ec, eng.Vc, L.perm,
+                                                charged ? q : L.qs, T(0.5) * eng.coul.C * eng.selfc,
+                                                Val(compute_energy), Val(charged), Val(add),
+                                                L.s6, T(0.5) * eng.dselfc, Val(eng.dispersion))
+    if charged && L.npmax > 0
+        th, bl = _launch1(min(L.npmax, max(Int(eng.n_coul_nz), 256)))
+        @cuda threads=th blocks=bl _scaled_pairs_kernel!(fx, fy, fz, Epot, V, L.pi, L.pj, L.pc, rx, ry, rz, q,
+                                                         eng.coul.C, L.geom, L.counts, Val(compute_energy),
+                                                         trace ? eng.vtrace : nothing)
+    end
+    c = eng.corrections
+    if eng.lj_excluded && eng.ljk != LJ_NONE && L.npmax > 0 && (eng.n_lj_nz > Int32(0) || eng.dispersion)
+        th, bl = _launch1(min(L.npmax, max(Int(eng.n_lj_nz), 256)))
+        typ_arr = c !== nothing ? c.typ : L.ones
+        ljk_restore = eng.ljk == LJ_LB_SHARED ? LJ_TABLE_GLOBAL : eng.ljk
+        @cuda threads=th blocks=bl _lj_restore_kernel!(fx, fy, fz, Epot, V,
+                                                       L.lji, L.ljj, L.ljs, L.ljin, rx, ry, rz,
+                                                       typ_arr, eng.s6t, eng.ljp, eng.ntypes, L.geom, L.counts,
+                                                       eng.disp, eng.ljsw, Val(ljk_restore), Val(compute_energy),
+                                                       Val(eng.dispersion), trace ? eng.vtrace : nothing)
+    end
+    if c !== nothing && compute_energy && charged && c.coul_shift !== nothing && eng.coul.eshift != zero(T)
+        th, bl = _launch1(length(c.coul_shift[1]))
+        @cuda threads=th blocks=bl _coulomb_shift_kernel!(Epot, c.coul_shift..., rx, ry, rz, q, eng.coul.C,
+                                                          eng.coul.rc2, eng.coul.eshift, L.geom, L.counts)
+    end
+    return nothing
+end
+
+function enqueue_scatter!(eng::ClusterPairEngine{T}, rx, ry, rz, q, fx, fy, fz, Epot, V, ::Val{EM};
+                          trace::Bool=false, add::Bool=false) where {T,EM}
+    EM === :none && return enqueue_scatter!(eng, rx, ry, rz, q, fx, fy, fz, Epot, V, false; trace, add)
+    EM === :full && return enqueue_scatter!(eng, rx, ry, rz, q, fx, fy, fz, Epot, V, true; trace, add)
+    EM === :scalar || throw(ArgumentError("ClusterPairEngine energy mode must be :none, :scalar or :full (got :$EM)."))
+    L = eng.list
+    th, bl = _launch1(L.nslot, 128)
+    charged = eng.coulomb && q !== nothing
+    @cuda threads=th blocks=bl _scatter_scalar_kernel!(fx, fy, fz, eng.E_scalar, _slot_forces(eng), L.perm,
+                                                       charged ? q : L.qs, T(0.5) * eng.coul.C * eng.selfc,
+                                                       Val(charged), Val(add),
+                                                       L.s6, T(0.5) * eng.dselfc, Val(eng.dispersion))
+    if charged && L.npmax > 0
+        th, bl = _launch1(min(L.npmax, max(Int(eng.n_coul_nz), 256)))
+        @cuda threads=th blocks=bl _scaled_pairs_scalar_kernel!(fx, fy, fz, eng.E_scalar, L.pi, L.pj, L.pc,
+                                                                rx, ry, rz, q, eng.coul.C, L.geom, L.counts,
+                                                                trace ? eng.vtrace : nothing)
+    end
+    c = eng.corrections
+    if eng.lj_excluded && eng.ljk != LJ_NONE && L.npmax > 0 && (eng.n_lj_nz > Int32(0) || eng.dispersion)
+        th, bl = _launch1(min(L.npmax, max(Int(eng.n_lj_nz), 256)))
+        typ_arr = c !== nothing ? c.typ : L.ones
+        ljk_restore = eng.ljk == LJ_LB_SHARED ? LJ_TABLE_GLOBAL : eng.ljk
+        @cuda threads=th blocks=bl _lj_restore_scalar_kernel!(fx, fy, fz, eng.E_scalar,
+                                                              L.lji, L.ljj, L.ljs, L.ljin, rx, ry, rz,
+                                                              typ_arr, eng.s6t, eng.ljp, eng.ntypes, L.geom, L.counts,
+                                                              eng.disp, eng.ljsw, Val(ljk_restore), Val(eng.dispersion),
+                                                              trace ? eng.vtrace : nothing)
+    end
+    if c !== nothing && charged && c.coul_shift !== nothing && eng.coul.eshift != zero(T)
+        th, bl = _launch1(length(c.coul_shift[1]))
+        @cuda threads=th blocks=bl _coulomb_shift_scalar_kernel!(eng.E_scalar, c.coul_shift..., rx, ry, rz, q,
+                                                                 eng.coul.C, eng.coul.rc2, eng.coul.eshift,
+                                                                 L.geom, L.counts)
+    end
+    return nothing
+end
+
+# ---------- device-decided list maintenance (decide / build / prune) ----------
+# One step = decide → [rebuild] → pack → [pruning pass + compaction] → plain
+# pass (skipped after a pruning pass) → scatter, with the bracketed parts as
+# conditional graph nodes on `counts[CL_BUILD]` / `counts[CL_PRUNE]`
+# (`NeighborLists.flag_conditional_graph`). Same decisions as `update_list!`:
+# rebuild when a particle moved more than skin/2 since the build (or on
+# request), prune when one moved more than prune_buffer/2 since the last prune
+# or after a rebuild.
+
+function _decide_kernel!(counts, flags, nstlist::Int32, nstprune::Int32, steps, sidx::Int32)
+    @inbounds begin
+        anyr = reinterpret(Float32, flags[1]); br = reinterpret(Float32, flags[2])
+        if nstlist > Int32(0)
+            # fixed intervals (statistical buffer, GROMACS-style): rebuild every nstlist and prune every
+            # nstprune decisions; requests (setup, box changes) and non-finite motion still rebuild.
+            # With `steps`, the schedule follows that step counter (host-scheduled steps: the host
+            # launches graphs without a decision between scheduled steps).
+            k = counts[CL_DSTEP]; counts[CL_DSTEP] = k + Int32(1)
+            if steps !== nothing
+                period = nstprune > Int32(0) ? Int64(nstlist) * Int64(nstprune) : Int64(nstlist)
+                k = Int32(steps[sidx] % period)
+            end
+            build = (k % nstlist == Int32(0)) | (counts[CL_REQUEST] != Int32(0)) | !isfinite(br)
+            prune = build | (nstprune > Int32(0) && k % nstprune == Int32(0))
+        else
+            build = (br > 1.0f0) | (counts[CL_REQUEST] != Int32(0))
+            prune = build | (anyr > 1.0f0)
+        end
+        counts[CL_BUILD] = Int32(build); counts[CL_PRUNE] = Int32(prune)
+        counts[CL_REQUEST] = Int32(0)
+        counts[CL_NBUILD] += Int32(build); counts[CL_NPRUNE] += Int32(prune)
+        flags[1] = UInt32(0); flags[2] = UInt32(0)        # ready for the next step's atomic max
+    end
+    return
+end
+
+_steps(::Nothing) = (nothing, Int32(0))
+_steps(step::Tuple) = (step[1], Int32(step[2]))
+
+"""Device rebuild/prune decision at the current coordinates (no host read). `fixed=false`: the
+displacement triggers even with fixed list intervals (evaluations outside the step schedule)."""
+function enqueue_decide!(eng::ClusterPairEngine{T}, rx, ry, rz; fixed::Bool=true, step=nothing) where {T}
+    L = eng.list
+    th, bl = _launch1(L.N)
+    @cuda threads=th blocks=bl _displacement_kernel!(L.flags, rx, ry, rz, L.rx0, L.ry0, L.rz0, L.px0, L.py0, L.pz0,
+                                                     L.geom, T(eng.skin / 2)^2, T(eng.prune_buffer / 2)^2)
+    @cuda threads=1 blocks=1 _decide_kernel!(L.counts, L.flags, fixed ? L.nstlist : Int32(0), L.nstprune, _steps(step)...)
+    return nothing
+end
+
+"""Device rebuild/prune decision from displacement maxima a fused integration kernel
+already reduced into `flags` (the rigid-water fast path)."""
+function enqueue_decide_only!(eng::ClusterPairEngine; step=nothing)
+    L = eng.list
+    @cuda threads=1 blocks=1 _decide_kernel!(L.counts, L.flags, L.nstlist, L.nstprune, _steps(step)...)
+    return nothing
+end
+
+"""Rebuild body (conditional on `counts[CL_BUILD]`)."""
+enqueue_build!(eng::ClusterPairEngine, rx, ry, rz) =
+    (build!(eng.list, rx, ry, rz; exo=eng.exo, exj=eng.exj, exs=eng.exs, exlj=eng.exlj,
+            disp=eng.dispersion, coul=eng.coulomb, safe_pad=_safe_pad(eng)); nothing)
+
+"""Pruning body (conditional on `counts[CL_PRUNE]`): prune reference, distance-only pruning pass
+over the outer list, compaction. The pass computes no forces: the caller
+enqueues the plain pair pass on the new working list before scattering."""
+function enqueue_prune!(eng::ClusterPairEngine{T}, rx, ry, rz; mark::Union{Nothing,Bool}=nothing) where {T}
+    L = eng.list
+    # Fixed list intervals decide by schedule, so graph steps skip the prune references.
+    # Evaluations outside the schedule decide by displacement from them (`enqueue_decide!(…;
+    # fixed=false)`) and pass `mark=true`.
+    (mark === nothing ? L.nstlist == 0 : mark) && mark_pruned!(L, rx, ry, rz)
+    NS = L.NSmax
+    if _use_f32_shift_active(eng)
+        th, bl = _launch1(L.nslot)
+        @cuda threads=th blocks=bl _update_bbox_f32_kernel!(L.bb_lo, L.bb_hi, L.cntc, L.posq,
+                                                            Int32(CLUSTER * NS), Int32(NS))
+        kp = prevpow(2, Int(_split_factor_prune(NS)))
+        kp_sh = Int32(trailing_zeros(kp))
+        @cuda threads=4*SUPER blocks=(NS, kp) _prune_aabb_f32_kernel!(L.m8o, L.cntc, L.posq, L.bb_lo, L.bb_hi,
+                                                                      L.scio, L.cjf, L.m8f, L.xido, L.masks,
+                                                                      L.counts, L.geom, T(eng.rmax + eng.prune_buffer), kp_sh)
+        if NS <= 16384
+            @cuda threads=256 blocks=1 _scan_sciw_1block_kernel!(L.sciw, L.cntc, Int32(NS))
+        else
+            incl = scan!(L.scan_sc, L.cntc)
+            t, b = _launch1(NS)
+            @cuda threads=t blocks=b _offsets_kernel!(L.sciw, incl)
+        end
+        @cuda threads=128 blocks=cld(NS, 4) _compact_from_cjf_kernel!(L.cntc, L.cjw, L.m8w, L.xidw, L.sciw,
+                                                                      L.counts, L.cjf, L.m8o, L.xido, L.scio, Val(true))
+        return nothing
+    end
+    cx, cy, cz = (L.xs, L.ys, L.zs)
+    k = _split_factor_prune(NS)
+    if k == 1
+        @cuda threads=4*SUPER blocks=NS _prune_only_kernel_fast!(L.m8o, cx, cy, cz, L.qs, L.scio, L.cjf, L.m8f, L.xido, L.masks,
+                                                                 L.counts, L.geom, T(eng.rmax + eng.prune_buffer)^2, Int32(1), Val(4), Val(false))
+    else
+        @cuda threads=4*SUPER blocks=NS * k _prune_only_kernel_fast!(L.m8o, cx, cy, cz, L.qs, L.scio, L.cjf, L.m8f, L.xido, L.masks,
+                                                                     L.counts, L.geom, T(eng.rmax + eng.prune_buffer)^2, k, Val(4), Val(true))
+    end
+    compact!(L, L.m8o, L.sciw, L.cjw, L.m8w, L.xidw)
+    return nothing
+end

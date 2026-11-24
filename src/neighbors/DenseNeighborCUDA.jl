@@ -15,6 +15,18 @@
 
 import ..Definitions
 
+# Relaxed (monotonic) device-scope Int32 fetch-add (`atom.relaxed.gpu.global.add.s32`):
+# returns the previous slot without `MEMBAR.ALL.GPU` / `CCTL.IVALL` fencing.
+@inline function _fetch_add_i32!(p::Core.LLVMPtr{Int32,1}, v::Int32)
+    return Base.llvmcall(("""
+    define i32 @entry(ptr addrspace(1) %p, i32 %v) #0 {
+        %old = atomicrmw add ptr addrspace(1) %p, i32 %v syncscope("device") monotonic
+        ret i32 %old
+    }
+    attributes #0 = { alwaysinline }
+    """, "entry"), Int32, Tuple{Core.LLVMPtr{Int32,1},Int32}, p, v)
+end
+
 function _kernel_cell_ids2!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
                             Lx::T, Ly::T, inv_cs::T,
                             nx::Int32, ny::Int32,
@@ -64,12 +76,12 @@ function _kernel_scatter_by_cell!(cell_of_particle::CuDeviceVector{Int32},
                                   cell_offsets::CuDeviceVector{Int32},
                                   cursors::CuDeviceVector{Int32},
                                   particle_ids_sorted::CuDeviceVector{Int32})
-    i = (blockIdx().x-1)*blockDim().x + threadIdx().x
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     N = length(cell_of_particle); if i > N; return; end
     @inbounds begin
         c = cell_of_particle[i]
-        slot = CUDA.@atomic cursors[c+1] += Int32(1)
-        particle_ids_sorted[cell_offsets[c+1] + slot] = Int32(i)
+        slot = _fetch_add_i32!(pointer(cursors, c + Int32(1)), Int32(1))
+        particle_ids_sorted[cell_offsets[c + Int32(1)] + slot] = i
     end
     return
 end
@@ -85,7 +97,7 @@ function _kernel_neighbors2!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
                              cell_of_particle::CuDeviceVector{Int32},
                              Lx::T, Ly::T, halfLx::T, halfLy::T,
                              nx::Int32, ny::Int32,
-                             cutoff2::T, cap::Int32, candidates=nothing) where {T<:AbstractFloat}
+                             cutoff2::T, cap::Int32, candidates) where {T<:AbstractFloat}
     i1 = (blockIdx().x-1)*blockDim().x + threadIdx().x
     N = length(rx); if i1 > N; return; end
     @inbounds begin
@@ -124,17 +136,33 @@ function _kernel_neighbors2!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
     return
 end
 
-# 3D version of `_kernel_neighbors2!`, now looping over 27 neighboring cells.
+function _kernel_neighbors2!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
+                             neighbors_index::CuDeviceVector{Int32},
+                             neighbors_flat::CuDeviceVector{Int32},
+                             counts::CuDeviceVector{Int32},
+                             cell_offsets::CuDeviceVector{Int32},
+                             particle_ids_sorted::CuDeviceVector{Int32},
+                             cell_of_particle::CuDeviceVector{Int32},
+                             Lx::T, Ly::T, halfLx::T, halfLy::T,
+                             nx::Int32, ny::Int32,
+                             cutoff2::T, cap::Int32) where {T<:AbstractFloat}
+    @inline _kernel_neighbors2!(rx, ry, neighbors_index, neighbors_flat, counts,
+                                cell_offsets, particle_ids_sorted, cell_of_particle,
+                                Lx, Ly, halfLx, halfLy, nx, ny, cutoff2, cap, nothing)
+    return
+end
+
 # All-pairs rows (small boxes): every other particle within the list radius, one
 # minimum image (the radius is at most half the box), in the same ELL layout.
 function _kernel_neighbors_allpairs!(r::NTuple{D}, neighbors_flat, counts, L::NTuple{D,T}, h::NTuple{D,T},
-                                     rl2::T, cap::Int32, candidates=nothing) where {D,T}
+                                     rl2::T, cap::Int32, candidates) where {D,T}
     i1 = (blockIdx().x-1)*blockDim().x + threadIdx().x
     N = length(r[1]); if i1 > N; return; end
     @inbounds begin
         xi = ntuple(d -> r[d][i1], Val(D))
         found = Int32(0)
-        for j in 1:N
+        N32 = unsafe_trunc(Int32, N)
+        for j in Int32(1):N32
             j == i1 && continue
             r2 = zero(T)
             for d in 1:D
@@ -142,7 +170,7 @@ function _kernel_neighbors_allpairs!(r::NTuple{D}, neighbors_flat, counts, L::NT
                 r2 = muladd(dd, dd, r2)
             end
             if r2 <= rl2
-                found < cap && (neighbors_flat[_ell_index(i1, found, N)] = Int32(j))
+                found < cap && (neighbors_flat[_ell_index(i1, found, N)] = j)
                 found += 1
             end
         end
@@ -152,6 +180,13 @@ function _kernel_neighbors_allpairs!(r::NTuple{D}, neighbors_flat, counts, L::NT
     return
 end
 
+function _kernel_neighbors_allpairs!(r::NTuple{D}, neighbors_flat, counts, L::NTuple{D,T}, h::NTuple{D,T},
+                                     rl2::T, cap::Int32) where {D,T}
+    @inline _kernel_neighbors_allpairs!(r, neighbors_flat, counts, L, h, rl2, cap, nothing)
+    return
+end
+
+# 3D version of `_kernel_neighbors2!`, looping over 27 neighboring cells.
 function _kernel_neighbors3!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
                              neighbors_index::CuDeviceVector{Int32},
                              neighbors_flat::CuDeviceVector{Int32},
@@ -162,7 +197,7 @@ function _kernel_neighbors3!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::C
                              Lx::T, Ly::T, Lz::T,
                              halfLx::T, halfLy::T, halfLz::T,
                              nx::Int32, ny::Int32, nz::Int32,
-                             rl2::T, cap::Int32, candidates=nothing) where {T<:AbstractFloat}
+                             rl2::T, cap::Int32, candidates) where {T<:AbstractFloat}
     i1 = (blockIdx().x-1)*blockDim().x + threadIdx().x
     N = length(rx); if i1 > N; return; end
     @inbounds begin
@@ -204,5 +239,22 @@ function _kernel_neighbors3!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::C
         counts[i1] = found
         candidates === nothing || (candidates[i1] = tested)
     end
+    return
+end
+
+function _kernel_neighbors3!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
+                             neighbors_index::CuDeviceVector{Int32},
+                             neighbors_flat::CuDeviceVector{Int32},
+                             counts::CuDeviceVector{Int32},
+                             cell_offsets::CuDeviceVector{Int32},
+                             particle_ids_sorted::CuDeviceVector{Int32},
+                             cell_of_particle::CuDeviceVector{Int32},
+                             Lx::T, Ly::T, Lz::T,
+                             halfLx::T, halfLy::T, halfLz::T,
+                             nx::Int32, ny::Int32, nz::Int32,
+                             rl2::T, cap::Int32) where {T<:AbstractFloat}
+    @inline _kernel_neighbors3!(rx, ry, rz, neighbors_index, neighbors_flat, counts,
+                                cell_offsets, particle_ids_sorted, cell_of_particle,
+                                Lx, Ly, Lz, halfLx, halfLy, halfLz, nx, ny, nz, rl2, cap, nothing)
     return
 end

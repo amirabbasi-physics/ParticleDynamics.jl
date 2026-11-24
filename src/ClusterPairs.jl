@@ -35,11 +35,28 @@ export ClusterPairEngine,
        DispersionPolynomial, dispersion_polynomial,
        enqueue_pairs!
 
+# Layer 1: Low-level GPU primitives, warp scans & pair physics
 include("clusterpairs/Primitives.jl")
+include("clusterpairs/DeviceScan.jl")
 include("clusterpairs/PairFunctor.jl")
-include("clusterpairs/List.jl")
-include("clusterpairs/Kernels.jl")
-include("clusterpairs/FastPrune.jl")
+
+# Layer 2: List types, slot packing/scatter, outer build & tight-AABB prune
+include("clusterpairs/ListTypes.jl")
+include("clusterpairs/SlotPackScatter.jl")
+include("clusterpairs/ListCluster.jl")
+include("clusterpairs/ListExclusions.jl")
+include("clusterpairs/ListBuild.jl")
+include("clusterpairs/ListPrune.jl")
+
+# Layer 3: Pair force & energy kernels (F32-shift, general unified, energy/scalar)
+include("clusterpairs/PairKernelsF32Eval.jl")
+include("clusterpairs/PairKernelsF32.jl")
+include("clusterpairs/PairKernelsGeneral.jl")
+include("clusterpairs/PairKernelsEnergy.jl")
+
+# Layer 4: Engine types, kernel launch heuristics & top-level orchestration
+include("clusterpairs/EngineTypes.jl")
+include("clusterpairs/EngineLaunch.jl")
 include("clusterpairs/Engine.jl")
 
 end # module ClusterPairs
