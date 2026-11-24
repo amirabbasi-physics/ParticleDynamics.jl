@@ -11,7 +11,6 @@ using ..Definitions
 using ..Definitions: periodic_delta
 using ..NeighborLists
 using ..NeighborLists: _ell_index
-using ..BondedForces   # for BondList in exclusions
 
 include("nonbonded/PairMath.jl")
 include("nonbonded/LJELLEngineKernels.jl")

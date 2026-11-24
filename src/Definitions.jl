@@ -15,9 +15,9 @@ include("geometry/PeriodicDisplacement.jl")
 include("gpu/RelaxedAtomics.jl")
 
 export IntX, Dim2, Dim3, Box2, Box3,
-       LJParams, wrap_pbc2!, wrap_pbc3!, clamp_cap,
+       LJParams, wrap_pbc2!, wrap_pbc3!,
        HarmonicBondParams, FENEParams,
-       SoftRepulsiveParams, LJMixParams, OUSpectrum,
+       SoftRepulsiveParams, OUSpectrum,
        BondPotential, HarmonicBond, FENEBond,
        StokesFrictionCoefficient, SphereMass, InertialTime, DiffusiveTime
 export harmonic_bond, fene_bond
@@ -62,19 +62,6 @@ struct LJParams{T}
     ϵ::T
     σ::T
     rcut::T
-end
-
-"""
-    LJMixParams{T}(ϵ, rcut_factor)
-
-Per-type Lennard-Jones size mixing with Lorentz combination
-`σᵢⱼ = (σᵢ + σⱼ)/2`. `rcut_factor` multiplies each `σᵢⱼ` when computing the
-per-pair cutoff. With `rcut_factor = 2^(1/6)` every contact behaves like a WCA
-pair.
-"""
-struct LJMixParams{T}
-    ϵ::T
-    rcut_factor::T
 end
 
 """
@@ -143,15 +130,6 @@ instances whose parameter type (`Float32`/`Float64`) matches the simulation.
 struct FENEBond{T<:AbstractFloat} <: BondPotential{T}
     params::FENEParams{T}
 end
-
-"""
-    clamp_cap(idx, cap) -> Int32
-
-Utility used while filling neighbor matrices: returns `idx` if the number of
-neighbors is within the user-provided `cap`, otherwise returns `0` to signal
-overflow. Ensures memory safety when caps are too small.
-"""
-@inline clamp_cap(idx::IntX, cap::IntX) = ifelse(idx <= cap, idx, IntX(0))
 
 # ---------------- PBC wrappers (SoA) ----------------
 

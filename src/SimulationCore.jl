@@ -113,26 +113,6 @@ for the current simulation state.
 function _ensure_workspace_buffers!(workspace::StochasticWorkspace{T},
                                     st::SimulationState{T};
                                     ou::Union{Nothing,Definitions.OUSpectrum{T}}=nothing) where {T<:AbstractFloat}
-    N = length(st.rx)
-
-    if length(workspace.rf_x) != N
-        workspace.rf_x = CUDA.CuArray{T}(undef, N)
-        fill!(workspace.rf_x, zero(T))
-    end
-    if length(workspace.rf_y) != N
-        workspace.rf_y = CUDA.CuArray{T}(undef, N)
-        fill!(workspace.rf_y, zero(T))
-    end
-
-    if _is_3d(st)
-        if workspace.rf_z === nothing || length(workspace.rf_z) != N
-            workspace.rf_z = CUDA.CuArray{T}(undef, N)
-            fill!(workspace.rf_z, zero(T))
-        end
-    else
-        workspace.rf_z = nothing
-    end
-
     if ou !== nothing
         M, K = size(ou.coeff_a)
         if workspace.ou_x === nothing || size(workspace.ou_x) != (M, K)

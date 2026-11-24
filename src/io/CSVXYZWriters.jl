@@ -5,21 +5,21 @@
 """
     write_observables_csv!(path, step; Epot, Ekin, dq)
 
-Append a single line with `step, Etot, Kavg, Qtot`.
+Append a single line with `step, Epot, Ekin, Qtot`.
 """
 function write_observables_csv!(path::AbstractString, step::Int;
                                 Epot::CuArray{T,1},
                                 Ekin::CuArray{T,1},
                                 dq::CuArray{T,1}) where {T<:AbstractFloat}
-    Etot = sum(Array(Epot))
-    Kavg = sum(Array(Ekin))
+    Epot_tot = sum(Array(Epot))
+    Ekin_tot = sum(Array(Ekin))
     Qtot = sum(Array(dq))
     hdr = !isfile(path)
     open(path, "a") do io
         if hdr
-            @printf(io, "step,Etot,Kavg,Qtot\n")
+            @printf(io, "step,Epot,Ekin,Qtot\n")
         end
-        @printf(io, "%d,%.7e,%.7e,%.7e\n", step, Etot, Kavg, Qtot)
+        @printf(io, "%d,%.7e,%.7e,%.7e\n", step, Epot_tot, Ekin_tot, Qtot)
     end
     return nothing
 end
@@ -110,127 +110,13 @@ function write_observables_csv!(path::AbstractString,
 end
 
 # =======================================================================
-# Particle CSV writer (kept for completeness; expects SoA SimulationState)
+# XYZ frame writer (SoA)
 # =======================================================================
-
-"""
-Stream particle tables to CSV (one row per particle).
-"""
-mutable struct CSVWriter <: Writer
-    path::String
-    every::Int
-    io::Union{Nothing,IO}
-    wrote_header::Bool
-end
-
-function CSVWriter(path::AbstractString; every::Int=1)
-    p = endswith(path, ".csv") ? String(path) : string(path, ".csv")
-    return CSVWriter(p, every, nothing, false)
-end
-
-function _ensure_csv_open!(w::CSVWriter)
-    if w.io === nothing
-        mkpath(dirname(w.path))
-        w.io = open(w.path, isfile(w.path) ? "a" : "w")
-        if !w.wrote_header
-            println(w.io, "step,id,x,y,z,vx,vy,vz,typeid")
-            w.wrote_header = true
-        end
-    end
-    return nothing
-end
-
-function Base.finalize(w::CSVWriter)
-    if w.io !== nothing
-        try close(w.io) catch end
-        w.io = nothing
-    end
-end
-
-"""
-Write a particle table (SoA SimulationState).
-"""
-function write!(w::CSVWriter, st, step::Int, _dt::Real)
-    if step % w.every != 0
-        return
-    end
-    _ensure_csv_open!(w)
-
-    N = length(st.rx)
-    X = Array(st.rx); Y = Array(st.ry)
-    Z = st.rz === nothing ? fill(zero(eltype(st.rx)), N) : Array(st.rz)
-
-    VX = Array(st.vx); VY = Array(st.vy)
-    VZ = st.vz === nothing ? fill(zero(eltype(st.vx)), N) : Array(st.vz)
-
-    TID = Array(st.typeid)
-
-    for i in 1:N
-        @printf(w.io, "%d,%d,%.7e,%.7e,%.7e,%.7e,%.7e,%.7e,%d\n",
-            step, i, X[i], Y[i], Z[i], VX[i], VY[i], VZ[i], TID[i])
-    end
-    return nothing
-end
-
-# =======================================================================
-# XYZ writer (SoA)
-# =======================================================================
-
-"""
-Minimal XYZ trajectory writer. Each call to `write!` appends one frame; z is
-set to zero for 2D states.
-"""
-mutable struct XYZWriter <: Writer
-    path::String
-    every::Int
-    io::Union{Nothing,IO}
-end
-
-function XYZWriter(path::AbstractString; every::Int=1)
-    p = endswith(path, ".xyz") ? String(path) : string(path, ".xyz")
-    return XYZWriter(p, every, nothing)
-end
-
-function _ensure_xyz_open!(w::XYZWriter)
-    if w.io === nothing
-        mkpath(dirname(w.path))
-        w.io = open(w.path, "w")
-    end
-    return nothing
-end
-
-function Base.finalize(w::XYZWriter)
-    if w.io !== nothing
-        try close(w.io) catch end
-        w.io = nothing
-    end
-end
-
-"""
-Write a single XYZ frame from a SoA SimulationState.
-Uses z=0 for 2D.
-"""
-function write!(w::XYZWriter, st, step::Int, _dt::Real)
-    if step % w.every != 0
-        return
-    end
-    _ensure_xyz_open!(w)
-    N = length(st.rx)
-    X = Array(st.rx); Y = Array(st.ry)
-    Z = st.rz === nothing ? fill(zero(eltype(st.rx)), N) : Array(st.rz)
-
-    println(w.io, N)
-    println(w.io, "step=$step")
-    for i in 1:N
-        println(w.io, "A $(X[i]) $(Y[i]) $(Z[i])")
-    end
-    return nothing
-end
 
 """
     write_xyz!(path; rx, ry[, rz], atomsym="A")
 
-Write a single XYZ frame without constructing an `XYZWriter`.
+Write a single XYZ frame from SoA coordinate arrays.
 """
 function write_xyz!(path::AbstractString; rx::CuArray{T,1},
                     ry::CuArray{T,1},

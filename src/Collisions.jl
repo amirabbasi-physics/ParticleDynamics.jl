@@ -173,7 +173,7 @@ function _events2!(
                 tj = typeid[j]
                 b = bin_lut[ti, tj]
                 if b >= 0
-                    CUDA.@atomic counts_bins[Int32(b+1)] += Int64(1)  # 1-based device indexing
+                    Definitions.@red counts_bins[Int32(b+1)] += Int64(1)  # 1-based device indexing
                 end
             end
             contact_prev[_ell_index(i, t, N)] = cur
@@ -212,7 +212,7 @@ function _events2_excl!(
                 tj = typeid[j]
                 b = bin_lut[ti, tj]
                 if b >= 0
-                    CUDA.@atomic counts_bins[Int32(b+1)] += Int64(1)
+                    Definitions.@red counts_bins[Int32(b+1)] += Int64(1)
                 end
             end
             contact_prev[_ell_index(i, t, N)] = cur
@@ -248,7 +248,7 @@ function _events2_pair!(
             if (!prev) & cur
                 b = bin_lut[ti, tj]
                 if b >= 0
-                    CUDA.@atomic counts_bins[Int32(b+1)] += Int64(1)
+                    Definitions.@red counts_bins[Int32(b+1)] += Int64(1)
                 end
             end
             contact_prev[_ell_index(i, t, N)] = cur
@@ -289,7 +289,7 @@ function _events2_pair_excl!(
             if (!prev) & cur
                 b = bin_lut[ti, tj]
                 if b >= 0
-                    CUDA.@atomic counts_bins[Int32(b+1)] += Int64(1)
+                    Definitions.@red counts_bins[Int32(b+1)] += Int64(1)
                 end
             end
             contact_prev[_ell_index(i, t, N)] = cur
@@ -324,7 +324,7 @@ function _events3!(
                 tj = typeid[j]
                 b = bin_lut[ti, tj]
                 if b >= 0
-                    CUDA.@atomic counts_bins[Int32(b+1)] += Int64(1)
+                    Definitions.@red counts_bins[Int32(b+1)] += Int64(1)
                 end
             end
             contact_prev[_ell_index(i, t, N)] = cur
@@ -364,7 +364,7 @@ function _events3_excl!(
                 tj = typeid[j]
                 b = bin_lut[ti, tj]
                 if b >= 0
-                    CUDA.@atomic counts_bins[Int32(b+1)] += Int64(1)
+                    Definitions.@red counts_bins[Int32(b+1)] += Int64(1)
                 end
             end
             contact_prev[_ell_index(i, t, N)] = cur
@@ -401,7 +401,7 @@ function _events3_pair!(
             if (!prev) & cur
                 b = bin_lut[ti, tj]
                 if b >= 0
-                    CUDA.@atomic counts_bins[Int32(b+1)] += Int64(1)
+                    Definitions.@red counts_bins[Int32(b+1)] += Int64(1)
                 end
             end
             contact_prev[_ell_index(i, t, N)] = cur
@@ -443,7 +443,7 @@ function _events3_pair_excl!(
             if (!prev) & cur
                 b = bin_lut[ti, tj]
                 if b >= 0
-                    CUDA.@atomic counts_bins[Int32(b+1)] += Int64(1)
+                    Definitions.@red counts_bins[Int32(b+1)] += Int64(1)
                 end
             end
             contact_prev[_ell_index(i, t, N)] = cur
