@@ -113,20 +113,263 @@ function ActiveOrnsteinUhlenbeck(group; gamma, tau=nothing, noise_scale=nothing,
 end
 
 """
-    Integrator(; dt, scheme=nothing, forces=Force[], methods=Method[], metadata=Dict(), barostat=nothing)
+    Constraint
+
+Abstract workflow constraint or restraint descriptor (holonomic constraints such
+as [`RigidWaterConstraint`](@ref), [`ConstraintClusterSpec`](@ref),
+[`HBondConstraints`](@ref), or particle-freeze restraints via
+[`FreezeGroup`](@ref)), passed as `Integrator(...; constraints=[...])`.
+"""
+abstract type Constraint end
+
+function _normalize_water_triples(triples)
+    out = NTuple{3,Int32}[]
+    for t in triples
+        length(t) == 3 || throw(ArgumentError("Each RigidWaterConstraint triple must have length 3."))
+        o, h1, h2 = Int32(t[1]), Int32(t[2]), Int32(t[3])
+        (o > 0 && h1 > 0 && h2 > 0 && o != h1 && o != h2 && h1 != h2) ||
+            throw(ArgumentError("RigidWaterConstraint triple ($(o), $(h1), $(h2)) must have three distinct positive atom indices."))
+        push!(out, (o, h1, h2))
+    end
+    isempty(out) && throw(ArgumentError("RigidWaterConstraint requires at least one (O, H1, H2) triple."))
+    return out
+end
+
+function _normalize_constraint_pairs(pairs)
+    out = Tuple{Int32,Int32,Float64}[]
+    for p in pairs
+        length(p) == 3 || throw(ArgumentError("Each constraint entry must be a 3-tuple (i, j, d)."))
+        i, j, d = Int32(p[1]), Int32(p[2]), Float64(p[3])
+        (i > 0 && j > 0 && i != j) ||
+            throw(ArgumentError("Constraint atom indices ($(i), $(j)) must be distinct positive integers."))
+        (isfinite(d) && d > 0.0) ||
+            throw(ArgumentError("Constraint distance must be finite and positive; got $(d)."))
+        push!(out, (i, j, d))
+    end
+    isempty(out) && throw(ArgumentError("ConstraintClusterSpec requires at least one (i, j, d) constraint pair."))
+    return out
+end
+
+"""
+    RigidWaterConstraint(triples; oh, hh, tolerance=nothing, maxiter=50, settle_mode=:df64)
+
+Workflow holonomic constraint descriptor attaching disjoint `(O, H1, H2)` rigid
+water molecules via [`attach_rigid_water!`](@ref).
+"""
+struct RigidWaterConstraint <: Constraint
+    triples::Vector{NTuple{3,Int32}}
+    oh::Float64
+    hh::Float64
+    tolerance::Union{Nothing,Float64}
+    maxiter::Int
+    settle_mode::Symbol
+end
+
+function RigidWaterConstraint(triples; oh::Real, hh::Real,
+                              tolerance::Union{Nothing,Real}=nothing,
+                              maxiter::Integer=50,
+                              settle_mode::Symbol=:df64)
+    oh64 = Float64(oh); hh64 = Float64(hh)
+    (isfinite(oh64) && oh64 > 0.0) || throw(ArgumentError("RigidWaterConstraint oh must be finite and positive."))
+    (isfinite(hh64) && hh64 > 0.0) || throw(ArgumentError("RigidWaterConstraint hh must be finite and positive."))
+    maxiter >= 1 || throw(ArgumentError("RigidWaterConstraint maxiter must be >= 1."))
+    settle_mode in (:df64, :f32, :f64) ||
+        throw(ArgumentError("RigidWaterConstraint settle_mode must be :df64, :f32, or :f64; got :$(settle_mode)."))
+    tol = tolerance === nothing ? nothing : Float64(tolerance)
+    (tol === nothing || (isfinite(tol) && tol > 0.0)) ||
+        throw(ArgumentError("RigidWaterConstraint tolerance must be positive."))
+    return RigidWaterConstraint(_normalize_water_triples(triples), oh64, hh64, tol, Int(maxiter), settle_mode)
+end
+RigidWaterConstraint(; triples, oh::Real, hh::Real, tolerance::Union{Nothing,Real}=nothing,
+                     maxiter::Integer=50, settle_mode::Symbol=:df64) =
+    RigidWaterConstraint(triples; oh, hh, tolerance, maxiter, settle_mode)
+
+"""
+    ConstraintClusterSpec(pairs; tolerance=nothing, maxiter=100, project_initial=false, constraint_f64=false)
+
+Workflow holonomic constraint descriptor attaching general distance constraints
+`pairs` (iterable of `(i, j, d)` tuples) via [`attach_constraint_clusters!`](@ref).
+"""
+struct ConstraintClusterSpec <: Constraint
+    pairs::Vector{Tuple{Int32,Int32,Float64}}
+    tolerance::Union{Nothing,Float64}
+    maxiter::Int
+    project_initial::Bool
+    constraint_f64::Bool
+end
+
+function ConstraintClusterSpec(pairs; tolerance::Union{Nothing,Real}=nothing,
+                               maxiter::Integer=100,
+                               project_initial::Bool=false,
+                               constraint_f64::Bool=false)
+    maxiter >= 1 || throw(ArgumentError("ConstraintClusterSpec maxiter must be >= 1."))
+    tol = tolerance === nothing ? nothing : Float64(tolerance)
+    (tol === nothing || (isfinite(tol) && tol > 0.0)) ||
+        throw(ArgumentError("ConstraintClusterSpec tolerance must be positive."))
+    return ConstraintClusterSpec(_normalize_constraint_pairs(pairs), tol, Int(maxiter),
+                                 Bool(project_initial), Bool(constraint_f64))
+end
+ConstraintClusterSpec(; pairs, tolerance::Union{Nothing,Real}=nothing, maxiter::Integer=100,
+                      project_initial::Bool=false, constraint_f64::Bool=false) =
+    ConstraintClusterSpec(pairs; tolerance, maxiter, project_initial, constraint_f64)
+
+"""
+    HBondConstraints(; pairs=nothing, hydrogen_types=nothing, mass_cutoff=1.5,
+                       bond_lengths=nothing, tolerance=nothing, maxiter=100,
+                       project_initial=false, constraint_f64=false)
+    HBondConstraints(pairs; kwargs...)
+
+Workflow descriptor constraining hydrogen-involving bonds via
+[`attach_constraint_clusters!`](@ref). Supply explicit `(i, j, d)` `pairs`, or
+omit `pairs` to automatically select non-water hydrogen bonds from
+`system.topology.bonds` using `hydrogen_types` or atomic mass `<= mass_cutoff`
+(resolving target lengths from `bond_lengths`, matching `HarmonicBondForce.r0`,
+or initial minimum-image distances).
+"""
+struct HBondConstraints <: Constraint
+    pairs::Union{Nothing,Vector{Tuple{Int32,Int32,Float64}}}
+    hydrogen_types::Union{Nothing,Vector{Symbol}}
+    mass_cutoff::Float64
+    bond_lengths::Any
+    tolerance::Union{Nothing,Float64}
+    maxiter::Int
+    project_initial::Bool
+    constraint_f64::Bool
+end
+
+function HBondConstraints(; pairs=nothing,
+                          hydrogen_types=nothing,
+                          mass_cutoff::Real=1.5,
+                          bond_lengths=nothing,
+                          tolerance::Union{Nothing,Real}=nothing,
+                          maxiter::Integer=100,
+                          project_initial::Bool=false,
+                          constraint_f64::Bool=false)
+    mc = Float64(mass_cutoff)
+    (isfinite(mc) && mc > 0.0) || throw(ArgumentError("HBondConstraints mass_cutoff must be positive."))
+    maxiter >= 1 || throw(ArgumentError("HBondConstraints maxiter must be >= 1."))
+    tol = tolerance === nothing ? nothing : Float64(tolerance)
+    (tol === nothing || (isfinite(tol) && tol > 0.0)) ||
+        throw(ArgumentError("HBondConstraints tolerance must be positive."))
+    pnorm = pairs === nothing ? nothing : _normalize_constraint_pairs(pairs)
+    htypes = hydrogen_types === nothing ? nothing : Symbol.(collect(hydrogen_types))
+    return HBondConstraints(pnorm, htypes, mc, bond_lengths, tol, Int(maxiter),
+                            Bool(project_initial), Bool(constraint_f64))
+end
+HBondConstraints(pairs; kwargs...) = HBondConstraints(; pairs=pairs, kwargs...)
+
+"""
+    FreezeGroup(group; mode=:hold, k=0.0, steps=nothing, include_energy=true)
+
+Workflow particle-freeze / position-restraint descriptor calling
+`Filters.freeze_particles!` during `prepare!(sim)`.
+
+- `mode = :hold`: clamps positions to anchors and zeroes velocities on held particles.
+- `mode = :spring`: adds a harmonic tether `½ k |r - r₀|²` (`k > 0`).
+- `steps`: optional duration in steps (`nothing` keeps active until removed).
+- `include_energy`: include tether energy in `Epot` for `mode=:spring`.
+"""
+struct FreezeGroup <: Constraint
+    group::Any
+    mode::Symbol
+    k::Float64
+    steps::Union{Nothing,Int}
+    include_energy::Bool
+end
+
+function FreezeGroup(group; mode::Symbol=:hold, k::Real=0.0,
+                     steps::Union{Nothing,Integer}=nothing,
+                     include_energy::Bool=true)
+    mode in (:hold, :spring) ||
+        throw(ArgumentError("FreezeGroup mode must be :hold or :spring; got :$(mode)."))
+    k64 = Float64(k)
+    if mode === :spring
+        (isfinite(k64) && k64 > 0.0) || throw(ArgumentError("FreezeGroup with mode=:spring requires finite k > 0."))
+    end
+    st_lim = if steps === nothing
+        nothing
+    else
+        s = Int(steps)
+        s >= 0 || throw(ArgumentError("FreezeGroup steps must be >= 0."))
+        s
+    end
+    return FreezeGroup(group, mode, k64, st_lim, Bool(include_energy))
+end
+FreezeGroup(; group, mode::Symbol=:hold, k::Real=0.0,
+            steps::Union{Nothing,Integer}=nothing, include_energy::Bool=true) =
+    FreezeGroup(group; mode, k, steps, include_energy)
+
+function _constraint_list(constraints, freeze, extra::Vector{Constraint})
+    out = Constraint[]
+    if constraints !== nothing
+        items = constraints isa Constraint ? Any[constraints] : Any[collect(constraints)...]
+        for c in items
+            c isa Constraint || throw(ArgumentError("constraints entries must be Constraint objects; got $(typeof(c))."))
+            push!(out, c)
+        end
+    end
+    if freeze !== nothing
+        items = freeze isa FreezeGroup ? Any[freeze] : Any[collect(freeze)...]
+        for fg in items
+            fg isa FreezeGroup || throw(ArgumentError("freeze must be a FreezeGroup or collection of FreezeGroup; got $(typeof(fg))."))
+            push!(out, fg)
+        end
+    end
+    append!(out, extra)
+    return out
+end
+
+"""
+    Integrator(; dt, scheme=nothing, forces=Force[], methods=Method[],
+                 metadata=Dict(), barostat=nothing, constraints=Constraint[], freeze=nothing)
 
 High-level workflow integrator object. It owns the timestep, force objects,
-methods, and thermostat-bearing methods that define the simulation dynamics.
+methods, holonomic constraints / freeze controls, and optional barostat that
+define the simulation dynamics.
 """
-@kwdef struct Integrator
+struct Integrator
     dt
-    scheme = nothing
-    forces::Vector{Force} = Force[]
-    methods::Vector{Method} = Method[]
-    metadata::Dict{Symbol,Any} = Dict{Symbol,Any}()
-    # Global pressure control (`StochasticCellRescaling`, `MonteCarloBarostat`);
-    # `nothing` keeps the box fixed.
-    barostat = nothing
+    scheme
+    forces::Vector{Force}
+    methods::Vector{Method}
+    metadata::Dict{Symbol,Any}
+    barostat
+    constraints::Vector{Constraint}
+end
+
+function Integrator(dt, scheme, forces, methods, metadata, barostat)
+    return Integrator(dt, scheme, _force_list(forces), _method_list(methods),
+                      _metadata_dict(metadata), barostat, Constraint[])
+end
+
+function Integrator(; dt,
+                    scheme=nothing,
+                    forces=Force[],
+                    methods=Method[],
+                    metadata=Dict{Symbol,Any}(),
+                    barostat=nothing,
+                    constraints=Constraint[],
+                    freeze=nothing)
+    raw_methods = methods === nothing ? Any[] :
+                  methods isa Union{Method,FreezeGroup} ? Any[methods] : Any[collect(methods)...]
+    method_vec = Method[]
+    extra_constraints = Constraint[]
+    for item in raw_methods
+        if item isa Method
+            push!(method_vec, item)
+        elseif item isa FreezeGroup
+            push!(extra_constraints, item)
+        else
+            throw(ArgumentError("methods must contain Method (or FreezeGroup) objects; got $(typeof(item))."))
+        end
+    end
+    return Integrator(dt,
+                      scheme,
+                      _force_list(forces),
+                      method_vec,
+                      _metadata_dict(metadata),
+                      barostat,
+                      _constraint_list(constraints, freeze, extra_constraints))
 end
 
 struct CompiledIntegrator

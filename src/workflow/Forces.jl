@@ -20,6 +20,9 @@ Container for a set of workflow force objects.
     forces::Vector{Force} = Force[]
 end
 
+ForceField(forces::AbstractVector{<:Force}) = ForceField(Force[forces...])
+ForceField(f1::Force, fs::Force...) = ForceField(Force[f1, fs...])
+
 Base.length(ff::ForceField) = length(ff.forces)
 Base.iterate(ff::ForceField, state::Int=1) =
     state > length(ff.forces) ? nothing : (ff.forces[state], state + 1)
@@ -30,15 +33,21 @@ function add!(ff::ForceField, force::Force)
 end
 
 """
-    CellList(; buffer=0.4, capacity=96, rebuild_interval=20)
+    CellList(; buffer=0.4, capacity=96, rebuild_interval=20, spatial_reorder=nothing, reorder_interval=500)
 
-Neighbor-list policy for workflow nonbonded forces.
+Neighbor-list policy for workflow nonbonded forces. Set `spatial_reorder=true`
+(or `:auto`) to enable Hilbert/cell spatial sorting on ELL runs that do not
+require fixed particle storage order.
 """
 @kwdef struct CellList
     buffer::Float64 = 0.4
     capacity::Int = 96
     rebuild_interval::Int = 20
+    spatial_reorder::Union{Nothing,Bool,Symbol} = nothing
+    reorder_interval::Int = 500
 end
+CellList(buffer::Real, capacity::Integer, rebuild_interval::Integer) =
+    CellList(Float64(buffer), Int(capacity), Int(rebuild_interval), nothing, 500)
 
 """
     ClusterPairList(; buffer=0.1, prune_buffer=nothing, force_accumulation=:float32)
@@ -56,7 +65,10 @@ summation is associative and the forces are bitwise reproducible across launches
     buffer::Float64 = 0.1
     prune_buffer::Union{Nothing,Float64} = nothing
     force_accumulation::Symbol = :float32
+    list_intervals::Union{Nothing,Tuple{Int,Int}} = nothing
 end
+ClusterPairList(buffer::Real, prune_buffer, force_accumulation::Symbol) =
+    ClusterPairList(Float64(buffer), prune_buffer === nothing ? nothing : Float64(prune_buffer), force_accumulation, nothing)
 
 """
     PairTable(; sigma, epsilon, cutoff, type_names)
@@ -159,6 +171,17 @@ Workflow FENE bond force descriptor.
     k
     R0
     type = :default
+end
+
+"""
+    ExternalPotentialForce(potential::AbstractExternalPotential)
+    ExternalPotentialForce(; potential)
+
+Workflow force descriptor attaching any [`AbstractExternalPotential`](@ref)
+inside a [`ForceField`](@ref) or `Integrator(forces=[...])`.
+"""
+@kwdef struct ExternalPotentialForce{P<:SimulationCore.AbstractExternalPotential} <: Force
+    potential::P
 end
 
 struct CompiledForces
@@ -291,6 +314,11 @@ function _neighbor_kwargs(force)
         spec.force_accumulation in (:float32, :fixed64, :auto) ||
             throw(ArgumentError("ClusterPairList force_accumulation must be :float32, :fixed64 or :auto."))
         kwargs[:force_accumulation] = spec.force_accumulation
+        if spec.list_intervals !== nothing
+            nl, np = spec.list_intervals
+            nl >= 1 && 0 <= np <= nl ||
+                throw(ArgumentError("ClusterPairList list_intervals must satisfy (nstlist >= 1, 0 <= nstprune <= nstlist)."))
+        end
         # the cluster engine keeps its own list; no typed stencil list is built
         return kwargs, false
     end
@@ -302,10 +330,15 @@ function _neighbor_kwargs(force)
     spec.capacity > 0 || throw(ArgumentError("CellList capacity must be positive."))
     spec.buffer >= 0 || throw(ArgumentError("CellList buffer must be nonnegative."))
     spec.rebuild_interval > 0 || throw(ArgumentError("CellList rebuild_interval must be positive."))
+    spec.reorder_interval > 0 || throw(ArgumentError("CellList reorder_interval must be positive."))
+    (spec.spatial_reorder === nothing || spec.spatial_reorder isa Bool || spec.spatial_reorder === :auto) ||
+        throw(ArgumentError("CellList spatial_reorder must be nothing, Bool, or :auto; got $(repr(spec.spatial_reorder))."))
 
     kwargs[:skin] = Float64(spec.buffer)
     kwargs[:cap] = Int32(spec.capacity)
     kwargs[:neigh_interval] = Int(spec.rebuild_interval)
+    spec.spatial_reorder === nothing || (kwargs[:spatial_reorder] = spec.spatial_reorder)
+    spec.reorder_interval == 500 || (kwargs[:reorder_interval] = Int(spec.reorder_interval))
     return kwargs, true
 end
 
@@ -518,6 +551,7 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
     bonded = Force[]
     electrostatic = Force[]
     dispersion = Force[]
+    external = Force[]
     for force in force_list
         if force isa Union{LennardJones,WCA,SoftRepulsive}
             push!(nonbonded, force)
@@ -527,6 +561,8 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
             push!(electrostatic, force)
         elseif force isa DispersionForce
             push!(dispersion, force)
+        elseif force isa ExternalPotentialForce
+            push!(external, force)
         else
             throw(ArgumentError("Unsupported workflow force type $(typeof(force))."))
         end
@@ -538,6 +574,8 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
         throw(ArgumentError("Only one long-range electrostatics force may be active per simulation."))
     length(dispersion) <= 1 ||
         throw(ArgumentError("Only one lattice-dispersion force may be active per simulation."))
+    length(external) <= 1 ||
+        throw(ArgumentError("Only one ExternalPotentialForce may be active per simulation."))
     isempty(dispersion) || (length(nonbonded) == 1 && only(nonbonded) isa LennardJones) ||
         throw(ArgumentError("$(nameof(typeof(only(dispersion)))) complements a LennardJones force; add exactly one."))
 
@@ -549,9 +587,15 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
     rc_coulomb = elec_spec === nothing ? 0.0 : elec_spec.real_cutoff
 
     if !isempty(nonbonded)
-        nb_kwargs, nb_post, nb_meta = _compile_nonbonded(system, only(nonbonded), T; list_floor=rc_coulomb)
+        nb_force = only(nonbonded)
+        nb_kwargs, nb_post, nb_meta = _compile_nonbonded(system, nb_force, T; list_floor=rc_coulomb)
         merge!(build_kwargs, nb_kwargs)
         push!(post_build_hooks, nb_post)
+        if nb_force.neighborlist isa ClusterPairList && nb_force.neighborlist.list_intervals !== nothing
+            cpl = nb_force.neighborlist
+            push!(post_build_hooks, st -> SimulationCore.set_nonbonded_backend!(st, :cluster;
+                skin=cpl.buffer, prune_buffer=cpl.prune_buffer, list_intervals=cpl.list_intervals))
+        end
         merge!(metadata, nb_meta)
     end
 
@@ -630,6 +674,12 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
         merge!(build_kwargs, bond_kwargs)
         merge!(metadata, bond_meta)
         bond_post === nothing || push!(post_build_hooks, bond_post)
+    end
+
+    if !isempty(external)
+        epot = only(external).potential
+        push!(post_build_hooks, st -> (st.external_potential === epot ? st : SimulationCore.attach_external_potential!(st, epot)))
+        metadata[:external_potential] = epot
     end
 
     function _post_build(st)

@@ -239,11 +239,12 @@ function _build_workflow_state!(sim, compiled_forces::Union{Nothing,CompiledForc
         :backend => backend,
         :precision => _workflow_precision_symbol(sim.precision),
         :unwrapped_positions => _workflow_needs_unwrapped_positions(sim),
-        # Workflow groups/selections may hold index-based particle lists,
-        # which spatial reordering would silently invalidate.
         :spatial_reorder => false,
     )
     merge!(kwargs, compiled_forces === nothing ? _default_build_force_kwargs(T) : compiled_forces.build_kwargs)
+    kwargs[:spatial_reorder] = _resolve_spatial_reorder(sim, compiled_forces)
+    reord_iv = _resolve_reorder_interval(sim, compiled_forces)
+    reord_iv === nothing || (kwargs[:reorder_interval] = reord_iv)
 
     st = SimulationCore.build_simulation(; kwargs...)
     _copy_system_into_state!(st, sim.system)
@@ -308,10 +309,17 @@ function prepare!(sim)
     sim.metadata[:materialized_groups] = materialized
 
     if sim.state !== nothing
-        if haskey(sim.metadata, :compiled_forces) && !built_state
-            post_build!(sim.metadata[:compiled_forces], sim.state)
-            _warn_if_neighbor_capacity_saturated!(sim)
+        if !built_state
+            wants_ext = compiled_forces !== nothing && haskey(compiled_forces.metadata, :external_potential)
+            if !wants_ext && sim.state.external_potential !== nothing
+                SimulationCore.detach_external_potential!(sim.state)
+            end
+            if haskey(sim.metadata, :compiled_forces)
+                post_build!(sim.metadata[:compiled_forces], sim.state)
+                _warn_if_neighbor_capacity_saturated!(sim)
+            end
         end
+        _prepare_constraints!(sim, materialized)
         if haskey(sim.metadata, :compiled_integrator)
             sim.lowlevel_integrator = build_lowlevel_integrator(sim.metadata[:compiled_integrator],
                                                                 sim.state;
@@ -450,6 +458,7 @@ function _build_stage_integrator(sim, stage::Stage)
         methods=sim.integrator.methods,
         metadata=copy(sim.integrator.metadata),
         barostat=sim.integrator.barostat,
+        constraints=sim.integrator.constraints,
     )
     compiled = compile_integrator(sim.system, stage_integrator; precision=sim.precision)
     spec = build_lowlevel_integrator(compiled,
@@ -523,7 +532,7 @@ function run!(sim, stage::Stage)
         _maybe_print_stage_banner(stage, local_dt)
         write_initial_frames!(sim)
         bctx = get(sim.metadata, :barostat_context, nothing)
-        host_baro = bctx !== nothing
+        host_baro = bctx !== nothing && !bctx.device_attached
         wctxs = _writer_contexts(sim)
         any_accum = _any_writer_needs_energy_accumulation(sim)
         max_chunk = isfinite(stage.max_seconds) ? 100 : stage.steps
@@ -584,6 +593,9 @@ function run!(sim, stage::Stage)
             if (time_ns() - t0_ns) / 1.0e9 >= stage.max_seconds
                 break
             end
+        end
+        if st.pressure_control !== nothing && st.engine !== nothing
+            SimulationCore._engine_boundary!(st.engine, st)
         end
     finally
         st.neigh_interval = original_neigh_interval

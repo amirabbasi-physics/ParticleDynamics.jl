@@ -232,3 +232,184 @@ _observable_data(sim, obs::BathExchangeObservable, fields=observable_default_fie
     _bath_exchange_data(sim, obs, fields; writer_ctx=writer_ctx)
 _observable_data(sim, obs::VirialObservable, fields=observable_default_fields(obs); writer_ctx=nothing) =
     _virial_data(sim, obs, fields; writer_ctx=writer_ctx)
+
+# ------------------------------------------------------------------
+# Pressure and box geometry observables
+# ------------------------------------------------------------------
+
+"""
+    PressureObservable(; name=:pressure)
+
+Compute global mechanical pressure, pressure/virial tensors, slab surface
+tension, box volume, number density, and cell lengths.
+
+Supported fields:
+- `:pressure`: scalar mechanical pressure `(2 K + tr(W)) / (D V)`
+- `:volume`: cell volume (`Lx * Ly * Lz` in 3D, `Lx * Ly` in 2D)
+- `:density`: number density `N / V`
+- `:box`: `NamedTuple` of cell lengths `(Lx, Ly)` (2D) or `(Lx, Ly, Lz)` (3D)
+- `:Lx`, `:Ly`, `:Lz`: individual box lengths (`Lz = NaN` in 2D)
+- `:pressure_tensor`: symmetric mechanical pressure tensor `(Pxx, Pyy, Pxy)` (2D)
+  or `(Pxx, Pyy, Pzz, Pxy, Pxz, Pyz)` (3D), `P_{αβ} = (K_{αβ} + W_{αβ}) / V`
+- `:virial_tensor`: total virial tensor `(Wxx, Wyy, Wxy)` (2D) or
+  `(Wxx, Wyy, Wzz, Wxy, Wxz, Wyz)` (3D)
+- `:surface_tension`: `0.5 * Lz * (Pzz - 0.5 * (Pxx + Pyy))` in 3D (`NaN` in 2D)
+"""
+@kwdef struct PressureObservable <: Observable
+    name::Symbol = :pressure
+end
+
+"""
+    BoxObservable(; name=:box)
+
+Compute periodic box geometry (`:volume`, `:density`, `:box`, `:Lx`, `:Ly`,
+`:Lz`) without requiring energy or virial evaluation.
+"""
+@kwdef struct BoxObservable <: Observable
+    name::Symbol = :box
+end
+
+observable_default_fields(::PressureObservable) = (
+    :pressure,
+    :volume,
+    :density,
+)
+observable_default_fields(::BoxObservable) = (
+    :volume,
+    :density,
+    :box,
+)
+
+_observable_field_requires_energy(::PressureObservable, field::Symbol) =
+    field in (:pressure, :pressure_tensor, :virial_tensor, :surface_tension)
+_observable_field_uses_virial(::PressureObservable, field::Symbol) =
+    field in (:pressure, :pressure_tensor, :virial_tensor, :surface_tension)
+
+_observable_field_requires_energy(::BoxObservable, ::Symbol) = false
+_observable_field_uses_virial(::BoxObservable, ::Symbol) = false
+
+function _kinetic_tensor(st::SimulationState)
+    d3 = _is_3d_state(st)
+    if SimulationCore.has_uniform_particle_mass(st)
+        m = Float64(st.mass)
+        kxx = m * CUDA.mapreduce(v -> Float64(v)^2, +, st.vx; init=0.0)
+        kyy = m * CUDA.mapreduce(v -> Float64(v)^2, +, st.vy; init=0.0)
+        kxy = m * CUDA.mapreduce((a, b) -> Float64(a) * Float64(b), +, st.vx, st.vy; init=0.0)
+        if !d3
+            return (xx=kxx, yy=kyy, xy=kxy)
+        end
+        kzz = m * CUDA.mapreduce(v -> Float64(v)^2, +, st.vz; init=0.0)
+        kxz = m * CUDA.mapreduce((a, b) -> Float64(a) * Float64(b), +, st.vx, st.vz; init=0.0)
+        kyz = m * CUDA.mapreduce((a, b) -> Float64(a) * Float64(b), +, st.vy, st.vz; init=0.0)
+        return (xx=kxx, yy=kyy, zz=kzz, xy=kxy, xz=kxz, yz=kyz)
+    end
+    mp = st.mass_particle
+    kxx = CUDA.mapreduce((mi, v) -> Float64(mi) * Float64(v)^2, +, mp, st.vx; init=0.0)
+    kyy = CUDA.mapreduce((mi, v) -> Float64(mi) * Float64(v)^2, +, mp, st.vy; init=0.0)
+    kxy = CUDA.mapreduce((mi, a, b) -> Float64(mi) * Float64(a) * Float64(b), +, mp, st.vx, st.vy; init=0.0)
+    if !d3
+        return (xx=kxx, yy=kyy, xy=kxy)
+    end
+    kzz = CUDA.mapreduce((mi, v) -> Float64(mi) * Float64(v)^2, +, mp, st.vz; init=0.0)
+    kxz = CUDA.mapreduce((mi, a, b) -> Float64(mi) * Float64(a) * Float64(b), +, mp, st.vx, st.vz; init=0.0)
+    kyz = CUDA.mapreduce((mi, a, b) -> Float64(mi) * Float64(a) * Float64(b), +, mp, st.vy, st.vz; init=0.0)
+    return (xx=kxx, yy=kyy, zz=kzz, xy=kxy, xz=kxz, yz=kyz)
+end
+
+function _box_geometry_data(st::SimulationState)
+    SimulationCore._engine_boundary!(st.engine, st)
+    d3 = _is_3d_state(st)
+    if d3
+        Lx = Float64(st.box3[1])
+        Ly = Float64(st.box3[2])
+        Lz = Float64(st.box3[3])
+        V = Lx * Ly * Lz
+        box_nt = (Lx=Lx, Ly=Ly, Lz=Lz)
+    else
+        Lx = Float64(st.box2[1])
+        Ly = Float64(st.box2[2])
+        Lz = NaN
+        V = Lx * Ly
+        box_nt = (Lx=Lx, Ly=Ly)
+    end
+    density = length(st.rx) / V
+    return (volume=V, density=density, box=box_nt, Lx=Lx, Ly=Ly, Lz=Lz)
+end
+
+function _pressure_data(sim, obs::PressureObservable,
+                        fields=observable_default_fields(obs);
+                        writer_ctx=nothing)
+    st = sim.state::SimulationState
+    geom = _box_geometry_data(st)
+    V = geom.volume
+    d3 = _is_3d_state(st)
+
+    need_p = :pressure in fields
+    need_pt = :pressure_tensor in fields
+    need_wt = :virial_tensor in fields
+    need_st = :surface_tension in fields
+    need_tensor = need_pt || need_wt || need_st
+
+    pressure = NaN
+    p_tensor = d3 ? (Pxx=NaN, Pyy=NaN, Pzz=NaN, Pxy=NaN, Pxz=NaN, Pyz=NaN) :
+                    (Pxx=NaN, Pyy=NaN, Pxy=NaN)
+    w_tensor = d3 ? (Wxx=NaN, Wyy=NaN, Wzz=NaN, Wxy=NaN, Wxz=NaN, Wyz=NaN) :
+                    (Wxx=NaN, Wyy=NaN, Wxy=NaN)
+    gamma_st = NaN
+
+    if need_tensor
+        W = SimulationCore.total_configurational_virial(st)
+        w_tensor = d3 ?
+            (Wxx=Float64(W.xx), Wyy=Float64(W.yy), Wzz=Float64(W.zz),
+             Wxy=Float64(W.xy), Wxz=Float64(W.xz), Wyz=Float64(W.yz)) :
+            (Wxx=Float64(W.xx), Wyy=Float64(W.yy), Wxy=Float64(W.xy))
+        if need_pt || need_st || need_p
+            K = _kinetic_tensor(st)
+            invV = 1.0 / V
+            if d3
+                Pxx = (K.xx + Float64(W.xx)) * invV
+                Pyy = (K.yy + Float64(W.yy)) * invV
+                Pzz = (K.zz + Float64(W.zz)) * invV
+                Pxy = (K.xy + Float64(W.xy)) * invV
+                Pxz = (K.xz + Float64(W.xz)) * invV
+                Pyz = (K.yz + Float64(W.yz)) * invV
+                p_tensor = (Pxx=Pxx, Pyy=Pyy, Pzz=Pzz, Pxy=Pxy, Pxz=Pxz, Pyz=Pyz)
+                pressure = (Pxx + Pyy + Pzz) / 3.0
+                gamma_st = 0.5 * geom.Lz * (Pzz - 0.5 * (Pxx + Pyy))
+            else
+                Pxx = (K.xx + Float64(W.xx)) * invV
+                Pyy = (K.yy + Float64(W.yy)) * invV
+                Pxy = (K.xy + Float64(W.xy)) * invV
+                p_tensor = (Pxx=Pxx, Pyy=Pyy, Pxy=Pxy)
+                pressure = 0.5 * (Pxx + Pyy)
+                gamma_st = NaN
+            end
+        end
+    elseif need_p
+        pressure = SimulationCore.mechanical_pressure(st)
+    end
+
+    return (
+        pressure = pressure,
+        volume = geom.volume,
+        density = geom.density,
+        box = geom.box,
+        Lx = geom.Lx,
+        Ly = geom.Ly,
+        Lz = geom.Lz,
+        pressure_tensor = p_tensor,
+        virial_tensor = w_tensor,
+        surface_tension = gamma_st,
+    )
+end
+
+function _box_data(sim, obs::BoxObservable,
+                   fields=observable_default_fields(obs);
+                   writer_ctx=nothing)
+    return _box_geometry_data(sim.state::SimulationState)
+end
+
+_observable_data(sim, obs::PressureObservable, fields=observable_default_fields(obs); writer_ctx=nothing) =
+    _pressure_data(sim, obs, fields; writer_ctx=writer_ctx)
+_observable_data(sim, obs::BoxObservable, fields=observable_default_fields(obs); writer_ctx=nothing) =
+    _box_data(sim, obs, fields; writer_ctx=writer_ctx)
