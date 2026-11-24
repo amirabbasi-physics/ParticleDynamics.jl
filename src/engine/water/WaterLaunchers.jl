@@ -1,0 +1,420 @@
+# Included in ParticleDynamics.DeviceEngine. Graph enqueue & launch wrappers
+# for rigid-water and decoupled solute/constraint-cluster fast paths.
+
+# Decoupled free-solute resolver: filters out ConstraintClusters atoms from any
+# `(solute_ids, solute_imass)` pair (works with or without `RigidWaterFeature`).
+function _cc_in_cluster_mask(ws)
+    in_cc=falses(ws.nparticles)
+    for st in ws.host_stars
+        in_cc[Int(st.c)]=true
+        for m in 1:Int(st.k)
+            in_cc[Int(st.h[m])]=true
+        end
+    end
+    for g in ws.host_general
+        for a in g.atoms
+            in_cc[Int(a)]=true
+        end
+    end
+    return in_cc
+end
+
+function _solute_free_atoms(solute_ids,solute_imass,cc::ConstraintClustersFeature)
+    ws=cc.ws
+    cache=ws.free_cache
+    if cache!==nothing && cache[1]===solute_ids
+        return cache[2],cache[3]
+    end
+    sids_h=Array(solute_ids)
+    sim_h=Array(solute_imass)
+    in_cc=_cc_in_cluster_mask(ws)
+    f_ids=Int32[]
+    f_im=eltype(sim_h)[]
+    @inbounds for i in eachindex(sids_h)
+        a=sids_h[i]
+        if !in_cc[Int(a)]
+            push!(f_ids,a)
+            push!(f_im,sim_h[i])
+        end
+    end
+    free_ids=CuArray(f_ids)
+    free_im=CuArray(f_im)
+    ws.free_cache=(solute_ids,free_ids,free_im)
+    return free_ids,free_im
+end
+
+function _dry_free_atoms(run,cc::ConstraintClustersFeature)
+    ws=cc.ws
+    mi=findfirst(f->f isa MassFeature,run.features)
+    key=mi!==nothing ? run.features[mi].im : run.r[1]
+    cache=ws.free_cache
+    if cache!==nothing && cache[1]===key
+        return cache[2],cache[3]
+    end
+    T=eltype(run.r[1]); N=length(run.r[1])
+    in_cc=_cc_in_cluster_mask(ws)
+    im_h=mi!==nothing ? Array(run.features[mi].im) : nothing
+    scalar_im=inv(T(run.mass))
+    f_ids=Int32[]; f_im=T[]
+    @inbounds for a in 1:N
+        if !in_cc[a]
+            push!(f_ids,Int32(a))
+            push!(f_im,im_h!==nothing ? im_h[a] : scalar_im)
+        end
+    end
+    free_ids=CuArray(f_ids)
+    free_im=CuArray(f_im)
+    ws.free_cache=(key,free_ids,free_im)
+    return free_ids,free_im
+end
+
+_get_cc_free_solute(rw::RigidWaterFeature,cc::ConstraintClustersFeature)=
+    _solute_free_atoms(rw.solute_ids,rw.solute_imass,cc)
+
+function refresh_rw_ekin!(run)
+    th=run.thermostat
+    (rw_fast_path(run) && th isa LangevinData) || return nothing
+    N=length(run.v[1]); N==0 && return nothing
+    mi=findfirst(f->f isa MassFeature,run.features)
+    if mi!==nothing
+        @cuda threads=256 blocks=cld(N,256) _refresh_rw_ekin_kernel!(
+            th.Ekin,run.v...,run.features[mi].m,run.mass,Val(true))
+    else
+        @cuda threads=256 blocks=cld(N,256) _refresh_rw_ekin_kernel!(
+            th.Ekin,run.v...,th.Ekin,run.mass,Val(false))
+    end
+    return nothing
+end
+
+"""W1 (+ the CSVR bath update unless `bath=false`): the whole drift phase of a fast-path step."""
+function enqueue_rw_drift!(run;launch::Bool=true,bath::Bool=true,solute::Bool=true,pack_posq::Bool=false)
+    T=eltype(run.r[1]); ws=run.neighbors; rw=_rw_feature(run); w=rw.ws
+    sol=solute && !isempty(rw.solute_ids)
+    nw=length(w.atoms); nsol=length(rw.solute_ids)
+    ntotal=sol ? nw+nsol : nw
+    eng=run.cluster.eng; th=run.thermostat
+    lflags,lref0,lpref0,tb2,tp2,lfixed=_rw_list_args(T,eng)
+    u=_rw_unwrap(run)
+    un=u===nothing ? run.r : u
+    use_df64=_rw_use_df64(T,w)
+    f64=Val(_rw_settle_mode(T,w)===:f64); unif=Val(_rw_uniform(w))
+    dtT=T(run.dt); dt64=Float64(dtT); inv_dt64=inv(dt64)
+    if use_df64
+        sc_df=RWC.make_settle_df64(w.settle)
+        dfcfg=(sc_df,RWC.FloatFloat(dt64),RWC.FloatFloat(0.5*dt64),RWC.FloatFloat(inv_dt64),dtT,Float32(inv_dt64))
+        posq_cfg,charged=_rw_posq_cfg(run,pack_posq)
+        thr,bl=_rw_df64_launch_cfg(nw,nsol,sol)
+        if th isa LangevinData
+            wdf=_make_water_baoab_df64(th.wconsts)
+            lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,wdf,th.dq,th.dU,th.tags,th.seed)
+            args=(ws.state,w.atoms,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
+                  dfcfg,lcfg,lflags,lref0,lpref0,posq_cfg,Float32(tb2),Float32(tp2),
+                  Val(u!==nothing),Val(lfixed),Val(sol),Val(th.track_thermo),Val(wdf.uniform),
+                  Val(pack_posq),Val(charged))
+            k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_drift_df64_kernel!,args...)
+            launch && k(ws.state,_rw_baoab_drift_df64_kernel!,args...;threads=thr,blocks=bl)
+            return nothing
+        end
+        csvr=th isa CSVRData
+        csvr && nbaths(th)!=1 && error("Rigid-water fast path: one CSVR bath")
+        bid,kacc,nacc=csvr ? (th.bath_id,th.kacc,th.nacc) : (w.status,lflags,w.status)
+        args=(ws.state,w.atoms,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
+              dfcfg,(bid,kacc,nacc),lflags,lref0,lpref0,posq_cfg,
+              Float32(tb2),Float32(tp2),Val(csvr),Val(u!==nothing),Val(lfixed),Val(sol),
+              Val(pack_posq),Val(charged))
+        k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_drift_df64_kernel!,args...)
+        launch && k(ws.state,_rw_drift_df64_kernel!,args...;threads=thr,blocks=bl)
+        if csvr && bath
+            a2=_rw_bath_args(run)
+            k2=@cuda launch=false NL._device_if_valid!(ws.state,_csvr_bath_kernel!,a2...)
+            launch && k2(ws.state,_csvr_bath_kernel!,a2...;threads=32,blocks=1)
+        end
+        return nothing
+    end
+    wcfg=(w.lengths2,w.lengths2_f64,w.settle,w.tolerance,w.maxiter,dtT,dt64,inv_dt64)
+    if th isa LangevinData
+        lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,th.wconsts,th.dq,th.dU,th.tags,th.seed)
+        args=(ws.state,w.atoms,w.inverse_masses,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
+              wcfg,lcfg,lflags,lref0,lpref0,tb2,tp2,
+              Val(u!==nothing),Val(lfixed),f64,Val(sol),unif,Val(th.track_thermo))
+        k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_drift_kernel!,args...)
+        launch && k(ws.state,_rw_baoab_drift_kernel!,args...;threads=128,blocks=cld(ntotal,128))
+        return nothing
+    end
+    csvr=th isa CSVRData
+    csvr && nbaths(th)!=1 && error("Rigid-water fast path: one CSVR bath")
+    bid,kacc,nacc=csvr ? (th.bath_id,th.kacc,th.nacc) : (w.status,lflags,w.status)
+    args=(ws.state,w.atoms,w.inverse_masses,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
+          wcfg,(bid,kacc,nacc),lflags,lref0,
+          lpref0,tb2,tp2,Val(csvr),Val(u!==nothing),
+          Val(lfixed),f64,Val(sol),unif)
+    k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_drift_kernel!,args...)
+    launch && k(ws.state,_rw_drift_kernel!,args...;threads=128,blocks=cld(ntotal,128))
+    if csvr && bath
+        a2=_rw_bath_args(run)
+        k2=@cuda launch=false NL._device_if_valid!(ws.state,_csvr_bath_kernel!,a2...)
+        launch && k2(ws.state,_csvr_bath_kernel!,a2...;threads=32,blocks=1)
+    end
+    return nothing
+end
+
+# Decoupled solute-only drift launcher (no `RigidWaterFeature` dependency).
+function enqueue_solute_drift!(run,solute_ids,solute_imass;sol_f64::Bool=eltype(run.r[1])===Float64,launch::Bool=true)
+    nsol=length(solute_ids)
+    nsol==0 && return nothing
+    T=eltype(run.r[1]); ws=run.neighbors; eng=run.cluster.eng; th=run.thermostat
+    lflags,lref0,lpref0,tb2,tp2,lfixed=_rw_list_args(T,eng)
+    u=_rw_unwrap(run); un=u===nothing ? run.r : u
+    dtT=T(run.dt); dt64=Float64(dtT); inv_dt64=inv(dt64)
+    if th isa LangevinData
+        lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,th.wconsts,th.dq,th.dU,th.tags,th.seed)
+        args=(ws.state,solute_ids,solute_imass,run.r,run.v,run.f,un,ws.geom,dtT,dt64,inv_dt64,
+              lcfg,lflags,lref0,lpref0,tb2,tp2,
+              Val(u!==nothing),Val(lfixed),Val(sol_f64),Val(th.track_thermo))
+        k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_solute_drift_kernel!,args...)
+        launch && k(ws.state,_rw_baoab_solute_drift_kernel!,args...;threads=128,blocks=cld(nsol,128))
+    else
+        args=(ws.state,solute_ids,solute_imass,run.r,run.v,run.f,un,ws.geom,dtT,
+              lflags,lref0,lpref0,tb2,tp2,
+              Val(u!==nothing),Val(lfixed))
+        k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_solute_drift_kernel!,args...)
+        launch && k(ws.state,_rw_solute_drift_kernel!,args...;threads=128,blocks=cld(nsol,128))
+    end
+    return nothing
+end
+
+function enqueue_rw_solute_drift!(run;launch::Bool=true)
+    rw=_rw_feature(run)
+    return enqueue_solute_drift!(run,rw.solute_ids,rw.solute_imass;
+        sol_f64=(_rw_settle_mode(eltype(run.r[1]),rw.ws)===:f64),launch)
+end
+
+"""The CSVR bath update of a fast-path step as its own graph branch: it only
+produces the scale the final kick applies, so it runs beside the list decision, mesh and pair
+force. Guarded by `_device_if_valid!` so a capacity overflow in a multi-step batch never runs
+subsequent steps' bath updates with zeroed `kacc`/`nacc` and corrupts `scale[1]`."""
+function enqueue_rw_bath!(run;launch::Bool=true)
+    ws=run.neighbors
+    a2=_rw_bath_args(run)
+    k2=@cuda launch=false NL._device_if_valid!(ws.state,_csvr_bath_kernel!,a2...)
+    launch && k2(ws.state,_csvr_bath_kernel!,a2...;threads=32,blocks=1)
+    return nothing
+end
+
+"""W2 (+ the CSVR report): the final kick of a fast-path step."""
+function enqueue_rw_kick!(run;launch::Bool=true,advance::Bool=false,solute::Bool=true,write_ekin::Bool=true)
+    T=eltype(run.r[1]); ws=run.neighbors; rw=_rw_feature(run); w=rw.ws
+    sol=solute && !isempty(rw.solute_ids)
+    nw=length(w.atoms); nsol=length(rw.solute_ids)
+    ntotal=sol ? nw+nsol : nw
+    th=run.thermostat; use_df64=_rw_use_df64(T,w)
+    f64=Val(_rw_settle_mode(T,w)===:f64); unif=Val(_rw_uniform(w))
+    if use_df64
+        sc_df=RWC.make_settle_df64(w.settle)
+        dtT=T(run.dt); h_df=RWC.FloatFloat(0.5*Float64(dtT))
+        thr,bl=_rw_df64_launch_cfg(nw,nsol,sol)
+        if th isa LangevinData
+            args=(ws.state,w.atoms,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,ws.geom,
+                  sc_df,h_df,dtT,th.dU,th.Ekin,Val(sol),Val(write_ekin),Val(th.track_thermo))
+            wk=advance ? NL._device_if_valid_advance! : NL._device_if_valid!
+            k=@cuda launch=false wk(ws.state,_rw_baoab_kick_df64_kernel!,args...)
+            launch && k(ws.state,_rw_baoab_kick_df64_kernel!,args...;threads=thr,blocks=bl)
+            return advance
+        end
+        csvr=th isa CSVRData
+        sc,ek,kf,nf=csvr ? (th.scale,th.Ekin,th.kfull,th.nfull) : (run.r[1],run.r[1],run.r[1],w.status)
+        args=(ws.state,w.atoms,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,ws.geom,
+              sc_df,h_df,dtT,(sc,ek,kf,nf),Val(csvr),Val(sol))
+        wk=(advance && !csvr) ? NL._device_if_valid_advance! : NL._device_if_valid!
+        k=@cuda launch=false wk(ws.state,_rw_kick_df64_kernel!,args...)
+        launch && k(ws.state,_rw_kick_df64_kernel!,args...;threads=thr,blocks=bl)
+        if csvr
+            a2=(th.kfull,th.nfull,th.kinetic)
+            wr=advance ? NL._device_if_valid_advance! : NL._device_if_valid!
+            k2=@cuda launch=false wr(ws.state,_csvr_report_kernel!,a2...)
+            launch && k2(ws.state,_csvr_report_kernel!,a2...;threads=32,blocks=1)
+        end
+        return advance
+    end
+    if th isa LangevinData
+        args=(ws.state,w.atoms,w.inverse_masses,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,ws.geom,
+              w.settle,T(run.dt),th.dU,th.Ekin,f64,Val(sol),unif,Val(write_ekin),Val(th.track_thermo))
+        wk=advance ? NL._device_if_valid_advance! : NL._device_if_valid!
+        k=@cuda launch=false wk(ws.state,_rw_baoab_kick_kernel!,args...)
+        launch && k(ws.state,_rw_baoab_kick_kernel!,args...;threads=128,blocks=cld(ntotal,128))
+        return advance
+    end
+    csvr=th isa CSVRData
+    sc,ek,kf,nf=csvr ? (th.scale,th.Ekin,th.kfull,th.nfull) : (run.r[1],run.r[1],run.r[1],w.status)
+    args=(ws.state,w.atoms,w.inverse_masses,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,ws.geom,
+          w.settle,T(run.dt),(sc,ek,kf,nf),Val(csvr),f64,Val(sol),unif)
+    wk=(advance && !csvr) ? NL._device_if_valid_advance! : NL._device_if_valid!
+    k=@cuda launch=false wk(ws.state,_rw_kick_kernel!,args...)
+    launch && k(ws.state,_rw_kick_kernel!,args...;threads=128,blocks=cld(ntotal,128))
+    if csvr
+        a2=(th.kfull,th.nfull,th.kinetic)
+        wr=advance ? NL._device_if_valid_advance! : NL._device_if_valid!
+        k2=@cuda launch=false wr(ws.state,_csvr_report_kernel!,a2...)
+        launch && k2(ws.state,_csvr_report_kernel!,a2...;threads=32,blocks=1)
+    end
+    return advance
+end
+
+# Decoupled solute-only kick launcher (no `RigidWaterFeature` dependency).
+function enqueue_solute_kick!(run,solute_ids,solute_imass;sol_f64::Bool=eltype(run.r[1])===Float64,
+                              launch::Bool=true,write_ekin::Bool=true)
+    nsol=length(solute_ids)
+    nsol==0 && return nothing
+    T=eltype(run.r[1]); ws=run.neighbors; th=run.thermostat
+    if th isa LangevinData
+        args=(solute_ids,solute_imass,run.v,run.f,T(run.dt),th.dU,th.Ekin,Val(sol_f64),Val(write_ekin),Val(th.track_thermo))
+        k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_solute_kick_kernel!,args...)
+        launch && k(ws.state,_rw_baoab_solute_kick_kernel!,args...;threads=128,blocks=cld(nsol,128))
+    else
+        args=(solute_ids,solute_imass,run.v,run.f,T(run.dt))
+        k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_solute_kick_kernel!,args...)
+        launch && k(ws.state,_rw_solute_kick_kernel!,args...;threads=128,blocks=cld(nsol,128))
+    end
+    return nothing
+end
+
+function enqueue_rw_solute_kick!(run;launch::Bool=true,write_ekin::Bool=true)
+    rw=_rw_feature(run)
+    return enqueue_solute_kick!(run,rw.solute_ids,rw.solute_imass;
+        sol_f64=(_rw_settle_mode(eltype(run.r[1]),rw.ws)===:f64),launch,write_ekin)
+end
+
+"""Inter-step fused BAOAB water (+ optional free solute) kernel: executes `kick(t-1) + drift(t)`
+in a single kernel launch (`DN_STEP` must already be advanced to `t`)."""
+function enqueue_rw_baoab_fused_step!(run;launch::Bool=true,solute::Bool=true,pack_posq::Bool=false)
+    T=eltype(run.r[1]); ws=run.neighbors; rw=_rw_feature(run); w=rw.ws
+    sol=solute && !isempty(rw.solute_ids)
+    nw=length(w.atoms); nsol=length(rw.solute_ids)
+    ntotal=sol ? nw+nsol : nw
+    eng=run.cluster.eng; th=run.thermostat
+    lflags,lref0,lpref0,tb2,tp2,lfixed=_rw_list_args(T,eng)
+    u=_rw_unwrap(run)
+    un=u===nothing ? run.r : u
+    dtT=T(run.dt); dt64=Float64(dtT); inv_dt64=inv(dt64)
+    if _rw_use_df64(T,w)
+        sc_df=RWC.make_settle_df64(w.settle)
+        dfcfg=(sc_df,RWC.FloatFloat(dt64),RWC.FloatFloat(0.5*dt64),RWC.FloatFloat(inv_dt64),dtT,Float32(inv_dt64))
+        wdf=_make_water_baoab_df64(th.wconsts)
+        lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,wdf,th.dq,th.dU,th.tags,th.seed)
+        posq_cfg,charged=_rw_posq_cfg(run,pack_posq)
+        thr,bl=_rw_df64_launch_cfg(nw,nsol,sol)
+        args=(ws.state,w.atoms,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
+              dfcfg,lcfg,lflags,lref0,lpref0,posq_cfg,Float32(tb2),Float32(tp2),
+              Val(u!==nothing),Val(lfixed),Val(sol),Val(th.track_thermo),Val(wdf.uniform),
+              Val(pack_posq),Val(charged))
+        k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_fused_step_df64_kernel!,args...)
+        launch && k(ws.state,_rw_baoab_fused_step_df64_kernel!,args...;threads=thr,blocks=bl)
+        return nothing
+    end
+    f64=Val(_rw_settle_mode(T,w)===:f64); unif=Val(_rw_uniform(w))
+    wcfg=(w.lengths2,w.lengths2_f64,w.settle,w.tolerance,w.maxiter,dtT,dt64,inv_dt64)
+    lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,th.wconsts,th.dq,th.dU,th.tags,th.seed)
+    args=(ws.state,w.atoms,w.inverse_masses,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
+          wcfg,lcfg,lflags,lref0,lpref0,tb2,tp2,
+          Val(u!==nothing),Val(lfixed),f64,Val(sol),unif,Val(th.track_thermo))
+    k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_fused_step_kernel!,args...)
+    launch && k(ws.state,_rw_baoab_fused_step_kernel!,args...;threads=128,blocks=cld(ntotal,128))
+    return nothing
+end
+
+"""Decoupled inter-step fused solute + star ConstraintClusters BAOAB launcher (no
+`RigidWaterFeature` dependency): fuses `solute_kick + rattle_star + solute_drift +
+shake_star` into one kernel launch (plus an optional k=4 launch only when k=4 star
+clusters exist)."""
+function enqueue_cc_baoab_fused_step!(run,cc::ConstraintClustersFeature,free_ids,free_imass;
+                                      sol_f64::Bool=eltype(run.r[1])===Float64,
+                                      launch::Bool=true,pack_posq::Bool=false)
+    cws=cc.ws; s=cws.stars
+    n123=s.k_offsets[4]-1
+    s4,n4=CC.star_range(s,4)
+    nfree=length(free_ids)
+    (n123==0 && nfree==0 && n4==0) && return nothing
+    T=eltype(run.r[1]); ws=run.neighbors; eng=run.cluster.eng; th=run.thermostat
+    lflags,lref0,lpref0,tb2,tp2,lfixed=_rw_list_args(T,eng)
+    u=_rw_unwrap(run); un=u===nothing ? run.r : u
+    dtT=T(run.dt); dt64=Float64(dtT); inv_dt64=inv(dt64)
+    use_f64=_cc_use_f64(T,cws)
+    P=use_f64 ? Float64 : T
+    tolP=P===Float32 ? max(Float32(cws.tolerance),8.0f0*eps(Float32)) : P(cws.tolerance)
+    ctrl=(tolP,cws.maxiter,dtT,dt64,inv_dt64,P(inv_dt64))
+    dsqs=use_f64 ? CC.star_dsq(s) : CC.star_dsq32(s)
+    invm=use_f64 ? CC.star_invm(s) : CC.star_invm32(s)
+    mi=findfirst(f->f isa MassFeature,run.features)
+    per_mass=mi!==nothing
+    im_arr=per_mass ? run.features[mi].im : run.r[1]
+    scalar_im=inv(T(run.mass))
+    lcfg_cc=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,th.dq,th.dU,th.tags,th.seed)
+    topo=CC.star_topo(s)
+    posq_cfg,charged=_rw_posq_cfg(run,pack_posq)
+    unw=Val(u!==nothing); fix=Val(lfixed); f64v=Val(use_f64); sf64v=Val(sol_f64); pmv=Val(per_mass); trk=Val(th.track_thermo)
+    pqv=Val(pack_posq); chv=Val(charged)
+    if n123>0 || nfree>0
+        if T===Float32 && !use_f64 && !sol_f64
+            s1,n1=CC.star_range(s,1); s2,n2=CC.star_range(s,2); s3,n3=CC.star_range(s,3)
+            w1=cld(n1,16); w2=cld(n2,10); w3=cld(n3,8); wfree=cld(nfree,32)
+            counts_w=(Int32(s1),Int32(n1),Int32(s2),Int32(n2),Int32(s3),Int32(n3),Int32(w1),Int32(w2),Int32(w3))
+            thr,bl=_cc_warp_launch_cfg(w1+w2+w3+wfree)
+            args=(ws.state,topo,dsqs,invm,cws.status,free_ids,free_imass,im_arr,scalar_im,
+                  run.r,run.v,run.f,un,ws.geom,ctrl,lcfg_cc,lflags,
+                  lref0,lpref0,posq_cfg,Float32(tb2),Float32(tp2),counts_w,
+                  pmv,unw,fix,trk,pqv,chv)
+            k=@cuda launch=false NL._device_if_valid!(ws.state,_cc_baoab_fused_step_warp_kernel!,args...)
+            launch && k(ws.state,_cc_baoab_fused_step_warp_kernel!,args...;threads=thr,blocks=bl)
+        else
+            pad123=cld(n123,32)*32
+            ntot=pad123+nfree
+            args=(ws.state,topo,dsqs,invm,cws.status,free_ids,free_imass,im_arr,scalar_im,
+                  run.r,run.v,run.f,un,ws.geom,ctrl,lcfg_cc,lflags,
+                  lref0,lpref0,posq_cfg,tb2,tp2,Int32(n123),Int32(pad123),
+                  f64v,sf64v,pmv,unw,fix,trk,pqv,chv)
+            k=@cuda launch=false NL._device_if_valid!(ws.state,_cc_baoab_fused_step_kernel!,args...)
+            launch && k(ws.state,_cc_baoab_fused_step_kernel!,args...;threads=CC.STAR_THREADS,blocks=cld(ntot,CC.STAR_THREADS))
+        end
+    end
+    if n4>0
+        args4=(ws.state,topo,dsqs,invm,cws.status,im_arr,scalar_im,
+               run.r,run.v,run.f,un,ws.geom,ctrl,lcfg_cc,lflags,
+               lref0,lpref0,posq_cfg,tb2,tp2,Int32(s4),Int32(n4),
+               f64v,sf64v,pmv,unw,fix,trk,pqv,chv)
+        k4=@cuda launch=false NL._device_if_valid!(ws.state,_cc_baoab_fused_star4_kernel!,args4...)
+        launch && k4(ws.state,_cc_baoab_fused_star4_kernel!,args4...;threads=CC.STAR_THREADS,blocks=cld(n4,CC.STAR_THREADS))
+    end
+    return nothing
+end
+
+function enqueue_cc_baoab_fused_step!(run,cc::ConstraintClustersFeature;launch::Bool=true,pack_posq::Bool=false)
+    rw=_rw_feature_or_nothing(run)
+    T=eltype(run.r[1])
+    if rw!==nothing
+        free_ids,free_imass=_solute_free_atoms(rw.solute_ids,rw.solute_imass,cc)
+        sol_f64=(_rw_settle_mode(T,rw.ws)===:f64)
+    else
+        # Dry-system fallback (no rigid water): all non-constrained atoms are free solute
+        free_ids,free_imass=_dry_free_atoms(run,cc)
+        sol_f64=(T===Float64)
+    end
+    return enqueue_cc_baoab_fused_step!(run,cc,free_ids,free_imass;sol_f64,launch,pack_posq)
+end
+
+function _compile_batch_fused!(run)
+    _baoab_interstep_fusable(run) || return nothing
+    cc=_cc_feature(run)
+    fp=_can_fuse_posq(run,run.cluster)
+    if cc!==nothing
+        enqueue_rw_baoab_fused_step!(run;launch=false,solute=false,pack_posq=false)
+        enqueue_cc_baoab_fused_step!(run,cc;launch=false,pack_posq=false)
+        if fp
+            enqueue_rw_baoab_fused_step!(run;launch=false,solute=false,pack_posq=true)
+            enqueue_cc_baoab_fused_step!(run,cc;launch=false,pack_posq=true)
+        end
+    else
+        enqueue_rw_baoab_fused_step!(run;launch=false,solute=true,pack_posq=false)
+        fp && enqueue_rw_baoab_fused_step!(run;launch=false,solute=true,pack_posq=true)
+    end
+    return nothing
+end

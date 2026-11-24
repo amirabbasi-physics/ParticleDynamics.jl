@@ -1,0 +1,544 @@
+# Included in ParticleDynamics.DeviceEngine. Device Monte Carlo barostat kernels:
+# deterministic atomic-free Float64 energy reductions, state & working-list save/restore,
+# Philox volume proposals, and Float64 Metropolis decision + OpenMM adaptive dV_max tuning.
+
+# Feature-detected adapter for Stream 1's E_SCALAR (`Val(:scalar)` + `eng.E_scalar`).
+@inline _mc_use_scalar_energy(eng) = hasproperty(eng, :E_scalar)
+@inline _mc_has_bonded_energy(run) = any(
+    f -> !(f isa Union{UnwrapFeature,MassFeature,BondExclusionFeature,CollisionFeature,
+                       RigidWaterFeature,ConstraintClustersFeature,OUFeature}),
+    run.features)
+
+function _mc_enqueue_pairs_energy!(eng::CP.ClusterPairEngine)
+    if _mc_use_scalar_energy(eng)
+        CP.enqueue_pairs!(eng, Val(:scalar), Val(false); trace=false)
+    else
+        CP.enqueue_pairs!(eng, true, Val(false))
+    end
+    return nothing
+end
+
+function _mc_enqueue_scatter_energy!(eng::CP.ClusterPairEngine, rx, ry, rz, q, typ, fx, fy, fz, Epot, V; add::Bool=false)
+    if _mc_use_scalar_energy(eng)
+        CP.enqueue_scatter!(eng, rx, ry, rz, q, fx, fy, fz, Epot, V, Val(:scalar); trace=false, add=add)
+    else
+        CP.enqueue_scatter!(eng, rx, ry, rz, q, fx, fy, fz, Epot, V, true; add=add)
+    end
+    return nothing
+end
+
+function _mc_mesh_energy_terms(cb)
+    ubg_q = cb.solver === nothing ? 0.0 : ES._ubg_v(cb.solver)
+    ubg_d = cb.dsolver === nothing ? 0.0 : -cb.dsolver.zcoef * (cb.dsolver.s6total^2)
+    ubg_v = ubg_q + ubg_d
+    if cb.dual !== nothing
+        return cb.dual.acc, nothing, ubg_v
+    end
+    acc_q = cb.solver === nothing ? nothing : cb.solver.ws.acc
+    acc_d = cb.dsolver === nothing ? nothing : cb.dsolver.ws.acc
+    return acc_q, acc_d, ubg_v
+end
+
+# Deterministic two-pass Float64 sum of per-particle energies (zero CUDA.@atomic)
+function _mc_sum_pass1_kernel!(scratch, Epot)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    x = i <= length(Epot) ? @inbounds(Float64(Epot[i])) : 0.0
+    s = _block_sum(x)
+    @inbounds if threadIdx().x == Int32(1)
+        scratch[blockIdx().x] = s
+    end
+    return nothing
+end
+
+function _mc_sum_pass2_kernel!(buf, slot::Int32, scratch, n::Int32)
+    tid = threadIdx().x
+    s = 0.0
+    k = tid
+    @inbounds while k <= n
+        s += scratch[k]
+        k += blockDim().x
+    end
+    s = _block_sum(s)
+    @inbounds if tid == Int32(1)
+        buf[slot] = s
+    end
+    return nothing
+end
+
+function _mc_sum_pass2_total_kernel!(buf, slot::Int32, scratch, n::Int32,
+                                     acc_q, acc_d, geom, ubg_v::Float64, e_scalar)
+    tid = threadIdx().x
+    s = 0.0
+    k = tid
+    @inbounds while k <= n
+        s += scratch[k]
+        k += blockDim().x
+    end
+    s = _block_sum(s)
+    @inbounds if tid == Int32(1)
+        acc_q !== nothing && (s += acc_q[1])
+        acc_d !== nothing && (s += acc_d[1])
+        if ubg_v != 0.0
+            L = Definitions.box_lengths(geom, Val(3))
+            s += ubg_v / (Float64(L[1]) * Float64(L[2]) * Float64(L[3]))
+        end
+        e_scalar !== nothing && (s += e_scalar[1])
+        buf[slot] = s
+    end
+    return nothing
+end
+
+function _mc_scalar_total_kernel!(buf, slot::Int32, acc_q, acc_d, geom, ubg_v::Float64, e_scalar)
+    @inbounds begin
+        s = e_scalar !== nothing ? e_scalar[1] : 0.0
+        acc_q !== nothing && (s += acc_q[1])
+        acc_d !== nothing && (s += acc_d[1])
+        if ubg_v != 0.0
+            L = Definitions.box_lengths(geom, Val(3))
+            s += ubg_v / (Float64(L[1]) * Float64(L[2]) * Float64(L[3]))
+        end
+        buf[slot] = s
+    end
+    return nothing
+end
+
+function _mc_zero_energy_kernel!(Epot)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i <= length(Epot) && (@inbounds Epot[i] = zero(eltype(Epot)))
+    return nothing
+end
+
+function _mc_reduce_energy!(buf, slot::Int32, scratch, Epot)
+    N = length(Epot)
+    nblocks = cld(max(N, 1), 256)
+    @cuda threads=256 blocks=nblocks _mc_sum_pass1_kernel!(scratch, Epot)
+    @cuda threads=256 blocks=1 _mc_sum_pass2_kernel!(buf, slot, scratch, Int32(nblocks))
+    return nothing
+end
+
+function _mc_reduce_total_energy!(buf, slot::Int32, scratch, run, cb, geom;
+                                  state=nothing, launch::Bool=true)
+    eng = cb.eng
+    use_scalar = _mc_use_scalar_energy(eng)
+    e_scalar = use_scalar ? eng.E_scalar : nothing
+    acc_q, acc_d, ubg_v = _mc_mesh_energy_terms(cb)
+    need_epot = !use_scalar || _mc_has_bonded_energy(run)
+    if !need_epot
+        if state === nothing
+            k = @cuda launch=false _mc_scalar_total_kernel!(buf, slot, acc_q, acc_d, geom, ubg_v, e_scalar)
+            launch && k(buf, slot, acc_q, acc_d, geom, ubg_v, e_scalar; threads=1, blocks=1)
+        else
+            k = @cuda launch=false NL._device_if_valid!(state, _mc_scalar_total_kernel!, buf, slot, acc_q, acc_d, geom, ubg_v, e_scalar)
+            launch && k(state, _mc_scalar_total_kernel!, buf, slot, acc_q, acc_d, geom, ubg_v, e_scalar; threads=1, blocks=1)
+        end
+        return nothing
+    end
+    N = length(run.energy)
+    nblocks = cld(max(N, 1), 256)
+    if state === nothing
+        k1 = @cuda launch=false _mc_sum_pass1_kernel!(scratch, run.energy)
+        k2 = @cuda launch=false _mc_sum_pass2_total_kernel!(buf, slot, scratch, Int32(nblocks), acc_q, acc_d, geom, ubg_v, e_scalar)
+        if launch
+            k1(scratch, run.energy; threads=256, blocks=nblocks)
+            k2(buf, slot, scratch, Int32(nblocks), acc_q, acc_d, geom, ubg_v, e_scalar; threads=256, blocks=1)
+        end
+    else
+        k1 = @cuda launch=false NL._device_if_valid!(state, _mc_sum_pass1_kernel!, scratch, run.energy)
+        k2 = @cuda launch=false NL._device_if_valid!(state, _mc_sum_pass2_total_kernel!, buf, slot, scratch, Int32(nblocks), acc_q, acc_d, geom, ubg_v, e_scalar)
+        if launch
+            k1(state, _mc_sum_pass1_kernel!, scratch, run.energy; threads=256, blocks=nblocks)
+            k2(state, _mc_sum_pass2_total_kernel!, buf, slot, scratch, Int32(nblocks), acc_q, acc_d, geom, ubg_v, e_scalar; threads=256, blocks=1)
+        end
+    end
+    return nothing
+end
+
+# Single-launch copy of active working cluster list `(sciw, cjw, m8w, xidw)` (avoids re-prune on MC reject)
+function _mc_copy_wlist_kernel!(dst_sci, dst_cj, dst_m8, dst_xid,
+                                src_sci, src_cj, src_m8, src_xid, counts)
+    tid = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    stride = blockDim().x * gridDim().x
+    @inbounds begin
+        ns = counts[CP.CL_NS]
+        ns_p1 = min(ns + Int32(1), Int32(length(src_sci)))
+        i = tid
+        while i <= ns_p1
+            dst_sci[i] = src_sci[i]
+            i += stride
+        end
+        nw = ns_p1 > Int32(0) ? min(src_sci[ns_p1], Int32(length(src_cj))) : Int32(0)
+        j = tid
+        while j <= nw
+            dst_cj[j] = src_cj[j]
+            dst_xid[j] = src_xid[j]
+            j2 = j + j
+            dst_m8[j2 - Int32(1)] = src_m8[j2 - Int32(1)]
+            dst_m8[j2] = src_m8[j2]
+            j += stride
+        end
+    end
+    return nothing
+end
+
+function _mc_ensure_wlist_save!(bar::DeviceMonteCarloBarostat, L)
+    ws = bar.wlist_save[]
+    nsci = length(L.sciw); ncj = length(L.cjw)
+    if ws !== nothing && length(ws[1]) == nsci && length(ws[2]) == ncj
+        return ws
+    end
+    if ws !== nothing
+        CUDA.synchronize()
+        foreach(CUDA.unsafe_free!, ws)
+    end
+    ws = (similar(L.sciw), similar(L.cjw), similar(L.m8w), similar(L.xidw))
+    bar.wlist_save[] = ws
+    return ws
+end
+
+function _mc_copy_wlist!(dst, src, counts; launch::Bool=true)
+    n = max(length(src[2]), length(src[1]), 1)
+    blocks = min(cld(n, 256), 512)
+    k = @cuda launch=false _mc_copy_wlist_kernel!(dst..., src..., counts)
+    launch && k(dst..., src..., counts; threads=256, blocks=blocks)
+    return nothing
+end
+
+# Save / restore state on device
+function _mc_save_state_kernel!(rx_s, ry_s, rz_s, fx_s, fy_s, fz_s, e_s,
+                                rx, ry, rz, fx, fy, fz, Epot)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i > length(rx) && return nothing
+    @inbounds begin
+        rx_s[i] = rx[i]; ry_s[i] = ry[i]; rz_s[i] = rz[i]
+        fx_s[i] = fx[i]; fy_s[i] = fy[i]; fz_s[i] = fz[i]
+        e_s[i] = Epot[i]
+    end
+    return nothing
+end
+
+function _mc_save_state_opt_kernel!(rx_s, ry_s, rz_s, fx_s, fy_s, fz_s, e_s,
+                                    rx, ry, rz, fx, fy, fz, Epot,
+                                    ::Val{SAVE_E}, ::Val{ZERO_E}) where {SAVE_E,ZERO_E}
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i > length(rx) && return nothing
+    @inbounds begin
+        rx_s[i] = rx[i]; ry_s[i] = ry[i]; rz_s[i] = rz[i]
+        fx_s[i] = fx[i]; fy_s[i] = fy[i]; fz_s[i] = fz[i]
+        if SAVE_E
+            e_s[i] = Epot[i]
+        end
+        if ZERO_E
+            Epot[i] = zero(eltype(Epot))
+        end
+    end
+    return nothing
+end
+
+function _mc_copy3_kernel!(dx, dy, dz, sx, sy, sz)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i > length(sx) && return nothing
+    @inbounds begin
+        dx[i] = sx[i]; dy[i] = sy[i]; dz[i] = sz[i]
+    end
+    return nothing
+end
+
+function _mc_copy_vglobal_kernel!(dst, src)
+    i = threadIdx().x
+    if i <= length(src)
+        @inbounds dst[i] = src[i]
+    end
+    return nothing
+end
+
+function _mc_copy_vec_kernel!(dst, src)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i <= length(src) && (@inbounds dst[i] = src[i])
+    return nothing
+end
+
+function _mc_copy_vec!(dst, src)
+    n = length(src)
+    n > 0 && @cuda threads=256 blocks=cld(n, 256) _mc_copy_vec_kernel!(dst, src)
+    return nothing
+end
+
+function _mc_restore_geom_kernel!(geom, buf)
+    T = eltype(geom)
+    @inbounds begin
+        geom[1] = T(buf[_MC_BOX_SAVE])
+        geom[2] = T(buf[_MC_BOX_SAVE + Int32(1)])
+        geom[3] = T(buf[_MC_BOX_SAVE + Int32(2)])
+    end
+    return nothing
+end
+
+function _mc_invalidate_refs_kernel!(refs, r, geom)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i > length(r[1]) && return nothing
+    @inbounds begin
+        L = Definitions.box_lengths(geom, Val(3)); T = eltype(r[1])
+        refs[1][i] = r[1][i] + T(0.25) * L[1]
+        refs[2][i] = r[2][i] + T(0.25) * L[2]
+        refs[3][i] = r[3][i] + T(0.25) * L[3]
+    end
+    return nothing
+end
+
+# Shared Philox trial proposal helper (guarantees fast & fallback paths agree bit-for-bit)
+@inline function _mc_propose_trial(::Type{T}, L1::Float64, L2::Float64, L3::Float64, buf,
+                                   seed::UInt64, mode::Int32, min_box::Float64,
+                                   shrink::Float64, check_grid::Bool) where {T}
+    @inbounds begin
+        Vold = L1 * L2 * L3
+        k = unsafe_trunc(UInt64, buf[_MC_ATTEMPTS])
+        w0, w1, w2, w3 = _philox_words(seed, k, Int32(0), _MC_STREAM)
+        u_vol = _open01(Float64, w0, w1)
+        u_acc = _open01(Float64, w2, w3)
+
+        axis = mode == _MC_MODE_ISO ? Int32(0) :
+               mode == _MC_MODE_Z ? Int32(2) :
+               ((k & UInt64(1)) == UInt64(0) ? Int32(1) : Int32(2))
+        dV_max = axis == Int32(2) ? buf[_MC_DVMAX_Z] : buf[_MC_DVMAX_XY]
+        dV = (2.0 * u_vol - 1.0) * dV_max
+        Vprop = Vold + dV
+
+        sx = -1.0; sy = -1.0; sz = -1.0
+        if Vprop > 0.0
+            ratio = Vprop / Vold
+            if axis == Int32(0)
+                s = cbrt(ratio); sx = s; sy = s; sz = s
+            elseif axis == Int32(1)
+                s = sqrt(ratio); sx = s; sy = s; sz = 1.0
+            else
+                sx = 1.0; sy = 1.0; sz = ratio
+            end
+        end
+
+        T1 = T(sx * L1); T2 = T(sy * L2); T3 = T(sz * L3)
+        L1n = Float64(T1); L2n = Float64(T2); L3n = Float64(T3)
+        Vnew = L1n * L2n * L3n
+        ok = isfinite(L1n) && isfinite(L2n) && isfinite(L3n) &&
+             sx > 0.0 && sy > 0.0 && sz > 0.0 &&
+             L1n > min_box && L2n > min_box && L3n > min_box && Vnew > 0.0
+
+        need_grid = ok && check_grid &&
+                    (L1n < shrink * buf[_MC_REF] ||
+                     L2n < shrink * buf[_MC_REF + Int32(1)] ||
+                     L3n < shrink * buf[_MC_REF + Int32(2)])
+        return Vold, Vnew, T1, T2, T3, L1n, L2n, L3n, u_acc, axis, ok, need_grid
+    end
+end
+
+# 1-thread Philox volume proposal kernel
+function _mc_propose_kernel!(buf, geom, seed::UInt64, mode::Int32, min_box::Float64,
+                             shrink::Float64, check_grid::Bool)
+    T = eltype(geom)
+    @inbounds begin
+        L1 = Float64(geom[1]); L2 = Float64(geom[2]); L3 = Float64(geom[3])
+        buf[_MC_BOX_SAVE] = L1; buf[_MC_BOX_SAVE + Int32(1)] = L2; buf[_MC_BOX_SAVE + Int32(2)] = L3
+        Vold, Vnew, T1, T2, T3, L1n, L2n, L3n, u_acc, axis, ok, need_grid =
+            _mc_propose_trial(T, L1, L2, L3, buf, seed, mode, min_box, shrink, check_grid)
+        buf[_MC_VOLD] = Vold
+        if ok
+            geom[1] = T1; geom[2] = T2; geom[3] = T3
+            # Store exact scale factors corresponding to the stored T box lengths
+            buf[_MC_SX] = L1n / L1
+            buf[_MC_SY] = L2n / L2
+            buf[_MC_SZ] = L3n / L3
+        else
+            buf[_MC_SX] = 1.0; buf[_MC_SY] = 1.0; buf[_MC_SZ] = 1.0
+        end
+        buf[_MC_VNEW] = Vnew
+        buf[_MC_UACC] = u_acc
+        buf[_MC_AXIS] = Float64(axis)
+        buf[_MC_PROPOSED_OK] = ok ? 1.0 : 0.0
+        buf[_MC_NEED_GRID] = need_grid ? 1.0 : 0.0
+    end
+    return nothing
+end
+
+# Fast graph-resident proposal kernel: sets mc_flags[1] = 1 and updates geom iff
+# state has no latched error, box is valid, grid is unchanged, and |s - 1| <= max_dscale.
+# Otherwise leaves geom and buf untouched and latches DN_MC_FALLBACK into state[DN_ERROR]
+# so async execution pauses cleanly and recovers at the next host boundary.
+function _mc_propose_fast_kernel!(state, buf, mc_flags, geom, seed::UInt64, mode::Int32,
+                                  min_box::Float64, shrink::Float64, check_grid::Bool,
+                                  max_dscale::Float64)
+    T = eltype(geom)
+    @inbounds begin
+        mc_flags[Int32(2)] = Int32(0)
+        mc_flags[Int32(3)] = Int32(0)
+        if state[NL.DN_ERROR] != Int64(0)
+            mc_flags[Int32(1)] = Int32(0)
+            return nothing
+        end
+        L1 = Float64(geom[1]); L2 = Float64(geom[2]); L3 = Float64(geom[3])
+        Vold, Vnew, T1, T2, T3, L1n, L2n, L3n, u_acc, axis, ok, need_grid =
+            _mc_propose_trial(T, L1, L2, L3, buf, seed, mode, min_box, shrink, check_grid)
+        s1 = ok ? (L1n / L1) : 1.0
+        s2 = ok ? (L2n / L2) : 1.0
+        s3 = ok ? (L3n / L3) : 1.0
+        small_move = ok && !need_grid && max_dscale > 0.0 &&
+                     abs(s1 - 1.0) <= max_dscale &&
+                     abs(s2 - 1.0) <= max_dscale &&
+                     abs(s3 - 1.0) <= max_dscale
+        if small_move
+            buf[_MC_BOX_SAVE] = L1; buf[_MC_BOX_SAVE + Int32(1)] = L2; buf[_MC_BOX_SAVE + Int32(2)] = L3
+            buf[_MC_VOLD] = Vold
+            geom[1] = T1; geom[2] = T2; geom[3] = T3
+            buf[_MC_SX] = s1; buf[_MC_SY] = s2; buf[_MC_SZ] = s3
+            buf[_MC_VNEW] = Vnew
+            buf[_MC_UACC] = u_acc
+            buf[_MC_AXIS] = Float64(axis)
+            buf[_MC_PROPOSED_OK] = 1.0
+            buf[_MC_NEED_GRID] = 0.0
+            mc_flags[Int32(1)] = Int32(1)
+        else
+            state[NL.DN_ERROR] = DN_MC_FALLBACK
+            state[NL.DN_VALID] = Int64(0)
+            mc_flags[Int32(1)] = Int32(0)
+        end
+    end
+    return nothing
+end
+
+# Shared OpenMM 10-attempt adaptive dV_max tuning helper (used by both decide kernels)
+@inline function _mc_update_adaptive_dv!(buf, axis::Int32, accept::Bool, Vcur::Float64, V0::Float64, tune::Bool)
+    @inbounds begin
+        if axis == Int32(2)
+            buf[_MC_ATTEMPTS_Z] += 1.0
+            accept && (buf[_MC_ACCEPTS_Z] += 1.0)
+            if tune
+                ba = buf[_MC_BATCH_ATT_Z] + 1.0
+                bc = buf[_MC_BATCH_ACC_Z] + (accept ? 1.0 : 0.0)
+                if ba >= 10.0
+                    rate = bc / ba
+                    dVm = buf[_MC_DVMAX_Z]
+                    if rate < 0.25
+                        dVm /= 1.1
+                    elseif rate > 0.75
+                        dVm *= 1.1
+                    end
+                    buf[_MC_DVMAX_Z] = clamp(dVm, 1e-7 * V0, 0.3 * Vcur)
+                    ba = 0.0; bc = 0.0
+                end
+                buf[_MC_BATCH_ATT_Z] = ba
+                buf[_MC_BATCH_ACC_Z] = bc
+            end
+        else
+            buf[_MC_ATTEMPTS_XY] += 1.0
+            accept && (buf[_MC_ACCEPTS_XY] += 1.0)
+            if tune
+                ba = buf[_MC_BATCH_ATT_XY] + 1.0
+                bc = buf[_MC_BATCH_ACC_XY] + (accept ? 1.0 : 0.0)
+                if ba >= 10.0
+                    rate = bc / ba
+                    dVm = buf[_MC_DVMAX_XY]
+                    if rate < 0.25
+                        dVm /= 1.1
+                    elseif rate > 0.75
+                        dVm *= 1.1
+                    end
+                    buf[_MC_DVMAX_XY] = clamp(dVm, 1e-7 * V0, 0.3 * Vcur)
+                    ba = 0.0; bc = 0.0
+                end
+                buf[_MC_BATCH_ATT_XY] = ba
+                buf[_MC_BATCH_ACC_XY] = bc
+            end
+        end
+    end
+    return nothing
+end
+
+# 1-thread Float64 Metropolis decision + OpenMM 10-attempt adaptive dV_max tuning
+function _mc_decide_kernel!(buf, P_xy::Float64, P_z::Float64, kT::Float64, n_mol::Float64,
+                            V0::Float64, tune::Bool, ::Val{DOMAIN_REJECT}) where {DOMAIN_REJECT}
+    @inbounds begin
+        axis = unsafe_trunc(Int32, buf[_MC_AXIS])
+        Vold = buf[_MC_VOLD]
+        Vnew = buf[_MC_VNEW]
+        accept = false
+        dH = NaN
+        dU = 0.0
+        dV = 0.0
+        P_ext = axis == Int32(2) ? P_z : P_xy
+
+        if DOMAIN_REJECT
+            buf[_MC_REJECTED_DOM] += 1.0
+        else
+            Uold = buf[_MC_UOLD]
+            Unew = buf[_MC_UNEW]
+            u_acc = buf[_MC_UACC]
+            dU = Unew - Uold
+            dV = Vnew - Vold
+            dH = dU + P_ext * dV - n_mol * kT * log(Vnew / Vold)
+            accept = isfinite(dH) && (dH <= 0.0 || u_acc < exp(-dH / kT))
+            if !isfinite(Unew)
+                buf[_MC_REJECTED_DOM] += 1.0
+            end
+        end
+
+        buf[_MC_ATTEMPTS] += 1.0
+        buf[_MC_LAST_DH] = dH
+        buf[_MC_ACCEPTED] = accept ? 1.0 : 0.0
+        if accept
+            buf[_MC_ACCEPTS] += 1.0
+            buf[_MC_DV_CUM] += dV
+            buf[_MC_DU_CUM] += dU
+            buf[_MC_PV_CUM] += P_ext * dV
+        end
+        _mc_update_adaptive_dv!(buf, axis, accept, accept ? Vnew : Vold, V0, tune)
+    end
+    return nothing
+end
+
+# Decide kernel variant that also writes mc_flags[2] = Int32(!accept) for conditional reject node
+function _mc_decide_fast_kernel!(buf, mc_flags, P_xy::Float64, P_z::Float64, kT::Float64,
+                                 n_mol::Float64, V0::Float64, tune::Bool)
+    @inbounds begin
+        axis = unsafe_trunc(Int32, buf[_MC_AXIS])
+        Vold = buf[_MC_VOLD]
+        Vnew = buf[_MC_VNEW]
+        P_ext = axis == Int32(2) ? P_z : P_xy
+        Uold = buf[_MC_UOLD]
+        Unew = buf[_MC_UNEW]
+        u_acc = buf[_MC_UACC]
+        dU = Unew - Uold
+        dV = Vnew - Vold
+        dH = dU + P_ext * dV - n_mol * kT * log(Vnew / Vold)
+        accept = isfinite(dH) && (dH <= 0.0 || u_acc < exp(-dH / kT))
+        if !isfinite(Unew)
+            buf[_MC_REJECTED_DOM] += 1.0
+        end
+
+        buf[_MC_ATTEMPTS] += 1.0
+        buf[_MC_LAST_DH] = dH
+        buf[_MC_ACCEPTED] = accept ? 1.0 : 0.0
+        mc_flags[Int32(2)] = accept ? Int32(0) : Int32(1)
+        mc_flags[Int32(3)] = accept ? Int32(1) : Int32(0)
+        if accept
+            buf[_MC_ACCEPTS] += 1.0
+            buf[_MC_DV_CUM] += dV
+            buf[_MC_DU_CUM] += dU
+            buf[_MC_PV_CUM] += P_ext * dV
+        end
+        _mc_update_adaptive_dv!(buf, axis, accept, accept ? Vnew : Vold, V0, tune)
+    end
+    return nothing
+end
+
+_mc_fast_graph_eligible(run, st) = run.cluster !== nothing && !_host_forces(run) &&
+    (run.cluster.eng.list.nstlist > 0) &&
+    (st.rigid_water === nothing || rw_fast_path(run)) &&
+    !any(needs_neighbors, run.features) &&
+    !(run.thermostat isa BrownianData && run.thermostat.midpoint)
+
+function _mc_max_dscale(eng::CP.ClusterPairEngine{T}) where {T}
+    r_out = Float64(eng.rmax) + Float64(eng.skin)
+    r_prn = Float64(eng.rmax) + max(Float64(eng.prune_buffer), 0.0)
+    r_out > floatmin(Float64) || return 0.0
+    margin = (r_out - r_prn) / r_out
+    margin > Float64(eps(T)) || return 0.0
+    return clamp(0.4 * margin, 0.0, 0.025)
+end
