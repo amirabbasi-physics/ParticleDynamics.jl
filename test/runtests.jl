@@ -137,6 +137,10 @@ using .TestUtils
         include("test_w3_fast_prune_gpu.jl")
         include("test_w3_kspace_gpu.jl")
         include("test_w3_bonded_integ_gpu.jl")
+        include("test_p1a_nhc_thermo_gpu.jl")
+        include("test_p1a_pairs_es_baro_gpu.jl")
+        include("test_p1a_engine_core_gpu.jl")
+        include("test_p1a_workflow_io_gpu.jl")
         include("test_regressions.jl")
     end
 end
