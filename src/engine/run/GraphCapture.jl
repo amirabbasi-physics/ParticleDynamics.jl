@@ -159,13 +159,14 @@ function _cluster_simple_sections(run,b::ClusterBackend;resume::Integer=0,fast::
     known in (:none,:prune,:build) || throw(ArgumentError("known must be :none, :prune or :build"))
     (known!==:none && !(hs && !fast && resume==0)) &&
         throw(ArgumentError("known-schedule $label needs host-scheduled non-fast step"))
-    self_pack=allow_self_pack && !skip_drift && !skip_pack && _can_fuse_posq(run,b) &&
+    self_pack=allow_self_pack && !skip_drift && !skip_pack && rw_fast_path(run) && _can_fuse_posq(run,b) &&
               _cc_feature(run)===nothing && resume==0 && known!==:build
     do_skip_pack=skip_pack || self_pack
     hstep=hs ? (ws.state,NL.DN_STEP) : nothing
     decide=() -> CP.enqueue_decide!(eng,r...;step=hstep)
-    d0=rw_fast_path(run) && (_cc_feature(run)===nothing || L.nstlist>0) ?
-        () -> CP.enqueue_decide_only!(eng;step=hstep) : decide
+    fused_disp=(rw_fast_path(run) && (_cc_feature(run)===nothing || L.nstlist>0 || skip_drift)) ||
+               (skip_drift && _dry_cluster_baoab_ok(run))
+    d0=fused_disp ? () -> CP.enqueue_decide_only!(eng;step=hstep) : decide
     dstep=fast ? (() -> nothing) : d0
     build1=() -> begin
         NL.mark_section!(ws,1)
@@ -319,7 +320,7 @@ function _append_cluster_step!(graph::CUDA.CuGraph,deps,run,b;energy::Bool=false
     sections,suffix,parallel,join,after,side,exc_post=cluster_step_parts(run,b;energy,resume,event,virial,fast,known,allow_exc_post=true,skip_pack,skip_drift,opts)
     heun=run.thermostat isa BrownianData && run.thermostat.midpoint
     keep=any(needs_neighbors,run.features)
-    self_pack=!skip_drift && !skip_pack && _can_fuse_posq(run,b) && _cc_feature(run)===nothing && !event && !heun && !keep && resume==0 && known!==:build
+    self_pack=!skip_drift && !skip_pack && rw_fast_path(run) && _can_fuse_posq(run,b) && _cc_feature(run)===nothing && !event && !heun && !keep && resume==0 && known!==:build
     do_skip_pack=skip_pack || self_pack
     return _append_cluster_step_dag!(graph,deps,run,sections,suffix,parallel,join,after,side,exc_post;
         high,resume,event,fast,par_cc,cc,skip_drift,defer_kick,do_skip_pack,

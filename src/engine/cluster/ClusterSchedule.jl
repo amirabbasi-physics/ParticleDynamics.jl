@@ -103,15 +103,17 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
         throw(ArgumentError("known-schedule cluster steps need host-scheduled steps"))
     # Fused posq packing: on non-build Float32 cluster steps where the integrator already wrote L.posq,
     # omit the separate `_pack_posq_f32_kernel!` launch and repack only inside a conditional build.
-    self_pack=!skip_drift && !skip_pack && _can_fuse_posq(run,b) && _cc_feature(run)===nothing && !event && !heun && !keep && resume==0 && known!==:build
+    self_pack=!skip_drift && !skip_pack && rw_fast_path(run) && _can_fuse_posq(run,b) && _cc_feature(run)===nothing && !event && !heun && !keep && resume==0 && known!==:build
     do_skip_pack=skip_pack || self_pack
     hstep=hs ? (ws.state,NL.DN_STEP) : nothing
     decide=() -> CP.enqueue_decide!(eng,r...;step=hstep)
-    # fast path (W1 reduced the displacements): only the decision, except after a pressure
-    # event (positions scaled after W1) and on recovery resumes, which re-measure.
+    # fast path (W1/fused step reduced the displacements): only the decision, except after a pressure
+    # event (positions scaled after drift) and on recovery resumes, which re-measure.
     # With fixed intervals (`nstlist > 0`), `_decide_kernel!` only checks non-finite `br`,
     # which the fast-path kernels already reduce even when ConstraintClusters are attached.
-    d0=rw_fast_path(run) && !event && (_cc_feature(run)===nothing || L.nstlist>0) ? () -> CP.enqueue_decide_only!(eng;step=hstep) : decide
+    fused_disp=(rw_fast_path(run) && (_cc_feature(run)===nothing || L.nstlist>0 || skip_drift)) ||
+               (skip_drift && _dry_cluster_baoab_ok(run))
+    d0=fused_disp && !event ? () -> CP.enqueue_decide_only!(eng;step=hstep) : decide
     dstep=fast ? (() -> nothing) : d0
     edecide=() -> decide_policy!(ws,r,Val(run.rebuild_policy))
     build(k)=() -> begin

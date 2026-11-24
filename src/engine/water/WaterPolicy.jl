@@ -118,25 +118,32 @@ function _cc_warp_launch_cfg(total_warps::Int)
     return best_thr,cld(max(total_warps,1),best_thr÷warp_sz)
 end
 
+function _dry_cluster_baoab_ok(run)
+    run.cluster===nothing && return false
+    _rw_feature_or_nothing(run)===nothing || return false
+    th=run.thermostat
+    (th isa LangevinData && th.scheme==LANGEVIN_BAOAB) || return false
+    all(f->any(F->f isa F,RW_FAST_FEATURES),run.features) || return false
+    any(needs_neighbors,run.features) && return false
+    return length(run.r[1])>0
+end
+
 function _can_fuse_posq(run,b)
     b===nothing && return false
     eng=b.eng
     ClusterPairs._use_f32_shift_active(eng) || return false
-    rw_fast_path(run) || return false
-    return _rw_use_df64(eltype(run.r[1]),_rw_feature(run).ws)
+    if rw_fast_path(run)
+        return _rw_use_df64(eltype(run.r[1]),_rw_feature(run).ws)
+    end
+    return _dry_cluster_baoab_ok(run) && eltype(run.r[1])===Float32
 end
 
 function _baoab_interstep_fusable(run)
     run.cluster===nothing && return false
-    rw_fast_path(run) || return false
     th=run.thermostat
     (th isa LangevinData && th.scheme==LANGEVIN_BAOAB) || return false
     any(needs_neighbors,run.features) && return false
-    cc=_cc_feature(run)
-    if cc!==nothing
-        cc.ws.general.n==0 || return false
-    end
-    return true
+    return rw_fast_path(run) || _dry_cluster_baoab_ok(run)
 end
 
 @inline function _rw_list_args(::Type{T},eng::ClusterPairs.ClusterPairEngine) where {T}
