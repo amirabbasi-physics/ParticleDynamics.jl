@@ -1,6 +1,7 @@
 module Workflow
 
 using Base: @kwdef
+using ..DeviceEngine
 using ..Filters
 using ..SimulationCore: SimulationState, step!
 using ..Writers: read_gsd_log
@@ -29,5 +30,9 @@ include("workflow/Stages.jl")
 include("workflow/SimulationFacade.jl")
 include("workflow/RunLoop.jl")
 include("workflow/Minimization.jl")
+
+export PressureObservable, BoxObservable,
+       ExternalPotentialForce,
+       Constraint, RigidWaterConstraint, ConstraintClusterSpec, HBondConstraints, FreezeGroup
 
 end # module Workflow
