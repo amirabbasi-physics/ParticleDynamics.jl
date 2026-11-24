@@ -392,6 +392,7 @@ end
 # non-zero voxel once to the global grid. Super-clusters whose tile exceeds the
 # static SMEM budget (or wraps a full box axis) fall back inline to direct
 # global relaxed atomics with zero host round-trips.
+# TODO(merge-drop): temporary shims until p1b-engine-clean merges (never read by Electrostatics)
 const SPREAD_SMEM = Ref(true)
 const SPREAD_SMEM_THREADS = 256
 const SPREAD_P4_SMEM_THREADS = 128       # tpa2 (2 threads/atom, 4 warps/block; dual-mesh & compat)
@@ -607,14 +608,6 @@ end
     _, w3 = window_weights(s, u3)
     return ifelse(is0, w1[1], w1[2]), ifelse(is0, w1[4], w1[3]), w2, w3
 end
-
-@inline function _spread_weights2(s::ProlatePolyStencil{4,T,D,2}, u1::T, u2::T, u3::T, sub::Int32) where {T,D}
-    _, tau1 = _prolate_cell(Val(4), u1)
-    _, tau2 = _prolate_cell(Val(4), u2)
-    _, tau3 = _prolate_cell(Val(4), u3)
-    return _spread_weights2_cell(s, tau1, tau2, tau3, sub)
-end
-@inline _spread_weights2(s, u1::T, u2::T, u3::T, sub::Int32) where {T} = _spread_weights2_cell(s, u1, u2, u3, sub)
 
 # 40-mul factored tpa2 tile spread (hoists qak = qa*w3k, qbk = qb*w3k per z-plane).
 @generated function _spread_p4_tile!(tile, base_a::Int32, dx_ab::Int32, qa::T, qb::T,
@@ -939,205 +932,6 @@ function _spread_p4_tpa1_supercluster_kernel!(grid, rx, ry, rz, q,
     return
 end
 
-# Backwards-compatible 128-thread P = 4 super-cluster SMEM spread (2 threads/atom, 16 atoms/warp).
-function _spread_p4_supercluster_kernel!(grid, rx, ry, rz, q,
-                                         perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
-                                         box, K1::Int32, K2::Int32, K3::Int32,
-                                         stencil::S, ::Val{CAP}) where {S,CAP}
-    rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz); q = _const_ro(q)
-    perm = _const_ro(perm); nsup = _const_ro(nsup); box = _const_ro(box)
-    @inbounds ns = nsup[1]
-    S_id = blockIdx().x
-    S_id > ns && return
-
-    T = eltype(rx)
-    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
-    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
-
-    tid0 = threadIdx().x - Int32(1)
-    atom = tid0 >> Int32(1)
-    sub = tid0 & Int32(1)
-    warp_id = tid0 >> Int32(5)
-    lane = tid0 & Int32(31)
-    atom_w = lane >> Int32(1)
-
-    tile = CuStaticSharedArray(T === Float32 ? Int32 : T, CAP)
-    sref = CuStaticSharedArray(Int32, (3, 4))
-    sbb = CuStaticSharedArray(Int32, (6, 4))
-    sqm = CuStaticSharedArray(Float32, 4)
-
-    slot = (S_id - Int32(1)) * Int32(64) + atom + Int32(1)
-    @inbounds i = perm[slot]
-    xi = zero(T); yi = zero(T); zi = zero(T); qi = zero(T)
-    if i != Int32(0)
-        @inbounds begin
-            xi = rx[i]; yi = ry[i]; zi = rz[i]; qi = q[i]
-        end
-    end
-    active = (i != Int32(0)) & (qi != zero(T))
-
-    b1, t1 = active ? _grid_cell_p4(stencil, xi, inv_Lx, K1) : (Int32(0), zero(T))
-    b2, t2 = active ? _grid_cell_p4(stencil, yi, inv_Ly, K2) : (Int32(0), zero(T))
-    b3, t3 = active ? _grid_cell_p4(stencil, zi, inv_Lz, K3) : (Int32(0), zero(T))
-
-    mask = vote_ballot_sync(0xffffffff, active & (sub == Int32(0)))
-    src = ifelse(mask != UInt32(0), Int32(trailing_zeros(mask)) + Int32(1), Int32(1))
-    wb1 = shfl_sync(0xffffffff, b1, src)
-    wb2 = shfl_sync(0xffffffff, b2, src)
-    wb3 = shfl_sync(0xffffffff, b3, src)
-    if lane == Int32(0)
-        @inbounds begin
-            sref[1, warp_id + Int32(1)] = ifelse(mask != UInt32(0), wb1, Int32(-1))
-            sref[2, warp_id + Int32(1)] = wb2
-            sref[3, warp_id + Int32(1)] = wb3
-        end
-    end
-    sync_threads()
-
-    ref1 = Int32(-1); ref2 = Int32(0); ref3 = Int32(0)
-    @inbounds for w in Int32(1):Int32(4)
-        r1 = sref[1, w]
-        if (ref1 < Int32(0)) & (r1 >= Int32(0))
-            ref1 = r1; ref2 = sref[2, w]; ref3 = sref[3, w]
-        end
-    end
-    ref1 < Int32(0) && return
-
-    d1 = active ? _mic_idx(b1, ref1, K1) : Int32(0)
-    d2 = active ? _mic_idx(b2, ref2, K2) : Int32(0)
-    d3 = active ? _mic_idx(b3, ref3, K3) : Int32(0)
-
-    mn1 = d1; mx1 = d1; mn2 = d2; mx2 = d2; mn3 = d3; mx3 = d3
-    qm = (T === Float32 && active) ? abs(Float32(qi)) : 0.0f0
-    for off in (Int32(16), Int32(8), Int32(4), Int32(2))
-        mn1 = min(mn1, shfl_down_sync(0xffffffff, mn1, off))
-        mx1 = max(mx1, shfl_down_sync(0xffffffff, mx1, off))
-        mn2 = min(mn2, shfl_down_sync(0xffffffff, mn2, off))
-        mx2 = max(mx2, shfl_down_sync(0xffffffff, mx2, off))
-        mn3 = min(mn3, shfl_down_sync(0xffffffff, mn3, off))
-        mx3 = max(mx3, shfl_down_sync(0xffffffff, mx3, off))
-        T === Float32 && (qm = max(qm, shfl_down_sync(0xffffffff, qm, off)))
-    end
-    if lane == Int32(0)
-        @inbounds begin
-            sbb[1, warp_id + Int32(1)] = mn1; sbb[2, warp_id + Int32(1)] = mx1
-            sbb[3, warp_id + Int32(1)] = mn2; sbb[4, warp_id + Int32(1)] = mx2
-            sbb[5, warp_id + Int32(1)] = mn3; sbb[6, warp_id + Int32(1)] = mx3
-            T === Float32 && (sqm[warp_id + Int32(1)] = qm)
-        end
-    end
-    sync_threads()
-
-    @inbounds begin
-        dmin1 = min(min(sbb[1, 1], sbb[1, 2]), min(sbb[1, 3], sbb[1, 4]))
-        dmax1 = max(max(sbb[2, 1], sbb[2, 2]), max(sbb[2, 3], sbb[2, 4]))
-        dmin2 = min(min(sbb[3, 1], sbb[3, 2]), min(sbb[3, 3], sbb[3, 4]))
-        dmax2 = max(max(sbb[4, 1], sbb[4, 2]), max(sbb[4, 3], sbb[4, 4]))
-        dmin3 = min(min(sbb[5, 1], sbb[5, 2]), min(sbb[5, 3], sbb[5, 4]))
-        dmax3 = max(max(sbb[6, 1], sbb[6, 2]), max(sbb[6, 3], sbb[6, 4]))
-        qmax = T === Float32 ? max(max(sqm[1], sqm[2]), max(sqm[3], sqm[4])) : 1.0f0
-    end
-
-    nx = (dmax1 - dmin1) + Int32(4)
-    ny = (dmax2 - dmin2) + Int32(4)
-    nz = (dmax3 - dmin3) + Int32(4)
-    nvox64 = Int64(nx) * Int64(ny) * Int64(nz)
-    scale_ok = T === Float32 ? ((qmax > 1.0f-20) & (qmax < 1.0f20)) : true
-    use_smem = (nx <= K1) & (ny <= K2) & (nz <= K3) & (nvox64 <= Int64(CAP)) & scale_ok
-    scale_q = (T === Float32 && use_smem) ? (16777216.0f0 / qmax) : 1.0f0
-
-    if use_smem
-        nvox = unsafe_trunc(Int32, nvox64)
-        idx = tid0 + Int32(1)
-        z_tile = T === Float32 ? Int32(0) : zero(T)
-        while idx + Int32(384) <= nvox
-            @inbounds begin
-                tile[idx] = z_tile
-                tile[idx + Int32(128)] = z_tile
-                tile[idx + Int32(256)] = z_tile
-                tile[idx + Int32(384)] = z_tile
-            end
-            idx += Int32(512)
-        end
-        while idx <= nvox
-            @inbounds tile[idx] = z_tile
-            idx += Int32(SPREAD_P4_SMEM_THREADS)
-        end
-    end
-
-    wx_a, wx_b, w2, w3 = _spread_weights2_cell(stencil, t1, t2, t3, sub)
-    j1a = sub
-    j1b = Int32(3) - sub
-
-    if use_smem
-        sync_threads()
-        nvox = unsafe_trunc(Int32, nvox64)
-        nxy = nx * ny
-        if active
-            y_rot = atom_w & Int32(3)
-            z_rot = (atom_w >> Int32(2)) & Int32(3)
-            w2_r = _rot4(w2, y_rot)
-            w3_r = _rot4(w3, z_rot)
-            base_a = (d1 - dmin1 + j1a) + nx * ((d2 - dmin2) + ny * (d3 - dmin3)) + Int32(1)
-            dx_ab = j1b - j1a
-            yoff = _rot4((Int32(0), nx, nx + nx, Int32(3) * nx), y_rot)
-            zoff = _rot4((Int32(0), nxy, nxy + nxy, Int32(3) * nxy), z_rot)
-            if T === Float32
-                qs = qi * scale_q
-                _spread_p4_tile_i32!(tile, base_a, dx_ab, qs * wx_a, qs * wx_b, w2_r, yoff, w3_r, zoff)
-            else
-                _spread_p4_tile!(tile, base_a, dx_ab, qi * wx_a, qi * wx_b, w2_r, yoff, w3_r, zoff)
-            end
-        end
-        sync_threads()
-
-        ox = _wrap_node(ref1 + dmin1, K1)
-        oy = _wrap_node(ref2 + dmin2, K2)
-        oz = _wrap_node(ref3 + dmin3, K3)
-        k1k2 = K1 * K2
-        inv_scale_q = T === Float32 ? (qmax * 5.9604645f-8) : 1.0f0
-        z_tile = T === Float32 ? Int32(0) : zero(T)
-        dx, dy, dz, sdx, sdy, sdz = _init_tile_cursor(tid0, Int32(SPREAD_P4_SMEM_THREADS), nx, nxy)
-        idx0 = tid0
-        if (ox + nx <= K1) & (oy + ny <= K2) & (oz + nz <= K3)
-            gidx = ox + K1 * oy + k1k2 * oz + Int32(1) + dx + K1 * dy + k1k2 * dz
-            gstep = sdx + K1 * sdy + k1k2 * sdz
-            gx_wrap = K1 - nx; gy_wrap = k1k2 - K1 * ny
-            while idx0 < nvox
-                @inbounds raw = tile[idx0 + Int32(1)]
-                if raw != z_tile
-                    val = T === Float32 ? (Float32(raw) * inv_scale_q) : raw
-                    Definitions.@red grid[gidx] += val
-                end
-                idx0 += Int32(SPREAD_P4_SMEM_THREADS)
-                gidx += gstep
-                dx += sdx
-                if dx >= nx; dx -= nx; dy += Int32(1); gidx += gx_wrap; end
-                dy += sdy
-                if dy >= ny; dy -= ny; gidx += gy_wrap; end
-            end
-        else
-            while idx0 < nvox
-                @inbounds raw = tile[idx0 + Int32(1)]
-                if raw != z_tile
-                    gx = ox + dx; gx = ifelse(gx >= K1, gx - K1, gx)
-                    gy = oy + dy; gy = ifelse(gy >= K2, gy - K2, gy)
-                    gz = oz + dz; gz = ifelse(gz >= K3, gz - K3, gz)
-                    val = T === Float32 ? (Float32(raw) * inv_scale_q) : raw
-                    Definitions.@red grid[gx + K1 * gy + k1k2 * gz + Int32(1)] += val
-                end
-                idx0 += Int32(SPREAD_P4_SMEM_THREADS)
-                dx, dy, dz = _step_tile_cursor(dx, dy, dz, sdx, sdy, sdz, nx, ny)
-            end
-        end
-    else
-        if active
-            _spread_p4_glob!(grid, b1, b2, b3, K1, K2, K3, K1 * K2, j1a, j1b, qi * wx_a, qi * wx_b, w2, w3)
-        end
-    end
-    return
-end
-
 function _launch_spread_supercluster!(grid, rx, ry, rz, q, perm, nsup, box,
                                       K1::Int32, K2::Int32, K3::Int32, stencil, nsmax::Int)
     T = eltype(rx)
@@ -1444,6 +1238,7 @@ end
 # factored 1D→2D→3D contraction (stride-1 along x in SMEM, zero shuffles, zero
 # dynamic tuple indexing). Wide super-clusters exceeding the SMEM tile cap (or
 # wrapping a full box axis) fall back inline to factored global reads.
+# TODO(merge-drop): temporary shim until p1b-engine-clean merges (never read by Electrostatics)
 const GATHER_SMEM = Ref(true)
 const GATHER_SMEM_THREADS = 64
 const GATHER_P4_SMEM_THREADS = 128       # tpa2 (2 threads/atom, 4 warps/block; dual-mesh P=4)
@@ -1473,20 +1268,6 @@ const GATHER_DUAL_TILE_CAP_F64 = 1152    # 2 × 1152 × 8 = 18.0 KiB Float64
     for j in 2:P
         push!(ex.args,
               :(cj = @inbounds tile[base + Int32($(j - 1))]),
-              :(sx0 = muladd(w1[$j], cj, sx0)),
-              :(sxx = muladd(d1[$j], cj, sxx)))
-    end
-    push!(ex.args, :(return sx0, sxx))
-    return ex
-end
-
-@generated function _xgather_glob(grid, yzbase::Int32, xoff::NTuple{P,Int32}, w1::NTuple{P,T}, d1::NTuple{P,T}) where {P,T}
-    ex = Expr(:block, Expr(:meta, :inline),
-              :(c1 = @inbounds grid[yzbase + xoff[1]]),
-              :(sx0 = w1[1] * c1), :(sxx = d1[1] * c1))
-    for j in 2:P
-        push!(ex.args,
-              :(cj = @inbounds grid[yzbase + xoff[$j]]),
               :(sx0 = muladd(w1[$j], cj, sx0)),
               :(sxx = muladd(d1[$j], cj, sxx)))
     end
@@ -1818,14 +1599,6 @@ end
            ifelse(is0, w3[1], w3[3]), ifelse(is0, w3[2], w3[4]),
            ifelse(is0, dw3[1], dw3[3]), ifelse(is0, dw3[2], dw3[4])
 end
-
-@inline function _gather_weights2(s::ProlatePolyStencil{4,T,D,2}, u1::T, u2::T, u3::T, sub::Int32) where {T,D}
-    _, tau1 = _prolate_cell(Val(4), u1)
-    _, tau2 = _prolate_cell(Val(4), u2)
-    _, tau3 = _prolate_cell(Val(4), u3)
-    return _gather_weights2_cell(s, tau1, tau2, tau3, sub)
-end
-@inline _gather_weights2(s, u1::T, u2::T, u3::T, sub::Int32) where {T} = _gather_weights2_cell(s, u1, u2, u3, sub)
 
 @generated function _xygather_smem_p4(tile, bz::Int32, nx::Int32,
                                       w1::NTuple{4,T}, dw1::NTuple{4,T},

@@ -2,14 +2,13 @@
 #   Compact Shared-Memory 3D FFT + Fused Spectral Solve (K <= 128)
 # ==============================================================================
 # Replaces the multi-launch cuFFT R2C + _solve_kernel! + cuFFT C2R pipeline for
-# compact 2-3-5-7 smooth grids (4 <= K1, K2, K3 <= 128) in two tiers:
-#   - 2D-slice tier (K <= 64, CompactSliceFFTPlan): 3 coalesced SMEM kernels
-#       1. _compact_fft_xy_fwd_kernel!      : R2C along X + C2C along Y (per z-slice)
-#       2. _compact_fft_z_solve_bwd_kernel! : C2C fwd Z + fused G/Vc solve + C2C bwd Z
-#       3. _compact_fft_xy_bwd_kernel!      : C2C bwd Y + C2R along X (per z-slice)
-#   - 1D-pencil tier (64 < K <= 128, CompactPencilFFTPlan): 5 high-occupancy
-#     batched 1D-pencil SMEM kernels (coalesced TILE_X=16/8 tiles, fused
-#     global-to-SMEM first stage, SMEM-to-global last stage, and fused Z solve)
+# compact 2-3-5-7 smooth grids (4 <= K1, K2, K3 <= 128) via one unified
+# `CompactPencilFFTPlan`:
+#   - Fused 2D-XY + Pencil-Z modes (XYMODE in {2, 3, 4}): 3 coalesced SMEM kernels
+#       1. _compact_fft_xy{2bcf,15,2bcf_odd}_fwd_kernel! : R2C X + C2C Y per z-slice
+#       2. _pencil_z_solve_bwd_kernel!                   : C2C fwd Z + fused G/Vc solve + C2C bwd Z
+#       3. _compact_fft_xy{2bcf,15,2bcf_odd}_bwd_kernel! : C2C bwd Y + C2R X per z-slice
+#   - 1D-pencil fallback (XYMODE == 0): 5 high-occupancy batched 1D-pencil SMEM kernels
 #       1. _pencil_x_r2c_kernel!       : coalesced batched R2C along X
 #       2. _pencil_y_c2c_fwd_kernel!   : coalesced tiled C2C fwd along Y
 #       3. _pencil_z_solve_bwd_kernel! : fused C2C fwd Z + G/Vc solve + C2C bwd Z
@@ -17,15 +16,14 @@
 #       5. _pencil_x_c2r_kernel!       : coalesced batched C2R along X
 #
 # Block-wide Stockham stages keep all threads busy with compile-time radices
-# {2,3,4,5,6,7,8,9}, compile-time strides (zero runtime integer division),
+# {2,3,4,5,6,7,8,9,10}, compile-time strides (zero runtime integer division),
 # twiddle-free stage 1 (m == 1), and unrolled stage dispatch (zero local spills).
 # Supports both single-mesh (B = 1) and fused dual-mesh (B = 2) workspaces,
 # Float32 and Float64, and optional virial-free energy-only solves.
 
-"""Use the compact shared-memory 3D FFT + fused spectral solve for smooth grids (`≤ 128³`)."""
+# TODO(merge-drop): temporary shim until p1b-engine-clean merges (never read by Electrostatics)
 const COMPACT_FFT = Ref(true)
 
-const _COMPACT_FFT_SLICE_MAX_DIM = 64
 const _COMPACT_FFT_MAX_DIM = 128
 const _COMPACT_FFT_STATIC_HEADROOM = 2_048
 
@@ -71,40 +69,33 @@ end
 
 @inline _fft_pad(n::Integer) = iseven(n) ? n + one(n) : n
 
-function _device_smem_caps()
+# Per-device hardware capability cache `(nsm, max_bytes, two_blk_cap, max_thr_sm, regs_sm, std_blk)`
+const _ES_DEV_CAPS_MAP = Dict{Int,NTuple{6,Int}}()
+
+function _device_caps()
     dev = CUDA.device()
-    optin = Int(CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN))
-    std_blk = Int(CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK))
-    per_sm = Int(CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR))
-    max_thr_sm = Int(CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR))
-    regs_sm = Int(CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR))
-    max_bytes = max(optin, std_blk) - _COMPACT_FFT_STATIC_HEADROOM
-    two_blk_cap = min(max_bytes, (per_sm ÷ 2) - _COMPACT_FFT_STATIC_HEADROOM)
-    return max_bytes, two_blk_cap, max_thr_sm, regs_sm
+    did = Int(CUDA.deviceid(dev))
+    return get!(_ES_DEV_CAPS_MAP, did) do
+        nsm = Int(CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT))
+        optin = Int(CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN))
+        std_blk = Int(CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK))
+        per_sm = Int(CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR))
+        max_thr_sm = Int(CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR))
+        regs_sm = Int(CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR))
+        max_bytes = max(optin, std_blk) - _COMPACT_FFT_STATIC_HEADROOM
+        two_blk_cap = min(max_bytes, (per_sm ÷ 2) - _COMPACT_FFT_STATIC_HEADROOM)
+        (nsm, max_bytes, two_blk_cap, max_thr_sm, regs_sm, std_blk)
+    end
 end
 
-function _device_max_dynamic_smem()
-    max_bytes, _, _, _ = _device_smem_caps()
-    return max_bytes
+function _device_smem_caps()
+    _, max_bytes, two_blk_cap, max_thr_sm, regs_sm, _ = _device_caps()
+    return max_bytes, two_blk_cap, max_thr_sm, regs_sm
 end
 
 abstract type CompactFFTPlan end
 
-struct CompactSliceFFTPlan{T<:AbstractFloat,EVENX,FX,FY,FZ,BATCHX,ZSPLIT} <: CompactFFTPlan
-    K1::Int32
-    K2::Int32
-    K3::Int32
-    threads_xy::Int
-    threads_z::Int
-    smem_xy::Int
-    smem_z::Int
-    tw_x::CuArray{Complex{T},1}
-    tw_x_rc::CuArray{Complex{T},1}
-    tw_y::CuArray{Complex{T},1}
-    tw_z::CuArray{Complex{T},1}
-end
-
-struct CompactPencilFFTPlan{T<:AbstractFloat,EVENX,FX,FY,FZ,TX,SPX,XYMODE,BATCHX} <: CompactFFTPlan
+struct CompactPencilFFTPlan{T<:AbstractFloat,EVENX,FX,FY,FZ,TX,SPX,XYMODE} <: CompactFFTPlan
     K1::Int32
     K2::Int32
     K3::Int32
@@ -178,9 +169,9 @@ function _build_compact_pencil_plan(::Type{T}, mesh::NTuple{3,Int},
     two_blk_thr_cap = min(768, (max_thr_sm ÷ 2) & ~31)
     if tx == 0
         if T === Float32
-            # Use TX = 8 when TX = 16 leaves a large empty tail (e.g. 70^3 K1h=36, 72^3 K1h=37)
-            # or on medium 50..56 meshes with K1h <= 28 (e.g. 54^3 -> 2x blocks, 1/2 Z SMEM for co-scheduling).
-            tx = (K3 <= 76 && (cld(K1h, 16) * 16 - K1h >= 10 || (50 <= K3 <= 56 && K1h <= 28))) ? 8 : 16
+            # Use TX = 8 when TX = 16 leaves a large empty tail (e.g. 70^3 K1h=36, 72^3 K1h=37),
+            # on compact odd-K1 meshes (35^3, 45^3, 63^3), or on 50..56 meshes with K1h <= 28 (54^3).
+            tx = (K3 <= 76 && ((!even_x && K3 <= 64) || cld(K1h, 16) * 16 - K1h >= 10 || (50 <= K3 <= 56 && K1h <= 28))) ? 8 : 16
         else
             tx = 8
         end
@@ -197,10 +188,8 @@ function _build_compact_pencil_plan(::Type{T}, mesh::NTuple{3,Int},
     #   4 = odd-K1 2-row real-packed bank-conflict-free 2-buffer fused 2D XY (halves X work & SMEM)
     #   3 = even-K1 full-slice bank-conflict-free 2-buffer fused 2D XY (3-4 barriers; preferred at >=2 blk/SM or when xy15 is also 1 blk/SM)
     #   2 = even-K1 1.5-buffer bank-conflict-free fused 2D XY (keeps 2 blk/SM when xy2bcf crosses two_blk_cap)
-    #   1 = standard 2-buffer fused 2D XY (odd K1 fallback when odd-XY2BCF exceeds SMEM)
     #   0 = 5-kernel 1D-pencil fallback (128^3 Float32, large Float64, or small-SMEM GPUs)
     xymode = 0
-    batch_x = false
     smem_xy = 0
     if allow_fuse_xy && even_x
         s2bcf = _xy2bcf_smem_elems(K1_fft, K1h, K2) * sizeof(Complex{T})
@@ -223,21 +212,6 @@ function _build_compact_pencil_plan(::Type{T}, mesh::NTuple{3,Int},
         if s2odd <= max_bytes
             xymode = 4
             smem_xy = s2odd
-        else
-            sx = _fft_pad(K1_fft)
-            sy = _fft_pad(K2)
-            full_xy = max(sx * K2, K1h * sy)
-            smem_full_xy = 2 * full_xy * sizeof(Complex{T})
-            buf_xy = full_xy
-            if smem_full_xy > max_bytes
-                buf_xy = max(K1h * sy, 2 * sx)
-                batch_x = true
-            end
-            s2 = 2 * buf_xy * sizeof(Complex{T})
-            if s2 <= max_bytes
-                xymode = 1
-                smem_xy = s2
-            end
         end
     end
 
@@ -268,7 +242,8 @@ function _build_compact_pencil_plan(::Type{T}, mesh::NTuple{3,Int},
         else
             128
         end
-    elseif xymode == 2
+    else
+        # xymode == 2 (XY15)
         if K2 * K1h >= 1600 && T === Float32
             two_blk_thr_cap
         elseif K2 * K1h >= 512
@@ -276,8 +251,6 @@ function _build_compact_pencil_plan(::Type{T}, mesh::NTuple{3,Int},
         else
             128
         end
-    else
-        (K2 * K1h >= 1600 && T === Float32) ? min(512, two_blk_thr_cap) : ((K2 * K1h >= 512) ? 256 : 128)
     end
     # When SMEM restricts XY to 1 block/SM, allow up to 64 regs/thread if the SM register file supports it
     # (prevents ptxas from capping at 40 regs and spilling to local memory on large meshes like 120^3).
@@ -295,7 +268,7 @@ function _build_compact_pencil_plan(::Type{T}, mesh::NTuple{3,Int},
     tw_x_rc = even_x ? _make_twiddles(T, K1) : CuArray(Complex{T}[one(Complex{T})])
     tw_y = _make_twiddles(T, K2)
     tw_z = _make_twiddles(T, K3)
-    return CompactPencilFFTPlan{T,even_x,fx,fy,fz,tx,spx,xymode,batch_x}(
+    return CompactPencilFFTPlan{T,even_x,fx,fy,fz,tx,spx,xymode}(
         Int32(K1), Int32(K2), Int32(K3),
         threads_xy, threads_x, threads_y, threads_z, threads_z_vir, maxregs_xy,
         smem_xy, smem_x, smem_y, smem_z,
@@ -309,66 +282,11 @@ function maybe_compact_fft_plan(::Type{T}, mesh::NTuple{3,Int}) where {T<:Abstra
      4 <= K3 <= _COMPACT_FFT_MAX_DIM) || return nothing
     even_x = iseven(K1)
     K1_fft = even_x ? (K1 ÷ 2) : K1
-    K1h = K1 ÷ 2 + 1
     fx = _compact_fft_factors(K1_fft)
     fy = _compact_fft_factors(K2)
     fz = _compact_fft_factors(K3)
     (fx === nothing || fy === nothing || fz === nothing) && return nothing
-    max_bytes, _, max_thr_sm, _ = _device_smem_caps()
-    two_blk_thr_cap = min(512, (max_thr_sm ÷ 2) & ~31)
-    # For even-K1 Float32 meshes with max dim >= 40 (40^3, 42^3, 48^3, 54^3, 60^3, 64^3, ...),
-    # the fused bank-conflict-free XY2BCF/XY15 + PencilZ path is consistently faster than
-    # CompactSliceFFTPlan on plain, energy-only, and full energy+virial solves.
-    if T === Float32 && even_x && max(K1, K2, K3) >= 40
-        p_fast = _build_compact_pencil_plan(T, mesh, even_x, fx, fy, fz, max_bytes)
-        p_fast !== nothing && return p_fast
-    end
-    if K1 <= _COMPACT_FFT_SLICE_MAX_DIM &&
-       K2 <= _COMPACT_FFT_SLICE_MAX_DIM &&
-       K3 <= _COMPACT_FFT_SLICE_MAX_DIM
-        sx = _fft_pad(K1_fft)
-        sy = _fft_pad(K2)
-        sz = _fft_pad(K3)
-        full_xy = max(sx * K2, K1h * sy)
-        smem_full_xy = 2 * full_xy * sizeof(Complex{T})
-        smem_odd_xy = _xy2bcf_odd_smem_elems(K1, K1h, K2) * sizeof(Complex{T})
-        batch_x = false
-        buf_xy = full_xy
-        if !even_x && smem_odd_xy > max_bytes
-            buf_xy = max(K1h * sy, 2 * sx)
-            batch_x = true
-        end
-        zsplit = (K1h >= 28 && K3 >= 54) ? 2 : 1
-        zchunk = cld(K1h, zsplit)
-        buf_z = zchunk * sz
-        smem_xy = if even_x && !batch_x
-            _xy2bcf_smem_elems(K1_fft, K1h, K2) * sizeof(Complex{T})
-        elseif !even_x && !batch_x
-            smem_odd_xy
-        else
-            2 * buf_xy * sizeof(Complex{T})
-        end
-        smem_z = 2 * buf_z * sizeof(Complex{T})
-        if smem_xy <= max_bytes && smem_z <= max_bytes
-            threads_xy = if even_x && !batch_x && T === Float32
-                (K2 * K1h >= 1000) ? two_blk_thr_cap : ((K2 * K1h >= 512) ? min(384, two_blk_thr_cap) : 128)
-            elseif !even_x && !batch_x && T === Float32
-                max_bf_odd = max(cld(K2, 2) * (K1 ÷ minimum(fx)), K1h * (K2 ÷ minimum(fy)))
-                (K2 * K1h >= 512) ? min(two_blk_thr_cap, max(256, cld(max_bf_odd, 64) * 64)) : 128
-            else
-                (K2 * K1h >= 1600 && T === Float32) ? two_blk_thr_cap : ((K2 * K1h >= 512) ? 256 : 128)
-            end
-            threads_z = (zchunk * K3 >= 1600 && T === Float32) ? two_blk_thr_cap : ((zchunk * K3 >= 512) ? 256 : 128)
-            tw_x = _make_twiddles(T, K1_fft)
-            tw_x_rc = even_x ? _make_twiddles(T, K1) : CuArray(Complex{T}[one(Complex{T})])
-            tw_y = _make_twiddles(T, K2)
-            tw_z = _make_twiddles(T, K3)
-            return CompactSliceFFTPlan{T,even_x,fx,fy,fz,batch_x,zsplit}(
-                Int32(K1), Int32(K2), Int32(K3),
-                threads_xy, threads_z, smem_xy, smem_z,
-                tw_x, tw_x_rc, tw_y, tw_z)
-        end
-    end
+    max_bytes, _, _, _ = _device_smem_caps()
     return _build_compact_pencil_plan(T, mesh, even_x, fx, fy, fz, max_bytes)
 end
 
@@ -635,249 +553,11 @@ end
     return nothing
 end
 
-# Compile-time layout helpers (all positive literals -> zero bounds checks / zero local spills).
-@generated function _xy_layout(::Val{EVENX}, ::Val{FX}, ::Val{FY}, ::Val{BATCHX}) where {EVENX,FX,FY,BATCHX}
-    k1f = prod(FX)
-    k1 = EVENX ? 2 * k1f : k1f
-    k1h = k1 ÷ 2 + 1
-    k2 = prod(FY)
-    sx = iseven(k1f) ? k1f + 1 : k1f
-    sy = iseven(k2) ? k2 + 1 : k2
-    buf_xy = BATCHX ? max(k1h * sy, 2 * sx) : max(sx * k2, k1h * sy)
-    bx = BATCHX ? min(k2, buf_xy ÷ (2 * sx)) : k2
-    return :((Val($k1), Val($k1h), Val($k1f), Val($k2), Val($sx), Val($sy), Val($buf_xy), Val($bx)))
-end
-
-@generated function _z_layout(::Val{EVENX}, ::Val{FX}, ::Val{FY}, ::Val{FZ}, ::Val{ZSPLIT}) where {EVENX,FX,FY,FZ,ZSPLIT}
-    k1f = prod(FX)
-    k1 = EVENX ? 2 * k1f : k1f
-    k1h = k1 ÷ 2 + 1
-    k2 = prod(FY)
-    k3 = prod(FZ)
-    sz = iseven(k3) ? k3 + 1 : k3
-    zchunk = cld(k1h, ZSPLIT)
-    buf_z = zchunk * sz
-    return :((Val($k1), Val($k1h), Val($k2), Val($k3), Val($sz), Val($zchunk), Val($buf_z)))
-end
-
 @generated _val_k3(::Val{FZ}) where {FZ} = :(Val($(prod(FZ))))
-
-# Block-wide Stockham stage with compile-time N, M, Q, R, STRIDE (zero runtime int div).
-@inline function _stockham_stage!(dst, dst_base::Int32, src, src_base::Int32,
-                                  nlines::Int32, tw,
-                                  ::Val{STRIDE}, ::Val{N}, ::Val{M}, ::Val{Q}, ::Val{R}, ::Val{SIGN}) where {STRIDE,N,M,Q,R,SIGN}
-    nbf = Int32(N ÷ R)
-    total = nlines * nbf
-    tid = threadIdx().x - Int32(1)
-    nthreads = blockDim().x
-    b = tid
-    @inbounds while b < total
-        if nbf == Int32(1)
-            line = b
-            bf = Int32(0)
-        else
-            line = b ÷ nbf
-            bf = b - line * nbf
-        end
-        if M == 1
-            l = bf
-            j = Int32(0)
-        elseif Q == 1
-            l = Int32(0)
-            j = bf
-        else
-            l = bf ÷ Int32(M)
-            j = bf - l * Int32(M)
-        end
-        base = line * Int32(STRIDE)
-        in0 = src_base + base + j + Int32(M) * l + Int32(1)
-        istep = Int32(M * Q)
-        out0 = dst_base + base + j + Int32(M * R) * l + Int32(1)
-        _bf_step!(dst, src, in0, istep, out0, Int32(M), j * Int32(Q), tw, Val(R), Val(M), Val(SIGN))
-        b += nthreads
-    end
-    sync_threads()
-    return nothing
-end
-
-# Generated unrolled Stockham sequence: eliminates recursion so LLVM always inlines every stage.
-@generated function _stockham_run!(buf0, off0::Int32, buf1, off1::Int32, nlines::Int32, tw,
-                                   ::Val{STRIDE}, ::Val{N}, ::Val{F}, ::Val{SIGN}, ::Val{PING}) where {STRIDE,N,F,SIGN,PING}
-    exs = Expr[]
-    m = 1
-    ping = PING
-    for R in F
-        q = N ÷ (R * m)
-        if ping
-            push!(exs, :(_stockham_stage!(buf1, off1, buf0, off0, nlines, tw, Val($STRIDE), Val($N), Val($m), Val($q), Val($R), Val($SIGN))))
-        else
-            push!(exs, :(_stockham_stage!(buf0, off0, buf1, off1, nlines, tw, Val($STRIDE), Val($N), Val($m), Val($q), Val($R), Val($SIGN))))
-        end
-        m *= R
-        ping = !ping
-    end
-    push!(exs, :(return Val($ping)))
-    return Expr(:block, Expr(:meta, :inline), exs...)
-end
 
 @inline _grid_view(grid_flat::CuArray{T,1}, ::Val{true}) where {T<:AbstractFloat} = reinterpret(Complex{T}, grid_flat)
 @inline _grid_view(grid_flat, ::Val{true}) = grid_flat
 @inline _grid_view(grid_flat, ::Val{false}) = grid_flat
-
-# Kernel 1: R2C along X + C2C along Y for z-slices (blocks = K3 * B)
-function _compact_fft_xy_fwd_kernel!(spec::CuDeviceVector{Complex{T}}, grid::CuDeviceVector{GT},
-                                     tw_x::CuDeviceVector{Complex{T}}, tw_x_rc::CuDeviceVector{Complex{T}},
-                                     tw_y::CuDeviceVector{Complex{T}},
-                                     ::Val{EVENX}, ::Val{FX}, ::Val{FY}, ::Val{K3V}, ::Val{BATCHX}) where {T,GT,EVENX,FX,FY,K3V,BATCHX}
-    vK1, vK1h, vK1f, vK2, vsx, vsy, vbuf, vbx = _xy_layout(Val(EVENX), Val(FX), Val(FY), Val(BATCHX))
-    _xy_fwd_body!(spec, grid, tw_x, tw_x_rc, tw_y, vK1, vK1h, vK1f, vK2, vsx, vsy, vbuf, vbx,
-                  Val(EVENX), Val(FX), Val(FY), Val(K3V), Val(BATCHX))
-    return nothing
-end
-
-@inline function _xy_fwd_body!(spec::CuDeviceVector{Complex{T}}, grid::CuDeviceVector{GT},
-                               tw_x, tw_x_rc, tw_y,
-                               ::Val{K1V}, ::Val{K1hV}, ::Val{K1fV}, ::Val{K2V},
-                               ::Val{SXV}, ::Val{SYV}, ::Val{BUFV}, ::Val{BXV},
-                               ::Val{EVENX}, ::Val{FX}, ::Val{FY}, ::Val{K3V}, ::Val{BATCHX}) where {T,GT,K1V,K1hV,K1fV,K2V,SXV,SYV,BUFV,BXV,EVENX,FX,FY,K3V,BATCHX}
-    grid = CUDA.Const(grid)
-    tw_x = CUDA.Const(tw_x); tw_x_rc = CUDA.Const(tw_x_rc); tw_y = CUDA.Const(tw_y)
-    buf0 = @inbounds CuDynamicSharedArray(Complex{T}, BUFV, 0)
-    buf1 = @inbounds CuDynamicSharedArray(Complex{T}, BUFV, BUFV * sizeof(Complex{T}))
-    K1 = Int32(K1V); K1h = Int32(K1hV); K1_fft = Int32(K1fV); K2 = Int32(K2V); K3 = Int32(K3V)
-    sx = Int32(SXV); sy = Int32(SYV)
-    bid = blockIdx().x - Int32(1)
-    ch = bid ÷ K3
-    z = bid - ch * K3
-    tid = threadIdx().x - Int32(1)
-    nthreads = blockDim().x
-    g_base = (ch * K3 + z) * K2 * K1
-    g_base_c = (ch * K3 + z) * K2 * K1_fft
-    total_out = K1h * K2
-
-    if !BATCHX
-        total_in = K1_fft * K2
-        idx = tid
-        @inbounds while idx < total_in
-            y = idx ÷ K1_fft
-            x = idx - y * K1_fft
-            if EVENX && GT === Complex{T}
-                buf0[y * sx + x + Int32(1)] = grid[g_base_c + idx + Int32(1)]
-            elseif EVENX
-                p = g_base + y * K1 + Int32(2) * x + Int32(1)
-                buf0[y * sx + x + Int32(1)] = Complex{T}(grid[p], grid[p + Int32(1)])
-            else
-                buf0[y * sx + x + Int32(1)] = Complex{T}(grid[g_base + idx + Int32(1)], zero(T))
-            end
-            idx += nthreads
-        end
-        sync_threads()
-        res_x = _stockham_run!(buf0, Int32(0), buf1, Int32(0), K2, tw_x, Val(SXV), Val(K1fV), Val(FX), Val(-1), Val(true))
-        if res_x === Val(true)
-            idx = tid
-            @inbounds while idx < total_out
-                y = idx ÷ K1h
-                kx = idx - y * K1h
-                if EVENX
-                    if kx == Int32(0)
-                        z0 = buf0[y * sx + Int32(1)]
-                        v = Complex{T}(real(z0) + imag(z0), zero(T))
-                    elseif kx == K1_fft
-                        z0 = buf0[y * sx + Int32(1)]
-                        v = Complex{T}(real(z0) - imag(z0), zero(T))
-                    else
-                        zk = buf0[y * sx + kx + Int32(1)]
-                        zc = conj(buf0[y * sx + (K1_fft - kx) + Int32(1)])
-                        ze = T(0.5) * (zk + zc)
-                        zo = Complex{T}(T(0.5) * (imag(zk) - imag(zc)), T(-0.5) * (real(zk) - real(zc)))
-                        v = ze + tw_x_rc[kx + Int32(1)] * zo
-                    end
-                else
-                    v = buf0[y * sx + kx + Int32(1)]
-                end
-                buf1[kx * sy + y + Int32(1)] = v
-                idx += nthreads
-            end
-            sync_threads()
-            res_y = _stockham_run!(buf0, Int32(0), buf1, Int32(0), K1h, tw_y, Val(SYV), Val(K2V), Val(FY), Val(-1), Val(false))
-        else
-            idx = tid
-            @inbounds while idx < total_out
-                y = idx ÷ K1h
-                kx = idx - y * K1h
-                if EVENX
-                    if kx == Int32(0)
-                        z0 = buf1[y * sx + Int32(1)]
-                        v = Complex{T}(real(z0) + imag(z0), zero(T))
-                    elseif kx == K1_fft
-                        z0 = buf1[y * sx + Int32(1)]
-                        v = Complex{T}(real(z0) - imag(z0), zero(T))
-                    else
-                        zk = buf1[y * sx + kx + Int32(1)]
-                        zc = conj(buf1[y * sx + (K1_fft - kx) + Int32(1)])
-                        ze = T(0.5) * (zk + zc)
-                        zo = Complex{T}(T(0.5) * (imag(zk) - imag(zc)), T(-0.5) * (real(zk) - real(zc)))
-                        v = ze + tw_x_rc[kx + Int32(1)] * zo
-                    end
-                else
-                    v = buf1[y * sx + kx + Int32(1)]
-                end
-                buf0[kx * sy + y + Int32(1)] = v
-                idx += nthreads
-            end
-            sync_threads()
-            res_y = _stockham_run!(buf0, Int32(0), buf1, Int32(0), K1h, tw_y, Val(SYV), Val(K2V), Val(FY), Val(-1), Val(true))
-        end
-    else
-        bx = Int32(BXV)
-        xoff1 = bx * sx
-        y0 = Int32(0)
-        while y0 < K2
-            nb = min(bx, K2 - y0)
-            total_b = nb * K1_fft
-            idx = tid
-            @inbounds while idx < total_b
-                dy = idx ÷ K1_fft
-                x = idx - dy * K1_fft
-                buf1[dy * sx + x + Int32(1)] = Complex{T}(grid[g_base + (y0 + dy) * K1 + x + Int32(1)], zero(T))
-                idx += nthreads
-            end
-            sync_threads()
-            res_x = _stockham_run!(buf1, Int32(0), buf1, xoff1, nb, tw_x, Val(SXV), Val(K1fV), Val(FX), Val(-1), Val(true))
-            xsrc = res_x === Val(true) ? Int32(0) : xoff1
-            total_bo = nb * K1h
-            idx = tid
-            @inbounds while idx < total_bo
-                dy = idx ÷ K1h
-                kx = idx - dy * K1h
-                buf0[kx * sy + (y0 + dy) + Int32(1)] = buf1[xsrc + dy * sx + kx + Int32(1)]
-                idx += nthreads
-            end
-            sync_threads()
-            y0 += bx
-        end
-        res_y = _stockham_run!(buf0, Int32(0), buf1, Int32(0), K1h, tw_y, Val(SYV), Val(K2V), Val(FY), Val(-1), Val(true))
-    end
-
-    s_base = (ch * K3 + z) * K2 * K1h
-    idx = tid
-    if res_y === Val(true)
-        @inbounds while idx < total_out
-            y = idx ÷ K1h
-            kx = idx - y * K1h
-            spec[s_base + idx + Int32(1)] = buf0[kx * sy + y + Int32(1)]
-            idx += nthreads
-        end
-    else
-        @inbounds while idx < total_out
-            y = idx ÷ K1h
-            kx = idx - y * K1h
-            spec[s_base + idx + Int32(1)] = buf1[kx * sy + y + Int32(1)]
-            idx += nthreads
-        end
-    end
-    return nothing
-end
 
 # Lightweight single-scalar block reduction into `acc[1]` for energy-only solves (`virial=false`).
 @inline function _block_accumulate1!(acc, val::Float64)
@@ -897,316 +577,6 @@ end
     return nothing
 end
 
-# Kernel 2: Forward Z FFT + fused G/Vc spectral solve + Backward Z IFFT (blocks = K2 * ZSPLIT * B)
-function _compact_fft_z_solve_bwd_kernel!(spec::CuDeviceVector{Complex{T}},
-                                          Gq::CuDeviceVector{T}, Vcq::CuDeviceMatrix{T},
-                                          Gd::CuDeviceVector{T}, Vcd::CuDeviceMatrix{T},
-                                          acc::CuDeviceVector{Float64},
-                                          tw_z::CuDeviceVector{Complex{T}},
-                                          ::Val{EVENX}, ::Val{FX}, ::Val{FY}, ::Val{FZ},
-                                          ::Val{ZSPLIT}, ::Val{ENERGY}, ::Val{VIRIAL}, ::Val{DUAL}) where {T,EVENX,FX,FY,FZ,ZSPLIT,ENERGY,VIRIAL,DUAL}
-    vK1, vK1h, vK2, vK3, vsz, vzc, vbuf = _z_layout(Val(EVENX), Val(FX), Val(FY), Val(FZ), Val(ZSPLIT))
-    _z_solve_body!(spec, Gq, Vcq, Gd, Vcd, acc, tw_z, vK1, vK1h, vK2, vK3, vsz, vzc, vbuf,
-                   Val(FZ), Val(ZSPLIT), Val(ENERGY), Val(VIRIAL), Val(DUAL))
-    return nothing
-end
-
-@inline function _z_solve_body!(spec::CuDeviceVector{Complex{T}},
-                                Gq, Vcq, Gd, Vcd, acc, tw_z,
-                                ::Val{K1V}, ::Val{K1hV}, ::Val{K2V}, ::Val{K3V},
-                                ::Val{SZV}, ::Val{ZCV}, ::Val{BUFV},
-                                ::Val{FZ}, ::Val{ZSPLIT}, ::Val{ENERGY}, ::Val{VIRIAL}, ::Val{DUAL}) where {T,K1V,K1hV,K2V,K3V,SZV,ZCV,BUFV,FZ,ZSPLIT,ENERGY,VIRIAL,DUAL}
-    tw_z = CUDA.Const(tw_z)
-    buf0 = @inbounds CuDynamicSharedArray(Complex{T}, BUFV, 0)
-    buf1 = @inbounds CuDynamicSharedArray(Complex{T}, BUFV, BUFV * sizeof(Complex{T}))
-    K1 = Int32(K1V); K1h = Int32(K1hV); K2 = Int32(K2V); K3 = Int32(K3V); sz = Int32(SZV)
-    zc = Int32(ZCV)
-    bid = blockIdx().x - Int32(1)
-    y_chunks = K2 * Int32(ZSPLIT)
-    ch = DUAL ? (bid ÷ y_chunks) : Int32(0)
-    rem_b = DUAL ? (bid - ch * y_chunks) : bid
-    G_ch  = (DUAL && ch == Int32(1)) ? CUDA.Const(Gd)  : CUDA.Const(Gq)
-    Vc_ch = (DUAL && ch == Int32(1)) ? CUDA.Const(Vcd) : CUDA.Const(Vcq)
-    if ZSPLIT == 1
-        y = rem_b
-        kx_start = Int32(0)
-        chunk_len = K1h
-    else
-        y = rem_b ÷ Int32(ZSPLIT)
-        cx = rem_b - y * Int32(ZSPLIT)
-        kx_start = cx * zc
-        chunk_len = min(zc, K1h - kx_start)
-    end
-    tid = threadIdx().x - Int32(1)
-    nthreads = blockDim().x
-    ch_off = ch * K1h * K2 * K3
-    # Iterate over zc*K3 with constant divisor zc (guards lx < chunk_len when ZSPLIT > 1 -> zero runtime div)
-    total_pad = zc * K3
-
-    idx = tid
-    @inbounds while idx < total_pad
-        z = idx ÷ zc
-        lx = idx - z * zc
-        if ZSPLIT == 1 || lx < chunk_len
-            kx = kx_start + lx
-            buf0[lx * sz + z + Int32(1)] = spec[ch_off + (z * K2 + y) * K1h + kx + Int32(1)]
-        end
-        idx += nthreads
-    end
-    sync_threads()
-
-    res_f = _stockham_run!(buf0, Int32(0), buf1, Int32(0), chunk_len, tw_z, Val(SZV), Val(K3V), Val(FZ), Val(-1), Val(true))
-
-    et = zero(T); vt1 = zero(T); vt2 = zero(T); vt3 = zero(T); vt4 = zero(T); vt5 = zero(T); vt6 = zero(T)
-    k1half = K1 ÷ Int32(2)
-    even1 = iseven(K1)
-    if res_f === Val(true)
-        idx = tid
-        @inbounds while idx < total_pad
-            kz = idx ÷ zc
-            lx = idx - kz * zc
-            if ZSPLIT == 1 || lx < chunk_len
-                kx = kx_start + lx
-                m = (kz * K2 + y) * K1h + kx + Int32(1)
-                p = lx * sz + kz + Int32(1)
-                val = buf0[p]
-                Gm = G_ch[m]
-                if ENERGY
-                    w = (kx == Int32(0)) | (even1 & (kx == k1half)) ? T(0.5) : one(T)
-                    a = w * abs2(val)
-                    et = muladd(a, Gm, et)
-                    if VIRIAL
-                        vt1 = muladd(a, Vc_ch[1, m], vt1); vt2 = muladd(a, Vc_ch[2, m], vt2); vt3 = muladd(a, Vc_ch[3, m], vt3)
-                        vt4 = muladd(a, Vc_ch[4, m], vt4); vt5 = muladd(a, Vc_ch[5, m], vt5); vt6 = muladd(a, Vc_ch[6, m], vt6)
-                    end
-                end
-                buf0[p] = val * Gm
-            end
-            idx += nthreads
-        end
-        sync_threads()
-        res_b = _stockham_run!(buf0, Int32(0), buf1, Int32(0), chunk_len, tw_z, Val(SZV), Val(K3V), Val(FZ), Val(1), Val(true))
-    else
-        idx = tid
-        @inbounds while idx < total_pad
-            kz = idx ÷ zc
-            lx = idx - kz * zc
-            if ZSPLIT == 1 || lx < chunk_len
-                kx = kx_start + lx
-                m = (kz * K2 + y) * K1h + kx + Int32(1)
-                p = lx * sz + kz + Int32(1)
-                val = buf1[p]
-                Gm = G_ch[m]
-                if ENERGY
-                    w = (kx == Int32(0)) | (even1 & (kx == k1half)) ? T(0.5) : one(T)
-                    a = w * abs2(val)
-                    et = muladd(a, Gm, et)
-                    if VIRIAL
-                        vt1 = muladd(a, Vc_ch[1, m], vt1); vt2 = muladd(a, Vc_ch[2, m], vt2); vt3 = muladd(a, Vc_ch[3, m], vt3)
-                        vt4 = muladd(a, Vc_ch[4, m], vt4); vt5 = muladd(a, Vc_ch[5, m], vt5); vt6 = muladd(a, Vc_ch[6, m], vt6)
-                    end
-                end
-                buf1[p] = val * Gm
-            end
-            idx += nthreads
-        end
-        sync_threads()
-        res_b = _stockham_run!(buf0, Int32(0), buf1, Int32(0), chunk_len, tw_z, Val(SZV), Val(K3V), Val(FZ), Val(1), Val(false))
-    end
-
-    idx = tid
-    if res_b === Val(true)
-        @inbounds while idx < total_pad
-            z = idx ÷ zc
-            lx = idx - z * zc
-            if ZSPLIT == 1 || lx < chunk_len
-                kx = kx_start + lx
-                spec[ch_off + (z * K2 + y) * K1h + kx + Int32(1)] = buf0[lx * sz + z + Int32(1)]
-            end
-            idx += nthreads
-        end
-    else
-        @inbounds while idx < total_pad
-            z = idx ÷ zc
-            lx = idx - z * zc
-            if ZSPLIT == 1 || lx < chunk_len
-                kx = kx_start + lx
-                spec[ch_off + (z * K2 + y) * K1h + kx + Int32(1)] = buf1[lx * sz + z + Int32(1)]
-            end
-            idx += nthreads
-        end
-    end
-    if ENERGY
-        if VIRIAL
-            _block_accumulate7!(acc, (Float64(et), Float64(vt1), Float64(vt2), Float64(vt3), Float64(vt4), Float64(vt5), Float64(vt6)))
-        else
-            _block_accumulate1!(acc, Float64(et))
-        end
-    end
-    return nothing
-end
-
-# Kernel 3: Backward Y C2C + Backward X C2R for z-slices (blocks = K3 * B)
-function _compact_fft_xy_bwd_kernel!(grid::CuDeviceVector{GT}, spec::CuDeviceVector{Complex{T}},
-                                     tw_x::CuDeviceVector{Complex{T}}, tw_x_rc::CuDeviceVector{Complex{T}},
-                                     tw_y::CuDeviceVector{Complex{T}},
-                                     ::Val{EVENX}, ::Val{FX}, ::Val{FY}, ::Val{K3V}, ::Val{BATCHX}) where {T,GT,EVENX,FX,FY,K3V,BATCHX}
-    vK1, vK1h, vK1f, vK2, vsx, vsy, vbuf, vbx = _xy_layout(Val(EVENX), Val(FX), Val(FY), Val(BATCHX))
-    _xy_bwd_body!(grid, spec, tw_x, tw_x_rc, tw_y, vK1, vK1h, vK1f, vK2, vsx, vsy, vbuf, vbx,
-                  Val(EVENX), Val(FX), Val(FY), Val(K3V), Val(BATCHX))
-    return nothing
-end
-
-@inline function _xy_bwd_body!(grid::CuDeviceVector{GT}, spec::CuDeviceVector{Complex{T}},
-                               tw_x, tw_x_rc, tw_y,
-                               ::Val{K1V}, ::Val{K1hV}, ::Val{K1fV}, ::Val{K2V},
-                               ::Val{SXV}, ::Val{SYV}, ::Val{BUFV}, ::Val{BXV},
-                               ::Val{EVENX}, ::Val{FX}, ::Val{FY}, ::Val{K3V}, ::Val{BATCHX}) where {T,GT,K1V,K1hV,K1fV,K2V,SXV,SYV,BUFV,BXV,EVENX,FX,FY,K3V,BATCHX}
-    spec = CUDA.Const(spec)
-    tw_x = CUDA.Const(tw_x); tw_x_rc = CUDA.Const(tw_x_rc); tw_y = CUDA.Const(tw_y)
-    buf0 = @inbounds CuDynamicSharedArray(Complex{T}, BUFV, 0)
-    buf1 = @inbounds CuDynamicSharedArray(Complex{T}, BUFV, BUFV * sizeof(Complex{T}))
-    K1 = Int32(K1V); K1h = Int32(K1hV); K1_fft = Int32(K1fV); K2 = Int32(K2V); K3 = Int32(K3V)
-    sx = Int32(SXV); sy = Int32(SYV)
-    bid = blockIdx().x - Int32(1)
-    ch = bid ÷ K3
-    z = bid - ch * K3
-    tid = threadIdx().x - Int32(1)
-    nthreads = blockDim().x
-    s_base = (ch * K3 + z) * K2 * K1h
-    g_base = (ch * K3 + z) * K2 * K1
-    g_base_c = (ch * K3 + z) * K2 * K1_fft
-
-    total_in = K1h * K2
-    idx = tid
-    @inbounds while idx < total_in
-        y = idx ÷ K1h
-        kx = idx - y * K1h
-        buf0[kx * sy + y + Int32(1)] = spec[s_base + idx + Int32(1)]
-        idx += nthreads
-    end
-    sync_threads()
-
-    res_y = _stockham_run!(buf0, Int32(0), buf1, Int32(0), K1h, tw_y, Val(SYV), Val(K2V), Val(FY), Val(1), Val(true))
-
-    if !BATCHX
-        total_x = K1_fft * K2
-        if res_y === Val(true)
-            idx = tid
-            @inbounds while idx < total_x
-                y = idx ÷ K1_fft
-                x = idx - y * K1_fft
-                if EVENX
-                    if x == Int32(0)
-                        r0 = real(buf0[y + Int32(1)])
-                        rH = real(buf0[K1_fft * sy + y + Int32(1)])
-                        buf1[y * sx + Int32(1)] = Complex{T}(r0 + rH, r0 - rH)
-                    else
-                        Xk = buf0[x * sy + y + Int32(1)]
-                        Xc = conj(buf0[(K1_fft - x) * sy + y + Int32(1)])
-                        Xe = Xk + Xc
-                        Xo = (Xk - Xc) * conj(tw_x_rc[x + Int32(1)])
-                        buf1[y * sx + x + Int32(1)] = Complex{T}(real(Xe) - imag(Xo), imag(Xe) + real(Xo))
-                    end
-                else
-                    buf1[y * sx + x + Int32(1)] = x < K1h ? buf0[x * sy + y + Int32(1)] : conj(buf0[(K1 - x) * sy + y + Int32(1)])
-                end
-                idx += nthreads
-            end
-            sync_threads()
-            res_x = _stockham_run!(buf0, Int32(0), buf1, Int32(0), K2, tw_x, Val(SXV), Val(K1fV), Val(FX), Val(1), Val(false))
-        else
-            idx = tid
-            @inbounds while idx < total_x
-                y = idx ÷ K1_fft
-                x = idx - y * K1_fft
-                if EVENX
-                    if x == Int32(0)
-                        r0 = real(buf1[y + Int32(1)])
-                        rH = real(buf1[K1_fft * sy + y + Int32(1)])
-                        buf0[y * sx + Int32(1)] = Complex{T}(r0 + rH, r0 - rH)
-                    else
-                        Xk = buf1[x * sy + y + Int32(1)]
-                        Xc = conj(buf1[(K1_fft - x) * sy + y + Int32(1)])
-                        Xe = Xk + Xc
-                        Xo = (Xk - Xc) * conj(tw_x_rc[x + Int32(1)])
-                        buf0[y * sx + x + Int32(1)] = Complex{T}(real(Xe) - imag(Xo), imag(Xe) + real(Xo))
-                    end
-                else
-                    buf0[y * sx + x + Int32(1)] = x < K1h ? buf1[x * sy + y + Int32(1)] : conj(buf1[(K1 - x) * sy + y + Int32(1)])
-                end
-                idx += nthreads
-            end
-            sync_threads()
-            res_x = _stockham_run!(buf0, Int32(0), buf1, Int32(0), K2, tw_x, Val(SXV), Val(K1fV), Val(FX), Val(1), Val(true))
-        end
-
-        idx = tid
-        if res_x === Val(true)
-            @inbounds while idx < total_x
-                y = idx ÷ K1_fft
-                x = idx - y * K1_fft
-                v = buf0[y * sx + x + Int32(1)]
-                if EVENX && GT === Complex{T}
-                    grid[g_base_c + idx + Int32(1)] = v
-                elseif EVENX
-                    p = g_base + y * K1 + Int32(2) * x + Int32(1)
-                    grid[p] = real(v); grid[p + Int32(1)] = imag(v)
-                else
-                    grid[g_base + idx + Int32(1)] = real(v)
-                end
-                idx += nthreads
-            end
-        else
-            @inbounds while idx < total_x
-                y = idx ÷ K1_fft
-                x = idx - y * K1_fft
-                v = buf1[y * sx + x + Int32(1)]
-                if EVENX && GT === Complex{T}
-                    grid[g_base_c + idx + Int32(1)] = v
-                elseif EVENX
-                    p = g_base + y * K1 + Int32(2) * x + Int32(1)
-                    grid[p] = real(v); grid[p + Int32(1)] = imag(v)
-                else
-                    grid[g_base + idx + Int32(1)] = real(v)
-                end
-                idx += nthreads
-            end
-        end
-    else
-        bx = Int32(BXV)
-        xoff1 = bx * sx
-        ysrc = res_y === Val(true) ? buf0 : buf1
-        xbuf = res_y === Val(true) ? buf1 : buf0
-        y0 = Int32(0)
-        while y0 < K2
-            nb = min(bx, K2 - y0)
-            total_b = nb * K1_fft
-            idx = tid
-            @inbounds while idx < total_b
-                dy = idx ÷ K1_fft
-                x = idx - dy * K1_fft
-                y = y0 + dy
-                xbuf[dy * sx + x + Int32(1)] = x < K1h ? ysrc[x * sy + y + Int32(1)] : conj(ysrc[(K1 - x) * sy + y + Int32(1)])
-                idx += nthreads
-            end
-            sync_threads()
-            res_x = _stockham_run!(xbuf, Int32(0), xbuf, xoff1, nb, tw_x, Val(SXV), Val(K1fV), Val(FX), Val(1), Val(true))
-            xres = res_x === Val(true) ? Int32(0) : xoff1
-            idx = tid
-            @inbounds while idx < total_b
-                dy = idx ÷ K1_fft
-                x = idx - dy * K1_fft
-                grid[g_base + (y0 + dy) * K1 + x + Int32(1)] = real(xbuf[xres + dy * sx + x + Int32(1)])
-                idx += nthreads
-            end
-            sync_threads()
-            y0 += bx
-        end
-    end
-    return nothing
-end
-
 const _COMPACT_FFT_CONFIGURED = Dict{UInt,Int}()
 
 # Configure opt-in dynamic SMEM (> standard block limit) and high-SMEM carveout once per compiled CuFunction.
@@ -1215,112 +585,13 @@ const _COMPACT_FFT_CONFIGURED = Dict{UInt,Int}()
     key = UInt(k.fun.handle)
     prev = get(_COMPACT_FFT_CONFIGURED, key, 0)
     prev >= smem && return nothing
-    std_blk = Int(CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK))
+    std_blk = _device_caps()[6]
     if smem > std_blk - _COMPACT_FFT_STATIC_HEADROOM - 1_024
         CUDA.attributes(k.fun)[CUDA.FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES] = smem
     end
     CUDA.attributes(k.fun)[CUDA.FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT] = 100
     _COMPACT_FFT_CONFIGURED[key] = smem
     return nothing
-end
-
-function _launch_slice_solve!(p::CompactSliceFFTPlan{T,EVENX,FX,FY,FZ,BATCHX,ZSPLIT}, grid_flat, spec_flat,
-                              Gq, Vcq, Gd, Vcd, acc, compute_energy::Bool, virial::Bool,
-                              ::Val{DUAL}) where {T,EVENX,FX,FY,FZ,BATCHX,ZSPLIT,DUAL}
-    B = DUAL ? 2 : 1
-    vK3 = _val_k3(Val(FZ))
-    do_virial = compute_energy && virial
-    gv = _grid_view(grid_flat, Val(EVENX))
-    compute_energy && fill!(acc, 0.0)
-    bxy = Int(p.K3) * B
-
-    if EVENX && !BATCHX
-        k1 = @cuda launch=false _compact_fft_xy2bcf_fwd_kernel!(
-            spec_flat, gv, p.tw_x, p.tw_x_rc, p.tw_y, Val(FX), Val(FY), vK3)
-        _configure_compact_smem!(k1, p.smem_xy)
-        k1(spec_flat, gv, p.tw_x, p.tw_x_rc, p.tw_y, Val(FX), Val(FY), vK3;
-           threads=p.threads_xy, blocks=bxy, shmem=p.smem_xy)
-    elseif !EVENX && !BATCHX
-        k1 = @cuda launch=false _compact_fft_xy2bcf_odd_fwd_kernel!(
-            spec_flat, gv, p.tw_x, p.tw_y, Val(FX), Val(FY), vK3)
-        _configure_compact_smem!(k1, p.smem_xy)
-        k1(spec_flat, gv, p.tw_x, p.tw_y, Val(FX), Val(FY), vK3;
-           threads=p.threads_xy, blocks=bxy, shmem=p.smem_xy)
-    else
-        k1 = @cuda launch=false _compact_fft_xy_fwd_kernel!(
-            spec_flat, gv, p.tw_x, p.tw_x_rc, p.tw_y,
-            Val(EVENX), Val(FX), Val(FY), vK3, Val(BATCHX))
-        _configure_compact_smem!(k1, p.smem_xy)
-        k1(spec_flat, gv, p.tw_x, p.tw_x_rc, p.tw_y,
-           Val(EVENX), Val(FX), Val(FY), vK3, Val(BATCHX);
-           threads=p.threads_xy, blocks=bxy, shmem=p.smem_xy)
-    end
-
-    if T === Float32 && !BATCHX && Int(p.K3) >= 16
-        K1h = Int(p.K1) ÷ 2 + 1
-        ntx = cld(K1h, 8)
-        bz = ntx * Int(p.K2) * B
-        smem_pz = (length(FZ) <= 1 ? 0 : 2) * 8 * Int(p.K3) * sizeof(Complex{T})
-        tz = if do_virial
-            64
-        elseif Int(p.K3) >= 60
-            128
-        else
-            min(128, max(64, cld(8 * (Int(p.K3) ÷ minimum(FZ)), 32) * 32))
-        end
-        k2 = @cuda launch=false _pencil_z_solve_bwd_kernel!(
-            spec_flat, Gq, Vcq, Gd, Vcd, acc, p.tw_z,
-            Val(EVENX), Val(FX), Val(FY), Val(FZ), Val(8), Val(compute_energy), Val(do_virial), Val(DUAL))
-        _configure_compact_smem!(k2, smem_pz)
-        k2(spec_flat, Gq, Vcq, Gd, Vcd, acc, p.tw_z,
-           Val(EVENX), Val(FX), Val(FY), Val(FZ), Val(8), Val(compute_energy), Val(do_virial), Val(DUAL);
-           threads=tz, blocks=bz, shmem=smem_pz)
-    else
-        k2 = @cuda launch=false _compact_fft_z_solve_bwd_kernel!(
-            spec_flat, Gq, Vcq, Gd, Vcd, acc, p.tw_z,
-            Val(EVENX), Val(FX), Val(FY), Val(FZ), Val(ZSPLIT), Val(compute_energy), Val(do_virial), Val(DUAL))
-        _configure_compact_smem!(k2, p.smem_z)
-        k2(spec_flat, Gq, Vcq, Gd, Vcd, acc, p.tw_z,
-           Val(EVENX), Val(FX), Val(FY), Val(FZ), Val(ZSPLIT), Val(compute_energy), Val(do_virial), Val(DUAL);
-           threads=p.threads_z, blocks=(Int(p.K2) * ZSPLIT * B), shmem=p.smem_z)
-    end
-
-    if EVENX && !BATCHX
-        k3 = @cuda launch=false _compact_fft_xy2bcf_bwd_kernel!(
-            gv, spec_flat, p.tw_x, p.tw_x_rc, p.tw_y, Val(FX), Val(FY), vK3)
-        _configure_compact_smem!(k3, p.smem_xy)
-        k3(gv, spec_flat, p.tw_x, p.tw_x_rc, p.tw_y, Val(FX), Val(FY), vK3;
-           threads=p.threads_xy, blocks=bxy, shmem=p.smem_xy)
-    elseif !EVENX && !BATCHX
-        k3 = @cuda launch=false _compact_fft_xy2bcf_odd_bwd_kernel!(
-            gv, spec_flat, p.tw_x, p.tw_y, Val(FX), Val(FY), vK3)
-        _configure_compact_smem!(k3, p.smem_xy)
-        k3(gv, spec_flat, p.tw_x, p.tw_y, Val(FX), Val(FY), vK3;
-           threads=p.threads_xy, blocks=bxy, shmem=p.smem_xy)
-    else
-        k3 = @cuda launch=false _compact_fft_xy_bwd_kernel!(
-            gv, spec_flat, p.tw_x, p.tw_x_rc, p.tw_y,
-            Val(EVENX), Val(FX), Val(FY), vK3, Val(BATCHX))
-        _configure_compact_smem!(k3, p.smem_xy)
-        k3(gv, spec_flat, p.tw_x, p.tw_x_rc, p.tw_y,
-           Val(EVENX), Val(FX), Val(FY), vK3, Val(BATCHX);
-           threads=p.threads_xy, blocks=bxy, shmem=p.smem_xy)
-    end
-    return nothing
-end
-
-function _compact_fft_solve_single!(p::CompactSliceFFTPlan, grid_flat, spec_flat,
-                                    G, Vc, acc, compute_energy::Bool;
-                                    virial::Bool=compute_energy)
-    return _launch_slice_solve!(p, grid_flat, spec_flat, G, Vc, G, Vc, acc,
-                                compute_energy, virial, Val(false))
-end
-
-function _compact_fft_solve_dual!(p::CompactSliceFFTPlan, grid2_flat, spec2_flat,
-                                  Gq, Vcq, Gd, Vcd, acc, compute_energy::Bool;
-                                  virial::Bool=compute_energy)
-    return _launch_slice_solve!(p, grid2_flat, spec2_flat, Gq, Vcq, Gd, Vcd, acc,
-                                compute_energy, virial, Val(true))
 end
 
 # ==============================================================================
@@ -2316,57 +1587,6 @@ end
     return nothing
 end
 
-@inline function _xy15_x_s2g!(grid::CuDeviceVector{GT}, g_off_c::Int32, g_off::Int32,
-                              buf::CuDeviceVector{Complex{T}}, src_off::Int32,
-                              nlines::Int32, tw,
-                              ::Val{SY}, ::Val{K1fV}, ::Val{R}, ::Val{SIGN}) where {T,GT,SY,K1fV,R,SIGN}
-    M = K1fV ÷ R
-    total = nlines * Int32(M)
-    tid = threadIdx().x - Int32(1)
-    nthreads = blockDim().x
-    istep = Int32(M * SY)
-    b = tid
-    @inbounds while b < total
-        if M == 1
-            dy = b
-            j = Int32(0)
-        else
-            dy = b ÷ Int32(M)
-            j = b - dy * Int32(M)
-        end
-        in0 = src_off + j * Int32(SY) + dy + Int32(1)
-        if GT === Complex{T}
-            out0 = g_off_c + dy * Int32(K1fV) + j + Int32(1)
-            _bf_step!(grid, buf, in0, istep, out0, Int32(M), j, tw, Val(R), Val(M), Val(SIGN))
-        else
-            vals = _bf_eval(buf, in0, istep, j, tw, Val(R), Val(M), Val(SIGN))
-            p0 = g_off + dy * Int32(2 * K1fV) + Int32(2) * j + Int32(1)
-            _bf_store_realpair!(grid, p0, Int32(2 * M), vals)
-        end
-        b += nthreads
-    end
-    return nothing
-end
-
-@generated function _xy15_x_run!(buf, off_a::Int32, off_b::Int32, nlines::Int32, tw,
-                                 ::Val{NPAD}, ::Val{SP}, ::Val{N}, ::Val{F}, ::Val{SIGN}) where {NPAD,SP,N,F,SIGN}
-    exs = Expr[]
-    m = 1
-    ping = true
-    for R in F
-        q = N ÷ (R * m)
-        if ping
-            push!(exs, :(_xy15_stage!(buf, off_b, off_a, nlines, tw, Val($NPAD), Val($SP), Val($SP), Val($N), Val($m), Val($q), Val($R), Val($SIGN), Val(true))))
-        else
-            push!(exs, :(_xy15_stage!(buf, off_a, off_b, nlines, tw, Val($NPAD), Val($SP), Val($SP), Val($N), Val($m), Val($q), Val($R), Val($SIGN), Val(true))))
-        end
-        m *= R
-        ping = !ping
-    end
-    push!(exs, :(return Val($ping)))
-    return Expr(:block, Expr(:meta, :inline), exs...)
-end
-
 @generated function _xy15_x_g2s_first!(buf, dst_off::Int32, grid, g_off_c::Int32, g_off::Int32,
                                        nlines::Int32, tw, ::Val{SY}, ::Val{K1fV}, ::Val{FX},
                                        ::Val{SIGN}, ::Val{DO_SYNC}) where {SY,K1fV,FX,SIGN,DO_SYNC}
@@ -2393,33 +1613,6 @@ end
     end
     push!(exs, :(return Val($ping)))
     return Expr(:block, Expr(:meta, :inline), exs...)
-end
-
-@generated function _xy15_x_bwd_init!(buf, off_a::Int32, off_b::Int32, nlines::Int32, tw,
-                                      ::Val{NPAD}, ::Val{SP}, ::Val{N}, ::Val{F}, ::Val{SIGN}) where {NPAD,SP,N,F,SIGN}
-    exs = Expr[]
-    m = 1
-    ping = true
-    for k in 1:(length(F) - 1)
-        R = F[k]
-        q = N ÷ (R * m)
-        if ping
-            push!(exs, :(_xy15_stage!(buf, off_b, off_a, nlines, tw, Val($NPAD), Val($SP), Val($SP), Val($N), Val($m), Val($q), Val($R), Val($SIGN), Val(true))))
-        else
-            push!(exs, :(_xy15_stage!(buf, off_a, off_b, nlines, tw, Val($NPAD), Val($SP), Val($SP), Val($N), Val($m), Val($q), Val($R), Val($SIGN), Val(true))))
-        end
-        m *= R
-        ping = !ping
-    end
-    push!(exs, :(return Val($ping)))
-    return Expr(:block, Expr(:meta, :inline), exs...)
-end
-
-@generated function _xy15_x_s2g_last!(grid, g_off_c::Int32, g_off::Int32, buf, src_off::Int32,
-                                      nlines::Int32, tw, ::Val{SY}, ::Val{K1fV}, ::Val{FX}, ::Val{SIGN}) where {SY,K1fV,FX,SIGN}
-    Rs = FX[end]
-    return Expr(:block, Expr(:meta, :inline),
-                :(_xy15_x_s2g!(grid, g_off_c, g_off, buf, src_off, nlines, tw, Val($SY), Val($K1fV), Val($Rs), Val($SIGN))))
 end
 
 @inline function _xy15_y_s2g!(spec, buf, src_off::Int32, s_base::Int32, kx0::Int32, clen::Int32, tw,
@@ -3486,9 +2679,9 @@ end
     return nothing
 end
 
-function _launch_pencil_solve!(p::CompactPencilFFTPlan{T,EVENX,FX,FY,FZ,TX,SPX,XYMODE,BATCHX},
+function _launch_pencil_solve!(p::CompactPencilFFTPlan{T,EVENX,FX,FY,FZ,TX,SPX,XYMODE},
                                grid_flat, spec_flat, Gq, Vcq, Gd, Vcd, acc,
-                               compute_energy::Bool, virial::Bool, ::Val{DUAL}) where {T,EVENX,FX,FY,FZ,TX,SPX,XYMODE,BATCHX,DUAL}
+                               compute_energy::Bool, virial::Bool, ::Val{DUAL}) where {T,EVENX,FX,FY,FZ,TX,SPX,XYMODE,DUAL}
     B = DUAL ? 2 : 1
     K1h = Int(p.K1) ÷ 2 + 1
     ntx = cld(K1h, TX)
@@ -3583,33 +2776,6 @@ function _launch_pencil_solve!(p::CompactPencilFFTPlan{T,EVENX,FX,FY,FZ,TX,SPX,X
                 gv, spec_flat, p.tw_x, p.tw_x_rc, p.tw_y, Val(FX), Val(FY), vK3))
         _configure_compact_smem!(k3, p.smem_xy)
         k3(gv, spec_flat, p.tw_x, p.tw_x_rc, p.tw_y, Val(FX), Val(FY), vK3;
-           threads=p.threads_xy, blocks=bxy, shmem=p.smem_xy)
-        return nothing
-    elseif XYMODE == 1
-        vK3 = _val_k3(Val(FZ))
-        bxy = Int(p.K3) * B
-        k1 = @cuda launch=false _compact_fft_xy_fwd_kernel!(
-            spec_flat, gv, p.tw_x, p.tw_x_rc, p.tw_y,
-            Val(EVENX), Val(FX), Val(FY), vK3, Val(BATCHX))
-        _configure_compact_smem!(k1, p.smem_xy)
-        k1(spec_flat, gv, p.tw_x, p.tw_x_rc, p.tw_y,
-           Val(EVENX), Val(FX), Val(FY), vK3, Val(BATCHX);
-           threads=p.threads_xy, blocks=bxy, shmem=p.smem_xy)
-
-        k2 = @cuda launch=false _pencil_z_solve_bwd_kernel!(
-            spec_flat, Gq, Vcq, Gd, Vcd, acc, p.tw_z,
-            Val(EVENX), Val(FX), Val(FY), Val(FZ), Val(TX), Val(compute_energy), Val(do_virial), Val(DUAL))
-        _configure_compact_smem!(k2, p.smem_z)
-        k2(spec_flat, Gq, Vcq, Gd, Vcd, acc, p.tw_z,
-           Val(EVENX), Val(FX), Val(FY), Val(FZ), Val(TX), Val(compute_energy), Val(do_virial), Val(DUAL);
-           threads=tz, blocks=bz, shmem=p.smem_z)
-
-        k3 = @cuda launch=false _compact_fft_xy_bwd_kernel!(
-            gv, spec_flat, p.tw_x, p.tw_x_rc, p.tw_y,
-            Val(EVENX), Val(FX), Val(FY), vK3, Val(BATCHX))
-        _configure_compact_smem!(k3, p.smem_xy)
-        k3(gv, spec_flat, p.tw_x, p.tw_x_rc, p.tw_y,
-           Val(EVENX), Val(FX), Val(FY), vK3, Val(BATCHX);
            threads=p.threads_xy, blocks=bxy, shmem=p.smem_xy)
         return nothing
     end

@@ -8,7 +8,7 @@ struct RigidWaterState{T}
 end
 
 """
-    attach_rigid_water!(st, triples; oh, hh, tolerance, maxiter=50)
+    attach_rigid_water!(st, triples; oh, hh, tolerance, maxiter=50, settle_mode=:df64)
 
 Attach disjoint `(O,H1,H2)` triples to a 3D state before stepping. Coordinates
 must already satisfy the supplied lengths; velocities are projected once.
@@ -16,10 +16,12 @@ Masses come from the state. Spatial reordering is disabled. This low-level
 API supports `nve` only; it does not install SPC/E parameters or nonbonded
 exclusions. The caller must configure those separately. No COM DOF are
 subtracted implicitly. Changing masses after attachment is unsupported.
+`settle_mode` selects `:df64` (default), `:f32`, or `:f64` for Float32 states.
 """
 function attach_rigid_water!(st::SimulationState{T}, triples; oh::Real, hh::Real,
                              tolerance::Real=(T === Float32 ? 2e-6 : 1e-10),
-                             maxiter::Integer=50) where {T}
+                             maxiter::Integer=50,
+                             settle_mode::Symbol=:df64) where {T}
     _is_3d(st) || throw(ArgumentError("Rigid water requires a 3D state"))
     st.rigid_water === nothing || throw(ArgumentError("Rigid water is already attached"))
     st.step == 0 || throw(ArgumentError("Attach rigid water before stepping"))
@@ -27,7 +29,7 @@ function attach_rigid_water!(st::SimulationState{T}, triples; oh::Real, hh::Real
     st.freeze_mode == FREEZE_NONE && !st.coll_enabled ||
         throw(ArgumentError("Rigid water does not support freeze or collision controls"))
     masses = st.mass_particle === nothing ? fill(st.mass, length(st.rx)) : Array(st.mass_particle)
-    ws = RigidWaterConstraints.WaterWorkspace(T, triples, masses; oh, hh, tolerance, maxiter)
+    ws = RigidWaterConstraints.WaterWorkspace(T, triples, masses; oh, hh, tolerance, maxiter, settle_mode)
     box = RigidWaterConstraints._water_box(ws, st.box3)
     r = (Array(st.rx), Array(st.ry), Array(st.rz))
     # A one-time host geometry check avoids silently changing initial energy.

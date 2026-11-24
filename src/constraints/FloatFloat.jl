@@ -204,9 +204,3 @@ end
 @inline function shfl_ff3(x::FloatFloat, y::FloatFloat, z::FloatFloat, src::Int32)
     return (shfl_ff(x, src), shfl_ff(y, src), shfl_ff(z, src))
 end
-
-@inline function shfl_ff3(v::SVector{3,FloatFloat}, src::Int32)
-    return SVector{3,FloatFloat}(shfl_ff(v[1], src),
-                                 shfl_ff(v[2], src),
-                                 shfl_ff(v[3], src))
-end

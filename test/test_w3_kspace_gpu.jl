@@ -106,17 +106,19 @@ end
     @testset "1. Odd-K1 XY2BCF & 54^3/70^3 Planner Selection & Graceful SMEM Fallback" begin
         max_bytes, _, _, _ = ES._device_smem_caps()
 
-        # CompactSliceFFTPlan for K <= 64 odd-K1 (Float32 & Float64)
+        # Unified CompactPencilFFTPlan with XYMODE == 4 and TX == 8 for K <= 64 odd-K1 (Float32 & Float64)
         for m in ((35, 35, 35), (45, 45, 45), (63, 63, 63))
             p32 = ES.maybe_compact_fft_plan(Float32, m)
-            @test p32 isa ES.CompactSliceFFTPlan
-            @test !typeof(p32).parameters[2]   # EVENX == false
-            @test !typeof(p32).parameters[6]   # BATCHX == false (uses odd XY2BCF)
+            @test p32 isa ES.CompactPencilFFTPlan
+            @test !typeof(p32).parameters[2]     # EVENX == false
+            @test typeof(p32).parameters[6] == 8 # TX == 8 preserved for compact odd-K1
+            @test typeof(p32).parameters[8] == 4 # XYMODE == 4 (odd XY2BCF)
             @test p32.smem_xy == ES._xy2bcf_odd_smem_elems(m[1], m[1] ÷ 2 + 1, m[2]) * sizeof(ComplexF32)
             @test p32.smem_xy <= max_bytes
+            @test p32.smem_z <= max_bytes
 
             p64 = ES.maybe_compact_fft_plan(Float64, m)
-            @test p64 !== nothing
+            @test p64 isa ES.CompactPencilFFTPlan
         end
 
         # CompactPencilFFTPlan with XYMODE == 4 for large odd-K1 Float32 (75^3, 81^3)

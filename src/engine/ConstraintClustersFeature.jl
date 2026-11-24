@@ -28,7 +28,7 @@ end
 function feature_signature(::Type{ConstraintClustersFeature}, st, spec)
     st.constraint_clusters === nothing && return nothing
     ws = st.constraint_clusters.workspace
-    return (pointer(ws.status), ws.stars.n, ws.general.n, ws.tolerance, ws.maxiter, CC.CONSTRAINT_F64[])
+    return (pointer(ws.status), ws.stars.n, ws.general.n, ws.tolerance, ws.maxiter, CC.use_constraint_f64(ws))
 end
 
 device_part(f::ConstraintClustersFeature) = (vclust=f.vclust,)
@@ -44,7 +44,7 @@ function after_position!(run, f::ConstraintClustersFeature; midpoint::Bool=false
     box = _box3(run)
     ctrl = (ws.tolerance, ws.maxiter, Float64(run.dt))
     unw = Val(f.unwrap !== nothing)
-    f64 = Val(CC.CONSTRAINT_F64[] || eltype(run.r[1]) === Float64)
+    f64 = Val(CC.use_constraint_f64(ws))
     lcfg = _cc_latch_cfg(run)
     s = ws.stars
     if s.n > 0
@@ -76,7 +76,7 @@ function _rattle_clusters!(run, f::ConstraintClustersFeature; save_ref::Bool, la
     ws = f.ws
     box = _box3(run)
     lcfg = _cc_latch_cfg(run)
-    f64 = Val(CC.CONSTRAINT_F64[] || eltype(run.r[1]) === Float64)
+    f64 = Val(CC.use_constraint_f64(ws))
     s = ws.stars
     if s.n > 0
         topo = CC.star_topo(s); invm = CC.star_invm(s); refs = CC.star_refs(s)
@@ -113,7 +113,6 @@ function constrain_velocities!(run, f::ConstraintClustersFeature; launch::Bool=t
 end
 
 function after_kick!(run, f::ConstraintClustersFeature; energy::Bool, launch::Bool=true)
-    launch && _RW_CC_SKIP_KICK[] && return nothing
     ws = f.ws
     box = _box3(run)
     _rattle_clusters!(run, f; save_ref=true, launch)

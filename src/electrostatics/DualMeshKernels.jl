@@ -7,7 +7,7 @@
 # runs a single batched 2-field cuFFT R2C/C2R pair, solves both spectra in one
 # pass, and gathers `−qᵢ ∇φ_q − s6ᵢ ∇φ_d` in one pass.
 
-mutable struct DualMeshWorkspace{T,G,S,PF,PB}
+mutable struct DualMeshWorkspace{T,G,S}
     mesh::NTuple{3,Int}
     grid2::CuArray{T,4}               # (K1, K2, K3, 2)
     grid_q_flat::G                    # contiguous 1D views of the two fields
@@ -15,15 +15,43 @@ mutable struct DualMeshWorkspace{T,G,S,PF,PB}
     spec2::CuArray{Complex{T},4}      # (K1÷2+1, K2, K3, 2)
     spec_q_flat::S
     spec_d_flat::S
-    plan_fwd::PF
-    plan_bwd::PB
+    _plan_fwd::Any
+    _plan_bwd::Any
     acc::CuArray{Float64,1}           # 7-element combined energy + 6 virial accumulator
     grid2_flat::CuArray{T,1}
     spec2_flat::CuArray{Complex{T},1}
     compact_fft::Union{Nothing,CompactFFTPlan}
+    const use_compact_fft::Bool
 end
 
-function DualMeshWorkspace(::Type{T}, mesh::NTuple{3,Int}) where {T<:AbstractFloat}
+function Base.propertynames(::DualMeshWorkspace, private::Bool=false)
+    pub = (:mesh, :grid2, :grid_q_flat, :grid_d_flat, :spec2, :spec_q_flat, :spec_d_flat,
+           :plan_fwd, :plan_bwd, :acc, :grid2_flat, :spec2_flat, :compact_fft, :use_compact_fft)
+    return private ? (pub..., :_plan_fwd, :_plan_bwd) : pub
+end
+
+function Base.getproperty(dw::DualMeshWorkspace, s::Symbol)
+    if s === :plan_fwd
+        p = getfield(dw, :_plan_fwd)
+        if p === nothing
+            p = CUDA.CUFFT.plan_rfft(getfield(dw, :grid2), (1, 2, 3))
+            setfield!(dw, :_plan_fwd, p)
+        end
+        return p
+    elseif s === :plan_bwd
+        p = getfield(dw, :_plan_bwd)
+        if p === nothing
+            p = CUDA.CUFFT.plan_brfft(getfield(dw, :spec2), getfield(dw, :mesh)[1], (1, 2, 3))
+            setfield!(dw, :_plan_bwd, p)
+        end
+        return p
+    end
+    return getfield(dw, s)
+end
+
+has_cufft_plans(dw::DualMeshWorkspace) = getfield(dw, :_plan_fwd) !== nothing && getfield(dw, :_plan_bwd) !== nothing
+
+function DualMeshWorkspace(::Type{T}, mesh::NTuple{3,Int}; compact_fft::Bool=true) where {T<:AbstractFloat}
     K1, K2, K3 = mesh
     K1h = K1 ÷ 2 + 1
     nnodes = K1 * K2 * K3
@@ -36,28 +64,27 @@ function DualMeshWorkspace(::Type{T}, mesh::NTuple{3,Int}) where {T<:AbstractFlo
     gd = view(gflat, (nnodes + 1):(2 * nnodes))
     sq = view(sflat, 1:nmodes)
     sd = view(sflat, (nmodes + 1):(2 * nmodes))
-    plan_fwd = CUDA.CUFFT.plan_rfft(grid2, (1, 2, 3))
-    plan_bwd = CUDA.CUFFT.plan_brfft(spec2, K1, (1, 2, 3))
+    cfft = compact_fft ? maybe_compact_fft_plan(T, mesh) : nothing
+    # Skip eager cuFFT plan allocation when CompactFFT handles the mesh (saves tens of MiB VRAM).
+    plan_fwd = cfft === nothing ? CUDA.CUFFT.plan_rfft(grid2, (1, 2, 3)) : nothing
+    plan_bwd = cfft === nothing ? CUDA.CUFFT.plan_brfft(spec2, K1, (1, 2, 3)) : nothing
     acc = CUDA.zeros(Float64, 7)
-    compact_fft = maybe_compact_fft_plan(T, mesh)
-    return DualMeshWorkspace(mesh, grid2, gq, gd, spec2, sq, sd, plan_fwd, plan_bwd, acc,
-                             gflat, sflat, compact_fft)
+    return DualMeshWorkspace{T,typeof(gq),typeof(sq)}(
+        mesh, grid2, gq, gd, spec2, sq, sd, plan_fwd, plan_bwd, acc,
+        gflat, sflat, cfft, compact_fft)
 end
-
-const _DUAL_WS_CACHE = WeakKeyDict{Any,Any}()
 
 function dual_mesh_compatible(sq::ElectrostaticsSolver{T}, sd::DispersionSolver{T}) where {T}
     !is_ik(sq) && sq.ws.mesh == sd.ws.mesh && typeof(sq.stencil) === typeof(sd.stencil) &&
-        sq.stencil == sd.stencil
+        sq.stencil == sd.stencil && sq.compact_fft == sd.compact_fft && sq.smem_mesh == sd.smem_mesh
 end
 
 function get_dual_workspace(sq::ElectrostaticsSolver{T}, sd::DispersionSolver{T}) where {T}
-    w = get!(_DUAL_WS_CACHE, sq) do
-        DualMeshWorkspace(T, sq.ws.mesh)
-    end
-    if w.mesh != sq.ws.mesh
-        w = DualMeshWorkspace(T, sq.ws.mesh)
-        _DUAL_WS_CACHE[sq] = w
+    want_cfft = sq.compact_fft && sd.compact_fft
+    w = sq.dual_ws
+    if !(w isa DualMeshWorkspace{T}) || w.mesh != sq.ws.mesh || w.use_compact_fft != want_cfft
+        w = DualMeshWorkspace(T, sq.ws.mesh; compact_fft=want_cfft)
+        sq.dual_ws = w
     end
     return w::DualMeshWorkspace{T}
 end
@@ -1208,7 +1235,7 @@ function dual_mesh_transform!(dw::DualMeshWorkspace{T}, sq::ElectrostaticsSolver
     N = length(rx)
     fill!(dw.grid2, zero(T))
     P = _stencil_order(sq.stencil)
-    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing && _smem_mesh_dense(N, K1, K2, K3, P, _spread_dual_tile_cap_int(T, P))
+    if sq.smem_mesh && sd.smem_mesh && perm !== nothing && nsup !== nothing && _smem_mesh_dense(N, K1, K2, K3, P, _spread_dual_tile_cap_int(T, P))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
             if P == 4
@@ -1235,7 +1262,7 @@ function dual_mesh_transform!(dw::DualMeshWorkspace{T}, sq::ElectrostaticsSolver
         @cuda threads=128 blocks=cld(N * MESH_LANES, 128) _spread_dual_lines_kernel!(
             dw.grid_q_flat, dw.grid_d_flat, rx, ry, rz, q, s6, order, Lb, K1, K2, K3, sq.stencil)
     end
-    if COMPACT_FFT[] && dw.compact_fft !== nothing
+    if dw.use_compact_fft && dw.compact_fft !== nothing
         _compact_fft_solve_dual!(dw.compact_fft, dw.grid2_flat, dw.spec2_flat,
                                  sq.ws.G, sq.ws.Vc, sd.ws.G, sd.ws.Vc, dw.acc, compute_energy; virial)
         return nothing
@@ -1269,7 +1296,7 @@ function dual_mesh_gather!(dw::DualMeshWorkspace{T}, sq::ElectrostaticsSolver{T}
     bgq_v = sq.spec.net_charge === :background ? (-Float64(sq.C) * sq.bgcoef * sq.qtotal) : 0.0
     bgd_v = -sd.zcoef * sd.s6total
     P = _stencil_order(sq.stencil)
-    if GATHER_SMEM[] && perm !== nothing && nsup !== nothing && P <= 8 && _smem_mesh_dense(length(rx), K1, K2, K3, P, _gather_dual_tile_cap_int(T, P))
+    if sq.smem_mesh && sd.smem_mesh && perm !== nothing && nsup !== nothing && P <= 8 && _smem_mesh_dense(length(rx), K1, K2, K3, P, _gather_dual_tile_cap_int(T, P))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
             if P == 4

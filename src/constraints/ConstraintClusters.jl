@@ -26,10 +26,7 @@ import ..Definitions
 # Allocation-free local algebra (parametric precision P ∈ {Float32, Float64}; CPU & CUDA)
 # ==============================================================================
 
-"""Use Float64 internal arithmetic for ConstraintClusters even when state buffers
-are Float32. Default `false` uses native `T` (`Float32` in local origin-centered
-coordinates ~0.1 nm where 1 ULP ≈ 6e-9 nm, 40× finer than Float32 global coordinate
-storage; `Float64` states always run in Float64)."""
+# TODO(merge-drop): temporary shim until p1b-engine-clean merges (never read by ConstraintClusters)
 const CONSTRAINT_F64 = Ref(false)
 
 @inline function _fma3(a::P, b::SVector{3,P}, c::SVector{3,P}) where {P<:AbstractFloat}
@@ -733,7 +730,10 @@ mutable struct ConstraintClusterWorkspace{T}
     host_general::Vector{HostGeneralCluster}
     constrained_pairs::Vector{Tuple{Int32,Int32}}
     free_cache::Any
+    const constraint_f64::Bool
 end
+
+@inline use_constraint_f64(ws::ConstraintClusterWorkspace{T}) where {T} = ws.constraint_f64 || (T === Float64)
 
 function _build_star_data(stars::Vector{HostStarCluster})
     n = length(stars)
@@ -816,7 +816,8 @@ end
 
 function ConstraintClusterWorkspace(::Type{T}, constraints, masses::AbstractVector{<:Real};
                                     tolerance::Real=(T === Float32 ? 1e-7 : 1e-13),
-                                    maxiter::Integer=100) where {T<:AbstractFloat}
+                                    maxiter::Integer=100,
+                                    constraint_f64::Bool=false) where {T<:AbstractFloat}
     T in (Float32, Float64) || throw(ArgumentError("ConstraintClusters requires Float32 or Float64"))
     tol = Float64(tolerance)
     (isfinite(tol) && tol > 0.0 && 0 < maxiter <= typemax(Int32)) ||
@@ -831,7 +832,7 @@ function ConstraintClusterWorkspace(::Type{T}, constraints, masses::AbstractVect
         sdata, gdata, CUDA.zeros(Int32, n_clusters),
         tol, Int32(maxiter), max_dist, length(masses),
         n_constraints, n_reduced, n_clusters, false,
-        stars, generals, pairs, nothing,
+        stars, generals, pairs, nothing, constraint_f64,
     )
 end
 
@@ -878,30 +879,6 @@ function _save_star_kernel!(refs, topo, r)
         if k >= Int32(4)
             j4 = h4[i]
             ref_x[i, 5] = Float64(rx[j4]); ref_y[i, 5] = Float64(ry[j4]); ref_z[i, 5] = Float64(rz[j4])
-        end
-    end
-    return nothing
-end
-
-@inline function _write_star_atom!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu,
-                                   j::Int32, oc::SVector{3,Float64},
-                                   xnew::SVector{3,Float64}, trial::SVector{3,Float64},
-                                   L64::NTuple{3,Float64}, inv_h::Float64,
-                                   ::Val{UPDATE_V}, ::Val{UNWRAP}) where {UPDATE_V,UNWRAP}
-    T = eltype(rx)
-    dx = xnew - trial
-    p = _mic3(oc + xnew, L64)
-    @inbounds begin
-        rx[j] = T(p[1]); ry[j] = T(p[2]); rz[j] = T(p[3])
-        if UPDATE_V
-            vx[j] = T(Float64(vx[j]) + dx[1] * inv_h)
-            vy[j] = T(Float64(vy[j]) + dx[2] * inv_h)
-            vz[j] = T(Float64(vz[j]) + dx[3] * inv_h)
-        end
-        if UNWRAP
-            rxu[j] = T(Float64(rxu[j]) + dx[1])
-            ryu[j] = T(Float64(ryu[j]) + dx[2])
-            rzu[j] = T(Float64(rzu[j]) + dx[3])
         end
     end
     return nothing
@@ -1195,165 +1172,6 @@ function _rattle_star4_kernel!(topo, invm, refs, status, r, v, box, latch_cfg,
         vx[j2] = T(vh2_n[1]); vy[j2] = T(vh2_n[2]); vz[j2] = T(vh2_n[3])
         vx[j3] = T(vh3_n[1]); vy[j3] = T(vh3_n[2]); vz[j3] = T(vh3_n[3])
         vx[j4] = T(vh4_n[1]); vy[j4] = T(vh4_n[2]); vz[j4] = T(vh4_n[3])
-    end
-    return nothing
-end
-
-function _shake_star_kernel!(topo, dsqs, invm, refs, status, r, v, u, box,
-                             ctrl::Tuple{Float64,Int32,Float64},
-                             ::Val{UPDATE_V}, ::Val{UNWRAP}) where {UPDATE_V,UNWRAP}
-    c_idx, h1, h2, h3, h4, k_bonds = topo
-    d1_sq, d2_sq, d3_sq, d4_sq = dsqs
-    inv_mc, inv_mh1, inv_mh2, inv_mh3, inv_mh4 = invm
-    ref_x, ref_y, ref_z = refs
-    rx, ry, rz = r; vx, vy, vz = v; rxu, ryu, rzu = u
-    tol, maxiter, h = ctrl
-    L = Definitions.box_lengths(box, Val(3))
-    L64 = (Float64(L[1]), Float64(L[2]), Float64(L[3]))
-    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
-    i > length(c_idx) && return nothing
-    inv_h = UPDATE_V ? (1.0 / h) : 0.0
-    @inbounds begin
-        ic = c_idx[i]; k = k_bonds[i]; wc = inv_mc[i]
-        oc = SVector{3,Float64}(ref_x[i, 1], ref_y[i, 1], ref_z[i, 1])
-        tc = _mic3(_load3(rx, ry, rz, ic) - oc, L64)
-
-        if k == Int32(1)
-            j1 = h1[i]
-            r1_old = SVector{3,Float64}(ref_x[i, 2], ref_y[i, 2], ref_z[i, 2])
-            oh1 = _mic3(r1_old - oc, L64)
-            b1 = -oh1
-            th1 = oh1 + _mic3(_load3(rx, ry, rz, j1) - r1_old, L64)
-            xc, xh1, ok = shake_star1(b1, tc, th1, wc, inv_mh1[i], d1_sq[i])
-            status[i] = ok ? Int32(0) : Int32(1)
-            ok || return nothing
-            _write_star_atom!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, ic, oc, xc,  tc,  L64, inv_h, Val(UPDATE_V), Val(UNWRAP))
-            _write_star_atom!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j1, oc, xh1, th1, L64, inv_h, Val(UPDATE_V), Val(UNWRAP))
-        elseif k == Int32(2)
-            j1 = h1[i]; j2 = h2[i]
-            r1_old = SVector{3,Float64}(ref_x[i, 2], ref_y[i, 2], ref_z[i, 2])
-            r2_old = SVector{3,Float64}(ref_x[i, 3], ref_y[i, 3], ref_z[i, 3])
-            oh1 = _mic3(r1_old - oc, L64); oh2 = _mic3(r2_old - oc, L64)
-            th1 = oh1 + _mic3(_load3(rx, ry, rz, j1) - r1_old, L64)
-            th2 = oh2 + _mic3(_load3(rx, ry, rz, j2) - r2_old, L64)
-            xc, xh1, xh2, ok = shake_star2(-oh1, -oh2, tc, th1, th2,
-                                           wc, inv_mh1[i], inv_mh2[i], d1_sq[i], d2_sq[i], tol, maxiter)
-            status[i] = ok ? Int32(0) : Int32(1)
-            ok || return nothing
-            _write_star_atom!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, ic, oc, xc,  tc,  L64, inv_h, Val(UPDATE_V), Val(UNWRAP))
-            _write_star_atom!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j1, oc, xh1, th1, L64, inv_h, Val(UPDATE_V), Val(UNWRAP))
-            _write_star_atom!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j2, oc, xh2, th2, L64, inv_h, Val(UPDATE_V), Val(UNWRAP))
-        elseif k == Int32(3)
-            j1 = h1[i]; j2 = h2[i]; j3 = h3[i]
-            r1_old = SVector{3,Float64}(ref_x[i, 2], ref_y[i, 2], ref_z[i, 2])
-            r2_old = SVector{3,Float64}(ref_x[i, 3], ref_y[i, 3], ref_z[i, 3])
-            r3_old = SVector{3,Float64}(ref_x[i, 4], ref_y[i, 4], ref_z[i, 4])
-            oh1 = _mic3(r1_old - oc, L64); oh2 = _mic3(r2_old - oc, L64); oh3 = _mic3(r3_old - oc, L64)
-            th1 = oh1 + _mic3(_load3(rx, ry, rz, j1) - r1_old, L64)
-            th2 = oh2 + _mic3(_load3(rx, ry, rz, j2) - r2_old, L64)
-            th3 = oh3 + _mic3(_load3(rx, ry, rz, j3) - r3_old, L64)
-            xc, xh1, xh2, xh3, ok = shake_star3(-oh1, -oh2, -oh3, tc, th1, th2, th3,
-                                                wc, inv_mh1[i], inv_mh2[i], inv_mh3[i],
-                                                d1_sq[i], d2_sq[i], d3_sq[i], tol, maxiter)
-            status[i] = ok ? Int32(0) : Int32(1)
-            ok || return nothing
-            _write_star_atom!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, ic, oc, xc,  tc,  L64, inv_h, Val(UPDATE_V), Val(UNWRAP))
-            _write_star_atom!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j1, oc, xh1, th1, L64, inv_h, Val(UPDATE_V), Val(UNWRAP))
-            _write_star_atom!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j2, oc, xh2, th2, L64, inv_h, Val(UPDATE_V), Val(UNWRAP))
-            _write_star_atom!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j3, oc, xh3, th3, L64, inv_h, Val(UPDATE_V), Val(UNWRAP))
-        else
-            j1 = h1[i]; j2 = h2[i]; j3 = h3[i]; j4 = h4[i]
-            r1_old = SVector{3,Float64}(ref_x[i, 2], ref_y[i, 2], ref_z[i, 2])
-            r2_old = SVector{3,Float64}(ref_x[i, 3], ref_y[i, 3], ref_z[i, 3])
-            r3_old = SVector{3,Float64}(ref_x[i, 4], ref_y[i, 4], ref_z[i, 4])
-            r4_old = SVector{3,Float64}(ref_x[i, 5], ref_y[i, 5], ref_z[i, 5])
-            oh1 = _mic3(r1_old - oc, L64); oh2 = _mic3(r2_old - oc, L64)
-            oh3 = _mic3(r3_old - oc, L64); oh4 = _mic3(r4_old - oc, L64)
-            th1 = oh1 + _mic3(_load3(rx, ry, rz, j1) - r1_old, L64)
-            th2 = oh2 + _mic3(_load3(rx, ry, rz, j2) - r2_old, L64)
-            th3 = oh3 + _mic3(_load3(rx, ry, rz, j3) - r3_old, L64)
-            th4 = oh4 + _mic3(_load3(rx, ry, rz, j4) - r4_old, L64)
-            xc, xh1, xh2, xh3, xh4, ok = shake_star4(-oh1, -oh2, -oh3, -oh4, tc, th1, th2, th3, th4,
-                                                     wc, inv_mh1[i], inv_mh2[i], inv_mh3[i], inv_mh4[i],
-                                                     d1_sq[i], d2_sq[i], d3_sq[i], d4_sq[i], tol, maxiter)
-            status[i] = ok ? Int32(0) : Int32(1)
-            ok || return nothing
-            _write_star_atom!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, ic, oc, xc,  tc,  L64, inv_h, Val(UPDATE_V), Val(UNWRAP))
-            _write_star_atom!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j1, oc, xh1, th1, L64, inv_h, Val(UPDATE_V), Val(UNWRAP))
-            _write_star_atom!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j2, oc, xh2, th2, L64, inv_h, Val(UPDATE_V), Val(UNWRAP))
-            _write_star_atom!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j3, oc, xh3, th3, L64, inv_h, Val(UPDATE_V), Val(UNWRAP))
-            _write_star_atom!(rx, ry, rz, vx, vy, vz, rxu, ryu, rzu, j4, oc, xh4, th4, L64, inv_h, Val(UPDATE_V), Val(UNWRAP))
-        end
-    end
-    return nothing
-end
-
-function _rattle_star_kernel!(topo, invm, status, r, v, box)
-    c_idx, h1, h2, h3, h4, k_bonds = topo
-    inv_mc, inv_mh1, inv_mh2, inv_mh3, inv_mh4 = invm
-    rx, ry, rz = r; vx, vy, vz = v
-    T = eltype(vx)
-    L = Definitions.box_lengths(box, Val(3))
-    L64 = (Float64(L[1]), Float64(L[2]), Float64(L[3]))
-    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
-    i > length(c_idx) && return nothing
-    @inbounds begin
-        ic = c_idx[i]; k = k_bonds[i]; wc = inv_mc[i]
-        rc = _load3(rx, ry, rz, ic)
-        vc = _load3(vx, vy, vz, ic)
-
-        if k == Int32(1)
-            j1 = h1[i]
-            d1 = _mic3(rc - _load3(rx, ry, rz, j1), L64)
-            vh1 = _load3(vx, vy, vz, j1)
-            vc_n, vh1_n, ok = rattle_star1(d1, vc, vh1, wc, inv_mh1[i])
-            status[i] = ok ? Int32(0) : Int32(2)
-            ok || return nothing
-            vx[ic] = T(vc_n[1]);  vy[ic] = T(vc_n[2]);  vz[ic] = T(vc_n[3])
-            vx[j1] = T(vh1_n[1]); vy[j1] = T(vh1_n[2]); vz[j1] = T(vh1_n[3])
-        elseif k == Int32(2)
-            j1 = h1[i]; j2 = h2[i]
-            d1 = _mic3(rc - _load3(rx, ry, rz, j1), L64)
-            d2 = _mic3(rc - _load3(rx, ry, rz, j2), L64)
-            vh1 = _load3(vx, vy, vz, j1); vh2 = _load3(vx, vy, vz, j2)
-            vc_n, vh1_n, vh2_n, ok = rattle_star2(d1, d2, vc, vh1, vh2, wc, inv_mh1[i], inv_mh2[i])
-            status[i] = ok ? Int32(0) : Int32(2)
-            ok || return nothing
-            vx[ic] = T(vc_n[1]);  vy[ic] = T(vc_n[2]);  vz[ic] = T(vc_n[3])
-            vx[j1] = T(vh1_n[1]); vy[j1] = T(vh1_n[2]); vz[j1] = T(vh1_n[3])
-            vx[j2] = T(vh2_n[1]); vy[j2] = T(vh2_n[2]); vz[j2] = T(vh2_n[3])
-        elseif k == Int32(3)
-            j1 = h1[i]; j2 = h2[i]; j3 = h3[i]
-            d1 = _mic3(rc - _load3(rx, ry, rz, j1), L64)
-            d2 = _mic3(rc - _load3(rx, ry, rz, j2), L64)
-            d3 = _mic3(rc - _load3(rx, ry, rz, j3), L64)
-            vh1 = _load3(vx, vy, vz, j1); vh2 = _load3(vx, vy, vz, j2); vh3 = _load3(vx, vy, vz, j3)
-            vc_n, vh1_n, vh2_n, vh3_n, ok = rattle_star3(d1, d2, d3, vc, vh1, vh2, vh3,
-                                                         wc, inv_mh1[i], inv_mh2[i], inv_mh3[i])
-            status[i] = ok ? Int32(0) : Int32(2)
-            ok || return nothing
-            vx[ic] = T(vc_n[1]);  vy[ic] = T(vc_n[2]);  vz[ic] = T(vc_n[3])
-            vx[j1] = T(vh1_n[1]); vy[j1] = T(vh1_n[2]); vz[j1] = T(vh1_n[3])
-            vx[j2] = T(vh2_n[1]); vy[j2] = T(vh2_n[2]); vz[j2] = T(vh2_n[3])
-            vx[j3] = T(vh3_n[1]); vy[j3] = T(vh3_n[2]); vz[j3] = T(vh3_n[3])
-        else
-            j1 = h1[i]; j2 = h2[i]; j3 = h3[i]; j4 = h4[i]
-            d1 = _mic3(rc - _load3(rx, ry, rz, j1), L64)
-            d2 = _mic3(rc - _load3(rx, ry, rz, j2), L64)
-            d3 = _mic3(rc - _load3(rx, ry, rz, j3), L64)
-            d4 = _mic3(rc - _load3(rx, ry, rz, j4), L64)
-            vh1 = _load3(vx, vy, vz, j1); vh2 = _load3(vx, vy, vz, j2)
-            vh3 = _load3(vx, vy, vz, j3); vh4 = _load3(vx, vy, vz, j4)
-            vc_n, vh1_n, vh2_n, vh3_n, vh4_n, ok = rattle_star4(d1, d2, d3, d4, vc, vh1, vh2, vh3, vh4,
-                                                                wc, inv_mh1[i], inv_mh2[i], inv_mh3[i], inv_mh4[i])
-            status[i] = ok ? Int32(0) : Int32(2)
-            ok || return nothing
-            vx[ic] = T(vc_n[1]);  vy[ic] = T(vc_n[2]);  vz[ic] = T(vc_n[3])
-            vx[j1] = T(vh1_n[1]); vy[j1] = T(vh1_n[2]); vz[j1] = T(vh1_n[3])
-            vx[j2] = T(vh2_n[1]); vy[j2] = T(vh2_n[2]); vz[j2] = T(vh2_n[3])
-            vx[j3] = T(vh3_n[1]); vy[j3] = T(vh3_n[2]); vz[j3] = T(vh3_n[3])
-            vx[j4] = T(vh4_n[1]); vy[j4] = T(vh4_n[2]); vz[j4] = T(vh4_n[3])
-        end
     end
     return nothing
 end
@@ -1974,7 +1792,7 @@ function project_positions!(ws::ConstraintClusterWorkspace{T}, rx, ry, rz, box;
     s = ws.stars
     if s.n > 0
         topo = star_topo(s); dsqs = star_dsq(s); invm = star_invm(s); refs = star_refs(s)
-        unw = Val(unwrapped !== nothing); f64 = Val(CONSTRAINT_F64[] || T === Float64)
+        unw = Val(unwrapped !== nothing); f64 = Val(use_constraint_f64(ws))
         n123 = s.k_offsets[4] - 1
         if n123 > 0
             @cuda threads=STAR_THREADS blocks=cld(n123, STAR_THREADS) _shake_star123_kernel!(
@@ -2014,7 +1832,7 @@ function constrain_positions!(ws::ConstraintClusterWorkspace{T}, rx, ry, rz, vx,
     s = ws.stars
     if s.n > 0
         topo = star_topo(s); dsqs = star_dsq(s); invm = star_invm(s); refs = star_refs(s)
-        unw = Val(unwrapped !== nothing); f64 = Val(CONSTRAINT_F64[] || T === Float64)
+        unw = Val(unwrapped !== nothing); f64 = Val(use_constraint_f64(ws))
         n123 = s.k_offsets[4] - 1
         if n123 > 0
             @cuda threads=STAR_THREADS blocks=cld(n123, STAR_THREADS) _shake_star123_kernel!(
@@ -2046,7 +1864,7 @@ function constrain_velocities!(ws::ConstraintClusterWorkspace{T}, rx, ry, rz, vx
     s = ws.stars
     if s.n > 0
         topo = star_topo(s); invm = star_invm(s); refs = star_refs(s)
-        f64 = Val(CONSTRAINT_F64[] || T === Float64)
+        f64 = Val(use_constraint_f64(ws))
         n123 = s.k_offsets[4] - 1
         if n123 > 0
             @cuda threads=STAR_THREADS blocks=cld(n123, STAR_THREADS) _rattle_star123_kernel!(
