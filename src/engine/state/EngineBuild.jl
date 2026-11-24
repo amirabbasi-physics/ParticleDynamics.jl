@@ -121,6 +121,40 @@ function cap_required(st,cutoff,skin,box;allpairs::Bool=false)
     return NL.device_neighbor_status(ws).required
 end
 
+function _split_custom_sorted_arrays(st::SC.SimulationState, base_real::Tuple, base_int::Tuple, base_mat::Tuple)
+    pot = st.pair_potential
+    pot === nothing && return (), (), ()
+    arrs = SC.sorted_particle_arrays(pot, st)
+    isempty(arrs) && return (), (), ()
+    N = length(st.rx)
+    seen = IdDict{Any,Bool}()
+    for a in (_coords(st)..., _velocities(st)..., _forces(st)..., st.Epot, st.virial_nonbonded, st.tag,
+              base_real..., base_int..., base_mat...)
+        a === nothing || (seen[a] = true)
+    end
+    creal = Any[]; cint = Any[]; cmat = Any[]
+    for a in arrs
+        a === nothing && continue
+        a isa CuArray || throw(ArgumentError("sorted_particle_arrays entries must be CuArrays; got $(typeof(a))"))
+        haskey(seen, a) && continue
+        seen[a] = true
+        if ndims(a) == 1
+            length(a) == N || throw(DimensionMismatch("sorted_particle_arrays vector must have length N=$(N); got $(length(a))"))
+            if eltype(a) <: AbstractFloat
+                push!(creal, a)
+            else
+                push!(cint, a)
+            end
+        elseif ndims(a) == 2
+            size(a, 1) == N || throw(DimensionMismatch("sorted_particle_arrays matrix must have N=$(N) rows; got $(size(a, 1))"))
+            push!(cmat, a)
+        else
+            throw(ArgumentError("sorted_particle_arrays supports 1D and 2D CuArrays; got $(ndims(a))D"))
+        end
+    end
+    return Tuple(creal), Tuple(cint), Tuple(cmat)
+end
+
 """Capture an engine for `st`. With `evaluation=true` the engine only evaluates
 forces outside `step!`: no graphs, no fusion and no spatial sorting (callers such as
 the minimizer keep slot-indexed data), NVE features, and a fingerprint that never
@@ -159,11 +193,15 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
     # Uniform-density estimate; the user's `cap` (scaled to this radius) is a floor.
     cap=max(ceil(Int,1.5*(D==3 ? 4pi/3*reach^3 : pi*reach^2)*density+64),_user_cap(st,reach,D))
     combine=()->SC._combine_virial!(st)
-    shared=(f=_forces(st),energy=st.Epot,virial=st.virial_nonbonded,tags=st.tag,
-        extra_real=(_old_forces(st)...,st.dq,st.dU,st.Ekin,st.virial,st.Epot_accum,st.Ekin_accum,st.virial_accum,
-            (st.sigma_particle===nothing ? () : (st.sigma_particle,))...,(st.charge===nothing ? () : (st.charge,))...,
-            spec_real...,features_sorted_real(features)...),
-        extra_int=(st.typeid,spec_int...,features_sorted_int(features)...),extra_mat=(st.virial_bonded,st.virial_tensor,st.virial_tensor_accum),
+    base_real=(_old_forces(st)...,st.dq,st.dU,st.Ekin,st.virial,st.Epot_accum,st.Ekin_accum,st.virial_accum,
+        (st.sigma_particle===nothing ? () : (st.sigma_particle,))...,(st.charge===nothing ? () : (st.charge,))...,
+        spec_real...,features_sorted_real(features)...)
+    base_int=(st.typeid,spec_int...,features_sorted_int(features)...)
+    base_mat=(st.virial_bonded,st.virial_tensor,st.virial_tensor_accum)
+    c_real,c_int,c_mat=_split_custom_sorted_arrays(st,base_real,base_int,base_mat)
+    shared=(f=_forces(st),energy=st.Epot,virial=st.virial_nonbonded,virial_global=st.virial_global,tags=st.tag,
+        extra_real=(base_real...,c_real...),
+        extra_int=(base_int...,c_int...),extra_mat=(base_mat...,c_mat...),
         slot_of=_topology_map(st)[2])   # sorted bonded states: id → slot, refreshed at every sort
     pc=st.pressure_control
     baro=if evaluation || pc===nothing
@@ -205,13 +243,25 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
         run=nothing; GC.gc(); CUDA.reclaim()
         run=make(target)
     end
+    ext=_ext_feature(run)
+    ext===nothing || (ext.run_ref[]=run)
     # Compile the hook's kernel outside capture (recomputes st.virial; harmless). The
     # staged provider path never combines the virial, so host-force runs have no hook;
     # their first forces (and energies) come from the provider at the current positions.
-    host ? host_force!(_host_feature(run),st,true) : combine()
+    if host
+        if !evaluation
+            host_force!(_host_feature(run),st,true)
+            if ext!==nothing && ext.mode===:additive
+                features_after_force!(run;energy=true)
+                combine()
+            end
+        end
+    else
+        combine()
+    end
     CUDA.synchronize()
     plain,sampled=evaluation ? (nothing,nothing) : capture_graphs(run)
-    event=(evaluation || !(baro isa DeviceCRescale)) ? nothing : capture_event_graph(run)
+    event=(evaluation || host || !(baro isa DeviceCRescale)) ? nothing : capture_event_graph(run)
     sortg=(evaluation || !host_sorted(run)) ? nothing : capture_sort_graph(run)
     status=NL.device_neighbor_status(run.neighbors)
     sync_ordering_state!(run,st)
@@ -226,7 +276,7 @@ workspace is the control block. Its list is built only when a feature reads cont
 rows (collision counting, the vdW cutoff plus the cluster skin)."""
 function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation::Bool=false) where {T}
     N=length(st.rx); box=st.box3
-    eng=SC._cluster_engine!(st)
+    eng=_with_additive_hidden(() -> SC._cluster_engine!(st), st)
     CP.setup!(eng,box)
     pc=st.pressure_control
     baro=if evaluation || pc===nothing
@@ -244,16 +294,17 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
         barostat=baro,dsolver=st.dispersion,dw=st.dispersion===nothing ? nothing : SC.dispersion_weights(st))
     thermostat=_thermostat(st,spec,dt)
     features=make_features(st,spec)
+    host=any(host_forces,features)
     spec_real=thermostat isa Union{LangevinData,BrownianData} ? (thermostat.gamma,thermostat.noise) : ()
     spec_int=thermostat isa CSVRData ? (thermostat.bath_id,) :
         thermostat isa NHCData ? (spec.workspace.particle_bath_id,) : ()
     combine=()->SC._combine_virial!(st)
-    shared=(f=_forces(st),energy=st.Epot,virial=st.virial_nonbonded,tags=st.tag,
+    shared=(f=_forces(st),energy=st.Epot,virial=st.virial_nonbonded,virial_global=st.virial_global,tags=st.tag,
         extra_real=(_old_forces(st)...,st.dq,st.dU,st.Ekin,st.virial,st.Epot_accum,st.Ekin_accum,st.virial_accum,
             spec_real...,features_sorted_real(features)...),
         extra_int=(st.typeid,spec_int...,features_sorted_int(features)...),extra_mat=(st.virial_bonded,st.virial_tensor,st.virial_tensor_accum))
     lj=st.pair_lj
-    keep=any(needs_neighbors,features)   # collision counting: real ELL contact rows
+    keep=any(needs_neighbors,features)   # collision counting / ELL neighbor consumers: real ELL rows
     if keep
         ccut=Float64(st.rcut_pair===nothing ? st.pair_lj.rcut : maximum(Array(st.rcut_pair)))
         cskin=Float64(eng.skin); reach=ccut+cskin; density=N/prod(Float64.(box))
@@ -266,8 +317,10 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
     end
     run=Run(_coords(st),_velocities(st),box;cutoff=lcut,skin=lskin,cap=lcap,dt,mass=st.mass,
         sigma=lj===nothing ? one(T) : lj.σ,epsilon=lj===nothing ? one(T) : lj.ϵ,step=st.step,
-        spatial_reorder=false,rebuild_policy=:displacement,fused=false,shared,sample_hook=combine,
+        spatial_reorder=false,rebuild_policy=:displacement,fused=false,shared,sample_hook=host ? nothing : combine,
         thermostat,features,cluster=backend,allpairs=lap)
+    ext=_ext_feature(run)
+    ext===nothing || (ext.run_ref[]=run)
     # one device box for the run: the cluster list reads the workspace's geometry
     CP.set_engine_geom!(eng,run.neighbors.geom)
     if keep   # first contact rows (grown here if the estimate is short), then the flags
@@ -285,19 +338,27 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
         end
         NL.device_neighbor_status(ws)   # any other latched error throws here, at capture
     end
-    enqueue_force!(run;energy=false)   # first list (sized here) and forces
-    combine()
+    if host
+        if !evaluation
+            host_force!(_host_feature(run),st,true)
+            features_after_force!(run;energy=true)
+            combine()
+        end
+    else
+        enqueue_force!(run;energy=false)   # first list (sized here) and forces
+        combine()
+    end
     CUDA.synchronize()
     plain,sampled=evaluation ? (nothing,nothing) : capture_graphs(run)
-    event=(baro isa DeviceCRescale) ? capture_event_graph(run) : nothing
-    virial=(!evaluation && baro isa DeviceCRescale) ?
+    event=(!evaluation && !host && baro isa DeviceCRescale) ? capture_event_graph(run) : nothing
+    virial=(!evaluation && !host && baro isa DeviceCRescale && st.external_potential===nothing) ?
         (virial_trace_ok(run) ? capture_virial_graph(run) :
          (_crescale_fast_virial_ok(run,st) ? capture_crescale_virial_graph(run) : nothing)) : nothing
-    mc_step=(!evaluation && baro isa DeviceMonteCarloBarostat && _mc_fast_graph_eligible(run,st)) ?
+    mc_step=(!evaluation && !host && baro isa DeviceMonteCarloBarostat && _mc_fast_graph_eligible(run,st)) ?
         capture_mc_step_graph(run) : nothing
     status=NL.device_neighbor_status(run.neighbors)
     fp=evaluation ? _evaluation_fingerprint(st,dt) : _fingerprint(st,dt,spec)
-    fast=(evaluation || !host_scheduled(run)) ? nothing : capture_fast_graph(run)
+    fast=(evaluation || host || !host_scheduled(run)) ? nothing : capture_fast_graph(run)
     tune=(fast===nothing || engine_config().mesh_priority || run.cluster.solver===nothing) ? nothing :
         MeshTune(capture_fast_graph(run;high=true))
     pruneg=fast!==nothing ? capture_known_graph(run,:prune) : nothing
@@ -403,6 +464,7 @@ function _dispose_feature!(f::ConstraintClustersFeature)
 end
 _dispose_feature!(f::OUFeature)=(_safe_free!(f.col); nothing)
 _dispose_feature!(f::BondFeature)=(_safe_free!(f.invalid); nothing)
+_dispose_feature!(f::ExternalPotentialFeature)=(f.run_ref[]=nothing; nothing)
 
 _dispose_thermostat!(::Any)=nothing
 function _dispose_thermostat!(th::LangevinData)

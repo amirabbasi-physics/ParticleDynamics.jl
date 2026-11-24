@@ -55,7 +55,7 @@ to storage slots through `st.tag`.
 """
 function attach_bonded_terms!(st::SimulationState, terms::BondedForces.BondedTerms)
     terms.dim == (_is_3d(st) ? 3 : 2) || throw(ArgumentError("bonded terms dimension does not match the state"))
-    st.external_potential === nothing ||
+    (st.external_potential === nothing || external_force_mode(st.external_potential) === :additive) ||
         error("the attached external potential replaces all force terms; detach it first (detach_external_potential!)")
     for fam in terms.families
         last_atom = isempty(fam.table.offsets) ? 0 : length(fam.table.offsets) - 1

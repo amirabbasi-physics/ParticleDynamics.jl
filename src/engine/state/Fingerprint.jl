@@ -46,16 +46,27 @@ _fingerprint(st,dt)=(map(a->a===nothing ? nothing : pointer(a),_particle_arrays(
      st.constraint_clusters===nothing ? nothing : _cc_use_f64(eltype(st.rx),st.constraint_clusters.workspace)),
     _feature_signature(st))
 
+@inline _array_sig_item(a) = a isa CuArray ? pointer(a) : (a isa AbstractArray ? objectid(a) : a)
+function _pair_potential_sig(st)
+    p = st.pair_potential
+    p === nothing && return nothing
+    data = SC.pair_data(p, st)
+    sarr = SC.sorted_particle_arrays(p, st)
+    return (SC.pair_fingerprint(p), Float64(SC.pair_cutoff(p)),
+            map(_array_sig_item, data), map(_array_sig_item, sarr))
+end
+
 # Everything `engine_supported` inspects besides coefficients: attaching any of
 # these changes the fingerprint and forces a fresh support check.
 _feature_signature(st)=((st.rz===nothing,st.nonbonded_backend,typeof(st.nbh),st.mass_particle===nothing,
     st.bonds===nothing,st.bonding===nothing,st.bonded===nothing,st.charge===nothing,st.electrostatics===nothing,
-    st.dispersion===nothing,st.external_potential===nothing,st.freeze_mask===nothing),
+    st.dispersion===nothing,st.external_potential===nothing,st.pair_potential===nothing,st.freeze_mask===nothing),
     (st.coll_enabled,st.rigid_water===nothing,st.constraint_clusters===nothing,st.rx_unwrap===nothing,st.cluster===nothing,
      st.cluster===nothing ? nothing : objectid(st.cluster),
      st.electrostatics===nothing ? nothing : (objectid(st.electrostatics),st.electrostatics.qtotal),
      st.dispersion===nothing ? nothing : objectid(st.dispersion),
      st.pressure_control===nothing ? nothing : objectid(st.pressure_control),
+     _pair_potential_sig(st),
      objectid(st.lj_exceptions),length(st.lj_exceptions),
      hasproperty(st.nbh,:skin) ? st.nbh.skin : nothing))
 

@@ -211,6 +211,10 @@ mutable struct SimulationState{T<:AbstractFloat}
     lj_exceptions::Vector{Tuple{Int32,Int32,Float64}}
     # Optional general holonomic bond-length ConstraintClusters workspace (`attach_constraint_clusters!`).
     constraint_clusters::Any
+    # Optional user-defined short-range pair potential (`AbstractPairPotential`) on the `:ell` backend.
+    pair_potential::Any
+    # Saved `(nb_kind, pair_lj)` before `attach_pair_potential!` so `detach_pair_potential!` restores cleanly.
+    _pair_potential_prev::Any
 end
 
 """

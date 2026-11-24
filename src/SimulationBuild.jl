@@ -193,7 +193,8 @@ function build_simulation(;N::Int,
                            prune_buffer::Union{Nothing,Real} = nothing,
                            vdw_modifier::Symbol = :none,
                            vdw_switch_distance::Union{Nothing,Real} = nothing,
-                           force_accumulation::Symbol = :float32)
+                           force_accumulation::Symbol = :float32,
+                           pair_potential = nothing)
 
     0 < N < typemax(Int32) || throw(ArgumentError("Simulation particle count must satisfy 0 < N < typemax(Int32)."))
     backend_impl = Backends.normalize_backend(backend)
@@ -213,10 +214,28 @@ function build_simulation(;N::Int,
         error("Unknown precision=$(precision). Use :f32 or :f64")
     end
 
+    if pair_potential !== nothing
+        pair_potential isa AbstractPairPotential ||
+            throw(ArgumentError("pair_potential must subtype AbstractPairPotential; got $(typeof(pair_potential))."))
+        nonbonded_backend === :ell ||
+            throw(ArgumentError("Custom pair_potential requires nonbonded_backend=:ell; got :$(nonbonded_backend)."))
+        vdw_modifier === :none ||
+            throw(ArgumentError("vdw_modifier=:$(vdw_modifier) applies to Lennard-Jones only, not custom pair_potential."))
+        pot_rc = Float64(pair_cutoff(pair_potential))
+        (isfinite(pot_rc) && pot_rc > 0.0) ||
+            throw(ArgumentError("pair_cutoff(pair_potential) must be finite and positive; got $(pot_rc)."))
+    end
+
     epsilonT = T(epsilon)
     sigmaT   = T(sigma)
     requested_cutoff = T(cutoff)
-    nb_cutoff = (nonbonded === :wca) ? (sigmaT * T(WCA_RC_FACTOR)) : requested_cutoff
+    nb_cutoff = if pair_potential !== nothing
+        T(pair_cutoff(pair_potential))
+    elseif nonbonded === :wca
+        sigmaT * T(WCA_RC_FACTOR)
+    else
+        requested_cutoff
+    end
     rcut_factor = sigmaT == zero(T) ? T(1) : nb_cutoff / sigmaT
     list_cutoff = neighbor_cutoff === nothing ? nb_cutoff : max(nb_cutoff, T(neighbor_cutoff))
 
@@ -323,7 +342,10 @@ function build_simulation(;N::Int,
 
     local nb_tag::UInt8
     local srp::Union{Nothing,Definitions.SoftRepulsiveParams{T}}
-    if nonbonded === :lj
+    if pair_potential !== nothing
+        nb_tag = NB_KIND_CUSTOM
+        srp = nothing
+    elseif nonbonded === :lj
         nb_tag = NB_KIND_LJ
         srp = nothing
     elseif nonbonded === :wca
@@ -393,7 +415,8 @@ function build_simulation(;N::Int,
                          charge, nothing, virial_global, virial_global_accum, false,
                          :ell, nothing, nothing,
                          nothing, nothing, nothing, :none, nothing, nothing,
-                         0.0, nothing, nothing, :float32, Tuple{Int32,Int32,Float64}[], nothing)
+                         0.0, nothing, nothing, :float32, Tuple{Int32,Int32,Float64}[], nothing,
+                         pair_potential, nothing)
 
     if D == 2
         st.box2 = (T(box[1]), T(box[2]))
@@ -402,6 +425,7 @@ function build_simulation(;N::Int,
         st.box2 = nothing
         st.box3 = (T(box[1]), T(box[2]), T(box[3]))
     end
+    pair_potential === nothing || _validate_custom_pair_arrays(pair_potential, st)
     force_accumulation in (:float32, :fixed64, :auto) ||
         throw(ArgumentError("force_accumulation must be :float32, :fixed64 or :auto."))
     st.force_accumulation = force_accumulation
