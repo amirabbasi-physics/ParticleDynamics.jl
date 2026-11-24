@@ -294,8 +294,9 @@ end
 @inline function spectral_g(s::TabulatedDispersionSpectral, k::Float64)
     u = k * s.rc
     t = u / s.du
+    !(t >= 0.0) && return spectral_g(s.exact, k)
     j = unsafe_trunc(Int, t)
-    j >= length(s.g) - 1 && return spectral_g(s.exact, k)
+    (j < 0 || j >= length(s.g) - 1) && return spectral_g(s.exact, k)
     θ = t - j; θ2 = θ * θ; θ3 = θ2 * θ
     @inbounds begin
         g0 = Float64(s.g[j + 1]); g1 = Float64(s.g[j + 2])
@@ -303,15 +304,17 @@ end
     end
     g = (2θ3 - 3θ2 + 1) * g0 + (θ3 - 2θ2 + θ) * d0 + (-2θ3 + 3θ2) * g1 + (θ3 - θ2) * d1
     dg_du = ((6θ2 - 6θ) * g0 + (3θ2 - 4θ + 1) * d0 + (-6θ2 + 6θ) * g1 + (3θ2 - 2θ) * d1) / s.du
-    gpk = k > 1e-12 ? (dg_du * s.rc / k) : spectral_g(s.exact, k)[2]
+    gpk = u > 1e-12 ? (dg_du * s.rc / k) : spectral_g(s.exact, k)[2]
     return g, gpk
 end
 
 @inline function spectral_g(s::TabulatedDispersionSpectral, k::Float32)
     rc = Float32(s.rc); du = Float32(s.du); inv_du = 1.0f0 / du
-    t = (k * rc) * inv_du
+    u = k * rc
+    t = u * inv_du
+    !(t >= 0.0f0) && return map(Float32, spectral_g(s.exact, Float64(k)))
     j = unsafe_trunc(Int32, t)
-    j >= Int32(length(s.g) - 1) && return map(Float32, spectral_g(s.exact, Float64(k)))
+    (j < Int32(0) || j >= Int32(length(s.g) - 1)) && return map(Float32, spectral_g(s.exact, Float64(k)))
     θ = t - Float32(j)
     @inbounds begin
         g0 = Float32(s.g[j + Int32(1)]); g1 = Float32(s.g[j + Int32(2)])
@@ -322,14 +325,15 @@ end
     a3 = muladd(-2.0f0, dg, d0 + d1)
     g = muladd(θ, muladd(θ, muladd(θ, a3, a2), d0), g0)
     dg_dθ = muladd(θ, muladd(3.0f0 * θ, a3, 2.0f0 * a2), d0)
-    gpk = k > 1.0f-12 ? ((dg_dθ * inv_du) * rc / k) : Float32(spectral_g(s.exact, Float64(k))[2])
+    gpk = u > 1.0f-6 ? ((dg_dθ * inv_du) * rc / k) : Float32(spectral_g(s.exact, Float64(k))[2])
     return g, gpk
 end
 
 @inline function spectral_g_only(s::FastTabulatedDispersionSpectral32, k::Float32)
     t = k * s.rc_inv_du
+    !(t >= 0.0f0) && return 0.0f0
     j = unsafe_trunc(Int32, t)
-    j >= Int32(length(s.gd) - 1) && return 0.0f0
+    (j < Int32(0) || j >= Int32(length(s.gd) - 1)) && return 0.0f0
     θ = t - Float32(j)
     @inbounds begin
         p0 = s.gd[j + Int32(1)]
@@ -345,8 +349,9 @@ end
 
 @inline function spectral_g(s::FastTabulatedDispersionSpectral32, k::Float32)
     t = k * s.rc_inv_du
+    !(t >= 0.0f0) && return 0.0f0, 0.0f0
     j = unsafe_trunc(Int32, t)
-    j >= Int32(length(s.gd) - 1) && return 0.0f0, 0.0f0
+    (j < Int32(0) || j >= Int32(length(s.gd) - 1)) && return 0.0f0, 0.0f0
     θ = t - Float32(j)
     @inbounds begin
         p0 = s.gd[j + Int32(1)]
@@ -359,7 +364,7 @@ end
     a3 = muladd(-2.0f0, dg, d0 + d1)
     g = muladd(θ, muladd(θ, muladd(θ, a3, a2), d0), g0)
     dg_dθ = muladd(θ, muladd(3.0f0 * θ, a3, 2.0f0 * a2), d0)
-    gpk = k > 1.0f-6 ? ((dg_dθ * s.rc_inv_du) / k) : s.gpk0
+    gpk = (k * s.rc) > 1.0f-6 ? ((dg_dθ * s.rc_inv_du) / k) : s.gpk0
     return g, gpk
 end
 
@@ -368,7 +373,8 @@ function _dispersion_table_kernel!(gt, dgt, exact::ProlateDispersionSpectral, rc
     j > length(gt) && return
     u = (j - 1) * du
     k = u / rc
-    g, gpk = spectral_g(exact, max(k, 1e-12))
+    k_eval = max(u, 1e-12) / rc
+    g, gpk = spectral_g(exact, k_eval)
     @inbounds gt[j] = g
     @inbounds dgt[j] = (gpk * k) / rc
     return
@@ -379,7 +385,8 @@ function _dispersion_table_f32_kernel!(gd, exact::ProlateDispersionSpectral, rc:
     j > length(gd) && return
     u = Float64(j - Int32(1)) * du
     k = u / rc
-    g, gpk = spectral_g(exact, max(k, 1e-12))
+    k_eval = max(u, 1e-12) / rc
+    g, gpk = spectral_g(exact, k_eval)
     dg_du = (gpk * k) / rc
     @inbounds gd[j] = (Float32(g), Float32(dg_du * du))
     return

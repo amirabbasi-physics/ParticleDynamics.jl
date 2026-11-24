@@ -248,7 +248,7 @@ function dispersion_polynomial(split::ES.AbstractDispersionSplit; T::Type=Float3
     etol = energy_tol === nothing ? (T === Float64 ? 1e-11 : 1e-8) : Float64(energy_tol)
     rc2 = rc^2
     rsw = Float64(lb_switch_fraction) * rc
-    inv_dw = 1.0 / max(rc - rsw, 1e-12)
+    inv_dw = 1.0 / max(rc - rsw, 1e-12 * max(rc, floatmin(Float64)))
     s_of(x) = (x + 1.0) * rc2 / 2
     fe(x) = ES.dispersion_long_range_correction(split, s_of(x))[1]
     ff(x) = ES.dispersion_long_range_correction(split, s_of(x))[2]
@@ -360,17 +360,19 @@ end
                             ::Val{SAME_RC}, ::Val{FAST}) where {T,LJK,LJEXCL,COUL,E,DISP,VDWMOD,PREFOLD_C,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC,FAST}
     f = zero(T)
     e = zero(T)
+    pos = r2 > zero(T)
     rinv2 = rinv * rinv
     # Share rinv3 = rinv * rinv2 across LJ (ir6 = rinv3²) and Coulomb (saves 1 FMUL when both active)
     rinv3 = (COUL && FAST && LJK != LJ_NONE) ? (rinv * rinv2) : zero(T)
-    inr_c = (COUL && SAME_RC) ? (r2 < coul.rc2) : false
+    inr_c = (COUL && SAME_RC) ? (pos & (r2 < coul.rc2)) : false
     x_shared = zero(T)
     if LJK != LJ_NONE
         exl = LJEXCL & excluded
-        use = (SAME_RC ? inr_c : (r2 < lrc2)) & !exl
+        use = pos & (SAME_RC ? inr_c : (r2 < lrc2)) & !exl
         ir6 = (COUL && FAST) ? (rinv3 * rinv3) : (rinv2 * rinv2 * rinv2)
         if DISP
-            inr6 = SAME_RC ? inr_c : (r2 < disp.rc2)
+            inr6 = SAME_RC ? (r2 < coul.rc2) : (r2 < disp.rc2)
+            inr6_pos = pos & inr6
             x6 = SAME_RC ? muladd(r2, coul.sx, -one(T)) : muladd(r2, disp.sx, -one(T))
             x_shared = x6
             if (c6m != zero(T)) | (c12 != zero(T)) | (c6 != zero(T))
@@ -378,12 +380,13 @@ end
                 ir8 = ir6 * rinv2
                 f12 = PREFOLD_LJ12 ? (c12 * ir6 * ir8) : (T(12) * c12 * ir6 * ir8)
                 f += ifelse(use, f12, zero(T))
-                f += ifelse(exl, ifelse(inr6, c6m * pf6, T(6) * c6m * ir8),
-                            ifelse(inr6, -c6m * (T(6) * ir8 - pf6), zero(T)))
+                f += ifelse(exl, ifelse(inr6, c6m * pf6, ifelse(pos, T(6) * c6m * ir8, zero(T))),
+                            ifelse(inr6_pos, -c6m * (T(6) * ir8 - pf6), zero(T)))
                 if E
                     pe6 = poly_eval(disp, disp.pe, x6, Val(FAST))
                     e += ifelse(use, c12 * ir6 * ir6 - esh, zero(T))
-                    e += ifelse(exl, ifelse(inr6, c6m * pe6, c6m * ir6), ifelse(inr6, -c6m * (ir6 - pe6), zero(T)))
+                    e += ifelse(exl, ifelse(inr6, c6m * pe6, ifelse(pos, c6m * ir6, zero(T))),
+                                ifelse(inr6_pos, -c6m * (ir6 - pe6), zero(T)))
                 end
                 if LJK != LJ_SEPARABLE && LJK != LJ_UNIFORM
                     dc6 = c6 - c6m
@@ -395,8 +398,8 @@ end
                         dsw = T(-30) * t2 * om * om * disp.inv_dw
                         u0_dc = -dc6 * ir6
                         f0_dc = -T(6) * dc6 * ir8
-                        f += ifelse(use & inr6, sw * f0_dc - (dsw * rinv) * u0_dc, zero(T))
-                        E && (e += ifelse(use & inr6, sw * u0_dc, zero(T)))
+                        f += ifelse(use & inr6_pos, sw * f0_dc - (dsw * rinv) * u0_dc, zero(T))
+                        E && (e += ifelse(use & inr6_pos, sw * u0_dc, zero(T)))
                     end
                 end
             end
@@ -436,24 +439,22 @@ end
         end
     end
     if COUL
-        inr = SAME_RC ? inr_c : (r2 < coul.rc2)
+        inr = r2 < coul.rc2
+        inr_pos = pos & inr
         x = (DISP && SAME_RC && LJK != LJ_NONE) ? x_shared : muladd(r2, coul.sx, -one(T))
         pf = poly_eval(coul, coul.pf, x, Val(FAST))
         r3 = (FAST && LJK != LJ_NONE) ? rinv3 : (rinv * rinv2)
         fx = FAST ?
-             ifelse(inr, ifelse(excluded, -pf, r3 - pf),
-                    ifelse(excluded & coul.has_mesh, -r3, zero(T))) :
-             ifelse(excluded, ifelse(inr, -pf, ifelse(coul.has_mesh, -r3, zero(T))),
-                    ifelse(inr, r3 - pf, zero(T)))
+             ifelse(excluded, ifelse(inr, -pf, ifelse(coul.has_mesh & pos, -r3, zero(T))),
+                    ifelse(inr_pos, r3 - pf, zero(T))) :
+             ifelse(excluded, ifelse(inr, -pf, ifelse(coul.has_mesh & pos, -r3, zero(T))),
+                    ifelse(inr_pos, r3 - pf, zero(T)))
         cq = PREFOLD_C ? qq : (coul.C * qq)
         f = muladd(cq, fx, f)
         if E
             pe = poly_eval(coul, coul.pe, x, Val(FAST))
-            ex = FAST ?
-                 ifelse(inr, ifelse(excluded, pe, rinv + pe - coul.eshift),
-                        ifelse(excluded & coul.has_mesh, -rinv, zero(T))) :
-                 ifelse(excluded, ifelse(inr, pe, ifelse(coul.has_mesh, -rinv, zero(T))),
-                        ifelse(inr, rinv + pe - coul.eshift, zero(T)))
+            ex = ifelse(excluded, ifelse(inr, pe, ifelse(coul.has_mesh & pos, -rinv, zero(T))),
+                        ifelse(inr_pos, rinv + pe - coul.eshift, zero(T)))
             e = muladd(cq, ex, e)
         end
     end
@@ -470,6 +471,7 @@ end
                                   c6m::T, ljsw::LJClusterSwitch{T,VDWMOD},
                                   ::Val{PREFOLD_C}, ::Val{PREFOLD_LJ6}, ::Val{PREFOLD_LJ12},
                                   ::Val{SAME_RC}, ::Val{FAST}) where {T,LJK,COUL,DISP,VDWMOD,PREFOLD_C,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC,FAST}
+    r2 > zero(T) || return zero(T)
     f = zero(T)
     rinv2 = rinv * rinv
     rinv3 = (COUL && FAST && LJK != LJ_NONE) ? (rinv * rinv2) : zero(T)
@@ -541,6 +543,7 @@ end
                                      c6m::T, ljsw::LJClusterSwitch{T,VDWMOD},
                                      ::Val{PREFOLD_LJ6}, ::Val{PREFOLD_LJ12},
                                      ::Val{SAME_RC}, ::Val{FAST}, ::Val{E}) where {T,LJK,COUL,DISP,VDWMOD,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC,FAST,E}
+    r2 > zero(T) || return zero(T), zero(T)
     f = zero(T)
     en = zero(T)
     if DISP
@@ -665,6 +668,10 @@ function detect_lb_table(sigma::AbstractMatrix, epsilon::AbstractMatrix, rcut::A
         sig_d[a] = sa
         eps_d[a] = ea
     end
+    eps_max = maximum(eps_d; init=0.0)
+    sig_max = maximum(sig_d; init=0.0)
+    eps_atol = 1e-12 * eps_max
+    sig_atol = 1e-12 * sig_max
     rc_u = -1.0
     @inbounds for a in 1:n, b in 1:n
         eab = Float64(epsilon[a, b])
@@ -676,12 +683,12 @@ function detect_lb_table(sigma::AbstractMatrix, epsilon::AbstractMatrix, rcut::A
         else
             e_exp = sqrt(eps_d[a] * eps_d[b])
             s_exp = 0.5 * (sig_d[a] + sig_d[b])
-            isapprox(eab, e_exp; rtol=rtol, atol=1e-12) || return nothing
-            isapprox(sab, s_exp; rtol=rtol, atol=1e-12) || return nothing
+            isapprox(eab, e_exp; rtol=rtol, atol=eps_atol) || return nothing
+            isapprox(sab, s_exp; rtol=rtol, atol=sig_atol) || return nothing
             if rc_u < 0.0
                 rc_u = rab
             else
-                isapprox(rab, rc_u; rtol=rtol, atol=1e-12) || return nothing
+                isapprox(rab, rc_u; rtol=rtol, atol=1e-12 * rc_u) || return nothing
             end
         end
     end
@@ -698,10 +705,14 @@ function _detect_lb_from_table(table, n::Int; T::Type=Float32, rtol::Real=(T ===
     (n > 0 && n <= MAX_LB_TYPES && length(table) == n * n) || return nothing
     sig_d = Vector{Float64}(undef, n)
     eps_d = Vector{Float64}(undef, n)
+    c6_max = 0.0
+    c12_max = 0.0
     @inbounds for a in 1:n
         c6a, c12a, _, _ = table[(a - 1) * n + a]
         c6f = Float64(c6a); c12f = Float64(c12a)
         (isfinite(c6f) && isfinite(c12f) && c6f >= 0.0 && c12f >= 0.0) || return nothing
+        c6f > c6_max && (c6_max = c6f)
+        c12f > c12_max && (c12_max = c12f)
         if c6f == 0.0 && c12f == 0.0
             sig_d[a] = 0.0
             eps_d[a] = 0.0
@@ -712,6 +723,8 @@ function _detect_lb_from_table(table, n::Int; T::Type=Float32, rtol::Real=(T ===
             return nothing
         end
     end
+    c6_atol = 1e-12 * c6_max
+    c12_atol = 1e-12 * c12_max
     rc2_u = -1.0
     any_shift = false
     @inbounds for a in 1:n, b in 1:n
@@ -726,12 +739,12 @@ function _detect_lb_from_table(table, n::Int; T::Type=Float32, rtol::Real=(T ===
             e4 = 4.0 * sqrt(eps_d[a] * eps_d[b])
             c6_exp = e4 * s6
             c12_exp = c6_exp * s6
-            isapprox(c6f, c6_exp; rtol=rtol, atol=1e-12) || return nothing
-            isapprox(c12f, c12_exp; rtol=rtol, atol=1e-12) || return nothing
+            isapprox(c6f, c6_exp; rtol=rtol, atol=c6_atol) || return nothing
+            isapprox(c12f, c12_exp; rtol=rtol, atol=c12_atol) || return nothing
             if rc2_u < 0.0
                 rc2_u = rc2f
             else
-                isapprox(rc2f, rc2_u; rtol=rtol, atol=1e-12) || return nothing
+                isapprox(rc2f, rc2_u; rtol=rtol, atol=1e-12 * rc2_u) || return nothing
             end
             eshf != 0.0 && (any_shift = true)
         end
@@ -740,10 +753,12 @@ function _detect_lb_from_table(table, n::Int; T::Type=Float32, rtol::Real=(T ===
     if any_shift
         rc2_final > 0.0 || return nothing
         irc6_f = 1.0 / rc2_final^3
+        esh_max = max(c12_max * irc6_f * irc6_f, c6_max * irc6_f)
+        esh_atol = 1e-12 * esh_max
         @inbounds for a in 1:n, b in 1:n
             c6, c12, _, esh = table[(a - 1) * n + b]
             esh_exp = (Float64(c12) * irc6_f - Float64(c6)) * irc6_f
-            isapprox(Float64(esh), esh_exp; rtol=rtol, atol=1e-12) || return nothing
+            isapprox(Float64(esh), esh_exp; rtol=rtol, atol=esh_atol) || return nothing
         end
     end
     params = Vector{NTuple{2,T}}(undef, n)

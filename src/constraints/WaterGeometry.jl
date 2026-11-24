@@ -24,9 +24,12 @@ end
     scale2 = _dot3(a, a) * _dot3(b, b) * _dot3(c, c)
     if T === Float64
         tol2 = (16.0 * eps(Float64))^2
-        ok = isfinite(det) && isfinite(scale2) && (det * det > tol2 * scale2)
+        ok = isfinite(det) && isfinite(scale2) &&
+             ((scale2 > 1e-250 && scale2 < 1e250) ? (det * det > tol2 * scale2) :
+              (abs(det) > 16.0 * eps(Float64) * sqrt(_dot3(a, a)) * sqrt(_dot3(b, b)) * sqrt(_dot3(c, c))))
     else
-        scale = sqrt(scale2)
+        scale = (scale2 > 1f-30 && scale2 < 1f30) ? sqrt(scale2) :
+                (sqrt(_dot3(a, a)) * sqrt(_dot3(b, b)) * sqrt(_dot3(c, c)))
         ok = isfinite(det) && isfinite(scale) && abs(det) > 16eps(T) * scale
     end
     ok || return SVector{3,T}(zero(T), zero(T), zero(T)), false
@@ -231,11 +234,17 @@ machine precision without trig calls or iteration. Returns `(positions, success)
     ra = 2.0 * fB * h
     rb = fA * h
 
+    oh2 = lengths2[1]
+    oh4 = oh2 * oh2
+    zn2_min = max(1e-24 * oh4, floatmin(Float64))
+    xn2_min = max(1e-24 * ra * ra, floatmin(Float64))
+    D_min = max(1e-24 * oh4, floatmin(Float64))
+
     b0a = b0 - a0
     c0a = c0 - a0
     zvec = _cross3(b0a, c0a)
     zn2 = _dot3(zvec, zvec)
-    (isfinite(zn2) && zn2 > 1e-24) || return trial, false
+    (isfinite(zn2) && zn2 > zn2_min) || return trial, false
     ez = zvec * inv(sqrt(zn2))
 
     d0 = fA * a1 + fB * (b1 + c1)
@@ -245,7 +254,7 @@ machine precision without trig calls or iteration. Returns `(positions, success)
 
     xvec = _cross3(a1p, ez)
     xn2 = _dot3(xvec, xvec)
-    (isfinite(xn2) && xn2 > 1e-24) || return trial, false
+    (isfinite(xn2) && xn2 > xn2_min) || return trial, false
     ex = xvec * inv(sqrt(xn2))
     ey = _cross3(ez, ex)
 
@@ -280,7 +289,7 @@ machine precision without trig calls or iteration. Returns `(positions, success)
 
     D = alpha * alpha + beta * beta
     S2 = D - gamma * gamma
-    (isfinite(D) && isfinite(S2) && D > 1e-24 && S2 >= 0.0) || return trial, false
+    (isfinite(D) && isfinite(S2) && D > D_min && S2 >= 0.0) || return trial, false
     S = sqrt(S2)
     invD = inv(D)
     sth = (alpha * gamma - beta * S) * invD
@@ -384,6 +393,9 @@ masses are uniform; falls back to general `rattle_water` otherwise.
 # Exact 53-bit IEEE Float64 rsqrt and inv seeded from Float32 hardware SFU + 2 Newton steps.
 # Pure Julia (identical on CPU and GPU); avoids ~30-op software FP64 div/sqrt on SM 86.
 @inline function _fast_rsqrt64(x::Float64)
+    if !(1e-35 < x < 1e35)
+        return inv(sqrt(x))
+    end
     y = Float64(inv(sqrt(Float32(x))))
     h = 0.5 * x
     y = y * muladd(-h, y * y, 1.5)
@@ -392,6 +404,10 @@ masses are uniform; falls back to general `rattle_water` otherwise.
 end
 
 @inline function _fast_inv64(x::Float64)
+    ax = abs(x)
+    if !(1e-35 < ax < 1e35)
+        return inv(x)
+    end
     y = Float64(inv(Float32(x)))
     y = y * muladd(-x, y, 2.0)
     y = y * muladd(-x, y, 2.0)
@@ -442,6 +458,11 @@ end
     end
     rc = sc.rc
     inv_2rc = sc.inv_2rc
+    oh2 = rc * rc + sc.h * sc.h
+    oh4 = oh2 * oh2
+    zn2_min = max(1e-24 * oh4, floatmin(Float64))
+    xn2_min = max(1e-24 * ra * ra, floatmin(Float64))
+    D_min = max(1e-24 * oh4, floatmin(Float64))
 
     a0, b0, c0 = old
     a1, b1, c1 = trial
@@ -449,7 +470,7 @@ end
     c0a = c0 - a0
     zvec = _cross3(b0a, c0a)
     zn2 = _dot3(zvec, zvec)
-    (isfinite(zn2) && zn2 > 1e-24) || return trial, false
+    (isfinite(zn2) && zn2 > zn2_min) || return trial, false
     ez = zvec * _fast_rsqrt64(zn2)
 
     d0 = fA * a1 + fB * (b1 + c1)
@@ -459,7 +480,7 @@ end
 
     xvec = _cross3(a1p, ez)
     xn2 = _dot3(xvec, xvec)
-    (isfinite(xn2) && xn2 > 1e-24) || return trial, false
+    (isfinite(xn2) && xn2 > xn2_min) || return trial, false
     ex = xvec * _fast_rsqrt64(xn2)
     ey = _cross3(ez, ex)
 
@@ -495,8 +516,8 @@ end
 
     D = muladd(alpha, alpha, beta * beta)
     S2 = muladd(-gamma, gamma, D)
-    (isfinite(D) && isfinite(S2) && D > 1e-24 && S2 >= 0.0) || return trial, false
-    S = S2 > 1e-30 ? (S2 * _fast_rsqrt64(S2)) : sqrt(S2)
+    (isfinite(D) && isfinite(S2) && D > D_min && S2 >= 0.0) || return trial, false
+    S = (S2 > 1e-30 * oh4 && 1e-35 < S2 < 1e35) ? (S2 * _fast_rsqrt64(S2)) : sqrt(S2)
     invD = _fast_inv64(D)
     sth = (alpha * gamma - beta * S) * invD
     cth = (beta * gamma + alpha * S) * invD
@@ -577,6 +598,12 @@ end
     end
     rc = Float32(sc.rc)
     inv_2rc = Float32(sc.inv_2rc)
+    h32 = Float32(sc.h)
+    oh2 = rc * rc + h32 * h32
+    oh4 = oh2 * oh2
+    zn2_min = max(1f-12 * oh4, floatmin(Float32))
+    xn2_min = max(1f-12 * ra * ra, floatmin(Float32))
+    D_min = max(1f-12 * oh4, floatmin(Float32))
 
     a0, b0, c0 = old
     a1, b1, c1 = trial
@@ -584,7 +611,7 @@ end
     c0a = c0 - a0
     zvec = _cross3(b0a, c0a)
     zn2 = _dot3(zvec, zvec)
-    (isfinite(zn2) && zn2 > 1f-12) || return trial, false
+    (isfinite(zn2) && zn2 > zn2_min) || return trial, false
     ez = zvec * inv(sqrt(zn2))
 
     d0 = fA * a1 + fB * (b1 + c1)
@@ -594,7 +621,7 @@ end
 
     xvec = _cross3(a1p, ez)
     xn2 = _dot3(xvec, xvec)
-    (isfinite(xn2) && xn2 > 1f-12) || return trial, false
+    (isfinite(xn2) && xn2 > xn2_min) || return trial, false
     ex = xvec * inv(sqrt(xn2))
     ey = _cross3(ez, ex)
 
@@ -630,7 +657,7 @@ end
 
     D = alpha * alpha + beta * beta
     S2 = muladd(alpha, alpha, (beta - gamma) * (beta + gamma))
-    (isfinite(D) && isfinite(S2) && D > 1f-12 && S2 >= 0.0f0) || return trial, false
+    (isfinite(D) && isfinite(S2) && D > D_min && S2 >= 0.0f0) || return trial, false
     S = sqrt(S2)
     invD = inv(D)
     sth = (alpha * gamma - beta * S) * invD
@@ -778,13 +805,21 @@ end
 @inline function settle_water_df64(old::NTuple{3,SVector{3,FloatFloat}},
                                    trial::NTuple{3,SVector{3,FloatFloat}},
                                    sc_df::SettleDF64)
+    h_hi = sc_df.ra.hi + sc_df.rb.hi
+    oh2_hi = sc_df.rc.hi * sc_df.rc.hi + h_hi * h_hi
+    oh4_hi = oh2_hi * oh2_hi
+    ra2_hi = sc_df.ra.hi * sc_df.ra.hi
+    zn2_min = max(1.0f-24 * oh4_hi, floatmin(Float32))
+    xn2_min = max(1.0f-24 * ra2_hi, floatmin(Float32))
+    D_min = max(1.0f-24 * oh4_hi, floatmin(Float32))
+
     a0, b0, c0 = old
     a1, b1, c1 = trial
     b0a = b0 - a0
     c0a = c0 - a0
     zvec = _cross3(b0a, c0a)
     zn2 = _dot3(zvec, zvec)
-    (isfinite(zn2) && zn2 > 1.0f-24) || return trial, false
+    (isfinite(zn2) && zn2 > zn2_min) || return trial, false
     ez = zvec * rsqrt(zn2)
 
     d0 = sc_df.fA * a1 + sc_df.fB * (b1 + c1)
@@ -794,7 +829,7 @@ end
 
     xvec = _cross3(a1p, ez)
     xn2 = _dot3(xvec, xvec)
-    (isfinite(xn2) && xn2 > 1.0f-24) || return trial, false
+    (isfinite(xn2) && xn2 > xn2_min) || return trial, false
     ex = xvec * rsqrt(xn2)
     ey = _cross3(ez, ex)
 
@@ -830,7 +865,7 @@ end
 
     D = alpha * alpha + beta * beta
     S2 = alpha * alpha + (beta - gamma) * (beta + gamma)
-    (isfinite(D) && isfinite(S2) && D > 1.0f-24 && S2 >= 0.0f0) || return trial, false
+    (isfinite(D) && isfinite(S2) && D > D_min && S2 >= 0.0f0) || return trial, false
     S = sqrt(S2)
     invD = inv(D)
     sth = (alpha * gamma - beta * S) * invD
@@ -932,16 +967,21 @@ end
     x0pz = oz - sc_df.fB * (b0z + c0z)
 
     # Orthonormal frame (ex, ey, ez); ey is discarded after projections to free 6 registers.
+    h_hi = sc_df.ra.hi + sc_df.rb.hi
+    oh2_hi = sc_df.rc.hi * sc_df.rc.hi + h_hi * h_hi
+    oh4_hi = oh2_hi * oh2_hi
+    zn2_min = max(1.0f-24 * oh4_hi, floatmin(Float32))
+    xn2_min = max(1.0f-24 * (sc_df.ra.hi * sc_df.ra.hi), floatmin(Float32))
     zvx, zvy, zvz = ff_cross3(b0x, b0y, b0z, c0x, c0y, c0z)
     zn2 = ff_dot3(zvx, zvy, zvz, zvx, zvy, zvz)
-    ok_zn = isfinite(zn2) & (zn2 > 1.0f-24)
+    ok_zn = isfinite(zn2) & (zn2 > zn2_min)
     izn = rsqrt(ok_zn ? zn2 : ff1)
     ezx = zvx * izn; ezy = zvy * izn; ezz = zvz * izn
 
     a1px, a1py, a1pz = shfl_ff3(x1px, x1py, x1pz, L0)
     xvx, xvy, xvz = ff_cross3(a1px, a1py, a1pz, ezx, ezy, ezz)
     xn2 = ff_dot3(xvx, xvy, xvz, xvx, xvy, xvz)
-    ok_xn = isfinite(xn2) & (xn2 > 1.0f-24)
+    ok_xn = isfinite(xn2) & (xn2 > xn2_min)
     ixn = rsqrt(ok_xn ? xn2 : ff1)
     exx = xvx * ixn; exy = xvy * ixn; exz = xvz * ixn
 
@@ -990,7 +1030,7 @@ end
     a2 = alpha * alpha
     D = a2 + beta * beta
     S2 = a2 + (beta - gamma) * (beta + gamma)
-    ok_DS = isfinite(D) & isfinite(S2) & (D > 1.0f-24) & (S2 >= 0.0f0)
+    ok_DS = isfinite(D) & isfinite(S2) & (D > zn2_min) & (S2 >= 0.0f0)
     S = sqrt(ok_DS ? S2 : ff0)
     invD = inv(ok_DS ? D : ff1)
     sth = ff_mul_sub2(alpha, gamma, beta, S) * invD
@@ -1107,11 +1147,17 @@ end
     x0py = fma(-fB, b0y + c0y, oy)
     x0pz = fma(-fB, b0z + c0z, oz)
 
+    h_hi = sc_df.ra.hi + sc_df.rb.hi
+    oh2_hi = sc_df.rc.hi * sc_df.rc.hi + h_hi * h_hi
+    oh4_hi = oh2_hi * oh2_hi
+    zn2_min = max(1.0f-12 * oh4_hi, floatmin(Float32))
+    xn2_min = max(1.0f-12 * (sc_df.ra.hi * sc_df.ra.hi), floatmin(Float32))
+
     zvx = fma(b0y, c0z, -b0z * c0y)
     zvy = fma(b0z, c0x, -b0x * c0z)
     zvz = fma(b0x, c0y, -b0y * c0x)
     zn2 = fma(zvx, zvx, fma(zvy, zvy, zvz * zvz))
-    ok_zn = isfinite(zn2) & (zn2 > 1.0f-12)
+    ok_zn = isfinite(zn2) & (zn2 > zn2_min)
     izn = _rsqrt_f32_nr(ok_zn ? zn2 : 1.0f0)
     ezx = zvx * izn; ezy = zvy * izn; ezz = zvz * izn
 
@@ -1122,7 +1168,7 @@ end
     xvy = fma(a1pz, ezx, -a1px * ezz)
     xvz = fma(a1px, ezy, -a1py * ezx)
     xn2 = fma(xvx, xvx, fma(xvy, xvy, xvz * xvz))
-    ok_xn = isfinite(xn2) & (xn2 > 1.0f-12)
+    ok_xn = isfinite(xn2) & (xn2 > xn2_min)
     ixn = _rsqrt_f32_nr(ok_xn ? xn2 : 1.0f0)
     exx = xvx * ixn; exy = xvy * ixn; exz = xvz * ixn
 
@@ -1171,7 +1217,7 @@ end
     a2 = alpha * alpha
     D = fma(beta, beta, a2)
     S2 = fma(beta - gamma, beta + gamma, a2)
-    ok_DS = isfinite(D) & isfinite(S2) & (D > 1.0f-12) & (S2 >= 0.0f0)
+    ok_DS = isfinite(D) & isfinite(S2) & (D > zn2_min) & (S2 >= 0.0f0)
     S = Base.sqrt_llvm(ok_DS ? S2 : 0.0f0)
     invD = inv(ok_DS ? D : 1.0f0)
     sth = fma(alpha, gamma, -beta * S) * invD

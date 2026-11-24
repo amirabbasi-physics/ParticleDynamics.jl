@@ -56,32 +56,32 @@ function _remove_com_drift!(backend::Backends.AbstractBackend,
     return nothing
 end
 
-function _remove_com_drift!(::Backends.AbstractBackend,
+function _remove_com_drift!(backend::Backends.AbstractBackend,
                             vx::CuArray{T,1},
                             vy::CuArray{T,1},
                             mass_particle::CuArray{T,1}) where {T<:AbstractFloat}
-    Mtot = T(CUDA.sum(mass_particle))
+    Mtot = Backends.sum_elements(backend, mass_particle)
     Mtot > zero(T) || return nothing
-    Vx = T(CUDA.sum(vx .* mass_particle) / Mtot)
-    Vy = T(CUDA.sum(vy .* mass_particle) / Mtot)
-    @. vx = vx - Vx
-    @. vy = vy - Vy
+    Vx = Backends.sum_elements(backend, vx .* mass_particle) / Mtot
+    Vy = Backends.sum_elements(backend, vy .* mass_particle) / Mtot
+    @. vx = ifelse(mass_particle > zero(T), vx - Vx, vx)
+    @. vy = ifelse(mass_particle > zero(T), vy - Vy, vy)
     return nothing
 end
 
-function _remove_com_drift!(::Backends.AbstractBackend,
+function _remove_com_drift!(backend::Backends.AbstractBackend,
                             vx::CuArray{T,1},
                             vy::CuArray{T,1},
                             vz::CuArray{T,1},
                             mass_particle::CuArray{T,1}) where {T<:AbstractFloat}
-    Mtot = T(CUDA.sum(mass_particle))
+    Mtot = Backends.sum_elements(backend, mass_particle)
     Mtot > zero(T) || return nothing
-    Vx = T(CUDA.sum(vx .* mass_particle) / Mtot)
-    Vy = T(CUDA.sum(vy .* mass_particle) / Mtot)
-    Vz = T(CUDA.sum(vz .* mass_particle) / Mtot)
-    @. vx = vx - Vx
-    @. vy = vy - Vy
-    @. vz = vz - Vz
+    Vx = Backends.sum_elements(backend, vx .* mass_particle) / Mtot
+    Vy = Backends.sum_elements(backend, vy .* mass_particle) / Mtot
+    Vz = Backends.sum_elements(backend, vz .* mass_particle) / Mtot
+    @. vx = ifelse(mass_particle > zero(T), vx - Vx, vx)
+    @. vy = ifelse(mass_particle > zero(T), vy - Vy, vy)
+    @. vz = ifelse(mass_particle > zero(T), vz - Vz, vz)
     return nothing
 end
 
@@ -177,7 +177,7 @@ function build_simulation(;N::Int,
                            noise_corr_time::Union{AbstractVector{<:Real},Real,Nothing}=nothing,
                            dt::Real=0.001,
                            mass::Union{AbstractVector{<:Real},Real}=1,
-                           bonds::Union{Nothing,Vector{Tuple{Int32,Int32}}}=nothing,
+                           bonds::Union{Nothing,AbstractVector{<:Tuple{<:Integer,<:Integer}}}=nothing,
                            bonding::Union{Nothing,Definitions.BondPotential}=nothing,
                            nonbonded::Symbol = :lj,
                            softrep_params::Union{Nothing,Definitions.SoftRepulsiveParams{<:Real}}=nothing,
@@ -203,6 +203,7 @@ function build_simulation(;N::Int,
     # on CUDA-specific kernels in neighbor, force, and integrator code.
 
     D = length(box)
+    D in (2, 3) || throw(ArgumentError("box must have length 2 or 3; got length $(D)."))
 
     if precision == :f32
         T = Float32
@@ -274,16 +275,24 @@ function build_simulation(;N::Int,
 
     typeid = Backends.fill_vector(backend_impl, Int32(1), N)
 
-    if use_neighborlist
+    boxT = D == 2 ? (T(box[1]), T(box[2])) : (T(box[1]), T(box[2]), T(box[3]))
+    rlist_f = Float64(list_cutoff) + Float64(skin)
+    min_box_f = minimum(Float64.(boxT))
+    # Small boxes with fewer than 3 cell-widths per side cannot build a dense cell list,
+    # but remain valid for `:cluster` (which requires 2*rc < L and clamps skin) and for
+    # all-pairs (2*(rc+skin) <= L). Avoid failing prematurely in dense-cell allocation.
+    small_box_allpairs = (min_box_f < 3.0 * rlist_f) &&
+                         (nonbonded_backend === :cluster || min_box_f >= 2.0 * rlist_f)
+    if use_neighborlist && !small_box_allpairs
         # Coordinates are filled by the caller/workflow after allocation. Building
         # against zeros here is quadratic and can overflow before initialization.
         # First force evaluation (or explicit update) builds the actual rows.
-        nbh = NeighborLists._alloc_neighbor_matrix(T, N, D, T.(box), list_cutoff, T(skin), cap)
+        nbh = NeighborLists._alloc_neighbor_matrix(T, N, D, boxT, list_cutoff, T(skin), cap)
     else
         if D == 2
-            nbh = NeighborLists.build_neighbors_allpairs!(rx, ry; box=(T(box[1]), T(box[2])), cutoff=list_cutoff, cap, skin=T(skin))
+            nbh = NeighborLists.build_neighbors_allpairs!(rx, ry; box=boxT, cutoff=list_cutoff, cap, skin=T(skin))
         else
-            nbh = NeighborLists.build_neighbors_allpairs!(rx, ry, rz; box=(T(box[1]), T(box[2]), T(box[3])), cutoff=list_cutoff, cap, skin=T(skin))
+            nbh = NeighborLists.build_neighbors_allpairs!(rx, ry, rz; box=boxT, cutoff=list_cutoff, cap, skin=T(skin))
         end
     end
 
@@ -322,7 +331,9 @@ function build_simulation(;N::Int,
         srp = nothing
     elseif nonbonded === :soft_repulsive || nonbonded === :softrep || nonbonded === :soft
         nb_tag = NB_KIND_SOFTREP
-        srp = softrep_params === nothing ? Definitions.SoftRepulsiveParams{T}(epsilonT, sigmaT) : softrep_params
+        srp = softrep_params === nothing ?
+            Definitions.SoftRepulsiveParams{T}(epsilonT, sigmaT) :
+            Definitions.SoftRepulsiveParams{T}(T(softrep_params.ϵ), T(softrep_params.σ))
     elseif nonbonded === :none
         nb_tag = NB_KIND_NONE
         srp = nothing
@@ -349,7 +360,7 @@ function build_simulation(;N::Int,
             p = (bonding::Definitions.FENEBond).params
             bond_spec = Definitions.FENEBond{T}(Definitions.FENEParams{T}(T(p.k), T(p.R0)))
         else
-            bond_spec = nothing
+            throw(ArgumentError("Unsupported BondPotential subtype $(typeof(bonding)); expected HarmonicBond or FENEBond."))
         end
     else
         bond_spec = nothing

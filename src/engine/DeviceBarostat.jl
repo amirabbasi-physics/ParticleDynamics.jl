@@ -33,11 +33,13 @@ const _BARO_S = 2        # scale factor of the last event
 const _BARO_EVENTS = 3   # events so far
 const _BARO_P = 4        # last instantaneous pressure (molecular)
 const _BARO_DV = 5       # accumulated volume change
-const _BARO_REF = 6      # 6:8 box lengths at the last host setup (grid validity)
-const _BARO_LEN = 8
+const _BARO_REF = 6       # 6:8 box lengths at the last host setup (grid validity)
+const _BARO_NEED_GRID = 9 # 1.0 when shrinkage past GEOMETRY_SHRINK requires host grid re-center
+const _BARO_LEN = 9
 const _BARO_STREAM = UInt32(0x50524553)   # Philox stream of the barostat ("PRES")
-const DN_BAROSTAT_ERROR = Int64(-31)      # latched: nonpositive volume or grid limit exceeded
+const DN_BAROSTAT_ERROR = Int64(-31)      # latched: nonpositive or nonfinite volume
 const DN_MC_FALLBACK = Int64(-32)         # latched: async MC fast path hit need_grid / large move / domain reject
+const DN_CRESCALE_FALLBACK = Int64(-33)   # latched: C-rescale box shrank past GEOMETRY_SHRINK * L_ref
 
 function _precompute_water_f23(::Type{T}, inverse_masses) where {T}
     him = Array(inverse_masses)
@@ -304,18 +306,46 @@ function _baro_event_kernel!(buf, geom, vglobal, state, P0::Float64, kT::Float64
         R, _ = _box_muller(_open01(Float64, w0, w1), (Float64(w2) + 0.5) * 2.0^-32)
         lam2 = lam + h * drift + sqrt(h) * amp * R
         s = lam2 > 0 ? cbrt(lam2 * lam2 / V) : -1.0
-        # the cluster grid covers boxes down to `shrink` × the box of its host setup
-        ok = isfinite(s) && s > 0 && s * L1 >= shrink * buf[_BARO_REF] && s * L2 >= shrink * buf[_BARO_REF + 1] &&
-             s * L3 >= shrink * buf[_BARO_REF + 2]
-        if !ok
-            state[NL.DN_ERROR] == 0 && (state[NL.DN_ERROR] = DN_BAROSTAT_ERROR)
-            s = 1.0
+        T1 = T(s * L1); T2 = T(s * L2); T3 = T(s * L3)
+        L1n = Float64(T1); L2n = Float64(T2); L3n = Float64(T3)
+        valid_vol = isfinite(s) && s > 0.0 && isfinite(L1n) && isfinite(L2n) && isfinite(L3n) &&
+                    L1n > 0.0 && L2n > 0.0 && L3n > 0.0
+        if !valid_vol
+            if state[NL.DN_ERROR] == Int64(0)
+                state[NL.DN_ERROR] = DN_BAROSTAT_ERROR
+                state[NL.DN_VALID] = Int64(0)
+            end
+            buf[_BARO_S] = 1.0
+            buf[_BARO_NEED_GRID] = 0.0
+            return nothing
         end
-        geom[1] = T(s * L1); geom[2] = T(s * L2); geom[3] = T(s * L3)
+        # The cluster/cell grid covers boxes down to `shrink` × the box of its host setup.
+        # Valid shrinkage past `shrink` applies the box & coordinate scaling, then latches
+        # `DN_CRESCALE_FALLBACK` right after scaling so the host boundary re-centers the grid,
+        # recaptures graphs, and resumes this step cleanly from its rebuild section.
+        need_grid = (L1n < shrink * buf[_BARO_REF]) ||
+                    (L2n < shrink * buf[_BARO_REF + 1]) ||
+                    (L3n < shrink * buf[_BARO_REF + 2])
+        geom[1] = T1; geom[2] = T2; geom[3] = T3
         buf[_BARO_S] = s
         buf[_BARO_P] = P
         buf[_BARO_DV] += (s^3 - 1) * V
         buf[_BARO_EVENTS] += 1
+        buf[_BARO_NEED_GRID] = need_grid ? 1.0 : 0.0
+    end
+    return nothing
+end
+
+function _baro_check_grid_kernel!(buf, state, counts)
+    @inbounds if buf[_BARO_NEED_GRID] != 0.0
+        if state[NL.DN_ERROR] == Int64(0)
+            state[NL.DN_ERROR] = DN_CRESCALE_FALLBACK
+            state[NL.DN_VALID] = Int64(0)
+            state[NL.DN_SECTION] = Int64(1)
+        end
+        if counts !== nothing && counts[CP.CL_ERR] == Int32(0)
+            counts[CP.CL_ERR] = CP.CL_ERR_BAND_CROSS
+        end
     end
     return nothing
 end
@@ -708,6 +738,9 @@ function enqueue_crescale!(run, b; launch::Bool=true)
         k6c = @cuda launch=false NL._device_if_valid!(state, CP._cm_request_rebuild_kernel!, b.eng.need_rebuild)
         launch && k6c(state, CP._cm_request_rebuild_kernel!, b.eng.need_rebuild; threads=1, blocks=1)
     end
+    cnts = b.eng === nothing ? nothing : CP.engine_counts(b.eng)
+    k7 = @cuda launch=false NL._device_if_valid!(state, _baro_check_grid_kernel!, bar.buf, state, cnts)
+    launch && k7(state, _baro_check_grid_kernel!, bar.buf, state, cnts; threads=1, blocks=1)
     b.solver === nothing || ES.device_influence!(b.solver, geom; launch, virial_mode=:trace)
     (hasproperty(b, :dsolver) && b.dsolver !== nothing) && ES.device_dispersion_influence!(b.dsolver, geom; launch, virial_mode=:trace)
     return nothing
@@ -771,7 +804,18 @@ function sync_device_box!(e, st)
         st.box3 = box; e.run.neighbors.box = box; e.graph_box = box
         if e.run.mesh !== nothing
             e.run.mesh.solver.box = Float64.(box); ES._refresh_background!(e.run.mesh.solver)
+            ES.ensure_influence_table!(e.run.mesh.solver, box) && (e.stale = true)
             ES.device_influence!(e.run.mesh.solver, e.run.neighbors.geom; virial_mode=:full)
+        end
+        bar = e.run.barostat
+        if bar isa DeviceCRescale && _list_needed(e.run)
+            ref = Array(view(bar.buf, _BARO_REF:_BARO_REF + 2))
+            if any(d -> Float64(box[d]) < (CP.GEOMETRY_SHRINK + 0.005) * ref[d], 1:3)
+                realloc = NL.set_device_box!(e.run.neighbors, box, e.run.r)
+                copyto!(view(bar.buf, _BARO_REF:_BARO_REF + 2), Float64.(collect(box)))
+                e.stale = true
+                realloc && (e.stale_storage = true)
+            end
         end
         return nothing
     end
@@ -784,13 +828,107 @@ function sync_device_box!(e, st)
     CP.set_engine_box!(b.eng, box)
     if b.solver !== nothing
         b.solver.box = Float64.(box); ES._refresh_background!(b.solver)
+        ES.ensure_influence_table!(b.solver, box) && (e.stale = true)
         ES.device_influence!(b.solver, e.run.neighbors.geom; virial_mode=:full)
     end
     if b.dsolver !== nothing
         b.dsolver.box = Float64.(box); ES._refresh_dispersion_zero_mode!(b.dsolver)
+        ES.ensure_dispersion_influence_table!(b.dsolver, box) && (e.stale = true)
         ES.device_dispersion_influence!(b.dsolver, e.run.neighbors.geom; virial_mode=:full)
     end
-    e.graph_box = box   # the graphs read the device box: no recapture
+    bar = b.barostat
+    if bar isa DeviceCRescale
+        ref = Array(view(bar.buf, _BARO_REF:_BARO_REF + 2))
+        if any(d -> Float64(box[d]) < (CP.GEOMETRY_SHRINK + 0.005) * ref[d], 1:3)
+            realloc = CP.setup!(b.eng, box)
+            realloc && _sync_mesh_perm!(b)
+            copyto!(view(bar.buf, _BARO_REF:_BARO_REF + 2), Float64.(collect(box)))
+            e.stale = true
+            realloc && (e.stale_storage = true)
+        end
+    end
+    e.graph_box = box   # the graphs read the device box: no recapture unless stale
+    return nothing
+end
+
+"""Recover cleanly from a `DeviceCRescale` box shrinkage past `CP.GEOMETRY_SHRINK * L_ref`:
+re-center the neighbor grid and spectral tables at the already-scaled device box, recapture
+graphs, finish the interrupted event step from its rebuild section (without re-running drift
+or the barostat event), and replay any skipped steps."""
+function _recover_crescale_fallback!(e, st, status)
+    run = e.run; ws = run.neighbors
+    b = _baro_ctx(run); bar = b.barostat::DeviceCRescale
+    lost = e.launched - (status.step - e.device_step0)
+    1 <= lost <= length(e.flags) ||
+        error("Device engine C-rescale fallback recovery: $lost skipped steps, $(length(e.flags)) recorded")
+    flags = copy(e.flags[end - lost + 1:end]); section = NL.section_of(ws)
+    g = Array(ws.geom)
+    box = (g[1], g[2], g[3])
+
+    if run.cluster !== nothing
+        eng = run.cluster.eng
+        fill!(CP.engine_counts(eng), Int32(0))
+        realloc = CP.setup!(eng, box)
+        realloc && _sync_mesh_perm!(run.cluster)
+        if b.solver !== nothing
+            b.solver.box = Float64.(box)
+            ES._refresh_background!(b.solver)
+            ES.ensure_influence_table!(b.solver, box)
+            ES.device_influence!(b.solver, ws.geom; virial_mode=:full)
+        end
+        if b.dsolver !== nothing
+            b.dsolver.box = Float64.(box)
+            ES._refresh_dispersion_zero_mode!(b.dsolver)
+            ES.ensure_dispersion_influence_table!(b.dsolver, box)
+            ES.device_dispersion_influence!(b.dsolver, ws.geom; virial_mode=:full)
+        end
+    else
+        NL.set_device_box!(ws, box, run.r)
+        if run.mesh !== nothing
+            run.mesh.solver.box = Float64.(box)
+            ES._refresh_background!(run.mesh.solver)
+            ES.ensure_influence_table!(run.mesh.solver, box)
+            ES.device_influence!(run.mesh.solver, ws.geom; virial_mode=:full)
+        end
+    end
+
+    copyto!(view(bar.buf, _BARO_REF:_BARO_REF + 2), Float64.(collect(box)))
+    copyto!(view(bar.buf, _BARO_NEED_GRID:_BARO_NEED_GRID), Float64[0.0])
+    st.box3 = box
+    ws.box = box
+    e.graph_box = box
+    e.stale = false
+    e.stale_storage = false
+
+    @info "Device engine: C-rescale box shrank past grid margin → re-centered grid at $box; replaying $lost step(s)"
+    control_valid!(ws)
+    _recapture!(e; warm=false)
+
+    if run.cluster !== nothing
+        eng = run.cluster.eng
+        if eng isa CP.CellMatrixEngine
+            # capture_virial_graph inside _recapture! runs a warmup enqueue_pairs! that clears need_rebuild
+            fill!(eng.need_rebuild, Int32(1))
+        else
+            CP.request_build!(eng.list)
+        end
+        vtr_rec = flags[1] == 3 && virial_trace_ok(run)
+        en_rec = flags[1] == 1 || flags[1] == 6 || (flags[1] == 3 && !vtr_rec)
+        CUDA.launch(CUDA.instantiate(cluster_step_graph(run, run.cluster; energy=en_rec, virial=vtr_rec, resume=section)))
+        e.build_pending = false
+        _replay_cluster_flags!(e, st, view(flags, 2:length(flags)))
+    else
+        NL.rearm_capacity_rebuild!(ws)
+        en1 = flags[1] == 1
+        sections, suffix = step_plan(run)
+        CUDA.launch(resume_graph(run, sections, section, suffix(en1)))
+        enqueue_csvr_draws_now!(run)
+        for f in view(flags, 2:length(flags))
+            g_step = f == 4 ? e.sort : f == 2 ? e.event : f == 1 ? e.sampled : e.plain
+            g_step isa SplitStep ? _launch_split!(g_step, e, st) : CUDA.launch(g_step)
+        end
+    end
+    e.recoveries += 1
     return nothing
 end
 
@@ -1182,9 +1320,10 @@ function _build_mc_molecules(st::SC.SimulationState{T}, scale::Symbol) where {T}
 end
 
 function DeviceMonteCarloBarostat(st::SC.SimulationState{T}, mc::SC.MonteCarloBarostatSpec;
-                                  min_box_cutoff::Float64=1e-6, check_grid::Bool=true) where {T}
+                                  min_box_cutoff::Float64=0.0, check_grid::Bool=true) where {T}
     N = length(st.rx)
     boxF = Float64.(collect(st.box3))
+    min_box_eff = min_box_cutoff > 0.0 ? min_box_cutoff : Float64(eps(T)) * minimum(boxF)
     V0 = prod(boxF)
     dV_xy = mc.dV_max_xy > 0.0 ? mc.dV_max_xy : mc.max_dV_frac * V0
     dV_z  = mc.dV_max_z  > 0.0 ? mc.dV_max_z  : mc.max_dV_frac * V0
@@ -1236,7 +1375,7 @@ function DeviceMonteCarloBarostat(st::SC.SimulationState{T}, mc::SC.MonteCarloBa
 
     return DeviceMonteCarloBarostat{T}(
         mc.pressure_xy, mc.pressure_z, mc.kT, mode_code, mc.seed, mc.tune, V0, n_mol,
-        min_box_cutoff, check_grid, CuArray(hbuf), CUDA.zeros(Float64, nblocks),
+        min_box_eff, check_grid, CuArray(hbuf), CUDA.zeros(Float64, nblocks),
         r_save, unwrap_save, f_save, Epot_save, Vglobal_save, G_save, Vc_save, dG_save, dVc_save, unwrap,
         free_idx, waters, water_f23, mol_off, mol_atoms, mol_parent, mol_mass, mol_mass_T, wx, wy, wz,
         loff, llptr, lloff, latoms, lpar, lpatom, lin, lout, ltour_len, lmax_tour,
@@ -1722,7 +1861,7 @@ function _mc_propose_fast_kernel!(state, buf, mc_flags, geom, seed::UInt64, mode
         s1 = ok ? (L1n / L1) : 1.0
         s2 = ok ? (L2n / L2) : 1.0
         s3 = ok ? (L3n / L3) : 1.0
-        small_move = ok && !need_grid &&
+        small_move = ok && !need_grid && max_dscale > 0.0 &&
                      abs(s1 - 1.0) <= max_dscale &&
                      abs(s2 - 1.0) <= max_dscale &&
                      abs(s3 - 1.0) <= max_dscale
@@ -2501,21 +2640,29 @@ _mc_fast_graph_eligible(run, st) = run.cluster !== nothing && !_host_forces(run)
     !any(needs_neighbors, run.features) &&
     !(run.thermostat isa BrownianData && run.thermostat.midpoint)
 
-function _mc_max_dscale(eng::CP.ClusterPairEngine)
+function _mc_max_dscale(eng::CP.ClusterPairEngine{T}) where {T}
     r_out = Float64(eng.rmax) + Float64(eng.skin)
     r_prn = Float64(eng.rmax) + max(Float64(eng.prune_buffer), 0.0)
-    margin = (r_out - r_prn) / max(r_out, 1e-6)
-    return clamp(0.4 * margin, 0.005, 0.025)
+    r_out > floatmin(Float64) || return 0.0
+    margin = (r_out - r_prn) / r_out
+    margin > Float64(eps(T)) || return 0.0
+    return clamp(0.4 * margin, 0.0, 0.025)
 end
-function _mc_max_dscale(cm::CP.CellMatrixEngine)
+function _mc_max_dscale(cm::CP.CellMatrixEngine{T}) where {T}
     sk = Float64(cm.skin_eff)
     sk > 0.0 || return 0.0
     if cm.nstlist > Int32(0)
-        margin = sk / max(Float64(cm.rmax) + sk, 1e-6)
-        return clamp(0.4 * margin, 0.005, 0.025)
+        denom = Float64(cm.rmax) + sk
+        denom > floatmin(Float64) || return 0.0
+        margin = sk / denom
+        margin > Float64(eps(T)) || return 0.0
+        return clamp(0.4 * margin, 0.0, 0.025)
     end
     # Exact displacement-triggered list guarantees 0.25*skin spare margin between any pair
-    margin = 0.20 * sk / max(Float64(cm.rmax), 1e-6)
+    rmax = Float64(cm.rmax)
+    rmax > floatmin(Float64) || return 0.0
+    margin = 0.20 * sk / rmax
+    margin > Float64(eps(T)) || return 0.0
     return min(0.005, max(0.0, margin))
 end
 
@@ -3372,8 +3519,14 @@ function _device_mc_barostat_fallback_core!(e, st; full_virial::Bool=true)
         full_virial && copyto!(bar.dVc_save, b.dsolver.ws.Vc)
     end
     _mc_scale_all!(run, bar, geom)
-    b.solver === nothing || ES.device_influence!(b.solver, geom; virial_mode=vmode)
-    b.dsolver === nothing || ES.device_dispersion_influence!(b.dsolver, geom; virial_mode=vmode)
+    if b.solver !== nothing
+        ES.ensure_influence_table!(b.solver, trial_box) && (e.stale = true)
+        ES.device_influence!(b.solver, geom; virial_mode=vmode)
+    end
+    if b.dsolver !== nothing
+        ES.ensure_dispersion_influence_table!(b.dsolver, trial_box) && (e.stale = true)
+        ES.device_dispersion_influence!(b.dsolver, geom; virial_mode=vmode)
+    end
 
     # 6. Evaluate trial energy U_new = U(r_new, box_new) on GPU
     ws.box = trial_box
@@ -3381,7 +3534,8 @@ function _device_mc_barostat_fallback_core!(e, st; full_virial::Bool=true)
     is_cm_fb = run.cluster !== nothing && run.cluster.eng isa CP.CellMatrixEngine
     max_ds_fb = run.cluster === nothing ? 0.0 : _mc_max_dscale(run.cluster.eng)
     fast_buffered = run.cluster !== nothing && !_host_forces(run) && !need_grid &&
-                    (is_cm_fb ? (run.cluster.eng.skin_eff > zero(run.cluster.eng.skin_eff) && max_ds_fb > 0.0) :
+                    max_ds_fb > 0.0 &&
+                    (is_cm_fb ? (run.cluster.eng.skin_eff > zero(run.cluster.eng.skin_eff)) :
                                 (run.cluster.eng.list.nstlist > 0)) &&
                     abs(sx - 1.0) <= min(0.005, max_ds_fb) &&
                     abs(sy - 1.0) <= min(0.005, max_ds_fb) &&

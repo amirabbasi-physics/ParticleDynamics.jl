@@ -127,6 +127,9 @@ refreshed. Forces are invalidated.
 """
 function set_charges!(st::SimulationState{T}, q::AbstractVector{<:Real}) where {T<:AbstractFloat}
     host = _charges_to_storage(st, q)
+    # Settle pending engine steps and drop cached graphs/cluster buffers so updated charges
+    # and net-charge background scalars take effect immediately without stale graph constants.
+    _drop_engine!(st.engine, st)
     if st.electrostatics !== nothing
         Electrostatics.set_solver_charges!(st.electrostatics, host)
     end
@@ -135,6 +138,7 @@ function set_charges!(st::SimulationState{T}, q::AbstractVector{<:Real}) where {
     else
         copyto!(st.charge, host)
     end
+    st.cluster = nothing
     invalidate_forces!(st)
     return st
 end

@@ -327,7 +327,7 @@ function MonteCarloBarostatSpec(; pressure, temperature=nothing, kT=nothing,
                                 tune::Bool=true)
     pxy, pz = _parse_mc_pressure(pressure)
     temp = if kT !== nothing && temperature !== nothing
-        isapprox(Float64(kT), Float64(temperature); rtol=1e-12) ||
+        isapprox(Float64(kT), Float64(temperature); rtol=1e-6) ||
             throw(ArgumentError("kT=$(kT) and temperature=$(temperature) disagree"))
         Float64(kT)
     elseif kT !== nothing
@@ -364,6 +364,17 @@ function _check_mc_barostat_state(st::SimulationState, mc::MonteCarloBarostatSpe
         throw(ArgumentError("MonteCarloBarostatSpec requires spatial reordering to be off."))
     (mc.scale === :molecules || (st.rigid_water === nothing && st.constraint_clusters === nothing)) ||
         throw(ArgumentError("MonteCarloBarostatSpec with holonomic constraints requires scale=:molecules."))
+    has_bonded_mols = (st.bonds !== nothing || st.bonded !== nothing ||
+                       st.rigid_water !== nothing || st.constraint_clusters !== nothing)
+    if mc.scale === :molecules && has_bonded_mols
+        if st.mass_particle === nothing
+            st.mass > zero(st.mass) ||
+                throw(ArgumentError("MonteCarloBarostatSpec with scale=:molecules and bonded/constrained molecules requires positive particle masses (got mass=$(st.mass))."))
+        else
+            all(>(zero(eltype(st.mass_particle))), Array(st.mass_particle)) ||
+                throw(ArgumentError("MonteCarloBarostatSpec with scale=:molecules and bonded/constrained molecules requires positive particle masses (zero mass causes division by zero in molecular COM scaling)."))
+        end
+    end
     return nothing
 end
 

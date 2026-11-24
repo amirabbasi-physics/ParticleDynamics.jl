@@ -85,14 +85,18 @@ function _coulomb_real_kernel!(fx, fy, fz, Epot, V, rx, ry, rz, q,
             dy = _mic(yi - ry[j], hy, Ly)
             dz = _mic(zi - rz[j], hz, Lz)
             r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
-            invr = one(T) / sqrt(r2)
-            f = s * invr * invr * invr
-            ax += f * dx; ay += f * dy; az += f * dz
-            if ENERGY
-                # excluded/scaled pairs carry no potential shift (GROMACS convention)
-                e += s * invr + ifelse(r2 < rc2, C * qi * q[j] * eshift, zero(T))
-                vxx += f * dx * dx; vyy += f * dy * dy; vzz += f * dz * dz
-                vxy += f * dx * dy; vxz += f * dx * dz; vyz += f * dy * dz
+            if r2 > zero(T)
+                invr = one(T) / sqrt(r2)
+                f = s * invr * invr * invr
+                ax += f * dx; ay += f * dy; az += f * dz
+                if ENERGY
+                    # excluded/scaled pairs carry no potential shift (GROMACS convention)
+                    e += s * invr + ifelse(r2 < rc2, C * qi * q[j] * eshift, zero(T))
+                    vxx += f * dx * dx; vyy += f * dy * dy; vzz += f * dz * dz
+                    vxy += f * dx * dy; vxz += f * dx * dz; vyz += f * dy * dz
+                end
+            elseif ENERGY && (r2 < rc2)
+                e += C * qi * q[j] * eshift
             end
             p += Int32(TPP)
         end

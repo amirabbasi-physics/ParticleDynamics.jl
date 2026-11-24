@@ -32,7 +32,7 @@ function _alloc_neighbor_matrix(T::Type{<:AbstractFloat}, N::Int, D::Int,
     skinT   = T(skin)
     isfinite(cutoffT) && cutoffT >= 0 || throw(ArgumentError("Neighbor cutoff must be finite and nonnegative."))
     cutoff2 = cutoffT * cutoffT
-    cell_size = max(T(1e-6), cutoffT + skinT)
+    cell_size = cutoffT + skinT
     _validate_neighbor_allocation(N, D, box, cell_size, skinT, cap)
     if allpairs   # rows from all pairs (small boxes): one cell, minimum image of the list radius
         _validate_allpairs_radius(box, cell_size)
@@ -230,7 +230,7 @@ function build_neighbors_stencil!(rx::CuArray{T,1}, ry::CuArray{T,1};
     rcut_host = T.(Array(rcut_particle))
     all(x -> isfinite(x) && x >= 0, rcut_host) || throw(ArgumentError("Stencil cutoffs must be finite and nonnegative."))
     min_rc = minimum(rcut_host)
-    cell_size = max(T(1e-6), min_rc + skin)
+    cell_size = min_rc + T(skin)
     nbh = _alloc_stencil_matrix(T, N, 2, box, cell_size, skin, cap)
     rcut_d = CuArray(rcut_host)
     threads, blocks = _launchdims(N)
@@ -250,7 +250,7 @@ function build_neighbors_stencil!(rx::CuArray{T,1}, ry::CuArray{T,1}, rz::CuArra
     rcut_host = T.(Array(rcut_particle))
     all(x -> isfinite(x) && x >= 0, rcut_host) || throw(ArgumentError("Stencil cutoffs must be finite and nonnegative."))
     min_rc = minimum(rcut_host)
-    cell_size = max(T(1e-6), min_rc + skin)
+    cell_size = min_rc + T(skin)
     nbh = _alloc_stencil_matrix(T, N, 3, box, cell_size, skin, cap)
     rcut_d = CuArray(rcut_host)
     threads, blocks = _launchdims(N)
@@ -279,7 +279,7 @@ function build_neighbors_stencil_by_types!(rx::CuArray{T,1}, ry::CuArray{T,1};
     all(x -> isfinite(x) && x >= 0, rcut_pair) || throw(ArgumentError("Pair cutoffs must be finite and nonnegative."))
     @assert nt == size(rcut_pair, 2)
     rtype = [T(maximum(rcut_pair[t, :])) for t in 1:nt]
-    cell_size = max(T(1e-6), minimum(rtype) + skin)
+    cell_size = minimum(rtype) + T(skin)
     nbh = _alloc_stencil_matrix(T, N, 2, box, cell_size, skin, cap)
     tid_h = Array(typeid)
     length(tid_h) == N || throw(DimensionMismatch("typeid length must equal the particle count."))
@@ -308,7 +308,7 @@ function build_neighbors_stencil_by_types!(rx::CuArray{T,1}, ry::CuArray{T,1}, r
     all(x -> isfinite(x) && x >= 0, rcut_pair) || throw(ArgumentError("Pair cutoffs must be finite and nonnegative."))
     @assert nt == size(rcut_pair, 2)
     rtype = [T(maximum(rcut_pair[t, :])) for t in 1:nt]
-    cell_size = max(T(1e-6), minimum(rtype) + skin)
+    cell_size = minimum(rtype) + T(skin)
     nbh = _alloc_stencil_matrix(T, N, 3, box, cell_size, skin, cap)
     tid_h = Array(typeid)
     length(tid_h) == N || throw(DimensionMismatch("typeid length must equal the particle count."))

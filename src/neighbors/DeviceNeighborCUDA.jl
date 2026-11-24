@@ -438,11 +438,11 @@ end
 
 function _device_bin!(ws::DeviceNeighborWorkspace{T,D}, coords) where {T,D}
     ws.allpairs && return nothing   # all-pairs rows need no cells
-    nb = ws.list; s = ws.state; box = ws.box
+    nb = ws.list; s = ws.state
     blocks = cld(Int(nb.N),256)
     CUDA.@cuda threads=256 blocks=cld(length(nb.cell_counts),256) _device_if_requested!(s,_device_zero_kernel!,nb.cell_counts)
     if D == 2
-        CUDA.@cuda threads=256 blocks=blocks _device_if_requested!(s,_kernel_cell_ids2!,coords...,box...,inv(nb.cell_size),nb.nx,nb.ny,nb.cell_of_particle)
+        CUDA.@cuda threads=256 blocks=blocks _device_if_requested!(s,_kernel_cell_ids2g!,coords...,ws.geom,nb.nx,nb.ny,nb.cell_of_particle)
     else
         CUDA.@cuda threads=256 blocks=blocks _device_if_requested!(s,_kernel_cell_ids3g!,coords...,ws.geom,nb.nx,nb.ny,nb.nz,nb.cell_of_particle)
     end
@@ -457,6 +457,22 @@ function _device_bin!(ws::DeviceNeighborWorkspace{T,D}, coords) where {T,D}
     CUDA.@cuda threads=256 blocks=cld(length(nb.cell_offsets),256) _device_if_requested!(s,_device_offsets_kernel!,nb.cell_offsets,nb.cell_counts,ws.scan_values[1])
     CUDA.@cuda threads=256 blocks=blocks _device_if_requested!(s,_kernel_scatter_by_cell!,nb.cell_of_particle,nb.cell_offsets,nb.cell_counts,nb.particle_ids_sorted)
     return nothing
+end
+
+# Device-box 2D binning: fractional cells ⌊x·n/L⌋ with the current box lengths.
+function _kernel_cell_ids2g!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, geom,
+                             nx::Int32, ny::Int32, cell_of_particle) where {T}
+    i = (blockIdx().x-1)*blockDim().x + threadIdx().x
+    i > length(rx) && return
+    @inbounds begin
+        Lx, Ly = _boxlen(geom, Val(2))
+        x = rx[i] + T(0.5)*Lx; x -= floor(x/Lx)*Lx
+        y = ry[i] + T(0.5)*Ly; y -= floor(y/Ly)*Ly
+        cx = unsafe_trunc(Int32, floor(x * (T(nx)/Lx))); cx = clamp(cx, Int32(0), nx-Int32(1))
+        cy = unsafe_trunc(Int32, floor(y * (T(ny)/Ly))); cy = clamp(cy, Int32(0), ny-Int32(1))
+        cell_of_particle[i] = cy*nx + cx
+    end
+    return
 end
 
 # Device-box 3D binning: fractional cells ⌊x·n/L⌋ with the current box lengths, so the
@@ -478,18 +494,22 @@ function _kernel_cell_ids3g!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::C
     return
 end
 # Cell-row stencil of the device row kernels (15 Oct 2026). Cells have width h ≥ rlist/S
-# per dimension (`sub` = S at allocation; S from the current box, ⌈rlist/h⌉, and at most
-# (n−1)/2 so no cell is visited twice). For each (y, z) cell offset whose nearest distance
-# lies within rlist, the x cells within reach are one contiguous range of the cell-sorted
-# particles (two at the periodic seam), visited in increasing x offset. With S = 1 this is the
-# 27-cell stencil in its visit order; S = 2 checks about 1.7× fewer candidates.
-@inline _stencil_reach(rl::T, L::T, n::Int32) where {T} = n < Int32(3) ? Int32(1) :
-    min(max(Int32(1), unsafe_trunc(Int32, ceil(rl * T(n) / L - T(1e-5)))), (n - Int32(1)) ÷ Int32(2))
+# per dimension (`sub` = S at allocation; S from the current box, ⌈rlist/h⌉, capped at n÷2,
+# with `_stencil_range` visiting each periodic cell at most once including the opposite cell
+# on even-n grids). For each (y, z) cell offset whose nearest distance lies within rlist,
+# the x cells within reach are one contiguous range of the cell-sorted particles (two at the
+# periodic seam), visited in increasing x offset.
+@inline _stencil_reach(rl::T, L::T, n::Int32) where {T} = n < Int32(2) ? Int32(0) :
+    min(max(Int32(1), unsafe_trunc(Int32, ceil(rl * T(n) / L))), n ÷ Int32(2))
+@inline _stencil_range(S::Int32, n::Int32) = -min(S, (n - Int32(1)) ÷ Int32(2)):min(S, n ÷ Int32(2))
 @inline _stencil_gap(o::Int32, h::T) where {T} = T(max(abs(o) - Int32(1), Int32(0))) * h
 @inline _wrap_cell(c::Int32, n::Int32) = (c -= (c >= n) * n; c += (c < Int32(0)) * n; c)
 # x reach of row (oy, oz) and its one or two cell ranges [a, b] (an empty second range: a > b)
 @inline function _row_ranges(cx::Int32, gyz2::T, rl2::T, hx::T, Sx::Int32, nx::Int32) where {T}
     ax = min(Sx, Int32(1) + unsafe_trunc(Int32, sqrt(max(rl2 - gyz2, zero(T))) / hx))
+    if Int32(2) * ax + Int32(1) >= nx
+        return (Int32(0), nx - Int32(1)), (Int32(1), Int32(0))
+    end
     lo = cx - ax; hi = cx + ax
     lo < Int32(0) && return (lo + nx, nx - Int32(1)), (Int32(0), hi)
     hi >= nx && return (lo, nx - Int32(1)), (Int32(0), hi - nx)
@@ -499,13 +519,75 @@ end
 # Cells per list radius at allocation (1: the 27-cell stencil kernels).
 _cell_sub(nb) = round(Int, Float64(nb.cutoff + nb.skin) / Float64(nb.cell_size))
 
+# Device-box all-pairs rows: reads the live box lengths from `geom`.
+function _kernel_neighbors_allpairs_g!(r::NTuple{D}, neighbors_flat, counts, geom,
+                                       rl2::T, cap::Int32, candidates) where {D,T}
+    L = _boxlen(geom, Val(D))
+    h = ntuple(d -> T(0.5) * L[d], Val(D))
+    @inline _kernel_neighbors_allpairs!(r, neighbors_flat, counts, L, h, rl2, cap, candidates)
+    return
+end
+
+# Device-box 2D rows: reads the live box lengths from `geom`, falling back to a dynamic
+# cell-row stencil if a barostat shrinks the box below `rl * n`.
+function _kernel_neighbors2g!(rx::CuDeviceVector{T}, ry, neighbors_index, neighbors_flat, counts, cell_offsets,
+                              particle_ids_sorted, cell_of_particle, geom, nx::Int32, ny::Int32, rl2::T,
+                              cap::Int32, candidates) where {T}
+    Lx, Ly = _boxlen(geom, Val(2))
+    rl = sqrt(rl2)
+    if (rl * T(nx) <= Lx) && (rl * T(ny) <= Ly)
+        @inline _kernel_neighbors2!(rx, ry, neighbors_index, neighbors_flat, counts, cell_offsets, particle_ids_sorted,
+                                    cell_of_particle, Lx, Ly, T(0.5)*Lx, T(0.5)*Ly, nx, ny, rl2, cap, candidates)
+        return
+    end
+    halfLx = T(0.5) * Lx; halfLy = T(0.5) * Ly
+    i1 = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    N = length(rx); i1 > N && return
+    @inbounds begin
+        hx = Lx / T(nx); hy = Ly / T(ny)
+        Sx = _stencil_reach(rl, Lx, nx); Sy = _stencil_reach(rl, Ly, ny)
+        c0 = cell_of_particle[i1]
+        cx = c0 % nx; cy = c0 ÷ nx
+        xi = rx[i1]; yi = ry[i1]
+        found = Int32(0); tested = Int64(0)
+        for oy in _stencil_range(Sy, ny)
+            cy2 = _wrap_cell(cy + oy, ny); gy = _stencil_gap(oy, hy)
+            g2 = gy * gy
+            g2 > rl2 && continue
+            row = cy2 * nx
+            rg1, rg2 = _row_ranges(cx, g2, rl2, hx, Sx, nx)
+            for seg in 1:2
+                a, b = seg == 1 ? rg1 : rg2
+                a > b && continue
+                for k in cell_offsets[row + a + 1]:(cell_offsets[row + b + 2] - 1)
+                    j = particle_ids_sorted[k]
+                    if j != i1
+                        candidates === nothing || (tested += 1)
+                        dx = mic_fast(rx[j] - xi, halfLx, Lx)
+                        dy = mic_fast(ry[j] - yi, halfLy, Ly)
+                        r2 = muladd(dx, dx, dy * dy)
+                        if r2 <= rl2
+                            found < cap && (neighbors_flat[_ell_index(i1, found, N)] = j)
+                            found += 1
+                        end
+                    end
+                end
+            end
+        end
+        counts[i1] = found
+        candidates === nothing || (candidates[i1] = tested)
+    end
+    return
+end
+
 # Device-box rows: one thread per particle, the cell-row stencil with the current box lengths
-# (one cell per list radius, the 27-cell kernel).
+# (one cell per list radius, the 27-cell kernel when `rl * n <= L` on all axes).
 function _kernel_neighbors3g!(rx::CuDeviceVector{T}, ry, rz, neighbors_index, neighbors_flat, counts, cell_offsets,
                               particle_ids_sorted, cell_of_particle, geom, nx::Int32, ny::Int32, nz::Int32, rl2::T,
                               cap::Int32, candidates, ::Val{S1}=Val(true)) where {T,S1}
     Lx, Ly, Lz = _boxlen(geom, Val(3))
-    if S1
+    rl = sqrt(rl2)
+    if S1 && (rl * T(nx) <= Lx) && (rl * T(ny) <= Ly) && (rl * T(nz) <= Lz)
         @inline _kernel_neighbors3!(rx, ry, rz, neighbors_index, neighbors_flat, counts, cell_offsets, particle_ids_sorted,
                                     cell_of_particle, Lx, Ly, Lz, T(0.5)*Lx, T(0.5)*Ly, T(0.5)*Lz, nx, ny, nz, rl2, cap, candidates)
         return
@@ -514,15 +596,15 @@ function _kernel_neighbors3g!(rx::CuDeviceVector{T}, ry, rz, neighbors_index, ne
     i1 = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx); i1 > N && return
     @inbounds begin
-        rl = sqrt(rl2); hx = Lx / T(nx); hy = Ly / T(ny); hz = Lz / T(nz)
+        hx = Lx / T(nx); hy = Ly / T(ny); hz = Lz / T(nz)
         Sx = _stencil_reach(rl, Lx, nx); Sy = _stencil_reach(rl, Ly, ny); Sz = _stencil_reach(rl, Lz, nz)
         c0 = cell_of_particle[i1]
         cx = c0 % nx; tmp = c0 ÷ nx; cy = tmp % ny; cz = tmp ÷ ny
         xi = rx[i1]; yi = ry[i1]; zi = rz[i1]
         found = Int32(0); tested = Int64(0)
-        for oz in -Sz:Sz
+        for oz in _stencil_range(Sz, nz)
             cz2 = _wrap_cell(cz + oz, nz); gz = _stencil_gap(oz, hz)
-            for oy in -Sy:Sy
+            for oy in _stencil_range(Sy, ny)
                 cy2 = _wrap_cell(cy + oy, ny); gy = _stencil_gap(oy, hy)
                 g2 = muladd(gy, gy, gz * gz)
                 g2 > rl2 && continue
@@ -557,17 +639,16 @@ end
 # Separate binning from row construction so an owning graph can permute
 # particle storage in-place at this boundary, before any new rows exist.
 function _device_finish_rebuild!(ws::DeviceNeighborWorkspace{T,D}, coords, refs) where {T,D}
-    nb = ws.list; s = ws.state; box = ws.box
+    nb = ws.list; s = ws.state
     blocks = cld(Int(nb.N),256)
-    halfbox = map(x -> T(0.5)*x,box)
     rl2 = (nb.cutoff+nb.skin)^2
     row_threads=ws.row_threads; row_blocks=cld(Int(nb.N),row_threads)
     candidates=ws.diagnostics ? ws.candidates : nothing
     statistics=ws.diagnostics ? ws.statistics_partial : nothing
     if ws.allpairs
-        CUDA.@cuda threads=row_threads blocks=row_blocks _device_if_requested!(s,_kernel_neighbors_allpairs!,coords,nb.neighbors_flat,nb.counts,box,halfbox,rl2,nb.cap,candidates)
+        CUDA.@cuda threads=row_threads blocks=row_blocks _device_if_requested!(s,_kernel_neighbors_allpairs_g!,coords,nb.neighbors_flat,nb.counts,ws.geom,rl2,nb.cap,candidates)
     elseif D == 2
-        CUDA.@cuda threads=row_threads blocks=row_blocks _device_if_requested!(s,_kernel_neighbors2!,coords...,nb.neighbors_index,nb.neighbors_flat,nb.counts,nb.cell_offsets,nb.particle_ids_sorted,nb.cell_of_particle,box...,halfbox...,nb.nx,nb.ny,rl2,nb.cap,candidates)
+        CUDA.@cuda threads=row_threads blocks=row_blocks _device_if_requested!(s,_kernel_neighbors2g!,coords...,nb.neighbors_index,nb.neighbors_flat,nb.counts,nb.cell_offsets,nb.particle_ids_sorted,nb.cell_of_particle,ws.geom,nb.nx,nb.ny,rl2,nb.cap,candidates)
     else
         CUDA.@cuda threads=row_threads blocks=row_blocks _device_if_requested!(s,_kernel_neighbors3g!,coords...,nb.neighbors_index,nb.neighbors_flat,nb.counts,nb.cell_offsets,nb.particle_ids_sorted,nb.cell_of_particle,ws.geom,nb.nx,nb.ny,nb.nz,rl2,nb.cap,candidates,Val(_cell_sub(nb)==1))
     end
