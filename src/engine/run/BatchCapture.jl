@@ -122,8 +122,9 @@ function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=e
         vtr_ok=has_virial && virial_trace_ok(run)
         K=length(kinds)
         use_fused=K>=2 && _baoab_interstep_fusable(run)
+        has_rw=use_fused && rw_fast_path(run)
         cc=use_fused ? _cc_feature(run) : nothing
-        use_cc_high=use_fused && cc!==nothing
+        use_cc_high=has_rw && cc!==nothing
         fuse_posq_ok=_can_fuse_posq(run,b)
         CC_G=NL.ConditionalCUDA
         for (step_i,kind) in enumerate(kinds)
@@ -135,13 +136,19 @@ function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=e
             fast,known=_batch_kind_schedule(kind)
             pack_in=fuse_in && fuse_posq_ok && !is_ev && !is_mc && known!==:build
             if fuse_in
-                if cc!==nothing
+                if has_rw && cc!==nothing
                     nw=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_rw_baoab_fused_step!(run;solute=false,pack_posq=pack_in)),deps)
                     ns=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_cc_baoab_fused_step!(run,cc;pack_posq=pack_in);high=true),deps)
                     deps=CC_G.CUgraphNode[nw,ns]
-                else
+                elseif has_rw
                     nw=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_rw_baoab_fused_step!(run;solute=true,pack_posq=pack_in)),deps)
                     deps=CC_G.CUgraphNode[nw]
+                elseif cc!==nothing
+                    ns=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_cc_baoab_fused_step!(run,cc;pack_posq=pack_in)),deps)
+                    deps=CC_G.CUgraphNode[ns]
+                else
+                    nd=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_dry_baoab_fused_step!(run;pack_posq=pack_in)),deps)
+                    deps=CC_G.CUgraphNode[nd]
                 end
             end
             defer=use_fused && step_i<K && !is_mc

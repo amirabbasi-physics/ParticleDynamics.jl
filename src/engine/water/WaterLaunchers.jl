@@ -73,7 +73,7 @@ _get_cc_free_solute(rw::RigidWaterFeature,cc::ConstraintClustersFeature)=
 
 function refresh_rw_ekin!(run)
     th=run.thermostat
-    (rw_fast_path(run) && th isa LangevinData) || return nothing
+    ((rw_fast_path(run) || _dry_cluster_baoab_ok(run)) && th isa LangevinData) || return nothing
     N=length(run.v[1]); N==0 && return nothing
     mi=findfirst(f->f isa MassFeature,run.features)
     if mi!==nothing
@@ -322,18 +322,18 @@ function enqueue_rw_baoab_fused_step!(run;launch::Bool=true,solute::Bool=true,pa
     return nothing
 end
 
-"""Decoupled inter-step fused solute + star ConstraintClusters BAOAB launcher (no
+"""Decoupled inter-step fused solute + ConstraintClusters BAOAB launcher (no
 `RigidWaterFeature` dependency): fuses `solute_kick + rattle_star + solute_drift +
-shake_star` into one kernel launch (plus an optional k=4 launch only when k=4 star
-clusters exist)."""
+shake_star` into one kernel launch (plus optional k=4 star launch and disjoint
+general-cluster launches when `cws.general.n > 0`)."""
 function enqueue_cc_baoab_fused_step!(run,cc::ConstraintClustersFeature,free_ids,free_imass;
                                       sol_f64::Bool=eltype(run.r[1])===Float64,
                                       launch::Bool=true,pack_posq::Bool=false)
-    cws=cc.ws; s=cws.stars
+    cws=cc.ws; s=cws.stars; g=cws.general
     n123=s.k_offsets[4]-1
     s4,n4=CC.star_range(s,4)
     nfree=length(free_ids)
-    (n123==0 && nfree==0 && n4==0) && return nothing
+    (n123==0 && nfree==0 && n4==0 && g.n==0) && return nothing
     T=eltype(run.r[1]); ws=run.neighbors; eng=run.cluster.eng; th=run.thermostat
     lflags,lref0,lpref0,tb2,tp2,lfixed=_rw_list_args(T,eng)
     u=_rw_unwrap(run); un=u===nothing ? run.r : u
@@ -384,6 +384,28 @@ function enqueue_cc_baoab_fused_step!(run,cc::ConstraintClustersFeature,free_ids
         k4=@cuda launch=false NL._device_if_valid!(ws.state,_cc_baoab_fused_star4_kernel!,args4...)
         launch && k4(ws.state,_cc_baoab_fused_star4_kernel!,args4...;threads=CC.STAR_THREADS,blocks=cld(n4,CC.STAR_THREADS))
     end
+    if g.n>0
+        ng_thr=max(g.total_atoms,g.n)
+        bl_ga=cld(g.total_atoms,128); bl_gn=cld(g.n,128); bl_gt=cld(ng_thr,128)
+        ag1=(g.atoms,CC.gen_refs(g),im_arr,scalar_im,run.r,run.v,run.f,dtT,th.dU,sf64v,pmv,trk)
+        kg1=@cuda launch=false NL._device_if_valid!(ws.state,_cc_general_kick_save_kernel!,ag1...)
+        launch && kg1(ws.state,_cc_general_kick_save_kernel!,ag1...;threads=128,blocks=bl_ga)
+        ag2=(CC.gen_topo(g),CC.gen_bufs(g),cws.status,Int32(s.n),run.r,run.v,ws.geom,cws.tolerance,cws.maxiter)
+        kg2=@cuda launch=false NL._device_if_valid!(ws.state,CC._rattle_general_kernel!,ag2...)
+        launch && kg2(ws.state,CC._rattle_general_kernel!,ag2...;threads=128,blocks=bl_gn)
+        ag3=(ws.state,cws.status,Int32(s.n),Int32(g.n),g.atoms,im_arr,scalar_im,
+             run.r,run.v,run.f,un,ws.geom,dtT,dt64,inv_dt64,lcfg_cc,sf64v,pmv,unw,trk)
+        kg3=@cuda launch=false NL._device_if_valid!(ws.state,_cc_general_baoab_drift_kernel!,ag3...)
+        launch && kg3(ws.state,_cc_general_baoab_drift_kernel!,ag3...;threads=128,blocks=bl_gt)
+        gctrl=(cws.tolerance,cws.maxiter,dt64)
+        ag4=(CC.gen_topo(g),CC.gen_bufs(g),cws.status,Int32(s.n),run.r,run.v,un,ws.geom,gctrl,Val(true),unw)
+        kg4=@cuda launch=false NL._device_if_valid!(ws.state,CC._shake_general_kernel!,ag4...)
+        launch && kg4(ws.state,CC._shake_general_kernel!,ag4...;threads=128,blocks=bl_gn)
+        ag5=(ws.state,cws.status,Int32(s.n),Int32(g.n),g.atoms,run.r,ws.geom,
+             lflags,lref0,lpref0,posq_cfg,tb2,tp2,fix,pqv,chv)
+        kg5=@cuda launch=false NL._device_if_valid!(ws.state,_cc_general_post_shake_kernel!,ag5...)
+        launch && kg5(ws.state,_cc_general_post_shake_kernel!,ag5...;threads=128,blocks=bl_gt)
+    end
     return nothing
 end
 
@@ -394,27 +416,55 @@ function enqueue_cc_baoab_fused_step!(run,cc::ConstraintClustersFeature;launch::
         free_ids,free_imass=_solute_free_atoms(rw.solute_ids,rw.solute_imass,cc)
         sol_f64=(_rw_settle_mode(T,rw.ws)===:f64)
     else
-        # Dry-system fallback (no rigid water): all non-constrained atoms are free solute
+        # Dry-system path (no rigid water): all non-constrained atoms are free solute
         free_ids,free_imass=_dry_free_atoms(run,cc)
         sol_f64=(T===Float64)
     end
     return enqueue_cc_baoab_fused_step!(run,cc,free_ids,free_imass;sol_f64,launch,pack_posq)
 end
 
+"""Inter-step fused BAOAB launcher for dry unconstrained cluster systems (`rw === nothing`,
+`cc === nothing`): executes `B2(t-1) + B1(t) + O(t, DN_STEP) + A1(t) + A2(t)` plus
+optional Float32 `posq` packing and displacement/non-finite flag reduction in one kernel."""
+function enqueue_dry_baoab_fused_step!(run;launch::Bool=true,pack_posq::Bool=false)
+    N=length(run.r[1]); N==0 && return nothing
+    T=eltype(run.r[1]); ws=run.neighbors; eng=run.cluster.eng; th=run.thermostat
+    lflags,lref0,lpref0,tb2,tp2,lfixed=_rw_list_args(T,eng)
+    u=_rw_unwrap(run); un=u===nothing ? run.r : u
+    dtT=T(run.dt); inv_dtT=inv(dtT)
+    mi=findfirst(f->f isa MassFeature,run.features)
+    per_mass=mi!==nothing
+    im_arr=per_mass ? run.features[mi].im : run.r[1]
+    scalar_im=inv(T(run.mass))
+    lcfg_cc=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,th.dq,th.dU,th.tags,th.seed)
+    posq_cfg,charged=_rw_posq_cfg(run,pack_posq)
+    args=(ws.state,im_arr,scalar_im,run.r,run.v,run.f,un,ws.geom,dtT,inv_dtT,
+          lcfg_cc,lflags,lref0,lpref0,posq_cfg,tb2,tp2,
+          Val(per_mass),Val(u!==nothing),Val(lfixed),Val(th.track_thermo),
+          Val(pack_posq),Val(charged))
+    k=@cuda launch=false NL._device_if_valid!(ws.state,_dry_baoab_fused_step_kernel!,args...)
+    launch && k(ws.state,_dry_baoab_fused_step_kernel!,args...;threads=256,blocks=cld(N,256))
+    return nothing
+end
+
 function _compile_batch_fused!(run)
     _baoab_interstep_fusable(run) || return nothing
     cc=_cc_feature(run)
+    has_rw=rw_fast_path(run)
     fp=_can_fuse_posq(run,run.cluster)
     if cc!==nothing
-        enqueue_rw_baoab_fused_step!(run;launch=false,solute=false,pack_posq=false)
+        has_rw && enqueue_rw_baoab_fused_step!(run;launch=false,solute=false,pack_posq=false)
         enqueue_cc_baoab_fused_step!(run,cc;launch=false,pack_posq=false)
         if fp
-            enqueue_rw_baoab_fused_step!(run;launch=false,solute=false,pack_posq=true)
+            has_rw && enqueue_rw_baoab_fused_step!(run;launch=false,solute=false,pack_posq=true)
             enqueue_cc_baoab_fused_step!(run,cc;launch=false,pack_posq=true)
         end
-    else
+    elseif has_rw
         enqueue_rw_baoab_fused_step!(run;launch=false,solute=true,pack_posq=false)
         fp && enqueue_rw_baoab_fused_step!(run;launch=false,solute=true,pack_posq=true)
+    else
+        enqueue_dry_baoab_fused_step!(run;launch=false,pack_posq=false)
+        fp && enqueue_dry_baoab_fused_step!(run;launch=false,pack_posq=true)
     end
     return nothing
 end

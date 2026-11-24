@@ -418,3 +418,232 @@ function _rw_baoab_fused_step_kernel!(state,atoms,weights,status,solute_ids,solu
     end
     return nothing
 end
+
+@inline function _load_sbox_T!(sbox,geom,tid::Int32)
+    @inbounds if tid<Int32(3)
+        b=Definitions.box_lengths(geom,Val(3))
+        Lt=tid==Int32(0) ? b[1] : (tid==Int32(1) ? b[2] : b[3])
+        sbox[tid+Int32(1)]=Lt
+        sbox[tid+Int32(4)]=inv(Lt)
+    end
+    sync_threads()
+    return nothing
+end
+
+@inline function _reduce_flags_T!(flags,rb::Float32,rp::Float32,bad::Bool,lane::Int32,::Val{FIXED}) where {FIXED}
+    if FIXED
+        if CUDA.vote_any_sync(0xffffffff,bad) && lane==Int32(0)
+            infu=reinterpret(UInt32,Inf32)
+            CUDA.atomic_max!(pointer(flags,1),infu)
+            CUDA.atomic_max!(pointer(flags,2),infu)
+        end
+    else
+        sh=CuStaticSharedArray(UInt32,2)
+        ra=_rw_block_max(max(rb,rp),sh,1)
+        rbb=_rw_block_max(rb,sh,2)
+        if threadIdx().x==1
+            ra!=UInt32(0) && CUDA.atomic_max!(pointer(flags,1),ra)
+            rbb!=UInt32(0) && CUDA.atomic_max!(pointer(flags,2),rbb)
+        end
+    end
+    return nothing
+end
+
+# ==============================================================================
+# Dry-system unconstrained fused inter-step BAOAB kernel (zero RigidWater dep):
+# loads (r, v, f) ONCE -> B2(t-1) + B1(t) + O(t, DN_STEP) + A1(t) + A2(t)
+# -> stores (r(t+1), v_half(t)) [+ optional packed Float32 posq] + flags ONCE!
+# ==============================================================================
+function _dry_baoab_fused_step_kernel!(state,im_arr,scalar_im::T,r,v,f,unwrap,geom,
+                                       dtT::T,inv_dtT::T,lcfg_cc,flags,ref0,pref0,posq_cfg,
+                                       tb2::T,tp2::T,::Val{PER_MASS},::Val{UNWRAP},::Val{FIXED},
+                                       ::Val{TRACK},::Val{PACK_POSQ},::Val{CHARGED}) where {T,PER_MASS,UNWRAP,FIXED,TRACK,PACK_POSQ,CHARGED}
+    rx,ry,rz=r; vx,vy,vz=v
+    fx_c=CUDA.Const(f[1]); fy_c=CUDA.Const(f[2]); fz_c=CUDA.Const(f[3])
+    im_c=CUDA.Const(im_arr)
+    gamma,noise,_,_,cT_arr,rrT_arr,dq,dU,tags,seed=lcfg_cc
+    gamma_c=CUDA.Const(gamma); noise_c=CUDA.Const(noise); cT_c=CUDA.Const(cT_arr); rrT_c=CUDA.Const(rrT_arr)
+    sbox=CuStaticSharedArray(T,6)
+    tid=threadIdx().x-Int32(1)
+    _load_sbox_T!(sbox,geom,tid)
+    @inbounds begin Lx=sbox[1]; Ly=sbox[2]; Lz=sbox[3]; iLx=sbox[4]; iLy=sbox[5]; iLz=sbox[6] end
+    lane=tid & Int32(31)
+    j=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    hT=T(0.5)*dtT
+    rb=0.0f0; rp=0.0f0; bad=false
+    if j<=length(rx)%Int32
+        @inbounds begin
+            step=state[NL.DN_STEP]%UInt64
+            imj=PER_MASS ? im_c[j] : scalar_im
+            ci=hT*imj
+            rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
+            fx_j=fx_c[j]; fy_j=fy_c[j]; fz_j=fz_c[j]
+            ux=fma(ci,fx_j,vx[j]); uy=fma(ci,fy_j,vy[j]); uz=fma(ci,fz_j,vz[j])
+            du_b2=TRACK ? fma(ux,fx_j,fma(uy,fy_j,uz*fz_j)) : zero(T)
+            v1x=fma(ci,fx_j,ux); v1y=fma(ci,fy_j,uy); v1z=fma(ci,fz_j,uz)
+            du_b1=TRACK ? fma(v1x,fx_j,fma(v1y,fy_j,v1z*fz_j)) : zero(T)
+            xi=philox_normals(T,Val(3),seed,step,_noise_id(tags,j),UInt32(0))
+            s_j=noise_c[j]; c_j=cT_c[j]; rr_j=rrT_c[j]
+            bt1=s_j*xi[1]; bt2=s_j*xi[2]; bt3=s_j*xi[3]
+            v2x=fma(c_j,v1x,rr_j*bt1); v2y=fma(c_j,v1y,rr_j*bt2); v2z=fma(c_j,v1z,rr_j*bt3)
+            if TRACK
+                dU[j]=(dU[j]+du_b2)+du_b1
+                vb1=T(0.5)*(v1x+v2x); vb2=T(0.5)*(v1y+v2y); vb3=T(0.5)*(v1z+v2z)
+                vb2n=fma(vb1,vb1,fma(vb2,vb2,vb3*vb3))
+                vbb=fma(vb1,bt1,fma(vb2,bt2,vb3*bt3))
+                dq[j]+=fma(-gamma_c[j],vb2n,vbb*inv_dtT)
+            end
+            tx_abs=fma(hT,v2x,fma(hT,v1x,rx_j))
+            ty_abs=fma(hT,v2y,fma(hT,v1y,ry_j))
+            tz_abs=fma(hT,v2z,fma(hT,v1z,rz_j))
+            p1=_rw_wrap_box(tx_abs,Lx,iLx); p2=_rw_wrap_box(ty_abs,Ly,iLy); p3=_rw_wrap_box(tz_abs,Lz,iLz)
+            rx[j]=p1; ry[j]=p2; rz[j]=p3
+            vx[j]=v2x; vy[j]=v2y; vz[j]=v2z
+            if T===Float32 && PACK_POSQ
+                _rw_pack_posq!(posq_cfg,j,p1,p2,p3,Lx,Ly,Lz,iLx,iLy,iLz,Val(true),Val(CHARGED))
+            end
+            if UNWRAP
+                unwrap[1][j]+=tx_abs-rx_j; unwrap[2][j]+=ty_abs-ry_j; unwrap[3][j]+=tz_abs-rz_j
+            end
+            if FIXED
+                bad=!(isfinite(p1) & isfinite(p2) & isfinite(p3))
+            else
+                rx0,ry0,rz0=ref0; px0,py0,pz0=pref0
+                d1=ClusterPairs._mic(p1-rx0[j],Lx); d2=ClusterPairs._mic(p2-ry0[j],Ly); d3=ClusterPairs._mic(p3-rz0[j],Lz)
+                rt=ClusterPairs._ratio(d1*d1+d2*d2+d3*d3,tb2); rb=max(rb,isfinite(rt) ? Float32(rt) : Inf32)
+                d1=ClusterPairs._mic(p1-px0[j],Lx); d2=ClusterPairs._mic(p2-py0[j],Ly); d3=ClusterPairs._mic(p3-pz0[j],Lz)
+                rp=max(rp,Float32(ClusterPairs._ratio(d1*d1+d2*d2+d3*d3,tp2)))
+            end
+        end
+    end
+    _reduce_flags_T!(flags,rb,rp,bad,lane,Val(FIXED))
+    return nothing
+end
+
+# Disjoint general-cluster (rings/chains/deg>=5) inter-step BAOAB kernels (G1, G3, G5;
+# G2=CC._rattle_general_kernel!, G4=CC._shake_general_kernel!).
+function _cc_general_kick_save_kernel!(g_atoms,g_refs,im_arr,scalar_im::T,r,v,f,dtT::T,dU,
+                                       ::Val{SOL_F64},::Val{PER_MASS},::Val{TRACK}) where {T,SOL_F64,PER_MASS,TRACK}
+    rx,ry,rz=r; vx,vy,vz=v
+    fx_c=CUDA.Const(f[1]); fy_c=CUDA.Const(f[2]); fz_c=CUDA.Const(f[3])
+    ref_x,ref_y,ref_z=g_refs
+    idx=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    idx>length(g_atoms)%Int32 && return nothing
+    @inbounds begin
+        j=g_atoms[idx]
+        ref_x[idx]=Float64(rx[j]); ref_y[idx]=Float64(ry[j]); ref_z[idx]=Float64(rz[j])
+        imj=PER_MASS ? CUDA.Const(im_arr)[j] : scalar_im
+        fxj=fx_c[j]; fyj=fy_c[j]; fzj=fz_c[j]
+        if SOL_F64
+            im64=Float64(imj); h64=0.5*Float64(dtT)
+            u1=T(Float64(vx[j])+(h64*im64)*Float64(fxj))
+            u2=T(Float64(vy[j])+(h64*im64)*Float64(fyj))
+            u3=T(Float64(vz[j])+(h64*im64)*Float64(fzj))
+            vx[j]=u1; vy[j]=u2; vz[j]=u3
+            TRACK && (dU[j]+=muladd(u1,fxj,muladd(u2,fyj,u3*fzj)))
+        else
+            ci=(dtT*T(0.5))*imj
+            ux=fma(ci,fxj,vx[j]); uy=fma(ci,fyj,vy[j]); uz=fma(ci,fzj,vz[j])
+            vx[j]=ux; vy[j]=uy; vz[j]=uz
+            TRACK && (dU[j]+=fma(ux,fxj,fma(uy,fyj,uz*fzj)))
+        end
+    end
+    return nothing
+end
+
+function _cc_general_baoab_drift_kernel!(state,status,s_offset::Int32,gn::Int32,g_atoms,im_arr,scalar_im::T,
+                                         r,v,f,unwrap,geom,dtT::T,dt64::Float64,inv_dt64::Float64,lcfg_cc,
+                                         ::Val{SOL_F64},::Val{PER_MASS},::Val{UNWRAP},::Val{TRACK}) where {T,SOL_F64,PER_MASS,UNWRAP,TRACK}
+    rx,ry,rz=r; vx,vy,vz=v
+    fx_c=CUDA.Const(f[1]); fy_c=CUDA.Const(f[2]); fz_c=CUDA.Const(f[3])
+    gamma,noise,c64_arr,rr64_arr,cT_arr,rrT_arr,dq,dU,tags,seed=lcfg_cc
+    sbox=CuStaticSharedArray(T,6)
+    tid=threadIdx().x-Int32(1)
+    _load_sbox_T!(sbox,geom,tid)
+    @inbounds begin Lx=sbox[1]; Ly=sbox[2]; Lz=sbox[3]; iLx=sbox[4]; iLy=sbox[5]; iLz=sbox[6] end
+    idx=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    @inbounds if idx<=gn && status[s_offset+idx]!=Int32(0)
+        _rw_latch!(state)
+    end
+    idx>length(g_atoms)%Int32 && return nothing
+    @inbounds begin
+        j=g_atoms[idx]
+        step=state[NL.DN_STEP]%UInt64
+        imj=PER_MASS ? CUDA.Const(im_arr)[j] : scalar_im
+        if SOL_F64
+            im64=Float64(imj); h64=0.5*dt64
+            old64=CC.SVector{3,Float64}(Float64(rx[j]),Float64(ry[j]),Float64(rz[j]))
+            v0_64=CC.SVector{3,Float64}(Float64(vx[j]),Float64(vy[j]),Float64(vz[j]))
+            f0_64=CC.SVector{3,Float64}(Float64(fx_c[j]),Float64(fy_c[j]),Float64(fz_c[j]))
+            v2,trial,du_j,dq_j=_rw_baoab_atom_cr(old64,v0_64,f0_64,im64,
+                Float64(gamma[j]),Float64(noise[j]),c64_arr[j],rr64_arr[j],h64,inv_dt64,seed,step,_noise_id(tags,j),T,Val(TRACK))
+            if TRACK; dU[j]+=du_j; dq[j]+=dq_j; end
+            rx[j]=_rw_wrap_box(T(trial[1]),Lx,iLx); ry[j]=_rw_wrap_box(T(trial[2]),Ly,iLy); rz[j]=_rw_wrap_box(T(trial[3]),Lz,iLz)
+            vx[j]=T(v2[1]); vy[j]=T(v2[2]); vz[j]=T(v2[3])
+            if UNWRAP
+                d=trial-old64
+                unwrap[1][j]=T(Float64(unwrap[1][j])+d[1]); unwrap[2][j]=T(Float64(unwrap[2][j])+d[2]); unwrap[3][j]=T(Float64(unwrap[3][j])+d[3])
+            end
+        else
+            hT=dtT*T(0.5); inv_dtT=T(inv_dt64); ci=hT*imj
+            rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
+            fx_j=fx_c[j]; fy_j=fy_c[j]; fz_j=fz_c[j]
+            v1x=fma(ci,fx_j,vx[j]); v1y=fma(ci,fy_j,vy[j]); v1z=fma(ci,fz_j,vz[j])
+            du_j=TRACK ? fma(v1x,fx_j,fma(v1y,fy_j,v1z*fz_j)) : zero(T)
+            xi=philox_normals(T,Val(3),seed,step,_noise_id(tags,j),UInt32(0))
+            s_j=CUDA.Const(noise)[j]; c_j=CUDA.Const(cT_arr)[j]; rr_j=CUDA.Const(rrT_arr)[j]
+            bt1=s_j*xi[1]; bt2=s_j*xi[2]; bt3=s_j*xi[3]
+            v2x=fma(c_j,v1x,rr_j*bt1); v2y=fma(c_j,v1y,rr_j*bt2); v2z=fma(c_j,v1z,rr_j*bt3)
+            if TRACK
+                dU[j]+=du_j
+                vb1=T(0.5)*(v1x+v2x); vb2=T(0.5)*(v1y+v2y); vb3=T(0.5)*(v1z+v2z)
+                vb2n=fma(vb1,vb1,fma(vb2,vb2,vb3*vb3))
+                vbb=fma(vb1,bt1,fma(vb2,bt2,vb3*bt3))
+                dq[j]+=fma(-CUDA.Const(gamma)[j],vb2n,vbb*inv_dtT)
+            end
+            tx=fma(hT,v2x,fma(hT,v1x,rx_j)); ty=fma(hT,v2y,fma(hT,v1y,ry_j)); tz=fma(hT,v2z,fma(hT,v1z,rz_j))
+            rx[j]=_rw_wrap_box(tx,Lx,iLx); ry[j]=_rw_wrap_box(ty,Ly,iLy); rz[j]=_rw_wrap_box(tz,Lz,iLz)
+            vx[j]=v2x; vy[j]=v2y; vz[j]=v2z
+            if UNWRAP
+                unwrap[1][j]+=tx-rx_j; unwrap[2][j]+=ty-ry_j; unwrap[3][j]+=tz-rz_j
+            end
+        end
+    end
+    return nothing
+end
+
+function _cc_general_post_shake_kernel!(state,status,s_offset::Int32,gn::Int32,g_atoms,r,geom,
+                                        flags,ref0,pref0,posq_cfg,tb2::T,tp2::T,
+                                        ::Val{FIXED},::Val{PACK_POSQ},::Val{CHARGED}) where {T,FIXED,PACK_POSQ,CHARGED}
+    rx,ry,rz=r
+    sbox=CuStaticSharedArray(T,6)
+    tid=threadIdx().x-Int32(1)
+    _load_sbox_T!(sbox,geom,tid)
+    @inbounds begin Lx=sbox[1]; Ly=sbox[2]; Lz=sbox[3]; iLx=sbox[4]; iLy=sbox[5]; iLz=sbox[6] end
+    lane=tid & Int32(31)
+    idx=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    rb=0.0f0; rp=0.0f0; bad=false
+    @inbounds if idx<=gn && status[s_offset+idx]!=Int32(0)
+        _rw_latch!(state)
+    end
+    if idx<=length(g_atoms)%Int32
+        @inbounds begin
+            j=g_atoms[idx]
+            p1=rx[j]; p2=ry[j]; p3=rz[j]
+            if T===Float32 && PACK_POSQ
+                _rw_pack_posq!(posq_cfg,j,p1,p2,p3,Lx,Ly,Lz,iLx,iLy,iLz,Val(true),Val(CHARGED))
+            end
+            if FIXED
+                bad=!(isfinite(p1) & isfinite(p2) & isfinite(p3))
+            else
+                rx0,ry0,rz0=ref0; px0,py0,pz0=pref0
+                d1=ClusterPairs._mic(p1-rx0[j],Lx); d2=ClusterPairs._mic(p2-ry0[j],Ly); d3=ClusterPairs._mic(p3-rz0[j],Lz)
+                rt=ClusterPairs._ratio(d1*d1+d2*d2+d3*d3,tb2); rb=max(rb,isfinite(rt) ? Float32(rt) : Inf32)
+                d1=ClusterPairs._mic(p1-px0[j],Lx); d2=ClusterPairs._mic(p2-py0[j],Ly); d3=ClusterPairs._mic(p3-pz0[j],Lz)
+                rp=max(rp,Float32(ClusterPairs._ratio(d1*d1+d2*d2+d3*d3,tp2)))
+            end
+        end
+    end
+    _reduce_flags_T!(flags,rb,rp,bad,lane,Val(FIXED))
+    return nothing
+end
