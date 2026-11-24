@@ -8,6 +8,7 @@ struct Run{T,G,L,D}
     f::NTuple{D,CuArray{T,1}}
     energy::CuArray{T,1}
     virial::CuArray{T,2}
+    virial_global::Union{Nothing,CuArray{T,1}}
     neighbors::NL.DeviceNeighborWorkspace{T,D}
     dt::T
     mass::T
@@ -81,17 +82,18 @@ function Run(r::NTuple{D,CuArray{T,1}},v::NTuple{D,CuArray{T,1}},box::NTuple{D,T
     traversal=TraversalWorkspace(N,cap,Val(Int(force_lanes)),Val(force_layout))
     if shared===nothing # standalone run: own copies
         rr=map(copy,r); vv=map(copy,v); ff=ntuple(_->CUDA.zeros(T,N),D)
-        energy=CUDA.zeros(T,N); virial=CUDA.zeros(T,N,_virial_width(D))
+        energy=CUDA.zeros(T,N); virial=CUDA.zeros(T,N,_virial_width(D)); virial_global=nothing
         ordering=spatial_reorder ? OrderingWorkspace(T,N,reorder_interval;dims=D) : nothing
     else # aliases another owner's arrays (SimulationState); sorting permutes them in place
         rr=r; vv=v; ff=shared.f; energy=shared.energy; virial=shared.virial
+        virial_global=get(shared,:virial_global,nothing)
         all(length(x)==N for x in (ff...,energy)) && size(virial)==(N,_virial_width(D)) ||
             throw(DimensionMismatch("Shared force/energy/virial arrays must have N rows"))
         ordering=spatial_reorder ? OrderingWorkspace(T,N,reorder_interval;dims=D,tags=shared.tags,
             extra_real=shared.extra_real,extra_int=shared.extra_int,extra_mat=shared.extra_mat,
             slot_of=get(shared,:slot_of,nothing)) : nothing
     end
-    run=Run{T,Int(force_lanes),force_layout,D}(rr,vv,ff,energy,virial,nb,dt,mass,sigma,epsilon,
+    run=Run{T,Int(force_lanes),force_layout,D}(rr,vv,ff,energy,virial,virial_global,nb,dt,mass,sigma,epsilon,
         ordering,ObservableWorkspace(N),traversal,Int(build_lanes),rebuild_policy,
         fused ? FusionWorkspace(T,N) : nothing,sample_hook,
         model===nothing ? UniformLJ{T}(epsilon,sigma,T(cutoff)^2) : model,model_data,thermostat,features,
@@ -187,8 +189,24 @@ function enqueue_rebuild!(run::Run{T,G,L,D};reorder::Bool=true,always::Bool=fals
     return nothing
 end
 
+function _enqueue_after_force_ordered!(run;energy::Bool)
+    ext=_ext_feature(run)
+    if ext!==nothing && ext.capturable && ext.mode===:replace
+        # Run :replace external potential before user restraints (e.g. FreezeFeature spring)
+        # so overwriting run.f/run.energy inside enqueue_external_forces! never clobbers restraints.
+        after_force!(run,ext;energy)
+        for f in run.features
+            f===ext && continue
+            after_force!(run,f;energy)
+        end
+        return nothing
+    end
+    features_after_force!(run;energy)
+    return nothing
+end
+
 """Pair forces, then the after-force features in registry order (bonds, typed
-bonded terms, freeze tether), as on the staged path."""
+bonded terms, freeze tether, external potentials), as on the staged path."""
 function enqueue_force!(run::Run;energy::Bool=false)
     _host_forces(run) && error("Forces of this run come from the host between graph segments (capture_split_steps)")
     if run.cluster!==nothing   # eager cluster pairs + mesh (inside steps: cluster_step_graph)
@@ -198,7 +216,7 @@ function enqueue_force!(run::Run;energy::Bool=false)
     end
     _enqueue_pair_force!(run;energy)
     run.mesh===nothing || enqueue_ell_mesh!(run;energy)
-    features_after_force!(run;energy)
+    _enqueue_after_force_ordered!(run;energy)
     return nothing
 end
 

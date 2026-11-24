@@ -14,7 +14,17 @@ the freeze tether survives; force-field terms do not
 combine with a provider (`attach_external_potential!`).
 """
 function _provider_evaluate!(st::SimulationState, compute_energy::Bool, freeze_spring::Bool)
-    external_forces!(st.external_potential, st, compute_energy)
+    pot = st.external_potential
+    pv = provides_virial(pot)
+    if compute_energy && pv
+        fill!(st.virial_nonbonded, zero(eltype(st.virial_nonbonded)))
+        fill!(st.virial_global, zero(eltype(st.virial_global)))
+    end
+    external_forces!(pot, st, compute_energy, compute_energy && pv)
+    if compute_energy && pv
+        has_global_virial(st) || _fold_vglobal_into_nonbonded!(st)
+        _combine_virial!(st)
+    end
     if freeze_spring
         E = compute_energy ? st.Epot : nothing
         if _is_3d(st)
@@ -76,15 +86,18 @@ engine, kept for later evaluations.
 function evaluate_current_configuration!(st::SimulationState, compute_energy::Bool;
                                          freeze_spring::Bool=false, moved::Bool=false, create::Bool=true)
     _engine_evaluate!(st.engine, st, compute_energy, freeze_spring; moved, create) && return nothing
-    if st.external_potential !== nothing && st.engine === nothing
-        _provider_evaluate!(st, compute_energy, freeze_spring)   # the provider is the force field
+    if st.external_potential !== nothing && st.engine === nothing && _direct_provider_eval(st.external_potential)
+        _provider_evaluate!(st, compute_energy, freeze_spring)   # direct host provider without neighbor list
         return nothing
     end
     # No staged fallback: an engine that cannot take this evaluation (forces
     # invalidated by an edit, another tether) gives way to an evaluation-only engine.
     if st.engine !== nothing
         _drop_engine!(st.engine, st)
-        st.external_potential === nothing || (_provider_evaluate!(st, compute_energy, freeze_spring); return nothing)
+        if st.external_potential !== nothing && _direct_provider_eval(st.external_potential)
+            _provider_evaluate!(st, compute_energy, freeze_spring)
+            return nothing
+        end
         _engine_evaluate!(nothing, st, compute_energy, freeze_spring; moved=true, create=true) && return nothing
     end
     throw(ArgumentError("The device engine does not evaluate this state: " * _evaluation_refusal(st, freeze_spring)))

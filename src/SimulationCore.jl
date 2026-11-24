@@ -33,6 +33,7 @@ const NB_KIND_LJ      = UInt8(1)
 const NB_KIND_WCA     = UInt8(2)
 const NB_KIND_SOFTREP = UInt8(3)
 const NB_KIND_NONE    = UInt8(4)   # no short-range vdW term
+const NB_KIND_CUSTOM  = UInt8(5)   # user-defined AbstractPairPotential (:ell)
 
 # Freeze modes
 const FREEZE_NONE   = UInt8(0)
@@ -45,6 +46,11 @@ export reset_bath_exchange_accumulators!
 export IntegratorSpec, VVSpec, BAOABSpec, BAOASpec, GSMSpec, BrownianSpec, EMSpec, NVESpec, NHCParams, NHCSpec, CSVRParams, CSVRSpec
 export velocityverlet, baoab, baoab_fast, baoa, gsm, eulerheun, eulermaruyama, nve, nosehooverchain, csvr
 export AbstractExternalPotential, external_forces!, attach_external_potential!, detach_external_potential!
+export external_force_mode, provides_virial, external_energy, is_device_capturable, enqueue_external_forces!,
+       needs_neighbor_list, external_fingerprint
+export AbstractPairPotential, pair_cutoff, pair_data, sorted_particle_arrays, pair_context, pair_eval,
+       pair_self_energy, pair_fingerprint, attach_pair_potential!, detach_pair_potential!,
+       MorsePotential, YukawaPotential
 export attach_electrostatics!, detach_electrostatics!, set_charges!, charges, electrostatic_energy, set_box!
 export attach_dispersion!, detach_dispersion!, dispersion_energy
 export set_nonbonded_backend!, nonbonded_backend, set_vdw_modifier!, vdw_modifier, set_force_accumulation!, force_accumulation, set_lj_exceptions!, lj_exceptions

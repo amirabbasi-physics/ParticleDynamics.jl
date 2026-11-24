@@ -37,9 +37,35 @@ _ell_charged_ok(st)=st.electrostatics!==nothing && st.charge!==nothing && st.rz!
     length(st.electrostatics.exj)==0 && isempty(st.electrostatics.lj_exceptions) && isempty(st.lj_exceptions) &&
     !(st.bonds!==nothing && st.exclude_bonded)
 
+# Temporarily hide an `:additive` external potential while querying cluster-backend
+# helpers (`SC._cluster_supported` / `SC._cluster_engine!`) that predate `:additive` mode.
+function _with_additive_hidden(f,st::SC.SimulationState)
+    pot=st.external_potential
+    (pot===nothing || SC.external_force_mode(pot)!==:additive) && return f()
+    st.external_potential=nothing
+    try
+        return f()
+    finally
+        st.external_potential=pot
+    end
+end
+
 """Device pair model, its coefficient arrays and the neighbor-list cutoff
 (largest pair cutoff) for the state's nonbonded description."""
 function pair_model(st::SC.SimulationState{T}) where {T}
+    if st.external_potential!==nothing && SC.external_force_mode(st.external_potential)===:replace
+        pot=st.external_potential
+        if SC.needs_neighbor_list(pot)
+            rc=hasproperty(st.nbh,:cutoff) ? Float64(st.nbh.cutoff) : Float64(st.pair_lj.rcut)
+            return NoPairs(),(),rc
+        elseif st.coll_enabled
+            _,_,rc=_lj_pair_model(st)
+            return NoPairs(),(),rc
+        else
+            rc_raw=hasproperty(st.nbh,:cutoff) ? Float64(st.nbh.cutoff) : Float64(st.pair_lj.rcut)
+            return NoPairs(),(),min(rc_raw,minimum(Float64.(_box(st)))/4)
+        end
+    end
     m,data,rc=_lj_pair_model(st)
     s=st.electrostatics
     (s===nothing || st.nonbonded_backend===:cluster) && return m,data,rc
@@ -48,6 +74,10 @@ function pair_model(st::SC.SimulationState{T}) where {T}
 end
 
 function _lj_pair_model(st::SC.SimulationState{T}) where {T}
+    if st.pair_potential!==nothing
+        pot=st.pair_potential
+        return CustomPairModel(pot),SC.pair_data(pot,st),Float64(SC.pair_cutoff(pot))
+    end
     lj=st.pair_lj
     # No pair term: the list only serves features; keep its radius within a quarter of the box
     # (ideal gases under a barostat shrink below the nominal cutoff).
@@ -99,15 +129,21 @@ function engine_supported(st::SC.SimulationState,spec)
     spec isa SC.NVESpec || langevin_supported(st,spec) || csvr_supported(st,spec) || nhc_supported(st,spec) ||
         brownian_supported(st,spec) || return false
     _pressure_control_reason(st,spec)===nothing || return false   # device pressure control
-    st.external_potential===nothing || return external_supported(st)
+    if st.external_potential!==nothing
+        mode=SC.external_force_mode(st.external_potential)
+        mode===:replace && return external_supported(st,spec)
+        mode===:additive || return false
+        (SC.is_device_capturable(st.external_potential) || st.tag===nothing) || return false
+    end
     st.nonbonded_backend===:cluster && return cluster_supported(st,spec)
-    kind_ok=st.nb_kind in (SC.NB_KIND_LJ,SC.NB_KIND_WCA,SC.NB_KIND_NONE) ||
+    kind_ok=st.pair_potential!==nothing ||
+        st.nb_kind in (SC.NB_KIND_LJ,SC.NB_KIND_WCA,SC.NB_KIND_NONE) ||
         (st.nb_kind==SC.NB_KIND_SOFTREP && st.softrep!==nothing && st.sigma_pair===nothing && st.sigma_particle===nothing)
-    pairs_ok=st.sigma_pair===nothing || (st.epsilon_pair!==nothing && st.rcut_pair!==nothing)
+    pairs_ok=st.pair_potential!==nothing || st.sigma_pair===nothing || (st.epsilon_pair!==nothing && st.rcut_pair!==nothing)
     return (st.rz!==nothing ? st.box3!==nothing : st.box2!==nothing) && kind_ok && pairs_ok &&
         st.nonbonded_backend===:ell && st.nbh isa Union{NL.NeighborMatrix,NL.AllPairsNeighborMatrix,NL.StencilNeighborMatrix} &&
         bonded_supported(st) &&
-        (st.electrostatics===nothing || _ell_charged_ok(st)) && st.external_potential===nothing &&
+        (st.electrostatics===nothing || _ell_charged_ok(st)) &&
         _rigid_ok(st,spec) && st.cluster===nothing &&
         _list_feasible(st)
 end
@@ -118,15 +154,24 @@ function engine_unsupported_reason(st::SC.SimulationState,spec)
     r=_integrator_reason(st,spec); r===nothing || return r
     r=_pressure_control_reason(st,spec); r===nothing || return r
     if st.external_potential!==nothing
-        external_supported(st) && return nothing
-        return "external force providers need an unsorted state without bonds, electrostatics, dispersion, " *
-            "rigid water, constraint clusters or the cluster backend; collision counting with a provider needs the cell-list backend"
+        mode=SC.external_force_mode(st.external_potential)
+        if mode===:replace
+            external_supported(st,spec) && return nothing
+            return "external force providers with external_force_mode=:replace need an unsorted :ell state without bonds, " *
+                "electrostatics or dispersion (rigid water / constraint clusters require is_device_capturable=true); " *
+                "collision counting with a provider needs the cell-list backend"
+        elseif mode!==:additive
+            return "external_force_mode must be :replace or :additive; got :$(mode)"
+        elseif !SC.is_device_capturable(st.external_potential) && st.tag!==nothing
+            return "host-synced additive external potentials require spatial_reorder=false"
+        end
     end
     (st.dispersion===nothing || st.nonbonded_backend===:cluster) ||
         return "long-range dispersion runs on the cluster-pair backend (set_nonbonded_backend!(st, :cluster))"
     if st.nonbonded_backend===:cluster
         cluster_supported(st,spec) && return nothing
-        try SC._cluster_supported(st) catch err; return sprint(showerror,err) end
+        st.pair_potential===nothing || return "custom AbstractPairPotential runs on the :ell nonbonded backend"
+        try _with_additive_hidden(() -> SC._cluster_supported(st), st) catch err; return sprint(showerror,err) end
         bonded_supported(st) || return _bonded_reason(st)
         _rigid_ok(st,spec) || return _rigid_reason()
         return "this cluster-pair configuration (charges without a solver?) is not supported"
@@ -181,7 +226,16 @@ _is_mc_barostat(pc) = pc !== nothing && pc.control isa SC.MonteCarloBarostatSpec
 
 function _pressure_control_reason(st,spec)
     st.pressure_control===nothing && return nothing
-    st.external_potential===nothing || return "device pressure control does not support external force providers"
+    if st.external_potential!==nothing
+        pot=st.external_potential
+        if _is_mc_barostat(st.pressure_control)
+            (SC.is_device_capturable(pot) || SC._has_custom_external_energy(pot,st)) ||
+                return "device Monte Carlo barostat with an external potential requires is_device_capturable(pot)=true or a specialized external_energy(pot, st) method"
+        else
+            (SC.is_device_capturable(pot) && SC.provides_virial(pot)) ||
+                return "device pressure control with an external potential requires is_device_capturable(pot)=true and provides_virial(pot)=true"
+        end
+    end
     st.coll_enabled && return "device pressure control does not support collision counting"
     st.freeze_mode==SC.FREEZE_NONE || return "device pressure control requires all particles mobile (no freeze controls)"
     if _is_mc_barostat(st.pressure_control)
@@ -190,11 +244,13 @@ function _pressure_control_reason(st,spec)
     end
     if st.nonbonded_backend!==:cluster   # ELL (device pressure control on the dense list): 3D pair potentials without topology
         (st.rz!==nothing && st.box3!==nothing) || return "device pressure control on the dense list is 3D"
+        ext_rep = st.external_potential!==nothing && SC.external_force_mode(st.external_potential)===:replace
         (st.bonds===nothing && st.bonded===nothing && (st.electrostatics===nothing || _ell_charged_ok(st)) &&
-         st.rigid_water===nothing && st.constraint_clusters===nothing) ||
+         (ext_rep || (st.rigid_water===nothing && st.constraint_clusters===nothing))) ||
             return "device pressure control with bonds, electrostatics or rigid water runs on the cluster-pair backend (set_nonbonded_backend!(st, :cluster))"
-        if (st.sigma_pair===nothing || (st.epsilon_pair!==nothing && st.rcut_pair!==nothing)) &&
-           !(st.nb_kind==SC.NB_KIND_SOFTREP && st.softrep===nothing)
+        if (st.pair_potential!==nothing) ||
+           ((st.sigma_pair===nothing || (st.epsilon_pair!==nothing && st.rcut_pair!==nothing)) &&
+            !(st.nb_kind==SC.NB_KIND_SOFTREP && st.softrep===nothing))
             first(_ell_list_mode(st)) &&
                 return "device pressure control needs a cell grid (the box is too small for the list radius)"
         end
@@ -205,15 +261,17 @@ function _pressure_control_reason(st,spec)
 end
 
 """cluster-pair states (`set_nonbonded_backend!(st, :cluster)`): 3D, LJ (uniform or
-pair table) or no vdW term, with or without an electrostatics solver; the staged
-backend's own restrictions (no mixed σ, no bonded vdW exclusions, no collisions)
-plus no rigid water and no external provider. Euler–Heun runs two cluster
-evaluations per step."""
+pair table) or no vdW term, with or without an electrostatics solver; supports
+`:additive` external potentials (rejects `:replace` providers and custom ELL pair
+potentials). Euler–Heun runs two cluster evaluations per step."""
 function cluster_supported(st::SC.SimulationState,spec)
     st.rz!==nothing && st.box3!==nothing || return false
+    st.pair_potential===nothing || return false
     _pressure_control_reason(st,spec)===nothing || return false
-    (try SC._cluster_supported(st); true catch; false end) || return false
-    return bonded_supported(st) && _rigid_ok(st,spec) && st.external_potential===nothing &&
+    ext_ok = st.external_potential===nothing || SC.external_force_mode(st.external_potential)===:additive
+    ext_ok || return false
+    (try _with_additive_hidden(() -> SC._cluster_supported(st), st); true catch; false end) || return false
+    return bonded_supported(st) && _rigid_ok(st,spec) &&
         (st.electrostatics===nothing || st.charge!==nothing)
 end
 

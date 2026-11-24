@@ -236,6 +236,9 @@ function SC._engine_evaluate!(e::StateEngine,st::SC.SimulationState,energy::Bool
                 e.host_call=false
             end
             features_after_force!(run;energy)
+            energy && st.external_potential!==nothing &&
+                (SC.external_force_mode(st.external_potential)===:additive || SC.provides_virial(st.external_potential)) &&
+                SC._combine_virial!(st)
         else
             enqueue_force!(run;energy)
             run.cluster!==nothing && (e.build_pending=false)
@@ -273,7 +276,12 @@ function SC._engine_evaluate!(::Nothing,st::SC.SimulationState{T},energy::Bool,s
     return SC._engine_evaluate!(st.engine,st,energy,spring;moved=true)
 end
 
-_evaluation_eligible(st,spring)=isfinite(st.dt) && st.dt>0 && st.external_potential===nothing &&
+_needs_engine_eval(st)=st.external_potential===nothing ||
+    SC.is_device_capturable(st.external_potential) ||
+    SC.external_force_mode(st.external_potential)===:additive ||
+    SC.needs_neighbor_list(st.external_potential)
+
+_evaluation_eligible(st,spring)=isfinite(st.dt) && st.dt>0 && _needs_engine_eval(st) &&
     spring==(_freeze_active(st) && st.freeze_mode==SC.FREEZE_SPRING) && engine_supported(st,SC.nve(st))
 
 """Box change on the engine (`set_box!`, e.g. barostat events): the device

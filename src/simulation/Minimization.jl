@@ -458,8 +458,6 @@ function minimize!(st::SimulationState{T};
     force_tolerance > 0 && isfinite(force_tolerance) || throw(ArgumentError("force_tolerance must be positive"))
     max_displacement > 0 && isfinite(max_displacement) || throw(ArgumentError("max_displacement must be positive"))
     velocities in (:zero, :preserve) || throw(ArgumentError("velocities must be :zero or :preserve"))
-    st.external_potential === nothing ||
-        throw(ArgumentError("minimize! does not support external potential providers"))
     t0 = time_ns()
     # Invalid forces may signal changes the engine cannot see (attachments): settle and
     # drop the stepping engine; the minimizer evaluates with evaluation-only engines.
@@ -500,7 +498,8 @@ function _min_initial!(st, ws, spring)
         ws.message = "nonfinite coordinates"
         return false
     end
-    has_pairs = !(st.nb_kind == NB_KIND_NONE && st.electrostatics === nothing)
+    ext_replace = st.external_potential !== nothing && external_force_mode(st.external_potential) === :replace
+    has_pairs = !ext_replace && !(st.nb_kind == NB_KIND_NONE && st.pair_potential === nothing && st.electrostatics === nothing)
     if has_pairs && st.nonbonded_backend === :cluster
         i = _min_overlap_cluster(st)
         if i != 0

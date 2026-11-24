@@ -324,4 +324,21 @@ end
 @inline pair_eval_w(m::PairModel,data,ctx,j,r2,w)=pair_eval(m,data,ctx,j,r2)
 # Energy added once per particle (Coulomb self term); zero for every other model.
 @inline pair_self_energy(m::PairModel,data,i,::Type{T}) where {T}=zero(T)
-@inline pair_self_energy(m::ChargedPairs,data,i,::Type{T}) where {T}=(q=@inbounds data[end][i]; -m.halfself*q*q)
+@inline pair_self_energy(m::ChargedPairs,data,i,::Type{T}) where {T}=
+    pair_self_energy(m.lj,data,i,T)+(q=@inbounds data[end][i]; -m.halfself*q*q)
+
+# User-defined short-range pair potential (`SimulationCore.AbstractPairPotential`)
+# bridged into the 2D & 3D cooperative warp traversal and fused kernels.
+const _PM_ADAPT = isdefined(CUDA, :Adapt) ? CUDA.Adapt : CUDA.CUDACore.Adapt
+struct CustomPairModel{P} <: PairModel
+    pot::P
+end
+_PM_ADAPT.adapt_structure(to, m::CustomPairModel) = CustomPairModel(_PM_ADAPT.adapt(to, m.pot))
+
+@inline pair_context(m::CustomPairModel, data, i) = SC.pair_context(m.pot, data, i)
+@inline function pair_eval(m::CustomPairModel, data, ctx, j, r2::T) where {T}
+    inside, fr, u = SC.pair_eval(m.pot, data, ctx, j, r2)
+    return Bool(inside), T(fr), T(u)
+end
+@inline pair_self_energy(m::CustomPairModel, data, i, ::Type{T}) where {T} =
+    T(SC.pair_self_energy(m.pot, data, i, T))
