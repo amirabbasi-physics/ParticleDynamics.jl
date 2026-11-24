@@ -417,16 +417,13 @@ function enqueue_gather_kick!(run;energy::Bool=false,launch::Bool=true)
     return nothing
 end
 
-const MESH_OVERLAP=Ref(true)   # charged fused steps: FFTs parallel to the pair force
-const PACKED_XQ=Ref(true)      # charged fused steps: packed (x, y, z, q) for the pair kernel
 # Charged fused steps of small systems: the FFT branch captured at high priority, so its blocks
 # go ahead of the pair kernel's remaining ones instead of trailing its single wave
 # (salt 10k, ms/step: ESP 0.0976 → 0.0915, PME 0.1085 → 0.1029; at 97k neutral to −2%: off).
-const FFT_PRIORITY=Ref(true)
 const FFT_PRIORITY_MAX_N=30_000
-_fft_priority(run)=FFT_PRIORITY[] && length(run.r[1])<=FFT_PRIORITY_MAX_N
+_fft_priority(run)=length(run.r[1])<=FFT_PRIORITY_MAX_N
 # Graph instantiation flags of step graphs: node priorities honored (CUDA ≥ 11.7)
-GRAPH_FLAGS()=FFT_PRIORITY[] ? 8 : 0   # CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
+GRAPH_FLAGS()=8   # CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
 _fused_mesh_forces!(run;energy::Bool=false)=(m=run.mesh; enqueue_cooperative_force!(run,run.traversal,Val(energy));
     ES.mesh_transform!(m.solver,run.r...,m.q,energy,m.order;geom=run.neighbors.geom); nothing)
 
@@ -456,11 +453,10 @@ nothing in them permutes storage and the mesh spread and the CSVR half-step run 
 check and rebuild instead of after them; every `reorder_interval` steps the host launches the sort
 step (`StateEngine.sort`), whose rebuild is forced and sorts. Five paired runs, exact lists:
 10.6k molten NaCl NVT 1.016×, Argon 10k NVE 1.024×."""
-const HOST_SORT=Ref(true)
-host_sorted(run)=HOST_SORT[] && run.fusion!==nothing && run.ordering!==nothing && !_host_forces(run)
+host_sorted(run)=run.fusion!==nothing && run.ordering!==nothing && !_host_forces(run)
 
 """Conditional graph whose prefix kernel sets the rebuild condition itself. `sort`: the
-host-scheduled sort step (`HOST_SORT`), a forced rebuild that sorts."""
+host-scheduled sort step, a forced rebuild that sorts."""
 function fused_conditional_graph(run;energy::Bool=false,sort::Bool=false)
     CC=NL.ConditionalCUDA
     free=host_sorted(run) && !sort   # the rebuild does not sort: branches need not wait for it
@@ -480,23 +476,18 @@ function fused_conditional_graph(run;energy::Bool=false,sort::Bool=false)
         # and the mesh transform; the gather-kick joins both
         th=run.thermostat
         m=run.mesh; geom=run.neighbors.geom
-        if MESH_OVERLAP[]   # spread, then the pair force parallel to the transforms (small kernels)
-            # the spread also writes the packed (x, y, z, q) the pair kernel loads (`PACKED_XQ`)
-            xq=(PACKED_XQ[] && length(run.r)==3) ? m.xq : nothing
-            # (a grid clear parallel to the list check measured slower: 0.0915 → 0.0934 ms/step at 10k)
-            spread=NL._add_child_graph!(graph,NL.capture_graph(()->ES.mesh_transform!(m.solver,run.r...,m.q,energy,m.sorder;
-                geom,part=:spread,xq)),CC.CUgraphNode[branch])
-            pfx=xq===nothing ? run.fx : (run.fx...,(xq=xq,))
-            pairs=NL._add_child_graph!(graph,NL.capture_graph(()->enqueue_cooperative_force!(run,run.traversal,Val(energy);fx=pfx)),
-                free ? CC.CUgraphNode[spread,conditional] : CC.CUgraphNode[spread])
-            # high priority: the FFT blocks go ahead of the pair kernel's remaining blocks
-            fft=NL._add_child_graph!(graph,NL.capture_graph(()->ES.mesh_transform!(m.solver,run.r...,m.q,energy,m.order;
-                geom,part=:fft);high=_fft_priority(run)),CC.CUgraphNode[spread])
-            forces=CC.CUgraphNode[pairs,fft]
-        else
-            forces=CC.CUgraphNode[NL._add_child_graph!(graph,NL.capture_graph(()->_fused_mesh_forces!(run;energy)),
-                CC.CUgraphNode[conditional])]
-        end
+        # spread writes packed (x, y, z, q) for the pair kernel, then pair force runs parallel to FFT
+        xq=length(run.r)==3 ? m.xq : nothing
+        # (a grid clear parallel to the list check measured slower: 0.0915 → 0.0934 ms/step at 10k)
+        spread=NL._add_child_graph!(graph,NL.capture_graph(()->ES.mesh_transform!(m.solver,run.r...,m.q,energy,m.sorder;
+            geom,part=:spread,xq)),CC.CUgraphNode[branch])
+        pfx=xq===nothing ? run.fx : (run.fx...,(xq=xq,))
+        pairs=NL._add_child_graph!(graph,NL.capture_graph(()->enqueue_cooperative_force!(run,run.traversal,Val(energy);fx=pfx)),
+            free ? CC.CUgraphNode[spread,conditional] : CC.CUgraphNode[spread])
+        # high priority: the FFT blocks go ahead of the pair kernel's remaining blocks
+        fft=NL._add_child_graph!(graph,NL.capture_graph(()->ES.mesh_transform!(m.solver,run.r...,m.q,energy,m.order;
+            geom,part=:fft);high=_fft_priority(run)),CC.CUgraphNode[spread])
+        forces=CC.CUgraphNode[pairs,fft]
         bath=NL._add_child_graph!(graph,NL.capture_graph(()->enqueue_csvr_half!(run,th)),CC.CUgraphNode[branch])
         NL._add_child_graph!(graph,NL.capture_graph(()->fused_suffix_tail!(run;energy)),CC.CUgraphNode[forces...,bath])
         return graph
@@ -513,7 +504,7 @@ function fused_conditional_graph(run;energy::Bool=false,sort::Bool=false)
     return graph
 end
 
-"""The host-scheduled sort step of a fused ELL run (`HOST_SORT`)."""
+"""The host-scheduled sort step of a fused ELL run."""
 capture_sort_graph(run)=capture_fused_step(run;conditional=true,energy=false,sort=true)
 
 function compile_fused_suffix!(run;energy::Bool=false)

@@ -20,29 +20,18 @@ const ENGINE_SETTINGS = Dict(
 # larger sizes keep the class-3 settings.
 # Skin scales with rc/2.5 (provisional for non-LJ potentials until timed).
 # Spread visit order of ELL and ClusterBackend mesh runs: particle t → ((t−1)·S mod N) + 1 with S coprime to N
-# near N/φ, for grids that stay in L2 (≤ SPREAD_STRIDE_BYTES); identity otherwise or with
-# SPREAD_STRIDE[] = false. Sorted storage puts the particles of one warp and block next to each
-# other, so their atomics contend for the same nodes; on a grid larger than L2 the strided order
-# loses the locality instead (salt, ms/step: ESP 24³ at 10k 0.1169 → 0.1117, ESP 48³ at 97k
-# 0.635 → 0.609, PME 144³ (12 MB) at 97k 0.737 → 0.909, PME 64³ at 10k unchanged).
-const SPREAD_STRIDE=Ref(true)
+# near N/φ, for grids that stay in L2 (≤ SPREAD_STRIDE_BYTES); identity otherwise.
+# Sorted storage puts the particles of one warp and block next to each other, so their atomics
+# contend for the same nodes; on a grid larger than L2 the strided order loses the locality instead
+# (salt, ms/step: ESP 24³ at 10k 0.1169 → 0.1117, ESP 48³ at 97k 0.635 → 0.609, PME 144³ (12 MB)
+# at 97k 0.737 → 0.909, PME 64³ at 10k unchanged).
 const SPREAD_STRIDE_BYTES=2^21
 function _spread_order(N,grid_bytes=0)
-    SPREAD_STRIDE[] && N>2 && grid_bytes<=SPREAD_STRIDE_BYTES || return Int32.(1:N)
+    N>2 && grid_bytes<=SPREAD_STRIDE_BYTES || return Int32.(1:N)
     S=round(Int,N/1.618033988749895)
     while gcd(S,N)!=1; S+=1; end
     return Int32[mod((t-1)*S,N)+1 for t in 1:N]
 end
-
-# Benchmark override of the policy skin (NaN: the table's). Tuning aid, not an API.
-const ENGINE_SKIN=Ref(NaN)
-# Device cell grid: cells of width rlist/cell_sub (when the box holds 2·cell_sub+1 per dimension).
-# Benchmark override of the policy's cell_sub (0: the table's). Tuning aid, not an API.
-const CELL_SUB=Ref(0)
-# Neighbor-list diagnostics (candidate and accepted-pair counts, build causes) of state engines:
-# off by default — they feed only `NL.device_neighbor_diagnostics` and cost an extra ballot per
-# candidate chunk plus statistics kernels (salt 10k: 176 → 144 µs per build).
-const ENGINE_DIAGNOSTICS=Ref(false)
 
 function engine_settings(N::Integer,density::Real;cutoff::Real=2.5,dims::Integer=3)
     # 2D: area density, disc of radius rc (provisional: classes measured in 3D)
@@ -311,7 +300,8 @@ side fit it; all pairs when the cell skin would be under a quarter of the policy
 the largest fitting skin. All-pairs rows cost O(N²) per rebuild, so they are used up
 to `ALLPAIRS_MAX_N` particles while a cell grid remains possible."""
 function _desired_skin(st::SC.SimulationState{T},policy_skin::Float64) where {T}
-    isnan(ENGINE_SKIN[]) || return Float64(ENGINE_SKIN[])
+    eskin=engine_config().skin
+    isnan(eskin) || return Float64(eskin)
     # `build_simulation` / `CellList` default to `skin = 0.4` (reduced LJ units). Respect an
     # explicit user-supplied wider skin on `st.nbh` (never shrinking it down to `policy_skin`)
     # while preserving benchmark defaults and cell-grid/allpairs thresholds.
@@ -364,27 +354,18 @@ mutable struct StateEngine
     moved::Bool        # forces invalid only because `set_box!` moved the cell (and scaled coordinates) on the engine
     event::Any         # step graph with a device pressure event, or nothing
     virial::Any        # step graph before an event: virial trace only (kind 3), or nothing
-    fast::Any          # plain step without list decisions between scheduled steps (HOST_SCHEDULE), or nothing
-    sort::Any          # host-scheduled sort step of a fused ELL run (HOST_SORT), or nothing
+    fast::Any          # plain step without list decisions between scheduled steps, or nothing
+    sort::Any          # host-scheduled sort step of a fused ELL run, or nothing
     sort_due::Int      # device step of the next sort step
     tune::Any          # mesh-priority choice of the fast graph (MeshTune), or nothing
-    prune::Any         # scheduled plain step with its pruning pass unconditional (KNOWN_SCHEDULE), or nothing
-    build::Any         # scheduled plain build step without conditional nodes (KNOWN_SCHEDULE), or nothing
+    prune::Any         # scheduled plain step with its pruning pass unconditional, or nothing
+    build::Any         # scheduled plain build step without conditional nodes, or nothing
     mc_step::Any       # lightweight MC-energy step graph (kind 5: skips observables/virials), or nothing
     batches::Dict{Any,Any} # lazy K-step batched CUDA graph cache (cleared on recapture/dispose)
     build_pending::Bool    # pending cluster request_build! must not be skipped by :fast/:prune
 end
 
-"""Enable K-step unconditional batched CUDA graphs inside `step_many!` / `Workflow.run!`."""
-const BATCH_GRAPH=Ref(true)
-"""Maximum plain steps captured into one batched CUDA graph (caps capture latency & memory)."""
-const MAX_BATCH_STEPS=Ref(20)
-"""Maximum barostat cycle length captured into one full-cycle NPT super-batch CUDA graph."""
-const MAX_SUPER_BATCH_STEPS=Ref(50)
-"""Maximum distinct batched CUDA graphs cached per `StateEngine` instance."""
-const MAX_CACHED_BATCHES=Ref(16)
-
-"""Choice of the fast step graph's mesh priority (`MESH_PRIORITY_TUNE`): after `MESH_TUNE_WARM`
+"""Choice of the fast step graph's mesh priority: after `MESH_TUNE_WARM`
 fast launches, `MESH_TUNE_ROUNDS` pairs of `MESH_TUNE_BLOCK`-launch blocks alternate the
 high-priority variant (`alt`) and the regular one, each launch timed by device events; the
 variant with the lower median duration becomes `e.fast`. The physics is the same either way."""
@@ -400,7 +381,7 @@ const MESH_TUNE_WARM=40
 const MESH_TUNE_BLOCK=8
 const MESH_TUNE_ROUNDS=4
 
-_fast_high(e)=e.tune===nothing ? MESH_PRIORITY[] : e.tune.decided && e.tune.high
+_fast_high(e)=e.tune===nothing ? engine_config().mesh_priority : e.tune.decided && e.tune.high
 
 function _tuned_launch!(t::MeshTune,e)
     t.n+=1
@@ -459,14 +440,20 @@ end
 _spec_signature(spec::BrownianFamily)=(typeof(spec).name.name,pointer(spec.params.gamma),
     pointer(spec.params.noise_scale),spec.params.dt,_param_ver(spec))
 _spec_signature(spec)=(:unsupported,objectid(spec))
+@inline function _es_solver_sig(s)
+    s===nothing && return nothing
+    cf=hasfield(typeof(s),:compact_fft) ? getfield(s,:compact_fft) : true
+    sm=hasfield(typeof(s),:smem_mesh) ? getfield(s,:smem_mesh) : true
+    return (cf,sm)
+end
 _fingerprint(st,dt,spec)=(_spec_signature(spec),feature_signatures(st,spec),_fingerprint(st,dt))
 _fingerprint(st,dt)=(map(a->a===nothing ? nothing : pointer(a),_particle_arrays(st)),
     map(a->a===nothing ? nothing : pointer(a),(st.sigma_particle,st.sigma_pair,st.epsilon_pair,st.rcut_pair)),
     (length(st.rx),_box(st),st.pair_lj,st.nb_kind,st.softrep,st.rcut_factor,st.vdw_modifier,st.vdw_switch_distance,
-     st.force_accumulation,st.mass,dt,st.reorder_interval,CP.CELL_MATRIX[],CP.LB_SHARED[],CP.INT32_SLOTS[],
-     CP.FAST_PAIR_BODY[],CP.CP4E_OPT[],CP.FAST_PRUNE[],CP.FAST_SEARCH[],CP.FAST_BUILD[],CP.ZERO_LJ_SEG[],Electrostatics.SPREAD_SMEM[],Electrostatics.GATHER_SMEM[],Electrostatics.COMPACT_FFT[],
-     RWC.SETTLE_F64[],RWC.SETTLE_MODE[],CC.CONSTRAINT_F64[],RW_CC_PARALLEL[],MESH_OVERLAP_BONDED[],FUSED_14[],
-     RW_WARP_F32[],CC_WARP_FUSE[],FUSED_POSQ[],CC_BRANCH_HIGH[]),
+     st.force_accumulation,st.mass,dt,st.reorder_interval,DEFAULT_ENGINE_CONFIG[],
+     _es_solver_sig(st.electrostatics),_es_solver_sig(st.dispersion),
+     st.rigid_water===nothing ? nothing : _rw_settle_mode(eltype(st.rx),st.rigid_water.workspace),
+     st.constraint_clusters===nothing ? nothing : _cc_use_f64(eltype(st.rx),st.constraint_clusters.workspace)),
     _feature_signature(st))
 
 # Everything `engine_supported` inspects besides coefficients: attaching any of
@@ -620,9 +607,10 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
     model,model_data,list_cutoff=pair_model(st)
     s=engine_settings(N,density;cutoff=list_cutoff,dims=D)
     policy_skin=s.skin
+    cfg=engine_config()
     evaluation && (s=merge(s,(;fused=false)))
     s=merge(s,(;skin=_desired_skin(st,policy_skin)))
-    CELL_SUB[]>0 && (s=merge(s,(;cell_sub=CELL_SUB[])))
+    cfg.cell_sub>0 && (s=merge(s,(;cell_sub=cfg.cell_sub)))
     thermostat=_thermostat(st,spec,dt)
     features=make_features(st,spec)  # Features.jl registry (unwrap, masses, freeze, OU, …)
     host=any(host_forces,features)   # forces from the host between graph segments
@@ -677,7 +665,7 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
         sigma=lj.σ,epsilon=lj.ϵ,step=st.step,spatial_reorder=!evaluation && st.tag!==nothing && !allpairs,allpairs,
         reorder_interval=st.reorder_interval,force_lanes=s.force_lanes,build_lanes=s.build_lanes,
         rebuild_policy=:displacement,fused=s.fused,shared,sample_hook=host ? nothing : combine,model,model_data,
-        thermostat,features,cell_sub=s.cell_sub,diagnostics=ENGINE_DIAGNOSTICS[])
+        thermostat,features,cell_sub=s.cell_sub,diagnostics=cfg.diagnostics)
     # Size capacity from the measured maximum row, with headroom for later
     # density fluctuations; the estimate assumes uniform density. A row that
     # still overflows during a run latches an error reported at the next boundary.
@@ -786,11 +774,10 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
     status=NL.device_neighbor_status(run.neighbors)
     fp=evaluation ? _evaluation_fingerprint(st,dt) : _fingerprint(st,dt,spec)
     fast=(evaluation || !host_scheduled(run)) ? nothing : capture_fast_graph(run)
-    tune=(fast===nothing || MESH_PRIORITY[] || !MESH_PRIORITY_TUNE[] || run.cluster.solver===nothing) ? nothing :
+    tune=(fast===nothing || engine_config().mesh_priority || run.cluster.solver===nothing) ? nothing :
         MeshTune(capture_fast_graph(run;high=true))
-    known=fast!==nothing && KNOWN_SCHEDULE[]
-    pruneg=known ? capture_known_graph(run,:prune) : nothing
-    buildg=known ? capture_known_graph(run,:build) : nothing
+    pruneg=fast!==nothing ? capture_known_graph(run,:prune) : nothing
+    buildg=fast!==nothing ? capture_known_graph(run,:build) : nothing
     s=(;build_lanes=1,force_lanes=1,skin=Float64(eng.skin),fused=false,cell_sub=1)
     return StateEngine(run,plain,sampled,fp,evaluation ? nothing : spec,s,0,status.step,false,Int8[],0,box,false,false,false,event,virial,fast,
         nothing,0,tune,pruneg,buildg,mc_step,Dict{Any,Any}(),false)
@@ -957,39 +944,21 @@ function _recover_cluster!(e::StateEngine,st,status)
     1<=lost<=length(e.flags) ||
         error("Device engine capacity recovery: $lost skipped steps, $(length(e.flags)) recorded")
     flags=copy(e.flags[end-lost+1:end]); section=NL.section_of(ws)
-    if eng isa CP.CellMatrixEngine
-        c=Array(eng.counts)
-        if c[CP.CL_ERR]==CP.CL_ERR_CAPACITY || c[CP.CL_ERR]==CP.CL_ERR_BAND_CROSS
-            old_sig=CP.engine_capacity_sig(eng)
-            CP.ensure_capacity!(eng)
-            _sync_mesh_perm!(run.cluster)
-            @info "Device engine: CellMatrix capacity/grid $old_sig → $(CP.engine_capacity_sig(eng)); replaying $lost step(s)"
-            control_valid!(ws)
-            _recapture!(e)
-        else                               # the ELL contact rows (collision counting)
-            old=Int(ws.list.cap); cap=max(ceil(Int,1.3*status.required)+16,ceil(Int,1.25*old))
-            @info "Device engine: contact-row capacity $old → $cap; replaying $lost step(s)"
-            NL.resize_capacity!(ws,cap)
-            _recapture!(e)
-            NL.rearm_capacity_rebuild!(ws)
-        end
-    else
-        L=eng.list
-        c=Array(L.counts)
-        if c[CP.CL_ERR]==CP.CL_ERR_CAPACITY   # the cluster outer list overflowed
-            old=L.necap; need=max(Int(status.required),Int(c[CP.CL_REQ]))
-            CP._alloc_entries!(L,ceil(Int,1.25*need)+1024)
-            @info "Device engine: cluster-pair list capacity $old → $(L.necap) entries; replaying $lost step(s)"
-            CP.request_build!(L)
-            control_valid!(ws)
-            _recapture!(e)
-        else                                   # the ELL contact rows (collision counting)
-            old=Int(ws.list.cap); cap=max(ceil(Int,1.3*status.required)+16,ceil(Int,1.25*old))
-            @info "Device engine: contact-row capacity $old → $cap; replaying $lost step(s)"
-            NL.resize_capacity!(ws,cap)
-            _recapture!(e)
-            NL.rearm_capacity_rebuild!(ws)
-        end
+    L=eng.list
+    c=Array(L.counts)
+    if c[CP.CL_ERR]==CP.CL_ERR_CAPACITY   # the cluster outer list overflowed
+        old=L.necap; need=max(Int(status.required),Int(c[CP.CL_REQ]))
+        CP._alloc_entries!(L,ceil(Int,1.25*need)+1024)
+        @info "Device engine: cluster-pair list capacity $old → $(L.necap) entries; replaying $lost step(s)"
+        CP.request_build!(L)
+        control_valid!(ws)
+        _recapture!(e)
+    else                                   # the ELL contact rows (collision counting)
+        old=Int(ws.list.cap); cap=max(ceil(Int,1.3*status.required)+16,ceil(Int,1.25*old))
+        @info "Device engine: contact-row capacity $old → $cap; replaying $lost step(s)"
+        NL.resize_capacity!(ws,cap)
+        _recapture!(e)
+        NL.rearm_capacity_rebuild!(ws)
     end
     # If a concurrent-branch capacity overflow skipped the guarded CSVR side bath on the
     # failed step, finish consuming its pending half-step K before the resume kick reads scale[1].
@@ -1276,17 +1245,9 @@ end
 the next rebuild (requested here) overflows and is recovered at the next boundary.
 Graphs are recaptured."""
 function tighten_cluster_capacity!(st)
-    e=st.engine; eng=e.run.cluster.eng
-    if eng isa CP.CellMatrixEngine
-        ns=Int(Array(eng.alloc_cnt)[1])
-        mt=ns>0 ? Int(maximum(Array(eng.tile_cnt)[1:ns])) : 16
-        CP.setup!(eng,eng.box;cap_col=Int(eng.cap_col),cap_t=max(1,mt÷2))
-        _sync_mesh_perm!(e.run.cluster)
-    else
-        L=eng.list
-        need=Int(Array(L.counts)[CP.CL_NE])
-        CP._alloc_entries!(L,max(1,need÷2)); CP.request_build!(L)
-    end
+    e=st.engine; L=e.run.cluster.eng.list
+    need=Int(Array(L.counts)[CP.CL_NE])
+    CP._alloc_entries!(L,max(1,need÷2)); CP.request_build!(L)
     _recapture!(e;warm=false)   # no eager build: the graph overflows
     e.build_pending=true
     return st
@@ -1638,14 +1599,15 @@ function _plain_schedule_kinds(pl::Integer,K::Integer,nl::Integer,np::Integer,kn
 end
 
 # Choose full-cycle barostat super-batch `(key, K, mode, kinds_or_nothing)` covering an entire
-# `iv`-step NPT-MC or NPT-CR cycle (`2 <= iv <= MAX_SUPER_BATCH_STEPS[]`) in one CUDA graph.
+# `iv`-step NPT-MC or NPT-CR cycle (`2 <= iv <= engine_config().max_super_batch_steps`) in one CUDA graph.
 function _select_super_batch_plan(st,e::StateEngine,rem::Int)
     run=e.run
     (run.cluster!==nothing && !e.build_pending) || return nothing
     pc=st.pressure_control
     pc===nothing && return nothing
+    cfg=engine_config()
     iv=pc.interval
-    (2<=iv<=MAX_SUPER_BATCH_STEPS[] && rem>=iv && (st.step%iv)==0) || return nothing
+    (2<=iv<=cfg.max_super_batch_steps && rem>=iv && (st.step%iv)==0) || return nothing
     if st.freeze_mode!=SC.FREEZE_NONE && st.freeze_until>=0 && (st.freeze_until-st.step)<iv
         return nothing
     end
@@ -1666,7 +1628,7 @@ function _select_super_batch_plan(st,e::StateEngine,rem::Int)
         pl=dstep%nl; known=e.prune!==nothing
         key=is_mc ? (:npt_mc_cycle,iv,pl,nl,np,known) : (:npt_cr_cycle,iv,pl,nl,np,known)
         haskey(e.batches,key) && return (key,iv,mode,nothing)
-        length(e.batches)<MAX_CACHED_BATCHES[] || return nothing
+        length(e.batches)<cfg.max_cached_batches || return nothing
         kinds=Vector{Symbol}(undef,iv)
         if is_mc
             @inbounds for k in 0:(iv-2)
@@ -1687,16 +1649,14 @@ function _select_super_batch_plan(st,e::StateEngine,rem::Int)
             @inbounds kinds[iv-1]=pv==0 ? (known ? :virial_build : :virial) :
                                   (pv%np==0 ? (known ? :virial_prune : :virial) : :virial_fast)
             pe=(pl+iv-1)%nl
-            is_cm=eng isa CP.CellMatrixEngine
-            @inbounds kinds[iv]=is_cm ? :event :
-                                (pe==0 ? (known ? :event_build : :event) :
-                                 (pe%np==0 ? (known ? :event_prune : :event) : :event_fast))
+            @inbounds kinds[iv]=pe==0 ? (known ? :event_build : :event) :
+                                (pe%np==0 ? (known ? :event_prune : :event) : :event_fast)
         end
         return (key,iv,mode,kinds)
     end
     key=is_mc ? (:npt_mc_plain,iv) : (:npt_cr_plain,iv)
     haskey(e.batches,key) && return (key,iv,mode,nothing)
-    length(e.batches)<MAX_CACHED_BATCHES[] || return nothing
+    length(e.batches)<cfg.max_cached_batches || return nothing
     kinds=is_mc ? Symbol[fill(:plain,iv-1)...,:mc_step] : Symbol[fill(:plain,iv-2)...,:virial,:event]
     return (key,iv,mode,kinds)
 end
@@ -1705,7 +1665,9 @@ end
 # Supports arbitrary-phase full list cycles in NVT / partial cycles while keeping cache bounded.
 function _select_batch_plan(e::StateEngine,avail::Int)
     avail<2 && return nothing
-    maxb=max(2,MAX_BATCH_STEPS[])
+    cfg=engine_config()
+    maxb=max(2,cfg.max_batch_steps)
+    maxc=cfg.max_cached_batches
     run=e.run
     if run.cluster!==nothing && e.fast!==nothing
         nl=Int(CP.engine_nstlist(run.cluster.eng)); np=Int(CP.engine_nstprune(run.cluster.eng))
@@ -1715,14 +1677,14 @@ function _select_batch_plan(e::StateEngine,avail::Int)
         pending=e.build_pending
         if !pending && nl<=maxb && avail>=nl
             key=(:list_cycle,pl,nl,np,known)
-            if pl==0 || haskey(e.batches,key) || length(e.batches)<MAX_CACHED_BATCHES[]
+            if pl==0 || haskey(e.batches,key) || length(e.batches)<maxc
                 return key,_plain_schedule_kinds(pl,nl,nl,np,known)
             end
         end
         if pp==0 && np>=2 && np<=maxb && avail>=np
             first_k=pl==0 ? (known ? :build : :plain) : ((known && !pending) ? :prune : :plain)
             key=(:prune_cycle,first_k,np)
-            if haskey(e.batches,key) || length(e.batches)<MAX_CACHED_BATCHES[]
+            if haskey(e.batches,key) || length(e.batches)<maxc
                 kinds=Symbol[first_k,fill(:fast,np-1)...]
                 return key,kinds
             end
@@ -1731,7 +1693,7 @@ function _select_batch_plan(e::StateEngine,avail::Int)
             kf=min(avail,np-pp,maxb)
             if kf>=2
                 key=pending ? (:pending_fast,kf) : (:fast_only,kf)
-                if haskey(e.batches,key) || length(e.batches)<MAX_CACHED_BATCHES[]
+                if haskey(e.batches,key) || length(e.batches)<maxc
                     if pending
                         return key,Symbol[:plain,fill(:fast,kf-1)...]
                     end
@@ -1744,7 +1706,7 @@ function _select_batch_plan(e::StateEngine,avail::Int)
     for K in (min(20,maxb),min(10,maxb),min(4,maxb))
         if K>=2 && avail>=K
             key=(:plain_batch,K)
-            if haskey(e.batches,key) || length(e.batches)<MAX_CACHED_BATCHES[]
+            if haskey(e.batches,key) || length(e.batches)<maxc
                 return key,fill(:plain,K)
             end
         end
@@ -1754,7 +1716,7 @@ end
 
 function _engine_step_many!(st::SC.SimulationState{T},spec,dt::Real,nsteps::Int,compute_energy::Bool) where {T<:AbstractFloat}
     nsteps<=0 && return nothing
-    if nsteps==1 || compute_energy || !BATCH_GRAPH[]
+    if nsteps==1 || compute_energy || !engine_config().batch_graph
         for _ in 1:nsteps
             _engine_step!(st,spec,dt,compute_energy)
         end
@@ -1827,7 +1789,7 @@ function _engine_step_many!(st::SC.SimulationState{T},spec,dt::Real,nsteps::Int,
         end
         if !isempty(e.flags) && e.fast!==nothing && !e.build_pending && e.run.cluster!==nothing
             nl_p=Int(CP.engine_nstlist(e.run.cluster.eng))
-            if nl_p<=max(2,MAX_BATCH_STEPS[]) && rem>=nl_p && length(e.flags)+nl_p>BOUNDARY_LAUNCHES
+            if nl_p<=max(2,engine_config().max_batch_steps) && rem>=nl_p && length(e.flags)+nl_p>BOUNDARY_LAUNCHES
                 SC._engine_boundary!(e,st)
                 (e.stale || e.build_pending) && continue
             end

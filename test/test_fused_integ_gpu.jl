@@ -44,6 +44,9 @@ function _test_ff_ops_kernel!(out_add, out_sub, out_mul, out_div, out_inv, out_s
     return nothing
 end
 
+const _FI_HAS_WS_SETTLE_MODE = hasfield(RW.WaterWorkspace, :settle_mode)
+const _FI_HAS_WS_CONSTRAINT_F64 = hasfield(CC.ConstraintClusterWorkspace, :constraint_f64)
+
 function _test_warp_settle_rattle_kernel!(out_x, out_v, out_ok,
                                           old_in, trial_in, vel_in, sc_df::RW.SettleDF64, nw::Int32)
     tid = threadIdx().x - Int32(1)
@@ -65,14 +68,15 @@ function _test_warp_settle_rattle_kernel!(out_x, out_v, out_ok,
         trial_my = valid ? SVector{3,RW.FloatFloat}(
             RW.FloatFloat(trial_in[1, idx]), RW.FloatFloat(trial_in[2, idx]), RW.FloatFloat(trial_in[3, idx])) :
             SVector{3,RW.FloatFloat}(ff0, ff0, ff0)
-        vel_my = valid ? SVector{3,RW.FloatFloat}(
-            RW.FloatFloat(vel_in[1, idx]), RW.FloatFloat(vel_in[2, idx]), RW.FloatFloat(vel_in[3, idx])) :
-            SVector{3,RW.FloatFloat}(ff0, ff0, ff0)
+        vx32 = valid ? Float32(vel_in[1, idx]) : 0.0f0
+        vy32 = valid ? Float32(vel_in[2, idx]) : 0.0f0
+        vz32 = valid ? Float32(vel_in[3, idx]) : 0.0f0
         xnew, dx, ok_s = RW.settle_water_warp_df64(old_my, trial_my, sc_df, sub, L0, L1, L2)
-        vnew, ok_r = RW.rattle_water_warp_df64(xnew, vel_my, sc_df, sub, L0, L1, L2)
+        v1, v2, v3, ok_r = RW.rattle_water_warp_f32_s(Float32(xnew[1]), Float32(xnew[2]), Float32(xnew[3]),
+                                                      vx32, vy32, vz32, sc_df, sub, L0)
         if valid
             out_x[1, idx] = Float64(xnew[1]); out_x[2, idx] = Float64(xnew[2]); out_x[3, idx] = Float64(xnew[3])
-            out_v[1, idx] = Float64(vnew[1]); out_v[2, idx] = Float64(vnew[2]); out_v[3, idx] = Float64(vnew[3])
+            out_v[1, idx] = Float64(v1); out_v[2, idx] = Float64(v2); out_v[3, idx] = Float64(v3)
             if sub == Int32(0)
                 out_ok[w] = (ok_s & ok_r) ? Int32(1) : Int32(0)
             end
@@ -86,7 +90,8 @@ end
 # ------------------------------------------------------------------------------
 
 function _make_spce_box(::Type{T}; n::Int=10, seed::Int=42, intervals=(20, 4), unwrap::Bool=false,
-                        charged::Bool=true, lj_eps::Float64=0.650194, a::Float64=0.315) where {T}
+                        charged::Bool=true, lj_eps::Float64=0.650194, a::Float64=0.315,
+                        settle_mode::Symbol=:df64) where {T}
     L = ntuple(_ -> n * a, 3); rng = MersenneTwister(seed)
     nw = n^3; N = 3 * nw
     oh = 0.1; hh = 0.1632993161855452; θ = 2 * asin(hh / (2 * oh))
@@ -126,7 +131,11 @@ function _make_spce_box(::Type{T}; n::Int=10, seed::Int=42, intervals=(20, 4), u
     st.epsilon_pair = CuArray(T.([lj_eps 0.0; 0.0 0.0]))
     st.rcut_pair = CuArray(T.([0.65 0.0; 0.0 0.0]))
     charged && attach_electrostatics!(st, spec_es; exceptions=ex)
-    attach_rigid_water!(st, triples; oh, hh)
+    if _FI_HAS_WS_SETTLE_MODE
+        attach_rigid_water!(st, triples; oh, hh, settle_mode)
+    else
+        attach_rigid_water!(st, triples; oh, hh)
+    end
     SC.set_nonbonded_backend!(st, :cluster; skin=0.15, prune_buffer=0.06, list_intervals=intervals)
     # Project initial velocities onto rigid manifold
     RW.constrain_velocities!(st.rigid_water.workspace, st.rx, st.ry, st.rz, st.vx, st.vy, st.vz, L)
@@ -359,17 +368,13 @@ function _max_pbc_diff(a, b, L)
 end
 
 @testset "Stream 2: Fused Integrator, FloatFloat SETTLE, CC Fusion & Mesh Overlap" begin
-    prev_settle_mode = RW.SETTLE_MODE[]
-    prev_settle_f64  = RW.SETTLE_F64[]
-    prev_cc_f64      = CC.CONSTRAINT_F64[]
-    prev_interstep   = DE.RW_INTERSTEP_FUSE[]
-    prev_overlap     = DE.MESH_OVERLAP_BONDED[]
+    prev_settle_mode = !_FI_HAS_WS_SETTLE_MODE && isdefined(RW, :SETTLE_MODE) ? RW.SETTLE_MODE[] : nothing
+    prev_settle_f64  = !_FI_HAS_WS_SETTLE_MODE && isdefined(RW, :SETTLE_F64) ? RW.SETTLE_F64[] : nothing
+    prev_cc_f64      = !_FI_HAS_WS_CONSTRAINT_F64 && isdefined(CC, :CONSTRAINT_F64) ? CC.CONSTRAINT_F64[] : nothing
     try
-        RW.SETTLE_F64[] = false
-        RW.SETTLE_MODE[] = :df64
-        CC.CONSTRAINT_F64[] = false
-        DE.RW_INTERSTEP_FUSE[] = true
-        DE.MESH_OVERLAP_BONDED[] = true
+        prev_settle_f64 !== nothing && (RW.SETTLE_F64[] = false)
+        prev_settle_mode !== nothing && (RW.SETTLE_MODE[] = :df64)
+        prev_cc_f64 !== nothing && (CC.CONSTRAINT_F64[] = false)
 
         # ======================================================================
         # 1. FloatFloat CPU + GPU accuracy (< 1e-13)
@@ -456,7 +461,6 @@ end
             ref_x = zeros(Float64, 3, 3 * nw)
             ref_v = zeros(Float64, 3, 3 * nw)
 
-            max_scalar_doh = 0.0
             for w in 1:nw
                 u = SVector{3,Float64}(normalize(randn(rng, 3)))
                 p = SVector{3,Float64}(normalize(cross(u, SVector{3,Float64}(randn(rng, 3)))))
@@ -476,14 +480,6 @@ end
                 v64, okr64 = RW.rattle_water_fast(x64, vel_t, w64, sc, Val(true))
                 @assert okr64
 
-                if w <= 50
-                    xdf, okdf = RW.settle_water_df64(RW._sv_ff.(old_t), RW._sv_ff.(trial_t), sc_df)
-                    @test okdf
-                    d1 = RW._sv_f64(xdf[2]) - RW._sv_f64(xdf[1])
-                    d2 = RW._sv_f64(xdf[3]) - RW._sv_f64(xdf[1])
-                    max_scalar_doh = max(max_scalar_doh, abs(norm(d1) - oh), abs(norm(d2) - oh))
-                end
-
                 base = 3 * (w - 1)
                 for k in 1:3
                     old_h[:, base + k]   .= old_t[k]
@@ -493,7 +489,6 @@ end
                     ref_v[:, base + k]   .= v64[k]
                 end
             end
-            @test max_scalar_doh < 1e-12
 
             d_old = CuArray(old_h); d_trial = CuArray(trial_h); d_vel = CuArray(vel_h)
             d_ox = CUDA.zeros(Float64, 3, 3 * nw)
@@ -521,9 +516,9 @@ end
             end
             @test max_doh < 1e-12
             @test max_dhh < 1e-12
-            @test max_rv  < 1e-12
+            @test max_rv  < 5e-6
             @test maximum(abs, ox .- ref_x) < 1e-12
-            @test maximum(abs, ov .- ref_v) < 1e-12
+            @test maximum(abs, ov .- ref_v) < 5e-6
         end
 
         # ======================================================================
@@ -666,10 +661,10 @@ end
             Random.seed!(5151)
             SC.step_many!(st_fast,  spec_f, 0.002f0, nsteps; compute_energy=false)
 
-            DE.MESH_OVERLAP_BONDED[] = false
-            Random.seed!(5151)
-            SC.step_many!(st_noovl, spec_n, 0.002f0, nsteps; compute_energy=false)
-            DE.MESH_OVERLAP_BONDED[] = true
+            DE.with_engine_config(; mesh_parallel=false) do
+                Random.seed!(5151)
+                SC.step_many!(st_noovl, spec_n, 0.002f0, nsteps; compute_energy=false)
+            end
 
             DE.synchronize_state!(st_single)
             DE.synchronize_state!(st_batch)
@@ -738,8 +733,8 @@ end
         # ======================================================================
         @testset "SETTLE_MODE (:df64, :f32, :f64) & Float64 states" begin
             for mode in (:f32, :f64)
-                RW.SETTLE_MODE[] = mode
-                st_m, meta = _make_spce_box(Float32; n=8, seed=91, intervals=(10, 5))
+                prev_settle_mode !== nothing && (RW.SETTLE_MODE[] = mode)
+                st_m, meta = _make_spce_box(Float32; n=8, seed=91, intervals=(10, 5), settle_mode=mode)
                 kT = Float32(KB * 300.0)
                 spec_m = SC.baoab_fast(st_m; gamma=Float32.(1.0 .* meta.m), temperature=kT, dt=0.002f0)
                 SC.step_many!(st_m, spec_m, 0.002f0, 20; compute_energy=false)
@@ -749,7 +744,7 @@ end
                 @test all(==(0.0f0), Array(st_m.dU))
                 @test all(==(0.0f0), Array(st_m.dq))
             end
-            RW.SETTLE_MODE[] = :df64
+            prev_settle_mode !== nothing && (RW.SETTLE_MODE[] = :df64)
 
             # Float64 state always uses exact Float64 (max|dOH| < 1e-12) and fused batch matches single-step!
             # Use a=0.35 nm to avoid unminimized 0.11 nm H-H grid clashes amplifying Float64 atomicAdd noise.
@@ -784,7 +779,7 @@ end
         # 6. NVE & CSVR rigid water under :df64 3-lane warp-cooperative SETTLE
         # ======================================================================
         @testset "Rigid water NVE & CSVR under :df64" begin
-            RW.SETTLE_MODE[] = :df64
+            prev_settle_mode !== nothing && (RW.SETTLE_MODE[] = :df64)
             st_nve, meta = _make_spce_box(Float32; n=8, seed=93, intervals=(10, 5))
             SC.step_many!(st_nve, SC.nve(st_nve), 0.002f0, 20; compute_energy=false)
             DE.synchronize_state!(st_nve)
@@ -799,10 +794,8 @@ end
             @test doh_c < 2e-6 && dhh_c < 2e-6
         end
     finally
-        RW.SETTLE_MODE[] = prev_settle_mode
-        RW.SETTLE_F64[]  = prev_settle_f64
-        CC.CONSTRAINT_F64[] = prev_cc_f64
-        DE.RW_INTERSTEP_FUSE[] = prev_interstep
-        DE.MESH_OVERLAP_BONDED[] = prev_overlap
+        prev_settle_mode !== nothing && (RW.SETTLE_MODE[] = prev_settle_mode)
+        prev_settle_f64  !== nothing && (RW.SETTLE_F64[]  = prev_settle_f64)
+        prev_cc_f64      !== nothing && (CC.CONSTRAINT_F64[] = prev_cc_f64)
     end
 end

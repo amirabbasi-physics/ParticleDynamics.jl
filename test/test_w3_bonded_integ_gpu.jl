@@ -6,10 +6,10 @@
 #   2. Chebyshev Fourier Torsions & Blondel-Karplus Gradients (Float32 & Float64
 #      vs exact cos(n*phi - delta), n in 0..12, arbitrary phases, duplicate/unsorted n,
 #      non-integer fallback, degenerate dihedral, plus all bonded families direct vs 2-pass).
-#   3. Optimized Rigid-Water SETTLE/RATTLE (RW_WARP_F32) & 1-Atom-Per-Lane
-#      Warp-Cooperative ConstraintClusters (CC_WARP_FUSE): max|dOH| < 1e-6 nm,
+#   3. Optimized Rigid-Water SETTLE/RATTLE & 1-Atom-Per-Lane
+#      Warp-Cooperative ConstraintClusters: max|dOH| < 1e-6 nm,
 #      max|dXH| < 5e-7 nm, strict 0-ULP step_many! == step! parity, NVE stability.
-#   4. Fused `posq` Packing (FUSED_POSQ): bit-for-bit `L.posq` parity on `:fast`
+#   4. Fused `posq` Packing: bit-for-bit `L.posq` parity on `:fast`
 #      and `:prune`, NPT C-rescale & MC box changes, rebuilds, and capacity
 #      recovery (`tighten_cluster_capacity!`).
 #   5. Zero Local Spills Verification across all modified kernels.
@@ -140,8 +140,11 @@ function _w3_build_exc_state(::Type{T}; vdw_modifier::Symbol=:none, vdw_switch::
     return st
 end
 
+const _W3_HAS_WS_SETTLE_MODE = hasfield(RW.WaterWorkspace, :settle_mode)
+const _W3_HAS_WS_CONSTRAINT_F64 = hasfield(CC.ConstraintClusterWorkspace, :constraint_f64)
+
 function _w3_build_mixed_system(::Type{T}; nx::Int=8, spacing::Float64=0.35, rc::Float64=0.70,
-                                with_esp::Bool=true, with_disp::Bool=false,
+                                with_esp::Bool=true, with_disp::Bool=false, with_bonded::Bool=true,
                                 include_k4::Bool=true, nstlist::Int=20, nstprune::Int=4,
                                 seed::Int=3030) where {T}
     rng = MersenneTwister(seed)
@@ -255,24 +258,26 @@ function _w3_build_mixed_system(::Type{T}; nx::Int=8, spacing::Float64=0.35, rc:
             SC.attach_dispersion!(st, WF.dispersion_spec(dforce, T))
         end
     end
-    mic_d(a, b) = begin
-        dx = rx[b] - rx[a]; dx -= L * round(dx / L)
-        dy = ry[b] - ry[a]; dy -= L * round(dy / L)
-        dz = rz[b] - rz[a]; dz -= L * round(dz / L)
-        SVector(dx, dy, dz)
+    if with_bonded
+        mic_d(a, b) = begin
+            dx = rx[b] - rx[a]; dx -= L * round(dx / L)
+            dy = ry[b] - ry[a]; dy -= L * round(dy / L)
+            dz = rz[b] - rz[a]; dz -= L * round(dz / L)
+            SVector(dx, dy, dz)
+        end
+        r0_b = T[T(norm(mic_d(Int(a), Int(b)))) for (a, b) in bonds_t]
+        btab = BF.build_interaction_table(N, bonds_t, collect(1:length(bonds_t)))
+        bfam = BF.BondedFamily(BF.HarmonicBondKind(), btab, (CuArray(fill(T(500.0), length(bonds_t))), CuArray(r0_b)), T, 3; name=:bonds)
+        θ0_a = T[T(acos(clamp(dot(normalize(mic_d(Int(j), Int(i))), normalize(mic_d(Int(j), Int(k)))), -1.0, 1.0)))
+                 for (i, j, k) in angles_t]
+        atab = BF.build_interaction_table(N, angles_t, collect(1:length(angles_t)))
+        afam = BF.BondedFamily(BF.HarmonicAngleKind(), atab, (CuArray(fill(T(100.0), length(angles_t))), CuArray(θ0_a)), T, 3; name=:angles)
+        dtab = BF.build_interaction_table(N, dihed_t, ones(Int, length(dihed_t)))
+        dfam = BF.BondedFamily(BF.FourierTorsionKind(), dtab,
+            (CuArray(Int32[0]), CuArray(Int32[3]), CuArray(T[T(2.1), T(0.8), T(1.3)]),
+             CuArray(T[T(1), T(3), T(2)]), CuArray(T[T(0.0), T(π), T(0.7)])), T, 3; name=:dihedrals)
+        SC.attach_bonded_terms!(st, BF.BondedTerms((bfam, afam, dfam), 3))
     end
-    r0_b = T[T(norm(mic_d(Int(a), Int(b)))) for (a, b) in bonds_t]
-    btab = BF.build_interaction_table(N, bonds_t, collect(1:length(bonds_t)))
-    bfam = BF.BondedFamily(BF.HarmonicBondKind(), btab, (CuArray(fill(T(500.0), length(bonds_t))), CuArray(r0_b)), T, 3; name=:bonds)
-    θ0_a = T[T(acos(clamp(dot(normalize(mic_d(Int(j), Int(i))), normalize(mic_d(Int(j), Int(k)))), -1.0, 1.0)))
-             for (i, j, k) in angles_t]
-    atab = BF.build_interaction_table(N, angles_t, collect(1:length(angles_t)))
-    afam = BF.BondedFamily(BF.HarmonicAngleKind(), atab, (CuArray(fill(T(100.0), length(angles_t))), CuArray(θ0_a)), T, 3; name=:angles)
-    dtab = BF.build_interaction_table(N, dihed_t, ones(Int, length(dihed_t)))
-    dfam = BF.BondedFamily(BF.FourierTorsionKind(), dtab,
-        (CuArray(Int32[0]), CuArray(Int32[3]), CuArray(T[T(2.1), T(0.8), T(1.3)]),
-         CuArray(T[T(1), T(3), T(2)]), CuArray(T[T(0.0), T(π), T(0.7)])), T, 3; name=:dihedrals)
-    SC.attach_bonded_terms!(st, BF.BondedTerms((bfam, afam, dfam), 3))
     SC.attach_rigid_water!(st, waters; oh=_W3_OH, hh=_W3_HH, tolerance=T(1e-5), maxiter=200)
     SC.attach_constraint_clusters!(st, h_cons; tolerance=1e-7, maxiter=50, project_initial=true)
     return st, masses, waters, h_cons
@@ -343,19 +348,13 @@ end
 
 @testset "Wave 3 Stream 4: Fused 1-4, Chebyshev Bonded, Fast SETTLE/CC, Fused posq" begin
     CUDA.allowscalar(false)
-    prev_f14 = DE.FUSED_14[]
-    prev_rw32 = DE.RW_WARP_F32[]
-    prev_ccw = DE.CC_WARP_FUSE[]
-    prev_fpq = DE.FUSED_POSQ[]
-    prev_bg  = DE.BATCH_GRAPH[]
-    prev_cm  = CP.CELL_MATRIX[]
-    prev_sm  = RW.SETTLE_MODE[]
-    prev_sf  = RW.SETTLE_F64[]
-    prev_cf  = CC.CONSTRAINT_F64[]
+    prev_sm  = !_W3_HAS_WS_SETTLE_MODE && isdefined(RW, :SETTLE_MODE) ? RW.SETTLE_MODE[] : nothing
+    prev_sf  = !_W3_HAS_WS_SETTLE_MODE && isdefined(RW, :SETTLE_F64) ? RW.SETTLE_F64[] : nothing
+    prev_cf  = !_W3_HAS_WS_CONSTRAINT_F64 && isdefined(CC, :CONSTRAINT_F64) ? CC.CONSTRAINT_F64[] : nothing
     try
-        DE.FUSED_14[] = true; DE.RW_WARP_F32[] = true; DE.CC_WARP_FUSE[] = true
-        DE.FUSED_POSQ[] = true; DE.BATCH_GRAPH[] = true; CP.CELL_MATRIX[] = false
-        RW.SETTLE_MODE[] = :df64; RW.SETTLE_F64[] = false; CC.CONSTRAINT_F64[] = false
+        prev_sm !== nothing && (RW.SETTLE_MODE[] = :df64)
+        prev_sf !== nothing && (RW.SETTLE_F64[] = false)
+        prev_cf !== nothing && (CC.CONSTRAINT_F64[] = false)
 
         # ======================================================================
         # 1. Fused Pre-Baked Static 1-4 Exceptions
@@ -496,21 +495,18 @@ end
         # ======================================================================
         @testset "3. Fast SETTLE/RATTLE & Warp-Cooperative CC (constraints + 0-ULP parity)" begin
             kT = _W3_KB * 300.0
-            # Deterministic pure-LJ :fixed64 mixed k=1,2,3 CC + rigid water + bonded: strict 0-ULP!
-            # Use deterministic 2-pass bonded gather here (overlapping chain @red atomics are non-associative in F32).
-            prev_bd = DE.BONDED_DIRECT[]
-            DE.BONDED_DIRECT[] = false
-            st1, m1, wat1, h1 = _w3_build_mixed_system(Float32; nx=6, spacing=0.45, with_esp=false, include_k4=false, nstlist=100, nstprune=4)
+            # Deterministic pure-LJ :fixed64 mixed k=1,2,3 CC + rigid water: strict 0-ULP!
+            # (Omit overlapping chain bonded @red atomics here so F32 force accumulation is bitwise deterministic.)
+            st1, m1, wat1, h1 = _w3_build_mixed_system(Float32; nx=6, spacing=0.45, with_esp=false, with_bonded=false,
+                                                       include_k4=false, nstlist=100, nstprune=4)
             sp1 = SC.baoab(st1; gamma=1.0 .* m1, temperature=kT, dt=0.002)
             # Warm 10 steps then snapshot so both runs share the exact same cluster build permutation (zero non-deterministic build atomics).
-            DE.BATCH_GRAPH[] = false
             for _ in 1:10; SC.step!(st1, sp1, 0.002f0; compute_energy=false); end
             snap3 = _w3_snapshot(st1)
             for _ in 1:40; SC.step!(st1, sp1, 0.002f0; compute_energy=false); end
             DE.synchronize_state!(st1)
             ref3 = Dict(f => Array(getfield(st1, f)) for f in (:rx, :ry, :rz, :vx, :vy, :vz, :dU, :dq))
             _w3_restore!(st1, snap3); empty!(st1.engine.batches)
-            DE.BATCH_GRAPH[] = true
             SC.step_many!(st1, sp1, 0.002f0, 40; compute_energy=false)
             DE.synchronize_state!(st1)
             for f in (:rx, :ry, :rz, :vx, :vy, :vz, :dU, :dq)
@@ -519,7 +515,6 @@ end
             doh, dhh, dxh = _w3_max_constraint_err(st1, wat1, h1)
             @test doh < 1e-6 && dhh < 1e-6 && dxh < 5e-7
             DE._dispose!(st1.engine)
-            DE.BONDED_DIRECT[] = prev_bd
 
             # Full PME + LJPME + k=1,2,3,4 stars + bonded + 1-4 over 100 steps (dt=4fs)
             st3, m3, wat3, h3 = _w3_build_mixed_system(Float32; nx=8, with_esp=true, with_disp=true, include_k4=true)
@@ -547,7 +542,7 @@ end
             DE.synchronize_state!(st)
             @test _check_posq_exact(st.engine.run.cluster.eng, st.engine.run.r, st.engine.run.cluster.q)
 
-            # (b) Capacity overflow recovery (`tighten_cluster_capacity!`) under FUSED_POSQ=true
+            # (b) Capacity overflow recovery (`tighten_cluster_capacity!`) under fused posq packing
             DE.tighten_cluster_capacity!(st)
             SC.step_many!(st, spec, 0.002f0, 25; compute_energy=false)
             DE.synchronize_state!(st)
@@ -557,12 +552,12 @@ end
             @test doh < 1e-6 && dhh < 1e-6 && dxh < 5e-7
             DE._dispose!(st.engine)
 
-            # (c) NPT C-Rescale & NPT MC box changes (FUSED_POSQ=true vs false exact 0-ULP parity
-            #     on fixed cluster list + multi-build exact posq & constraint accuracy)
-            prev_bd2 = DE.BONDED_DIRECT[]
-            DE.BONDED_DIRECT[] = false
+            # (c) NPT C-Rescale & NPT MC box changes: single-step (unfused _pack_coords! with CC)
+            #     vs batched step_many! (fused posq packing) exact 0-ULP parity on fixed cluster list,
+            #     plus multi-build bonded exact posq & constraint accuracy.
             for baro in (:cr, :mc)
-                st_n, m_n, w_n, h_n = _w3_build_mixed_system(Float32; nx=6, spacing=0.45, with_esp=false, include_k4=false, nstlist=100, nstprune=4)
+                st_n, m_n, w_n, h_n = _w3_build_mixed_system(Float32; nx=6, spacing=0.45, with_esp=false, with_bonded=false,
+                                                             include_k4=false, nstlist=100, nstprune=4)
                 if baro === :cr
                     cr = SC.StochasticCellRescalingState(st_n; pressure=1.0*_W3_BAR, kT=kT, compressibility=_W3_COMP, tau=1.0, seed=0x57330001)
                     SC.attach_pressure_control!(st_n, cr; interval=10)
@@ -574,16 +569,12 @@ end
                 for _ in 1:10; SC.step!(st_n, sp_n, 0.002f0; compute_energy=false); end
                 snap_n = _w3_snapshot(st_n)
 
-                DE.FUSED_POSQ[] = false; empty!(st_n.engine.batches); DE._recapture!(st_n.engine; warm=false)
-                st_n.engine.fingerprint = DE._fingerprint(st_n, 0.002f0, sp_n)
-                SC.step_many!(st_n, sp_n, 0.002f0, 30; compute_energy=false)
+                for _ in 1:30; SC.step!(st_n, sp_n, 0.002f0; compute_energy=false); end
                 DE.synchronize_state!(st_n)
                 ref_n = Dict(f => Array(getfield(st_n, f)) for f in (:rx, :ry, :rz, :vx, :vy, :vz))
                 box_a = st_n.box3
 
-                _w3_restore!(st_n, snap_n)
-                DE.FUSED_POSQ[] = true; empty!(st_n.engine.batches); DE._recapture!(st_n.engine; warm=false)
-                st_n.engine.fingerprint = DE._fingerprint(st_n, 0.002f0, sp_n)
+                _w3_restore!(st_n, snap_n); empty!(st_n.engine.batches)
                 SC.step_many!(st_n, sp_n, 0.002f0, 30; compute_energy=false)
                 DE.synchronize_state!(st_n)
                 @test st_n.box3 == box_a
@@ -595,7 +586,7 @@ end
                 @test doh < 1e-6 && dhh < 1e-6 && dxh < 5e-7
                 DE._dispose!(st_n.engine)
 
-                # Multi-build (nstlist=20, 45 steps = 2 rebuilds + 4 box events) under FUSED_POSQ=true
+                # Multi-build (nstlist=20, 45 steps = 2 rebuilds + 4 box events) with bonded terms & fused posq
                 st_mb, m_mb, w_mb, h_mb = _w3_build_mixed_system(Float32; nx=8, with_esp=true, with_disp=false, include_k4=true, nstlist=20, nstprune=4)
                 if baro === :cr
                     cr2 = SC.StochasticCellRescalingState(st_mb; pressure=1.0*_W3_BAR, kT=kT, compressibility=_W3_COMP, tau=1.0, seed=0x57330003)
@@ -612,7 +603,6 @@ end
                 @test doh2 < 1e-6 && dhh2 < 1e-6 && dxh2 < 5e-7
                 DE._dispose!(st_mb.engine)
             end
-            DE.BONDED_DIRECT[] = prev_bd2
         end
 
         # ======================================================================
@@ -651,7 +641,7 @@ end
                 bf.terms.status, run.neighbors.state, Int(NL.DN_ERROR), Int64(NL.DN_FEATURE_ERROR),
                 bf.slot_of, Val(3), Val(false))
 
-            # RW fused step kernel (FAST_F32=true, PACK_POSQ=true)
+            # RW fused step kernel (PACK_POSQ=true)
             sc_df = RW.make_settle_df64(w.settle)
             dtT = Float32(run.dt); dt64 = Float64(dtT); inv_dt64 = inv(dt64)
             dfcfg = (sc_df, RW.FloatFloat(dt64), RW.FloatFloat(0.5*dt64), RW.FloatFloat(inv_dt64), dtT, Float32(inv_dt64))
@@ -662,7 +652,7 @@ end
             @test zero_local(DE._rw_baoab_fused_step_df64_kernel!,
                 run.neighbors.state, w.atoms, w.status, rw.solute_ids, rw.solute_imass, run.r, run.v, run.f, run.r, run.neighbors.geom,
                 dfcfg, lcfg, lflags, lref0, lpref0, posq_cfg, Float32(tb2), Float32(tp2),
-                Val(false), Val(lfixed), Val(false), Val(false), Val(wdf.uniform), Val(true), Val(true), Val(charged))
+                Val(false), Val(lfixed), Val(false), Val(false), Val(wdf.uniform), Val(true), Val(charged))
 
             # CC warp fused step kernel (PACK_POSQ=true)
             s = cc.ws.stars; free_ids, free_im = DE._get_cc_free_solute(rw, cc)
@@ -682,8 +672,8 @@ end
             DE._dispose!(st.engine)
         end
     finally
-        DE.FUSED_14[] = prev_f14; DE.RW_WARP_F32[] = prev_rw32; DE.CC_WARP_FUSE[] = prev_ccw
-        DE.FUSED_POSQ[] = prev_fpq; DE.BATCH_GRAPH[] = prev_bg; CP.CELL_MATRIX[] = prev_cm
-        RW.SETTLE_MODE[] = prev_sm; RW.SETTLE_F64[] = prev_sf; CC.CONSTRAINT_F64[] = prev_cf
+        prev_sm !== nothing && (RW.SETTLE_MODE[] = prev_sm)
+        prev_sf !== nothing && (RW.SETTLE_F64[] = prev_sf)
+        prev_cf !== nothing && (CC.CONSTRAINT_F64[] = prev_cf)
     end
 end

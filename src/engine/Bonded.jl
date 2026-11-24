@@ -151,12 +151,10 @@ end
 
 # ---------------------------------------------------------------------------
 # Typed bonded families (`st.bonded::BondedForces.BondedTerms`).
-# Default (`BONDED_DIRECT[] = true`): single-pass direct-accumulation grouped
-# kernel (up to 4 families in one launch, fence-free monotonic atomics, inline
-# error latch, device box). `BONDED_DIRECT[] = false` keeps the two-pass
-# interaction + gather reference path. Without legacy bonds the path zeroes
-# the bonded virial rows on energy evaluations before the families add to them.
-const BONDED_DIRECT=Ref(true)
+# Single-pass direct-accumulation grouped kernel (up to 4 families in one launch,
+# fence-free monotonic atomics, inline error latch, device box). Without legacy
+# bonds the path zeroes the bonded virial rows on energy evaluations before the
+# families add to them.
 
 struct BondedTermsFeature{B,V,G,S} <: EngineFeature
     terms::B
@@ -171,23 +169,8 @@ function make_feature(::Type{BondedTermsFeature},st,spec)
     return BondedTermsFeature(st.bonded,st.bonds===nothing || st.bonding===nothing,st.virial_bonded,_topology_map(st)...)
 end
 feature_signature(::Type{BondedTermsFeature},st,spec)=st.bonded===nothing ? nothing :
-    (objectid(st.bonded),_map_signature(st),BONDED_DIRECT[])
+    (objectid(st.bonded),_map_signature(st))
 device_part(f::BondedTermsFeature)=f.zero_virial ? (vbond=f.virial,) : nothing   # else BondFeature exposes the rows
-
-_families_launch!(run,f,::Tuple{},idx,ev;launch)=nothing
-function _families_launch!(run,f,fams::Tuple,idx,ev;launch)
-    fam=first(fams); n=length(fam.table)
-    if n>0
-        D=length(run.r)
-        rz=D==3 ? run.r[3] : run.r[1]; fz=D==3 ? run.f[3] : run.f[1]   # 2D: placeholders, as staged
-        tbl=fam.table; K=length(tbl.atoms)
-        _feature_launch!(run,BondedForces._bonded_interaction_kernel!,(fam.kind,fam.coeffs,tbl.atoms,tbl.ptype,
-            run.r[1],run.r[2],rz,run.neighbors.geom,Val(D),fam.lfx,fam.lfy,fam.lfz,fam.lE,fam.lW,f.terms.status,idx,ev,f.slot_of),n;launch)
-        _feature_launch!(run,BondedForces._bonded_gather_kernel!,(run.f[1],run.f[2],fz,run.energy,f.virial,
-            tbl.offsets,tbl.entries,fam.lfx,fam.lfy,fam.lfz,fam.lE,fam.lW,Val(K),Val(D),ev,f.tag),length(run.r[1]);launch)
-    end
-    return _families_launch!(run,f,Base.tail(fams),idx+1,ev;launch)
-end
 
 function _families_direct_launch!(run,f,terms,ev::Val{EV};launch::Bool) where {EV}
     D=length(run.r)
@@ -220,13 +203,7 @@ function after_force!(run,f::BondedTermsFeature;energy::Bool,launch::Bool=true)
     terms=f.terms
     isempty(terms) && return nothing
     ev=energy ? Val(true) : Val(false)
-    if BONDED_DIRECT[]
-        return _families_direct_launch!(run,f,terms,ev;launch)
-    end
-    _feature_launch!(run,_fill_kernel!,(terms.status,typemax(Int32)),length(terms.status);launch)
-    _families_launch!(run,f,terms.families,1,ev;launch)
-    _feature_launch!(run,_latch_kernel!,(run.neighbors.state,terms.status,typemax(Int32)),1;launch)
-    return nothing
+    return _families_direct_launch!(run,f,terms,ev;launch)
 end
 
 at_boundary!(f::BondedTermsFeature)=isempty(f.terms) ? nothing : BondedForces.check_bonded_status(f.terms)
