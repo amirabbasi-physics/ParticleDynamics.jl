@@ -56,6 +56,14 @@ function attach_external_potential!(st::SimulationState, pot::AbstractExternalPo
         error("external potentials require spatial_reorder=false (storage order must stay fixed)")
     st.electrostatics === nothing ||
         error("external potentials replace all force terms and cannot be combined with long-range electrostatics; call detach_electrostatics! first")
+    st.dispersion === nothing ||
+        error("external potentials replace all force terms and cannot be combined with long-range dispersion; call detach_dispersion! first")
+    st.rigid_water === nothing ||
+        error("external potentials cannot be combined with rigid water constraints; call detach_rigid_water! first")
+    st.constraint_clusters === nothing ||
+        error("external potentials cannot be combined with constraint clusters; call detach_constraint_clusters! first")
+    (st.cluster === nothing && st.nonbonded_backend !== :cluster) ||
+        error("external potentials require the :ell nonbonded backend (nonbonded_backend=:cluster is unsupported)")
     invalidate_forces!(st)
     st.external_potential = pot
     return st

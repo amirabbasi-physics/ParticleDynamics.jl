@@ -102,6 +102,9 @@ end
     return nothing
 end
 
+# Zero-mass (virtual/dummy) sites have inverse mass 0; return 0 instead of 0.5/0 = Inf/NaN.
+@inline _half_mass_from_inv(im::T) where {T<:AbstractFloat}=im>zero(T) ? T(0.5)/im : zero(T)
+
 @inline function _rw_baoab_cr(g::Float64,imk::Float64,dt64::Float64)
     gdt=g*dt64
     c=exp(-gdt*imk)
@@ -237,7 +240,7 @@ function _rw_drift_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,
                             unwrap[3][j]=T(Float64(unwrap[3][j])+d[3])
                         end
                         if CSVR
-                            hm=sc.uniform_mass ? (k==1 ? sc.half_mA : sc.half_mB) : (0.5/im64[k])
+                            hm=sc.uniform_mass ? (k==1 ? sc.half_mA : sc.half_mB) : _half_mass_from_inv(im64[k])
                             ek+=hm*RWC._dot3(vk64,vk64)
                         end
                         if FIXED
@@ -278,7 +281,7 @@ function _rw_drift_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,
                             unwrap[1][j]+=d[1]; unwrap[2][j]+=d[2]; unwrap[3][j]+=d[3]
                         end
                         if CSVR
-                            hm=sc.uniform_mass ? (k==1 ? T(sc.half_mA) : T(sc.half_mB)) : (T(0.5)/im[k])
+                            hm=sc.uniform_mass ? (k==1 ? T(sc.half_mA) : T(sc.half_mB)) : _half_mass_from_inv(im[k])
                             ek+=Float64(hm*RWC._dot3(vk,vk))
                         end
                         if FIXED
@@ -311,7 +314,7 @@ function _rw_drift_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,
                 unwrap[1][j]+=dpx; unwrap[2][j]+=dpy; unwrap[3][j]+=dpz
             end
             if CSVR && Int(bath_id[j])>0
-                ek=Float64(T(0.5)/imj*(vhx*vhx+vhy*vhy+vhz*vhz))
+                ek=Float64(_half_mass_from_inv(imj)*(vhx*vhx+vhy*vhy+vhz*vhz))
                 nc=1.0
             end
             if FIXED
@@ -710,7 +713,7 @@ function _rw_kick_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,v
                     j=ids[k]
                     vx[j]=T(u64[k][1]); vy[j]=T(u64[k][2]); vz[j]=T(u64[k][3])
                     if CSVR
-                        hm=sc.uniform_mass ? (k==1 ? sc.half_mA : sc.half_mB) : (0.5/im64[k])
+                        hm=sc.uniform_mass ? (k==1 ? sc.half_mA : sc.half_mB) : _half_mass_from_inv(im64[k])
                         e=hm*RWC._dot3(u64[k],u64[k])
                         Ekin[j]=T(e)
                         ek+=e
@@ -730,7 +733,7 @@ function _rw_kick_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,v
                     j=ids[k]
                     vx[j]=u[k][1]; vy[j]=u[k][2]; vz[j]=u[k][3]
                     if CSVR
-                        hm=sc.uniform_mass ? (k==1 ? T(sc.half_mA) : T(sc.half_mB)) : (T(0.5)/im[k])
+                        hm=sc.uniform_mass ? (k==1 ? T(sc.half_mA) : T(sc.half_mB)) : _half_mass_from_inv(im[k])
                         e=hm*RWC._dot3(u[k],u[k])
                         Ekin[j]=e
                         ek+=Float64(e)
@@ -749,7 +752,7 @@ function _rw_kick_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,v
             ux=muladd(ci,fx[j],s*vx[j]); uy=muladd(ci,fy[j],s*vy[j]); uz=muladd(ci,fz[j],s*vz[j])
             vx[j]=ux; vy[j]=uy; vz[j]=uz
             if CSVR
-                e=T(0.5)/imj*(ux*ux+uy*uy+uz*uz)
+                e=_half_mass_from_inv(imj)*(ux*ux+uy*uy+uz*uz)
                 Ekin[j]=e
                 ek=Float64(e)
                 n=1.0
@@ -812,7 +815,7 @@ function _rw_baoab_kick_kernel!(state,atoms,weights,status,solute_ids,solute_ima
                         dU[j]+=muladd(u1,fk[1],muladd(u2,fk[2],u3*fk[3]))
                     end
                     if WRITE_EKIN
-                        hm=sc.uniform_mass ? (k==1 ? T(sc.half_mA) : T(sc.half_mB)) : (T(0.5)/im[k])
+                        hm=sc.uniform_mass ? (k==1 ? T(sc.half_mA) : T(sc.half_mB)) : _half_mass_from_inv(im[k])
                         Ekin[j]=hm*muladd(u1,u1,muladd(u2,u2,u3*u3))
                     end
                 end
@@ -831,7 +834,7 @@ function _rw_baoab_kick_kernel!(state,atoms,weights,status,solute_ids,solute_ima
                         dU[j]+=RWC._dot3(u[k],f0[k])
                     end
                     if WRITE_EKIN
-                        hm=sc.uniform_mass ? (k==1 ? T(sc.half_mA) : T(sc.half_mB)) : (T(0.5)/im[k])
+                        hm=sc.uniform_mass ? (k==1 ? T(sc.half_mA) : T(sc.half_mB)) : _half_mass_from_inv(im[k])
                         Ekin[j]=hm*RWC._dot3(u[k],u[k])
                     end
                 end
@@ -853,7 +856,7 @@ function _rw_baoab_kick_kernel!(state,atoms,weights,status,solute_ids,solute_ima
                     dU[j]+=muladd(u1,fxj,muladd(u2,fyj,u3*fzj))
                 end
                 if WRITE_EKIN
-                    Ekin[j]=T(0.5/imj)*muladd(u1,u1,muladd(u2,u2,u3*u3))
+                    Ekin[j]=T(_half_mass_from_inv(imj))*muladd(u1,u1,muladd(u2,u2,u3*u3))
                 end
             else
                 imj=solute_imass[idx]
@@ -865,7 +868,7 @@ function _rw_baoab_kick_kernel!(state,atoms,weights,status,solute_ids,solute_ima
                     dU[j]+=muladd(ux,fxj,muladd(uy,fyj,uz*fzj))
                 end
                 if WRITE_EKIN
-                    Ekin[j]=(T(0.5)/imj)*muladd(ux,ux,muladd(uy,uy,uz*uz))
+                    Ekin[j]=_half_mass_from_inv(imj)*muladd(ux,ux,muladd(uy,uy,uz*uz))
                 end
             end
         end
@@ -905,7 +908,7 @@ function _rw_baoab_solute_kick_kernel!(solute_ids,solute_imass,v,f,dt::T,dU,Ekin
                 dU[j]+=muladd(u1,fxj,muladd(u2,fyj,u3*fzj))
             end
             if WRITE_EKIN
-                Ekin[j]=T(0.5/imj)*muladd(u1,u1,muladd(u2,u2,u3*u3))
+                Ekin[j]=T(_half_mass_from_inv(imj))*muladd(u1,u1,muladd(u2,u2,u3*u3))
             end
         else
             imj=solute_imass[idx]
@@ -916,7 +919,7 @@ function _rw_baoab_solute_kick_kernel!(solute_ids,solute_imass,v,f,dt::T,dU,Ekin
                 dU[j]+=fma(ux,fxj,fma(uy,fyj,uz*fzj))
             end
             if WRITE_EKIN
-                Ekin[j]=(T(0.5)/imj)*muladd(ux,ux,muladd(uy,uy,uz*uz))
+                Ekin[j]=_half_mass_from_inv(imj)*muladd(ux,ux,muladd(uy,uy,uz*uz))
             end
         end
     end
@@ -1175,7 +1178,7 @@ function _rw_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f
                     unwrap[1][j]+=dpx; unwrap[2][j]+=dpy; unwrap[3][j]+=dpz
                 end
                 if CSVR && Int(bath_id[j])>0
-                    ek=Float64((0.5f0/imj)*muladd(vhx,vhx,muladd(vhy,vhy,vhz*vhz)))
+                    ek=Float64(_half_mass_from_inv(imj)*muladd(vhx,vhx,muladd(vhy,vhy,vhz*vhz)))
                     nc=1.0
                 end
                 if FIXED
@@ -1286,7 +1289,7 @@ function _rw_kick_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,
                 ux=muladd(ci,fx_c[j],s*vx[j]); uy=muladd(ci,fy_c[j],s*vy[j]); uz=muladd(ci,fz_c[j],s*vz[j])
                 vx[j]=ux; vy[j]=uy; vz[j]=uz
                 if CSVR
-                    e=(0.5f0/imj)*muladd(ux,ux,muladd(uy,uy,uz*uz))
+                    e=_half_mass_from_inv(imj)*muladd(ux,ux,muladd(uy,uy,uz*uz))
                     Ekin[j]=e
                     ek=Float64(e)
                     n=1.0
@@ -1548,7 +1551,7 @@ function _rw_baoab_kick_df64_kernel!(state,atoms,status,solute_ids,solute_imass,
                     dU[j]+=muladd(ux,fxj,muladd(uy,fyj,uz*fzj))
                 end
                 if WRITE_EKIN
-                    Ekin[j]=(0.5f0/imj)*muladd(ux,ux,muladd(uy,uy,uz*uz))
+                    Ekin[j]=_half_mass_from_inv(imj)*muladd(ux,ux,muladd(uy,uy,uz*uz))
                 end
             end
         end
@@ -3138,12 +3141,13 @@ _rw_bath_args(run)=(th=run.thermostat; (th.kacc,th.nacc,th.target,th.tau,th.kine
 
 """The CSVR bath update of a fast-path step as its own graph branch (`RW_BATH_SIDE`): it only
 produces the scale the final kick applies, so it runs beside the list decision, mesh and pair
-force. Unguarded: it runs exactly once per step even when a list build fails in the same step
-(the recovery graph resumes after the drift and does not repeat it)."""
+force. Guarded by `_device_if_valid!` so a capacity overflow in a multi-step batch never runs
+subsequent steps' bath updates with zeroed `kacc`/`nacc` and corrupts `scale[1]`."""
 function enqueue_rw_bath!(run;launch::Bool=true)
+    ws=run.neighbors
     a2=_rw_bath_args(run)
-    k2=@cuda launch=false _csvr_bath_kernel!(a2...)
-    launch && k2(a2...;threads=32,blocks=1)
+    k2=@cuda launch=false NL._device_if_valid!(ws.state,_csvr_bath_kernel!,a2...)
+    launch && k2(ws.state,_csvr_bath_kernel!,a2...;threads=32,blocks=1)
     return nothing
 end
 

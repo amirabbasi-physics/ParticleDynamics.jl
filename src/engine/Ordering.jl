@@ -165,3 +165,11 @@ function ordering_status(run)
     s=Array(run.ordering.state)
     return (count=s[3],last_step=s[2])
 end
+
+"""Synchronize host-side `st.last_reorder_step` from device ordering metadata at host boundaries."""
+function sync_ordering_state!(run,st)
+    run.ordering===nothing && return nothing
+    ls=Int(ordering_status(run).last_step)
+    ls>=0 && (st.last_reorder_step=max(st.last_reorder_step,ls))
+    return nothing
+end

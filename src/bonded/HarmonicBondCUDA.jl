@@ -9,13 +9,16 @@ function _harmonic2_E!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, E::CuDeviceVector{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    Lx::T, Ly::T, halfLx::T, halfLy::T,
+    box,
     k::T, r0::T, tag, slot_of) where {T<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx)
     if i > N
         return
     end
+    Lx, Ly = @inbounds Definitions.box_lengths(box, Val(2))
+    halfLx = T(0.5) * Lx
+    halfLy = T(0.5) * Ly
     xi = rx[i]
     yi = ry[i]
     accx = zero(T)
@@ -26,8 +29,8 @@ function _harmonic2_E!(
     nb = counts[row]
     @inbounds for t in 0:Int(nb - 1)
         j = _bslot(flat[base + t + 1], slot_of)
-        dx = mic_fast(xi - rx[j], halfLx, Lx)
-        dy = mic_fast(yi - ry[j], halfLy, Ly)
+        dx = Definitions.periodic_delta(xi, rx[j], halfLx, Lx)
+        dy = Definitions.periodic_delta(yi, ry[j], halfLy, Ly)
         r2 = muladd(dx, dx, dy * dy)
         if r2 > zero(T)
             r = sqrt(r2)
@@ -48,13 +51,16 @@ function _harmonic2_EV!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, E::CuDeviceVector{T}, V::CuDeviceMatrix{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    Lx::T, Ly::T, halfLx::T, halfLy::T,
+    box,
     k::T, r0::T, tag, slot_of) where {T<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx)
     if i > N
         return
     end
+    Lx, Ly = @inbounds Definitions.box_lengths(box, Val(2))
+    halfLx = T(0.5) * Lx
+    halfLy = T(0.5) * Ly
     xi = rx[i]
     yi = ry[i]
     accx = zero(T)
@@ -68,8 +74,8 @@ function _harmonic2_EV!(
     nb = counts[row]
     @inbounds for t in 0:Int(nb - 1)
         j = _bslot(flat[base + t + 1], slot_of)
-        dx = mic_fast(xi - rx[j], halfLx, Lx)
-        dy = mic_fast(yi - ry[j], halfLy, Ly)
+        dx = Definitions.periodic_delta(xi, rx[j], halfLx, Lx)
+        dy = Definitions.periodic_delta(yi, ry[j], halfLy, Ly)
         r2 = muladd(dx, dx, dy * dy)
         if r2 > zero(T)
             r = sqrt(r2)
@@ -99,13 +105,17 @@ function _harmonic3_E!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T}, E::CuDeviceVector{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    Lx::T, Ly::T, Lz::T, halfLx::T, halfLy::T, halfLz::T,
+    box,
     k::T, r0::T, tag, slot_of) where {T<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx)
     if i > N
         return
     end
+    Lx, Ly, Lz = @inbounds Definitions.box_lengths(box, Val(3))
+    halfLx = T(0.5) * Lx
+    halfLy = T(0.5) * Ly
+    halfLz = T(0.5) * Lz
     xi = rx[i]
     yi = ry[i]
     zi = rz[i]
@@ -118,9 +128,9 @@ function _harmonic3_E!(
     nb = counts[row]
     @inbounds for t in 0:Int(nb - 1)
         j = _bslot(flat[base + t + 1], slot_of)
-        dx = mic_fast(xi - rx[j], halfLx, Lx)
-        dy = mic_fast(yi - ry[j], halfLy, Ly)
-        dz = mic_fast(zi - rz[j], halfLz, Lz)
+        dx = Definitions.periodic_delta(xi, rx[j], halfLx, Lx)
+        dy = Definitions.periodic_delta(yi, ry[j], halfLy, Ly)
+        dz = Definitions.periodic_delta(zi, rz[j], halfLz, Lz)
         r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
         if r2 > zero(T)
             r = sqrt(r2)
@@ -143,13 +153,17 @@ function _harmonic3_EV!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T}, E::CuDeviceVector{T}, V::CuDeviceMatrix{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    Lx::T, Ly::T, Lz::T, halfLx::T, halfLy::T, halfLz::T,
+    box,
     k::T, r0::T, tag, slot_of) where {T<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx)
     if i > N
         return
     end
+    Lx, Ly, Lz = @inbounds Definitions.box_lengths(box, Val(3))
+    halfLx = T(0.5) * Lx
+    halfLy = T(0.5) * Ly
+    halfLz = T(0.5) * Lz
     xi = rx[i]
     yi = ry[i]
     zi = rz[i]
@@ -168,9 +182,9 @@ function _harmonic3_EV!(
     nb = counts[row]
     @inbounds for t in 0:Int(nb - 1)
         j = _bslot(flat[base + t + 1], slot_of)
-        dx = mic_fast(xi - rx[j], halfLx, Lx)
-        dy = mic_fast(yi - ry[j], halfLy, Ly)
-        dz = mic_fast(zi - rz[j], halfLz, Lz)
+        dx = Definitions.periodic_delta(xi, rx[j], halfLx, Lx)
+        dy = Definitions.periodic_delta(yi, ry[j], halfLy, Ly)
+        dz = Definitions.periodic_delta(zi, rz[j], halfLz, Lz)
         r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
         if r2 > zero(T)
             r = sqrt(r2)
@@ -209,13 +223,16 @@ function _harmonic2_noE!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    Lx::T, Ly::T, halfLx::T, halfLy::T,
+    box,
     k::T, r0::T, tag, slot_of) where {T<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx)
     if i > N
         return
     end
+    Lx, Ly = @inbounds Definitions.box_lengths(box, Val(2))
+    halfLx = T(0.5) * Lx
+    halfLy = T(0.5) * Ly
     xi = rx[i]
     yi = ry[i]
     accx = zero(T)
@@ -225,8 +242,8 @@ function _harmonic2_noE!(
     nb = counts[row]
     @inbounds for t in 0:Int(nb - 1)
         j = _bslot(flat[base + t + 1], slot_of)
-        dx = mic_fast(xi - rx[j], halfLx, Lx)
-        dy = mic_fast(yi - ry[j], halfLy, Ly)
+        dx = Definitions.periodic_delta(xi, rx[j], halfLx, Lx)
+        dy = Definitions.periodic_delta(yi, ry[j], halfLy, Ly)
         r2 = muladd(dx, dx, dy * dy)
         if r2 > zero(T)
             r = sqrt(r2)
@@ -244,13 +261,17 @@ function _harmonic3_noE!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    Lx::T, Ly::T, Lz::T, halfLx::T, halfLy::T, halfLz::T,
+    box,
     k::T, r0::T, tag, slot_of) where {T<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx)
     if i > N
         return
     end
+    Lx, Ly, Lz = @inbounds Definitions.box_lengths(box, Val(3))
+    halfLx = T(0.5) * Lx
+    halfLy = T(0.5) * Ly
+    halfLz = T(0.5) * Lz
     xi = rx[i]
     yi = ry[i]
     zi = rz[i]
@@ -262,9 +283,9 @@ function _harmonic3_noE!(
     nb = counts[row]
     @inbounds for t in 0:Int(nb - 1)
         j = _bslot(flat[base + t + 1], slot_of)
-        dx = mic_fast(xi - rx[j], halfLx, Lx)
-        dy = mic_fast(yi - ry[j], halfLy, Ly)
-        dz = mic_fast(zi - rz[j], halfLz, Lz)
+        dx = Definitions.periodic_delta(xi, rx[j], halfLx, Lx)
+        dy = Definitions.periodic_delta(yi, ry[j], halfLy, Ly)
+        dz = Definitions.periodic_delta(zi, rz[j], halfLz, Lz)
         r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
         if r2 > zero(T)
             r = sqrt(r2)
@@ -296,19 +317,17 @@ function harmonic_forces_soa!(
     bonds::BondList, box::Definitions.Box2{T},
     params::Definitions.HarmonicBondParams{T}) where {T<:AbstractFloat}
     N = length(rx)
+    N == 0 && return nothing
     threads = min(_bond_threads(N), N)
     blocks = cld(N, threads)
-    Lx, Ly = box
-    halfLx = T(0.5) * Lx
-    halfLy = T(0.5) * Ly
     k = CUDA.@cuda launch=false _harmonic2_E!(
         rx, ry, fx, fy, E,
         bonds.index, bonds.flat, bonds.counts,
-        Lx, Ly, halfLx, halfLy,
+        box,
         params.k, params.r0, nothing, nothing)
     k(rx, ry, fx, fy, E,
       bonds.index, bonds.flat, bonds.counts,
-      Lx, Ly, halfLx, halfLy,
+      box,
       params.k, params.r0, nothing, nothing; threads, blocks)
     return nothing
 end
@@ -319,19 +338,17 @@ function harmonic_forces_soa!(
     bonds::BondList, box::Definitions.Box2{T},
     params::Definitions.HarmonicBondParams{T}) where {T<:AbstractFloat}
     N = length(rx)
+    N == 0 && return nothing
     threads = min(_bond_threads(N), N)
     blocks = cld(N, threads)
-    Lx, Ly = box
-    halfLx = T(0.5) * Lx
-    halfLy = T(0.5) * Ly
     k = CUDA.@cuda launch=false _harmonic2_EV!(
         rx, ry, fx, fy, E, V,
         bonds.index, bonds.flat, bonds.counts,
-        Lx, Ly, halfLx, halfLy,
+        box,
         params.k, params.r0, nothing, nothing)
     k(rx, ry, fx, fy, E, V,
       bonds.index, bonds.flat, bonds.counts,
-      Lx, Ly, halfLx, halfLy,
+      box,
       params.k, params.r0, nothing, nothing; threads, blocks)
     return nothing
 end
@@ -348,19 +365,17 @@ function harmonic_forces_soa_noE!(
     bonds::BondList, box::Definitions.Box2{T},
     params::Definitions.HarmonicBondParams{T}) where {T<:AbstractFloat}
     N = length(rx)
+    N == 0 && return nothing
     threads = min(_bond_threads(N), N)
     blocks = cld(N, threads)
-    Lx, Ly = box
-    halfLx = T(0.5) * Lx
-    halfLy = T(0.5) * Ly
     k = CUDA.@cuda launch=false _harmonic2_noE!(
         rx, ry, fx, fy,
         bonds.index, bonds.flat, bonds.counts,
-        Lx, Ly, halfLx, halfLy,
+        box,
         params.k, params.r0, nothing, nothing)
     k(rx, ry, fx, fy,
       bonds.index, bonds.flat, bonds.counts,
-      Lx, Ly, halfLx, halfLy,
+      box,
       params.k, params.r0, nothing, nothing; threads, blocks)
     return nothing
 end
@@ -371,20 +386,17 @@ function harmonic_forces_soa!(
     bonds::BondList, box::Definitions.Box3{T},
     params::Definitions.HarmonicBondParams{T}) where {T<:AbstractFloat}
     N = length(rx)
+    N == 0 && return nothing
     threads = min(_bond_threads(N), N)
     blocks = cld(N, threads)
-    Lx, Ly, Lz = box
-    halfLx = T(0.5) * Lx
-    halfLy = T(0.5) * Ly
-    halfLz = T(0.5) * Lz
     k = CUDA.@cuda launch=false _harmonic3_E!(
         rx, ry, rz, fx, fy, fz, E,
         bonds.index, bonds.flat, bonds.counts,
-        Lx, Ly, Lz, halfLx, halfLy, halfLz,
+        box,
         params.k, params.r0, nothing, nothing)
     k(rx, ry, rz, fx, fy, fz, E,
       bonds.index, bonds.flat, bonds.counts,
-      Lx, Ly, Lz, halfLx, halfLy, halfLz,
+      box,
       params.k, params.r0, nothing, nothing; threads, blocks)
     return nothing
 end
@@ -395,20 +407,17 @@ function harmonic_forces_soa!(
     bonds::BondList, box::Definitions.Box3{T},
     params::Definitions.HarmonicBondParams{T}) where {T<:AbstractFloat}
     N = length(rx)
+    N == 0 && return nothing
     threads = min(_bond_threads(N), N)
     blocks = cld(N, threads)
-    Lx, Ly, Lz = box
-    halfLx = T(0.5) * Lx
-    halfLy = T(0.5) * Ly
-    halfLz = T(0.5) * Lz
     k = CUDA.@cuda launch=false _harmonic3_EV!(
         rx, ry, rz, fx, fy, fz, E, V,
         bonds.index, bonds.flat, bonds.counts,
-        Lx, Ly, Lz, halfLx, halfLy, halfLz,
+        box,
         params.k, params.r0, nothing, nothing)
     k(rx, ry, rz, fx, fy, fz, E, V,
       bonds.index, bonds.flat, bonds.counts,
-      Lx, Ly, Lz, halfLx, halfLy, halfLz,
+      box,
       params.k, params.r0, nothing, nothing; threads, blocks)
     return nothing
 end
@@ -419,20 +428,17 @@ function harmonic_forces_soa_noE!(
     bonds::BondList, box::Definitions.Box3{T},
     params::Definitions.HarmonicBondParams{T}) where {T<:AbstractFloat}
     N = length(rx)
+    N == 0 && return nothing
     threads = min(_bond_threads(N), N)
     blocks = cld(N, threads)
-    Lx, Ly, Lz = box
-    halfLx = T(0.5) * Lx
-    halfLy = T(0.5) * Ly
-    halfLz = T(0.5) * Lz
     k = CUDA.@cuda launch=false _harmonic3_noE!(
         rx, ry, rz, fx, fy, fz,
         bonds.index, bonds.flat, bonds.counts,
-        Lx, Ly, Lz, halfLx, halfLy, halfLz,
+        box,
         params.k, params.r0, nothing, nothing)
     k(rx, ry, rz, fx, fy, fz,
       bonds.index, bonds.flat, bonds.counts,
-      Lx, Ly, Lz, halfLx, halfLy, halfLz,
+      box,
       params.k, params.r0, nothing, nothing; threads, blocks)
     return nothing
 end
