@@ -142,12 +142,12 @@ function resolve_gpu(sel::TypeIDs, state)
     N == 0 && return CUDA.zeros(Int32, 0)
     ids = unique(Int32.(sel.ids))
     isempty(ids) && return CUDA.zeros(Int32, 0)
-    
+
     mask = CUDA.fill(false, N)
     @inbounds for id in ids
         mask .|= (state.typeid .== id)
     end
-    
+
     idx64 = findall(mask)
     return Int32.(idx64)
 end
@@ -172,7 +172,7 @@ count(sel::ParticleSelection, state) = length(resolve(sel, state))
 count(sel::TypeIDs, state) = length(resolve_gpu(sel, state))
 
 # =============================================================================
-# GPU Kernels for Group Operations
+# Shared GPU Kernels for Group & Filter Operations
 # =============================================================================
 
 function _assign_scalar_kernel!(dest::CuDeviceVector{T}, idx::CuDeviceVector{Int32}, value::T) where {T}
@@ -200,6 +200,17 @@ function _gather_kernel!(out::CuDeviceVector{T}, src::CuDeviceVector{T}, idx::Cu
     j = Int(idx[i])
     out[i] = src[j]
     return
+end
+
+function _gather_device(src::CuArray{T,1}, idx::CuArray{Int32,1}) where {T}
+    N = length(idx)
+    tmp = CuArray{T}(undef, N)
+    N == 0 && return tmp
+    threads = min(256, N)
+    blocks = cld(N, threads)
+    k = CUDA.@cuda launch=false _gather_kernel!(tmp, src, idx)
+    CUDA.@sync k(tmp, src, idx; threads, blocks)
+    return tmp
 end
 
 # =============================================================================
@@ -239,7 +250,7 @@ function apply_values!(dest::CuArray{T,1}, group::ParticleGroup, values::Abstrac
     N = length(group.device)
     @assert length(values) == N "values length $(length(values)) must match group size $(N)"
     N == 0 && return dest
-    
+
     vals_gpu = CuArray(T.(values))
     threads = min(256, N)
     blocks = cld(N, threads)
@@ -262,15 +273,8 @@ end
 Collect values from device array indexed by group onto the host.
 """
 function gather(src::CuArray{T,1}, group::ParticleGroup) where {T}
-    N = length(group.device)
-    N == 0 && return T[]
-    
-    tmp = CuArray{T}(undef, N)
-    threads = min(256, N)
-    blocks = cld(N, threads)
-    k = CUDA.@cuda launch=false _gather_kernel!(tmp, src, group.device)
-    CUDA.@sync k(tmp, src, group.device; threads, blocks)
-    return Array(tmp)
+    isempty(group.device) && return T[]
+    return Array(_gather_device(src, group.device))
 end
 
 function gather(src::AbstractVector{T}, group::ParticleGroup) where {T}
@@ -283,15 +287,8 @@ end
 Sum values from device array indexed by group.
 """
 function sum_values(src::CuArray{T,1}, group::ParticleGroup) where {T<:Real}
-    N = length(group.device)
-    N == 0 && return zero(T)
-    
-    tmp = CuArray{T}(undef, N)
-    threads = min(256, N)
-    blocks = cld(N, threads)
-    k = CUDA.@cuda launch=false _gather_kernel!(tmp, src, group.device)
-    CUDA.@sync k(tmp, src, group.device; threads, blocks)
-    return Base.sum(tmp)
+    isempty(group.device) && return zero(T)
+    return Base.sum(_gather_device(src, group.device))
 end
 
 function sum_values(src::AbstractVector{T}, group::ParticleGroup) where {T<:Real}

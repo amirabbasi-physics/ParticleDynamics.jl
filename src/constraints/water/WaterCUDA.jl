@@ -1,4 +1,6 @@
-mutable struct WaterWorkspace{T}
+# CUDA workspace, device kernels, and host launchers for three-site rigid waters.
+
+mutable struct WaterWorkspace{T} <: AbstractWaterWorkspace{T}
     atoms::CuVector{NTuple{3,Int32}}
     inverse_masses::CuVector{NTuple{3,T}}
     reference::CuVector{NTuple{3,SVector{3,T}}}
@@ -12,9 +14,6 @@ mutable struct WaterWorkspace{T}
     reference_ready::Bool
     const settle_mode::Symbol
 end
-
-@inline effective_settle_mode(ws::WaterWorkspace{T}) where {T} = T === Float64 ? :f64 : ws.settle_mode
-@inline use_settle_f64(ws::WaterWorkspace) = ws.settle_mode === :f64
 
 function WaterWorkspace(::Type{T}, triples, masses; oh::Real, hh::Real,
                         tolerance::Real=(T === Float32 ? 2e-6 : 1e-10), maxiter::Integer=50,
@@ -62,6 +61,21 @@ end
             SVector{3,T}(rx[ids[3]], ry[ids[3]], rz[ids[3]]))
 end
 
+@inline function _fill_shared_inv_box64!(sinv, box)
+    tid = threadIdx().x
+    @inbounds if blockDim().x >= 3
+        tid == Int32(1) && (sinv[1] = inv(Float64(box[1])))
+        tid == Int32(2) && (sinv[2] = inv(Float64(box[2])))
+        tid == Int32(3) && (sinv[3] = inv(Float64(box[3])))
+    elseif tid == Int32(1)
+        sinv[1] = inv(Float64(box[1]))
+        sinv[2] = inv(Float64(box[2]))
+        sinv[3] = inv(Float64(box[3]))
+    end
+    sync_threads()
+    return nothing
+end
+
 function _save_water_kernel!(ref, atoms, rx, ry, rz)
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     i > length(atoms) && return
@@ -70,7 +84,7 @@ function _save_water_kernel!(ref, atoms, rx, ry, rz)
 end
 
 function save_reference!(ws::WaterWorkspace, rx, ry, rz)
-    _validate_buffers(ws, (rx,ry,rz))
+    _validate_buffers(ws, (rx, ry, rz))
     @cuda threads=128 blocks=cld(length(ws.atoms), 128) _save_water_kernel!(ws.reference, ws.atoms, rx, ry, rz)
     ws.reference_ready = true
     return ws
@@ -81,17 +95,7 @@ function _shake_water_kernel!(atoms, weights, ref, status, rx, ry, rz, vx, vy, v
                               ::Val{UNWRAP}, ::Val{F64}) where {UNWRAP,F64}
     box = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
     sinv = CuStaticSharedArray(Float64, F64 ? 3 : 1)
-    if F64
-        tid = threadIdx().x
-        @inbounds if blockDim().x >= 3
-            tid == Int32(1) && (sinv[1] = inv(Float64(box[1])))
-            tid == Int32(2) && (sinv[2] = inv(Float64(box[2])))
-            tid == Int32(3) && (sinv[3] = inv(Float64(box[3])))
-        elseif tid == Int32(1)
-            sinv[1] = inv(Float64(box[1])); sinv[2] = inv(Float64(box[2])); sinv[3] = inv(Float64(box[3]))
-        end
-        sync_threads()
-    end
+    F64 && _fill_shared_inv_box64!(sinv, box)
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     i > length(atoms) && return
     T = eltype(rx)
@@ -170,7 +174,7 @@ function constrain_positions!(ws::WaterWorkspace{T}, rx, ry, rz, vx, vy, vz, box
                               unwrapped=nothing) where {T}
     T(h) > 0 && isfinite(T(h)) || throw(ArgumentError("Constraint drift interval must be positive and representable"))
     ws.reference_ready || throw(ArgumentError("Save constraint reference coordinates before each drift"))
-    _validate_buffers(ws, (rx,ry,rz,vx,vy,vz))
+    _validate_buffers(ws, (rx, ry, rz, vx, vy, vz))
     L = _water_box(ws, box)
     u = unwrapped === nothing ? (rx, ry, rz) : unwrapped
     length(u) == 3 || throw(ArgumentError("Expected three unwrapped coordinate buffers"))
@@ -187,17 +191,7 @@ function _rattle_water_kernel!(atoms, weights, status, rx, ry, rz, vx, vy, vz, e
                                ::Val{WRITE_EKIN}, ::Val{F64}) where {WRITE_EKIN,F64}
     box = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
     sinv = CuStaticSharedArray(Float64, F64 ? 3 : 1)
-    if F64
-        tid = threadIdx().x
-        @inbounds if blockDim().x >= 3
-            tid == Int32(1) && (sinv[1] = inv(Float64(box[1])))
-            tid == Int32(2) && (sinv[2] = inv(Float64(box[2])))
-            tid == Int32(3) && (sinv[3] = inv(Float64(box[3])))
-        elseif tid == Int32(1)
-            sinv[1] = inv(Float64(box[1])); sinv[2] = inv(Float64(box[2])); sinv[3] = inv(Float64(box[3]))
-        end
-        sync_threads()
-    end
+    F64 && _fill_shared_inv_box64!(sinv, box)
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     i > length(atoms) && return
     T = eltype(vx)
@@ -244,7 +238,7 @@ function _rattle_water_kernel!(atoms, weights, status, rx, ry, rz, vx, vy, vz, e
 end
 
 function constrain_velocities!(ws::WaterWorkspace{T}, rx, ry, rz, vx, vy, vz, box) where {T}
-    _validate_buffers(ws, (rx,ry,rz,vx,vy,vz))
+    _validate_buffers(ws, (rx, ry, rz, vx, vy, vz))
     L = _water_box(ws, box)
     @cuda threads=128 blocks=cld(length(ws.atoms), 128) _rattle_water_kernel!(ws.atoms, ws.inverse_masses,
         ws.status, rx, ry, rz, vx, vy, vz, vx, L, ws.settle, Val(false), Val(use_settle_f64(ws)))
@@ -263,12 +257,12 @@ function _constraint_virial_kernel!(out, atoms, weights, status, rx, ry, rz, vx,
         f, ok = constraint_force_water(x, _load_water(vx, vy, vz, ids), _load_water(fx, fy, fz, ids), weights[i])
         status[i] = ok ? Int32(0) : Int32(3)
         tensor = constraint_tensor_water(x, f)
-        out[i,1] = tensor[1]
-        out[i,2] = tensor[2]
-        out[i,3] = tensor[3]
-        out[i,4] = tensor[4]
-        out[i,5] = tensor[5]
-        out[i,6] = tensor[6]
+        out[i, 1] = tensor[1]
+        out[i, 2] = tensor[2]
+        out[i, 3] = tensor[3]
+        out[i, 4] = tensor[4]
+        out[i, 5] = tensor[5]
+        out[i, 6] = tensor[6]
     end
     return
 end
@@ -277,7 +271,7 @@ function constraint_virial!(out, ws::WaterWorkspace, r, v, f, box)
     _validate_buffers(ws, (r..., v..., f...))
     size(out) == (length(ws.atoms), 6) || throw(ArgumentError("Invalid constraint virial buffer"))
     L = _water_box(ws, box)
-    @cuda threads=128 blocks=cld(length(ws.atoms),128) _constraint_virial_kernel!(out, ws.atoms,
+    @cuda threads=128 blocks=cld(length(ws.atoms), 128) _constraint_virial_kernel!(out, ws.atoms,
         ws.inverse_masses, ws.status, r..., v..., f..., L)
     check_status(ws)
     return out
