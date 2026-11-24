@@ -36,9 +36,11 @@ end
             coeff_a[i, j] = zero(T)
             coeff_c[i, j] = s
         else
-            a = exp(-dt / τ)
-            coeff_a[i, j] = a
-            coeff_c[i, j] = s * sqrt(max(one(T) - a * a, zero(T)))
+            x = Float64(dt) / Float64(τ)
+            a64 = exp(-x)
+            c64 = Float64(s) * sqrt(max(-expm1(-2.0 * x), 0.0))
+            coeff_a[i, j] = T(a64)
+            coeff_c[i, j] = T(c64)
         end
     end
     return Backends.from_host(backend, coeff_a), Backends.from_host(backend, coeff_c)
@@ -84,7 +86,8 @@ end
 
 function _refresh_ou_coefficients!(ou::Definitions.OUSpectrum{T}, dt::T) where {T<:AbstractFloat}
     ou.dt == dt && return ou
-    coeff_a, coeff_c = _ou_coefficients(Backends.CUDABackend(), T, dt, Array(ou.tau), Array(ou.scale))
+    backend = Backends.storage_backend(ou.tau)
+    coeff_a, coeff_c = _ou_coefficients(backend, T, dt, Array(ou.tau), Array(ou.scale))
     copyto!(ou.coeff_a, coeff_a)
     copyto!(ou.coeff_c, coeff_c)
     ou.dt = dt

@@ -8,7 +8,7 @@
 # Thermostats eligible for ELL control-kernel fusion (`Fusion.jl` owns this predicate).
 _thermostat_fusable(th, D::Integer) =
     th === nothing ||
-    (th isa CSVRData && nbaths(th) == 1 && D == 3) ||
+    (th isa CSVRData && nbaths(th) == 1 && th.all_bath1 && D == 3) ||
     (th isa LangevinData && th.scheme == LANGEVIN_BAOAB && D == 3)
 
 @inline _val_bool(::Val{B}) where {B} = B
@@ -162,8 +162,8 @@ function _fused_prefix_kernel!(state,handle::UInt64,rx,ry,rz,vx,vy,vz,fx,fy,fz,
         ks=_fused_block_sum(ek,sh)
         nb=min(Int(blockDim().x),length(rx)-Int(blockIdx().x-1)*Int(blockDim().x))
         if threadIdx().x==1
-            CUDA.@atomic csvr[1][1]+=ks
-            CUDA.@atomic csvr[2][1]+=Int32(nb)
+            Definitions.@red csvr[1][1]+=ks
+            Definitions.@red csvr[2][1]+=Int32(nb)
         end
     end
     if threadIdx().x==1
@@ -194,8 +194,8 @@ function _fused_prefix_kernel!(state,handle::UInt64,rx,ry,rz,vx,vy,vz,fx,fy,fz,
             end
             _set_condition(handle,NL._device_rebuild_requested(state),Val(SET))
             if csvr!==nothing   # every block's K is in: the Bussi update (bath 1, precomputed draws)
-                kacc,nacc,target,tau,kinetic,exchange,scale,dof,_,dtA,cdof,_,dr,iv=csvr
-                _csvr_bath_update_precomputed!(1,kacc,nacc,target,tau,kinetic,exchange,scale,dof,state,dtA,3.0,cdof,dr,iv)
+                kacc,nacc,target,tau,kinetic,exchange,scale,dof,seed,dtA,cdof,_,dr,iv=csvr
+                _csvr_bath_update_precomputed!(1,kacc,nacc,target,tau,kinetic,exchange,scale,dof,state,seed,dtA,3.0,cdof,dr,iv)
                 @inbounds dr[5]=Float64(state[NL.DN_STEP]+1)   # the side kernel draws for the next step
             end
         end
@@ -502,10 +502,13 @@ function fused_conditional_graph(run;energy::Bool=false,sort::Bool=false)
         return graph
     end
     after=NL.capture_graph(()->fused_suffix!(run;energy))
-    NL._add_child_graph!(graph,after,CC.CUgraphNode[conditional])
+    after_node=NL._add_child_graph!(graph,after,CC.CUgraphNode[conditional])
     if run.thermostat isa CSVRData   # next step's Bussi draws, parallel to the rebuild and the force kernel
         enqueue_csvr_draws!(run;launch=false); CUDA.synchronize()
-        NL._add_child_graph!(graph,NL.capture_graph(()->enqueue_csvr_draws!(run)),CC.CUgraphNode[first])
+        draws_node=NL._add_child_graph!(graph,NL.capture_graph(()->enqueue_csvr_draws!(run)),CC.CUgraphNode[first])
+        join=Ref{CC.CUgraphNode}()
+        deps=CC.CUgraphNode[after_node,draws_node]
+        CC.cuGraphAddEmptyNode(join,graph,deps,length(deps))
     end
     return graph
 end

@@ -62,16 +62,18 @@ end
 """
     kinetic_dof(st; remove_com=false)
 
-Whole-system kinetic DOF, including three constraints per rigid water.
-Set `remove_com=true` only when total COM momentum was actually removed.
-This helper does not infer COM removal from the initial velocity generator.
+Whole-system kinetic DOF, subtracting `FREEZE_HOLD` particles, three constraints
+per rigid water, and attached constraint-cluster constraints. `FREEZE_SPRING`
+particles remain mobile and keep their kinetic DOF. Set `remove_com=true` only
+when total COM momentum was actually removed.
 """
 function kinetic_dof(st::SimulationState; remove_com::Bool=false)
-    st.freeze_mode == FREEZE_NONE || throw(ArgumentError("kinetic_dof requires all particles mobile"))
     d = _is_3d(st) ? 3 : 2
-    nc = (st.rigid_water === nothing ? 0 : 3length(st.rigid_water.workspace.atoms)) +
+    n_held = (st.freeze_mode == FREEZE_HOLD && st.freeze_mask !== nothing) ?
+        Int(CUDA.mapreduce(x -> Int32(x != UInt8(0)), +, st.freeze_mask::CuArray{UInt8,1})) : 0
+    nc = (st.rigid_water === nothing ? 0 : 3 * length(st.rigid_water.workspace.atoms)) +
          (st.constraint_clusters === nothing ? 0 : st.constraint_clusters.workspace.n_constraints)
-    return max(0, d * length(st.rx) - nc - (remove_com ? d : 0))
+    return max(0, d * (length(st.rx) - n_held) - nc - (remove_com ? d : 0))
 end
 
 function _save_rigid_reference!(st)
