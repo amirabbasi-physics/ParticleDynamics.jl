@@ -34,9 +34,14 @@ function _observable_partial_kernel!(partial,energy,virial,vx,vy,vz,fx,fy,fz,
     values=ntuple(_->0.0,Val(14))
     if i<=length(energy)
         @inbounds begin
+            mobile=counted(feat,i)
             mi,h_over_m=obs_mass(feat,mass,h_over_m0,i)  # feature bundle (masses)
-            x=Float64(vx[i]); y=Float64(vy[i]); z=Float64(vz[i])
-            a=h_over_m*Float64(fx[i]); b=h_over_m*Float64(fy[i]); c=h_over_m*Float64(fz[i])
+            x=mobile ? Float64(vx[i]) : 0.0
+            y=mobile ? Float64(vy[i]) : 0.0
+            z=mobile ? Float64(vz[i]) : 0.0
+            a=mobile ? h_over_m*Float64(fx[i]) : 0.0
+            b=mobile ? h_over_m*Float64(fy[i]) : 0.0
+            c=mobile ? h_over_m*Float64(fz[i]) : 0.0
             m=0.5mi
             values=(Float64(energy[i]),obs_virial(feat,virial,i,1),obs_virial(feat,virial,i,2),
                 obs_virial(feat,virial,i,3),obs_virial(feat,virial,i,4),obs_virial(feat,virial,i,5),
@@ -60,9 +65,12 @@ function _observable_partial2_kernel!(partial,energy,virial,vx,vy,fx,fy,
     values=ntuple(_->0.0,Val(14))
     if i<=length(energy)
         @inbounds begin
+            mobile=counted(feat,i)
             mi,h_over_m=obs_mass(feat,mass,h_over_m0,i)  # feature bundle (masses)
-            x=Float64(vx[i]); y=Float64(vy[i])
-            a=h_over_m*Float64(fx[i]); b=h_over_m*Float64(fy[i])
+            x=mobile ? Float64(vx[i]) : 0.0
+            y=mobile ? Float64(vy[i]) : 0.0
+            a=mobile ? h_over_m*Float64(fx[i]) : 0.0
+            b=mobile ? h_over_m*Float64(fy[i]) : 0.0
             m=0.5mi
             values=(Float64(energy[i]),obs_virial(feat,virial,i,1),obs_virial(feat,virial,i,2),0.0,
                 obs_virial(feat,virial,i,3),0.0,0.0,
@@ -99,7 +107,7 @@ function _observable_finish_kernel!(out,stamp,partial,state,box,::Val{D},dof::Fl
                 for q in 1:6; scratch[1,1+q]+=Float64(vglobal[q]); out[1+q]=scratch[1,1+q]; end
             end
             k=scratch[1,8]+scratch[1,9]+scratch[1,10]
-            out[15]=k; out[16]=2k/dof; out[17]=scratch[1,1]+k
+            out[15]=k; out[16]=dof>0.0 ? 2k/dof : 0.0; out[17]=scratch[1,1]+k
             out[18]=(2k+scratch[1,2]+scratch[1,3]+scratch[1,4])/(dims*volume)
             for q in 1:6; out[18+q]=(2scratch[1,7+q]+scratch[1,1+q])/volume; end
             stamp[1]=state[NL.DN_STEP]; stamp[2]+=1
@@ -122,7 +130,7 @@ function observable_arguments(run)
        (hasproperty(run,:mesh) && run.mesh!==nothing ? run.mesh.Vglobal : nothing)   # ELL charged runs
     finish=(o.values,o.stamp,o.partial,run.neighbors.state,
         hasproperty(run.neighbors,:geom) ? run.neighbors.geom : run.neighbors.box,Val(D),
-        Float64(D*length(run.energy)-_constrained_dof(run)),Float64(D),vg)
+        Float64(max(0,D*length(run.energy)-_constrained_dof(run))),Float64(D),vg)
     return partial,finish
 end
 _partial_kernel(run)=length(run.v)==3 ? _observable_partial_kernel! : _observable_partial2_kernel!

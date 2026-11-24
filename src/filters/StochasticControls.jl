@@ -8,6 +8,7 @@ Integrator-parameter control for the stochastic noise amplitude.
 function set_noise_scale!(spec::IntegratorSpec, value::Real)
     fill!(_noise_scale_view(spec), eltype(_noise_scale_view(spec))(value))
     _rebuild_single_mode_ou!(spec)
+    SimulationCore._bump_param_version!(spec)
     return spec
 end
 
@@ -15,6 +16,7 @@ function set_noise_scale!(spec::IntegratorSpec, st::SimulationState, value::Real
     idx = resolve_gpu(filter, st)
     assign_scalar!(_noise_scale_view(spec), idx, value)
     _rebuild_single_mode_ou!(spec)
+    SimulationCore._bump_param_version!(spec)
     return idx
 end
 
@@ -50,12 +52,14 @@ Integrator-parameter control for per-particle friction coefficients.
 """
 function set_friction!(spec::IntegratorSpec, value::Real)
     fill!(_gamma_view(spec), eltype(_gamma_view(spec))(value))
+    SimulationCore._bump_param_version!(spec)
     return spec
 end
 
 function set_friction!(spec::IntegratorSpec, st::SimulationState, value::Real; filter::Filter=All())
     idx = resolve_gpu(filter, st)
     assign_scalar!(_gamma_view(spec), idx, value)
+    SimulationCore._bump_param_version!(spec)
     return idx
 end
 
@@ -99,6 +103,7 @@ function set_temperature!(spec::IntegratorSpec{T}, dt::Real, temperature::Real) 
     gamma = _gamma_view(spec)
     @. noise = sqrt(T(2) * gamma * Tval * Δt)
     _rebuild_single_mode_ou!(spec)
+    SimulationCore._bump_param_version!(spec)
     return spec
 end
 
@@ -110,6 +115,7 @@ function set_temperature!(spec::IntegratorSpec{T}, st::SimulationState, dt::Real
     Tval = convert(T, temperature)
     _set_noise_from_gamma!(_noise_scale_view(spec), _gamma_view(spec), idx, Δt, Tval)
     _rebuild_single_mode_ou!(spec)
+    SimulationCore._bump_param_version!(spec)
     return idx
 end
 
@@ -148,6 +154,7 @@ function set_corr_time!(spec::IntegratorSpec{T}, value::Real) where {T<:Abstract
     corr = _ensure_corr_time_array(spec)
     fill!(corr, T(value))
     _rebuild_single_mode_ou!(spec)
+    SimulationCore._bump_param_version!(spec)
     return spec
 end
 
@@ -155,6 +162,7 @@ function set_corr_time!(spec::IntegratorSpec{T}, st::SimulationState, value::Rea
     corr = _ensure_corr_time_array(spec)
     assign_scalar!(corr, st; filter=filter, value=value)
     _rebuild_single_mode_ou!(spec)
+    SimulationCore._bump_param_version!(spec)
     return corr
 end
 
@@ -205,6 +213,7 @@ function set_ou_spectrum!(spec::IntegratorSpec{T},
     ou = SimulationCore._build_mode_ou(backend, T, sel.device, tau_vals, scale_vals, dtT)
     _set_corr_time_view!(spec, nothing)
     _set_ou_view!(spec, ou)
+    SimulationCore._bump_param_version!(spec)
     return spec
 end
 

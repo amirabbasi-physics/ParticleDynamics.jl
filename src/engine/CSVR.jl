@@ -56,16 +56,21 @@ function _csvr_kick_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDev
     sync_threads()
     if i<=length(v[1])
         @inbounds begin
-            c=thermo_kick_coef(fx,coef,mass,i)                     # dt/(2m) or dt/(2m_i)
-            u=map((a,b)->muladd(c,b,a),_get(v,i),_get(f,i))
-            _put!(v,i,u)
-            ek=T(0.5)*mass_of(fx,mass,i)*_dot(u,u)
-            Ekin[i]=ek
-            b=Int(bath_id[i])
-            if 1<=b<=B
-                Definitions.@red ks[b]+=Float64(ek)
-                # staged: K includes frozen particles, dof excludes them
-                counted(fx,i) && (Definitions.@red ns[b]+=Int32(1))
+            mobile=counted(fx,i)
+            if mobile
+                c=thermo_kick_coef(fx,coef,mass,i)                     # dt/(2m) or dt/(2m_i)
+                u=map((a,b)->muladd(c,b,a),_get(v,i),_get(f,i))
+                _put!(v,i,u)
+                ek=T(0.5)*mass_of(fx,mass,i)*_dot(u,u)
+                Ekin[i]=ek
+                b=Int(bath_id[i])
+                if 1<=b<=B
+                    Definitions.@red ks[b]+=Float64(ek)
+                    Definitions.@red ns[b]+=Int32(1)
+                end
+            else
+                _put!(v,i,ntuple(_->zero(T),Val(D)))
+                Ekin[i]=zero(T)
             end
         end
     end
@@ -82,7 +87,7 @@ function _csvr_kick_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDev
 end
 
 function _csvr_half_kernel!(v::NTuple{D,<:CuDeviceVector{T}},bath_id,kacc,nacc,mass::T,::Val{B},fx,
-                            state=nothing,interval::Int32=Int32(1)) where {D,T,B}
+                            state,interval::Int32) where {D,T,B}
     # coupling interval > 1: only coupling steps need the half-step K (uniform exit)
     (state!==nothing && interval>Int32(1) && UInt64(@inbounds state[NL.DN_STEP])%UInt64(interval)!=UInt64(0)) && return nothing
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
@@ -96,11 +101,12 @@ function _csvr_half_kernel!(v::NTuple{D,<:CuDeviceVector{T}},bath_id,kacc,nacc,m
     ek=0.0; b=0; n=Int32(0)
     if i<=length(v[1])
         @inbounds begin
-            u=_get(v,i)
-            ek=Float64(T(0.5)*mass_of(fx,mass,i)*_dot(u,u))
-            b=Int(bath_id[i])
-            # staged: K includes frozen particles, dof excludes them
-            n=counted(fx,i) ? Int32(1) : Int32(0)
+            if counted(fx,i)
+                u=_get(v,i)
+                ek=Float64(T(0.5)*mass_of(fx,mass,i)*_dot(u,u))
+                b=Int(bath_id[i])
+                n=Int32(1)
+            end
         end
     end
     lane=(t-1)&31
@@ -132,7 +138,7 @@ end
 # KICK=false only measures (velocity-constrained runs: after RATTLE).
 function _csvr_kick_measure_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{T}},Ekin,bath_id,
                                     scale,kacc,nacc,coef::T,mass::T,::Val{B},fx,::Val{KICK},
-                                    ::Val{REPORT}=Val(true)) where {D,T,B,KICK,REPORT}
+                                    ::Val{REPORT}) where {D,T,B,KICK,REPORT}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     t=threadIdx().x
     ks=CuStaticSharedArray(Float64,CSVR_MAX_BATHS)
@@ -144,17 +150,22 @@ function _csvr_kick_measure_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D
     ek=0.0; b=0; n=Int32(0)
     if i<=length(v[1])
         @inbounds begin
-            b=Int(bath_id[i])
-            u=_get(v,i)
-            if KICK
-                s=(1<=b<=length(scale)) ? T(scale[b]) : one(T)
-                kc=thermo_kick_coef(fx,coef,mass,i)
-                u=map((a,g)->muladd(kc,g,s*a),u,_get(f,i))
-                _put!(v,i,u)
+            if counted(fx,i)
+                b=Int(bath_id[i])
+                u=_get(v,i)
+                if KICK
+                    s=(1<=b<=length(scale)) ? T(scale[b]) : one(T)
+                    kc=thermo_kick_coef(fx,coef,mass,i)
+                    u=map((a,g)->muladd(kc,g,s*a),u,_get(f,i))
+                    _put!(v,i,u)
+                end
+                e=T(0.5)*mass_of(fx,mass,i)*_dot(u,u)
+                Ekin[i]=e; ek=Float64(e)
+                n=Int32(1)
+            else
+                KICK && _put!(v,i,ntuple(_->zero(T),Val(D)))
+                Ekin[i]=zero(T)
             end
-            e=T(0.5)*mass_of(fx,mass,i)*_dot(u,u)
-            Ekin[i]=e; ek=Float64(e)
-            n=counted(fx,i) ? Int32(1) : Int32(0)
         end
     end
     REPORT || return nothing   # keep Ekin current; no bath reduction on an ordinary step
@@ -224,7 +235,7 @@ end
 end
 
 function _csvr_bath_kernel!(kacc,nacc,target,tau,kinetic,exchange,scale,dof,state,seed::UInt64,dt::Float64,dims::Float64,cdof,
-                            interval::Int32=Int32(1))
+                            interval::Int32)
     b=threadIdx().x
     b>length(target) && return nothing
     _csvr_bath_update!(b,kacc,nacc,target,tau,kinetic,exchange,scale,dof,state,seed,dt,dims,cdof,nothing,interval)
@@ -241,7 +252,7 @@ end
 end
 
 @inline function _csvr_bath_update!(b,kacc,nacc,target,tau,kinetic,exchange,scale,dof,state,seed::UInt64,
-                                    dt::Float64,dims::Float64,cdof,draws=nothing,interval::Int32=Int32(1))
+                                    dt::Float64,dims::Float64,cdof,draws,interval::Int32)
     @inbounds begin
         step=UInt64(state[NL.DN_STEP])
         # coupling steps only (GROMACS nsttcouple): the thermostat integrated over interval·dt;
@@ -255,9 +266,9 @@ end
         kacc[b]=0.0; nacc[b]=Int32(0)
         s=1.0; Knew=Kold
         Tt=Float64(target[b]); τ=Float64(tau[b])
-        if d>0 && Kold>eps(Float32) && Tt>0 && τ>0
+        if d>0.0 && Kold>0.0 && Tt>0.0 && τ>0.0
             ndof=max(1,floor(Int,d+0.5))
-            Kbar=0.5*d*Tt; c1=exp(-(dt*Float64(interval))/τ); c2=(1-c1)*Kbar/(Kold*ndof)
+            Kbar=0.5*d*Tt; c1=exp(-(dt*Float64(interval))/τ); c2=(1.0-c1)*(Kbar/Kold)/Float64(ndof)
             # precomputed draws (fused prefix: computed by another block meanwhile) when they
             # belong to this step and dof, otherwise drawn here
             r1,r2=(draws!==nothing && draws[3]==Float64(step) && draws[4]==Float64(ndof)) ? (draws[1],draws[2]) :
@@ -270,10 +281,10 @@ end
     return nothing
 end
 
-# Precomputed-draws Bussi update for the N-particle fused prefix kernel: reads `(r1, r2)`
-# produced by the sibling `_csvr_draws_kernel!`, avoiding compiling the Philox/Marsaglia–Tsang
-# gamma loop into all N threads (keeps `_fused_prefix_kernel!` below the Ampere 64-reg cliff).
-@inline function _csvr_bath_update_precomputed!(b,kacc,nacc,target,tau,kinetic,exchange,scale,dof,state,
+# Precomputed-draws Bussi update for the N-particle fused prefix kernel: uses `(r1, r2)`
+# produced by `_csvr_draws_kernel!` when `(step, ndof)` match, and falls back inline to
+# generating fresh Philox draws if the precomputed buffer is stale (e.g. after DeviceCRescale).
+@inline function _csvr_bath_update_precomputed!(b,kacc,nacc,target,tau,kinetic,exchange,scale,dof,state,seed::UInt64,
                                                 dt::Float64,dims::Float64,cdof,draws,interval::Int32)
     @inbounds begin
         step=UInt64(state[NL.DN_STEP])
@@ -286,10 +297,11 @@ end
         kacc[b]=0.0; nacc[b]=Int32(0)
         s=1.0; Knew=Kold
         Tt=Float64(target[b]); τ=Float64(tau[b])
-        if d>0 && Kold>eps(Float32) && Tt>0 && τ>0
+        if d>0.0 && Kold>0.0 && Tt>0.0 && τ>0.0
             ndof=max(1,floor(Int,d+0.5))
-            Kbar=0.5*d*Tt; c1=exp(-(dt*Float64(interval))/τ); c2=(1-c1)*Kbar/(Kold*ndof)
-            r1=draws[1]; r2=draws[2]
+            Kbar=0.5*d*Tt; c1=exp(-(dt*Float64(interval))/τ); c2=(1.0-c1)*(Kbar/Kold)/Float64(ndof)
+            r1,r2=(draws!==nothing && draws[3]==Float64(step) && draws[4]==Float64(ndof)) ? (draws[1],draws[2]) :
+                _csvr_draws(seed,step,b,ndof)
             s2=max(c1+c2*(r1*r1+r2)+2r1*sqrt(max(c1*c2,0.0)),0.0)
             s=sqrt(s2); Knew=Kold*s2
         end
@@ -363,7 +375,7 @@ function _csvr_kick!(run,c::CSVRData;launch::Bool=true,advance::Bool=false,repor
         return advance
     end
     a0=(run.v,run.f,c.bath_id,c.scale,coef,run.mass,run.fx)
-    a1=(run.v,run.f,c.Ekin,c.bath_id,c.scale,c.kfull,c.nfull,coef,run.mass,Val(B),run.fx,Val(false))
+    a1=(run.v,run.f,c.Ekin,c.bath_id,c.scale,c.kfull,c.nfull,coef,run.mass,Val(B),run.fx,Val(false),Val(true))
     k0=@cuda launch=false NL._device_if_valid!(ws.state,_csvr_scaled_kick_kernel!,a0...)
     k1=@cuda launch=false NL._device_if_valid!(ws.state,_csvr_kick_measure_kernel!,a1...)
     foreach(f->constrain_velocities!(run,f;launch=false),run.features)
@@ -380,7 +392,7 @@ end
 function enqueue_csvr_report!(run,c::CSVRData)
     N=length(run.r[1]); ws=run.neighbors
     @cuda threads=256 blocks=cld(N,256) NL._device_if_valid!(ws.state,_csvr_kick_measure_kernel!,
-        run.v,run.f,c.Ekin,c.bath_id,c.scale,c.kfull,c.nfull,zero(run.dt),run.mass,Val(nbaths(c)),run.fx,Val(false))
+        run.v,run.f,c.Ekin,c.bath_id,c.scale,c.kfull,c.nfull,zero(run.dt),run.mass,Val(nbaths(c)),run.fx,Val(false),Val(true))
     @cuda threads=32 blocks=1 NL._device_if_valid!(ws.state,_csvr_report_kernel!,c.kfull,c.nfull,c.kinetic)
     return nothing
 end

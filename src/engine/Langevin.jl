@@ -10,7 +10,8 @@
 #      v' = c v + √((1-c²)/(2γ dt m))·β,  v̄ = (v+v')/2,
 #      dq += -γ|v̄|² + v̄·β/dt
 #   B2 also writes Ekin = m|v|²/2.
-# Intermediates are Float64, as in the staged kernels.
+# O-step coefficients (c, rr) and GJF velocity updates use Float64 intermediates;
+# BAOAB/BAOA/GSM velocity, position, and heat arithmetic runs in state precision T.
 # BAOA kicks B1 with the full dt (staged passes 2dt to the B kernel); its
 # `power` + `kinetic_refresh` stages equal a B2 with zero kick (dU += v·f, Ekin).
 # VV/GJF (Grønbech-Jensen–Farago, `_vv_pos*`/`_vv_vel*`): positions from v, the
@@ -88,7 +89,7 @@ LangevinData(scheme::UInt8, f0, gamma::V, noise::V, dq::V, dU::V, Ekin::V, tags,
     imA=inv_mass64(fx,mA,mass,i)
     gA=Float64(g); gdt=gA*dtA
     c64=exp(-gdt*imA)
-    rr64=(gdt>0.0 && imA>0.0) ? sqrt(max(1.0-c64*c64,0.0)*imA/(2.0*gdt)) : 0.0
+    rr64=(gdt>0.0 && imA>0.0) ? sqrt(max(-expm1(-2.0*gdt*imA),0.0)*imA/(2.0*gdt)) : 0.0
     return T(c64),T(rr64)
 end
 
@@ -111,8 +112,11 @@ _langevin_gamma(th::LangevinData)=th.uniform_cr ? th.g0 : th.gamma
 end
 @inline _dot(a::NTuple{D},b::NTuple{D}) where {D}=sum(ntuple(d->a[d]*b[d],Val(D)))
 @inline function _wrap(x::T,L::T) where {T}
-    x-=(x>=T(0.5)*L)*L; x+=(x< -T(0.5)*L)*L
-    return x
+    h=T(0.5)*L
+    y=x-L*round(x/L)
+    y=ifelse(y>=h,y-L,y)
+    y=ifelse(y< -h,y+L,y)
+    return y
 end
 
 function _baoa_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVector{T}},

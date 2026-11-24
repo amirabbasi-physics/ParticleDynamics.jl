@@ -26,10 +26,11 @@ end
     return c0,c1,c2,c3
 end
 
-# Uniforms in the open interval (0,1): Float32 from 24 bits, Float64 from 53 bits.
-@inline _open01(::Type{Float32},u::UInt32)=(Float32(u>>8)+0.5f0)*Float32(2.0^-24)
+# Uniforms in the open interval (0,1): Float32 from 23 bits, Float64 from 52 bits
+# (every midpoint `(k + 0.5) * 2^-p` is exact and strictly in `(0, 1)`).
+@inline _open01(::Type{Float32},u::UInt32)=(Float32(u>>9)+0.5f0)*Float32(2.0^-23)
 @inline _open01(::Type{Float64},hi::UInt32,lo::UInt32)=
-    (Float64((UInt64(hi)<<21)⊻(UInt64(lo)>>11))+0.5)*2.0^-53
+    (Float64((UInt64(hi)<<20)|(UInt64(lo)>>12))+0.5)*2.0^-52
 
 @inline function _box_muller(u1::T,u2::T) where {T}
     r=Base.sqrt_llvm(-T(2)*log(u1)); s,c=sincospi(T(2)*u2)

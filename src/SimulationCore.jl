@@ -444,6 +444,38 @@ function ensure_integrator_workspace!(spec::Union{BrownianSpec{T},EMSpec{T}},
     return nothing
 end
 
+const _VersionedIntegratorSpec = Union{VVSpec,BAOABSpec,BAOASpec,GSMSpec,BrownianSpec,EMSpec,NHCSpec,CSVRSpec}
+_param_version(::NVESpec)::UInt64 = UInt64(0)
+_param_version(spec::_VersionedIntegratorSpec)::UInt64 = spec.workspace.param_version
+_param_version(::IntegratorSpec)::UInt64 = UInt64(0)
+
+function _bump_param_version!(spec::_VersionedIntegratorSpec)
+    spec.workspace.param_version += UInt64(1)
+    return spec
+end
+_bump_param_version!(spec::IntegratorSpec) = spec
+
+function _sync_nhc_t_to_f64_if_modified!(ws::NHCWorkspace{T}) where {T<:AbstractFloat}
+    T === Float64 && return nothing
+    for (dst64, srcT) in ((ws.xi_f64, ws.xi),
+                          (ws.eta_f64, ws.eta),
+                          (ws.cumulative_energy_exchange_f64, ws.cumulative_energy_exchange_per_bath))
+        size(dst64) == size(srcT) || continue
+        isempty(srcT) && continue
+        d_h = Array(dst64)
+        s_h = Array(srcT)
+        changed = false
+        @inbounds for k in eachindex(d_h)
+            if T(d_h[k]) != s_h[k]
+                d_h[k] = Float64(s_h[k])
+                changed = true
+            end
+        end
+        changed && copyto!(dst64, d_h)
+    end
+    return nothing
+end
+
 function ensure_integrator_workspace!(spec::NHCSpec{T},
                                       st::SimulationState{T}) where {T<:AbstractFloat}
     p = spec.params
@@ -457,14 +489,35 @@ function ensure_integrator_workspace!(spec::NHCSpec{T},
         ws.eta = CUDA.zeros(T, M, B)
         ws.chain_force = CUDA.zeros(T, M, B)
         ws.chain_masses = CUDA.zeros(T, M, B)
+        if T === Float64
+            ws.xi_f64 = ws.xi
+            ws.eta_f64 = ws.eta
+            ws.chain_force_f64 = ws.chain_force
+            ws.chain_masses_f64 = ws.chain_masses
+        else
+            ws.xi_f64 = CUDA.zeros(Float64, M, B)
+            ws.eta_f64 = CUDA.zeros(Float64, M, B)
+            ws.chain_force_f64 = CUDA.zeros(Float64, M, B)
+            ws.chain_masses_f64 = CUDA.zeros(Float64, M, B)
+        end
         ws.chain_masses_signature = UInt64(0)
         ws.kinetic_initialized = false
+    elseif T !== Float64 && size(ws.xi_f64) != (M, B)
+        ws.xi_f64 = CuArray(Float64.(Array(ws.xi)))
+        ws.eta_f64 = CuArray(Float64.(Array(ws.eta)))
+        ws.chain_force_f64 = CUDA.zeros(Float64, M, B)
+        ws.chain_masses_f64 = CUDA.zeros(Float64, M, B)
+        ws.chain_masses_signature = UInt64(0)
     end
 
     if length(ws.target_temperature) != B
         ws.target_temperature = CUDA.zeros(T, B)
+        ws.target_temperature_f64 = T === Float64 ? ws.target_temperature : CUDA.zeros(Float64, B)
+    elseif T !== Float64 && length(ws.target_temperature_f64) != B
+        ws.target_temperature_f64 = CUDA.zeros(Float64, B)
     end
     copyto!(ws.target_temperature, p.target_temperature)
+    T === Float64 || copyto!(ws.target_temperature_f64, Float64.(p.target_temperature))
 
     if length(ws.particle_bath_id) != N
         ws.particle_bath_id = CUDA.fill(Int32(1), N)
@@ -477,38 +530,66 @@ function ensure_integrator_workspace!(spec::NHCSpec{T},
     end
     if length(ws.dof_per_bath) != B
         ws.dof_per_bath = CUDA.zeros(T, B)
+        ws.dof_per_bath_f64 = T === Float64 ? ws.dof_per_bath : CUDA.zeros(Float64, B)
+        ws.dof_dirty = true
+    elseif T !== Float64 && length(ws.dof_per_bath_f64) != B
+        ws.dof_per_bath_f64 = CUDA.zeros(Float64, B)
         ws.dof_dirty = true
     end
     if length(ws.kinetic_total_per_bath) != B
         ws.kinetic_total_per_bath = CUDA.zeros(T, B)
+        ws.kinetic_total_f64 = T === Float64 ? ws.kinetic_total_per_bath : CUDA.zeros(Float64, B)
+        ws.kinetic_initialized = false
+    elseif T !== Float64 && length(ws.kinetic_total_f64) != B
+        ws.kinetic_total_f64 = CUDA.zeros(Float64, B)
         ws.kinetic_initialized = false
     end
     if length(ws.kinetic_stage_start_per_bath) != B
         ws.kinetic_stage_start_per_bath = CUDA.zeros(T, B)
+        ws.kinetic_stage_start_f64 = T === Float64 ? ws.kinetic_stage_start_per_bath : CUDA.zeros(Float64, B)
+        ws.kinetic_initialized = false
+    elseif T !== Float64 && length(ws.kinetic_stage_start_f64) != B
+        ws.kinetic_stage_start_f64 = CUDA.zeros(Float64, B)
         ws.kinetic_initialized = false
     end
     if length(ws.cumulative_energy_exchange_per_bath) != B
         ws.cumulative_energy_exchange_per_bath = CUDA.zeros(T, B)
+        ws.cumulative_energy_exchange_f64 = T === Float64 ? ws.cumulative_energy_exchange_per_bath : CUDA.zeros(Float64, B)
+    elseif T !== Float64 && length(ws.cumulative_energy_exchange_f64) != B
+        ws.cumulative_energy_exchange_f64 = CuArray(Float64.(Array(ws.cumulative_energy_exchange_per_bath)))
     end
     if length(ws.thermostat_kinetic_per_bath) != B
         ws.thermostat_kinetic_per_bath = CUDA.zeros(T, B)
+        ws.thermostat_kinetic_f64 = T === Float64 ? ws.thermostat_kinetic_per_bath : CUDA.zeros(Float64, B)
+    elseif T !== Float64 && length(ws.thermostat_kinetic_f64) != B
+        ws.thermostat_kinetic_f64 = CUDA.zeros(Float64, B)
     end
     if length(ws.thermostat_potential_per_bath) != B
         ws.thermostat_potential_per_bath = CUDA.zeros(T, B)
+        ws.thermostat_potential_f64 = T === Float64 ? ws.thermostat_potential_per_bath : CUDA.zeros(Float64, B)
+    elseif T !== Float64 && length(ws.thermostat_potential_f64) != B
+        ws.thermostat_potential_f64 = CUDA.zeros(Float64, B)
     end
     if length(ws.last_velocity_scale_per_bath) != B
         ws.last_velocity_scale_per_bath = CUDA.fill(one(T), B)
+        ws.last_velocity_scale_f64 = T === Float64 ? ws.last_velocity_scale_per_bath : CUDA.fill(1.0, B)
+    elseif T !== Float64 && length(ws.last_velocity_scale_f64) != B
+        ws.last_velocity_scale_f64 = CUDA.fill(1.0, B)
     end
 
     sig = _nhc_chain_masses_signature(p.chain_masses)
     if ws.chain_masses_signature != sig
         copyto!(ws.chain_masses, p.chain_masses)
+        T === Float64 || copyto!(ws.chain_masses_f64, Float64.(p.chain_masses))
         ws.chain_masses_signature = sig
         ws.kinetic_initialized = false
     end
 
-    if st.step == 0
+    if st.step == 0 || !st.force_valid
         ws.kinetic_initialized = false
+    end
+    if T !== Float64 && !ws.kinetic_initialized
+        _sync_nhc_t_to_f64_if_modified!(ws)
     end
     return nothing
 end
@@ -554,7 +635,7 @@ function ensure_integrator_workspace!(spec::CSVRSpec{T},
         ws.last_velocity_scale_per_bath = CUDA.fill(one(T), B)
     end
 
-    if st.step == 0
+    if st.step == 0 || !st.force_valid
         ws.kinetic_initialized = false
     end
     return nothing
