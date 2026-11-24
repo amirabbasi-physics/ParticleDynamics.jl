@@ -118,3 +118,85 @@ end
         @test_throws DomainError ParticleDynamics.DeviceEngine.synchronize_state!(st)
     end
 end
+
+@testset "Workspace settle_mode & constraint_f64 config" begin
+    RW = ParticleDynamics.RigidWaterConstraints
+    CC = ParticleDynamics.ConstraintClusters
+    oh, hh, h = 0.1f0, 0.16330f0, 0.0005f0
+    box = (4.0f0, 4.0f0, 4.0f0)
+    masses = Float32[15.9994, 1.008, 1.008]
+    shape = (SVector{3,Float32}(0, 0, 0), SVector{3,Float32}(sqrt(oh^2 - hh^2 / 4), hh / 2, 0),
+             SVector{3,Float32}(sqrt(oh^2 - hh^2 / 4), -hh / 2, 0))
+
+    # WaterWorkspace settle_mode validation & helpers
+    ws_def = RW.WaterWorkspace(Float32, [(1, 2, 3)], masses; oh, hh)
+    @test ws_def.settle_mode === :df64
+    @test RW.effective_settle_mode(ws_def) === :df64
+    @test !RW.use_settle_f64(ws_def)
+
+    ws_f32 = RW.WaterWorkspace(Float32, [(1, 2, 3)], masses; oh, hh, settle_mode=:f32)
+    @test ws_f32.settle_mode === :f32
+    @test RW.effective_settle_mode(ws_f32) === :f32
+    @test !RW.use_settle_f64(ws_f32)
+
+    ws_f64 = RW.WaterWorkspace(Float32, [(1, 2, 3)], masses; oh, hh, settle_mode=:f64)
+    @test ws_f64.settle_mode === :f64
+    @test RW.effective_settle_mode(ws_f64) === :f64
+    @test RW.use_settle_f64(ws_f64)
+
+    ws_t64 = RW.WaterWorkspace(Float64, [(1, 2, 3)], Float64.(masses); oh=0.1, hh=0.16330)
+    @test RW.effective_settle_mode(ws_t64) === :f64
+    @test_throws ArgumentError RW.WaterWorkspace(Float32, [(1, 2, 3)], masses; oh, hh, settle_mode=:bogus)
+
+    # End-to-end attach_rigid_water! with settle_mode in (:df64, :f32, :f64)
+    final_r = Dict{Symbol,NTuple{3,SVector{3,Float32}}}()
+    for mode in (:df64, :f32, :f64)
+        st = build_simulation(N=3, box=box, cutoff=0.4f0, cap=Int32(8),
+            epsilon=0.0f0, sigma=0.1f0, gamma=1.0f0, temperature=0.0f0, mass=masses,
+            nonbonded=:none, precision=:f32, dt=h, spatial_reorder=false)
+        for (d, a) in enumerate((st.rx, st.ry, st.rz)); copyto!(a, Float32[shape[k][d] for k in 1:3]); end
+        com = sum(masses[k] * shape[k] for k in 1:3) / sum(masses)
+        vel = ntuple(k -> SVector{3,Float32}(0.15f0, -0.05f0, 0.08f0) + cross(SVector{3,Float32}(0.8f0, 1.5f0, 2.0f0), shape[k] - com), 3)
+        for (d, a) in enumerate((st.vx, st.vy, st.vz)); copyto!(a, Float32[vel[k][d] for k in 1:3]); end
+        attach_rigid_water!(st, [(1, 2, 3)]; oh, hh, settle_mode=mode)
+        @test st.rigid_water.workspace.settle_mode === mode
+        @test RW.effective_settle_mode(st.rigid_water.workspace) === mode
+        @test RW.use_settle_f64(st.rigid_water.workspace) == (mode === :f64)
+        spec = nve(st; dt=h)
+        for _ in 1:25
+            step!(st, spec, h)
+        end
+        r = map(Array, (st.rx, st.ry, st.rz))
+        raw = ntuple(k -> SVector(r[1][k], r[2][k], r[3][k]), 3)
+        x = RW.local_water(raw, raw[1], box)
+        @test RW.distance_error(x, (oh^2, oh^2, hh^2)) < 3e-5
+        final_r[mode] = x
+    end
+    @test all(isapprox(final_r[:df64][k], final_r[:f64][k]; atol=2e-5) for k in 1:3)
+
+    # ConstraintClusterWorkspace & attach_constraint_clusters! constraint_f64 config
+    cc_def = CC.ConstraintClusterWorkspace(Float32, [(1, 2, 0.1)], Float32[12.0, 1.008])
+    @test !cc_def.constraint_f64 && !CC.use_constraint_f64(cc_def)
+    cc_f64 = CC.ConstraintClusterWorkspace(Float32, [(1, 2, 0.1)], Float32[12.0, 1.008]; constraint_f64=true)
+    @test cc_f64.constraint_f64 && CC.use_constraint_f64(cc_f64)
+    cc_t64 = CC.ConstraintClusterWorkspace(Float64, [(1, 2, 0.1)], Float64[12.0, 1.008])
+    @test CC.use_constraint_f64(cc_t64)
+
+    for cf64 in (false, true)
+        st = build_simulation(N=2, box=box, cutoff=0.4f0, cap=Int32(8),
+            epsilon=0.0f0, sigma=0.1f0, gamma=1.0f0, temperature=0.0f0, mass=Float32[12.0, 1.008],
+            nonbonded=:none, precision=:f32, dt=h, spatial_reorder=false)
+        copyto!(st.rx, Float32[0.0, 0.1]); copyto!(st.ry, Float32[0.0, 0.0]); copyto!(st.rz, Float32[0.0, 0.0])
+        copyto!(st.vx, Float32[0.0, 0.0]); copyto!(st.vy, Float32[0.0, 0.5]); copyto!(st.vz, Float32[0.0, -0.3])
+        attach_constraint_clusters!(st, [(1, 2, 0.1)]; constraint_f64=cf64)
+        @test st.constraint_clusters.workspace.constraint_f64 == cf64
+        @test CC.use_constraint_f64(st.constraint_clusters.workspace) == cf64
+        spec = nve(st; dt=h)
+        for _ in 1:25
+            step!(st, spec, h)
+        end
+        rx_h, ry_h, rz_h = Array(st.rx), Array(st.ry), Array(st.rz)
+        d_now = hypot(rx_h[2] - rx_h[1], ry_h[2] - ry_h[1], rz_h[2] - rz_h[1])
+        @test abs(d_now - 0.1f0) < 2e-5
+    end
+end

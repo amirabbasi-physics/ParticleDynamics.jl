@@ -178,17 +178,8 @@ end
                         r2[2]*f[2][3] + r3[2]*f[3][3])
 end
 
-"""Use Float64 internal arithmetic and closed-form analytic SETTLE for rigid-water
-position/velocity constraints even when state buffers are Float32. Set to `false`
-to use `SETTLE_MODE[]` (default `:df64` 3-lane warp-cooperative `FloatFloat`)."""
+# TODO(merge-drop): temporary shims until p1b-engine-clean merges (never read by RigidWaterConstraints)
 const SETTLE_F64 = Ref(false)
-
-"""Rigid-water SETTLE/RATTLE arithmetic mode for Float32 states (`Float64` states
-always use exact `Float64`):
-- `:df64` (default): 3-lane warp-cooperative Dekker-Knuth `FloatFloat` (~48-bit precision
-  on 100%-rate FP32 pipes, `max|dOH| < 1e-12`).
-- `:f32`: legacy native Float32 SETTLE/RATTLE (diagnostic/regression comparisons).
-- `:f64`: exact Float64 SETTLE/RATTLE (equivalent to `SETTLE_F64[] = true`)."""
 const SETTLE_MODE = Ref(:df64)
 
 @inline function effective_settle_mode(::Type{T}) where {T}
@@ -204,117 +195,6 @@ end
 @inline _w3_64(x::NTuple{3,SVector{3,T}}) where {T} = (_sv64(x[1]), _sv64(x[2]), _sv64(x[3]))
 @inline _t3_64(t::NTuple{3,T}) where {T} = (Float64(t[1]), Float64(t[2]), Float64(t[3]))
 
-"""
-    settle_water(old, trial, inverse_masses, squared_lengths)
-
-Closed-form analytic SETTLE (Miyamoto & Kollman 1992) in Float64 for a symmetric
-three-site rigid water `(O, H1, H2)` (`w[2] == w[3]`, `lengths2[1] == lengths2[2]`).
-Satisfies the exact SHAKE constraint equations (impulses in the old-triangle plane
-with zero net force and zero net torque about the old plane normal) to Float64
-machine precision without trig calls or iteration. Returns `(positions, success)`.
-"""
-@inline function settle_water(old::NTuple{3,SVector{3,Float64}},
-                              trial::NTuple{3,SVector{3,Float64}},
-                              w::NTuple{3,Float64},
-                              lengths2::NTuple{3,Float64})
-    abs(w[2] - w[3]) <= 1e-12 * max(w[2], w[3]) || return trial, false
-    abs(lengths2[1] - lengths2[2]) <= 1e-12 * max(lengths2[1], lengths2[2]) || return trial, false
-    a0, b0, c0 = old
-    a1, b1, c1 = trial
-    mA = inv(w[1])
-    mB = inv(w[2])
-    M = mA + 2.0 * mB
-    invM = inv(M)
-    fA = mA * invM
-    fB = mB * invM
-    rc = 0.5 * sqrt(lengths2[3])
-    h2 = lengths2[1] - rc * rc
-    h2 > 0.0 || return trial, false
-    h = sqrt(h2)
-    ra = 2.0 * fB * h
-    rb = fA * h
-
-    oh2 = lengths2[1]
-    oh4 = oh2 * oh2
-    zn2_min = max(1e-24 * oh4, floatmin(Float64))
-    xn2_min = max(1e-24 * ra * ra, floatmin(Float64))
-    D_min = max(1e-24 * oh4, floatmin(Float64))
-
-    b0a = b0 - a0
-    c0a = c0 - a0
-    zvec = _cross3(b0a, c0a)
-    zn2 = _dot3(zvec, zvec)
-    (isfinite(zn2) && zn2 > zn2_min) || return trial, false
-    ez = zvec * inv(sqrt(zn2))
-
-    d0 = fA * a1 + fB * (b1 + c1)
-    a1p = a1 - d0
-    b1p = b1 - d0
-    c1p = c1 - d0
-
-    xvec = _cross3(a1p, ez)
-    xn2 = _dot3(xvec, xvec)
-    (isfinite(xn2) && xn2 > xn2_min) || return trial, false
-    ex = xvec * inv(sqrt(xn2))
-    ey = _cross3(ez, ex)
-
-    a0p = -fB * (b0a + c0a)
-    b0p = a0p + b0a
-    c0p = a0p + c0a
-    XA0 = _dot3(a0p, ex); YA0 = _dot3(a0p, ey)
-    XB0 = _dot3(b0p, ex); YB0 = _dot3(b0p, ey)
-    XC0 = _dot3(c0p, ex); YC0 = _dot3(c0p, ey)
-
-    YA1 = _dot3(a1p, ey); ZA1 = _dot3(a1p, ez)
-    XB1 = _dot3(b1p, ex); YB1 = _dot3(b1p, ey); ZB1 = _dot3(b1p, ez)
-    XC1 = _dot3(c1p, ex); YC1 = _dot3(c1p, ey); ZC1 = _dot3(c1p, ez)
-
-    sphi = ZA1 / ra
-    cphi2 = 1.0 - sphi * sphi
-    (isfinite(cphi2) && cphi2 > 1e-12) || return trial, false
-    cphi = sqrt(cphi2)
-
-    spsi = (ZB1 - ZC1) / (2.0 * rc * cphi)
-    cpsi2 = 1.0 - spsi * spsi
-    (isfinite(cpsi2) && cpsi2 > 1e-12) || return trial, false
-    cpsi = sqrt(cpsi2)
-
-    yA2 = ra * cphi
-    xB2 = -rc * cpsi; yB2 = -rb * cphi - rc * spsi * sphi
-    xC2 =  rc * cpsi; yC2 = -rb * cphi + rc * spsi * sphi
-
-    alpha = fA * (YA0 * yA2) + fB * (XB0 * xB2 + YB0 * yB2 + XC0 * xC2 + YC0 * yC2)
-    beta  = fA * (XA0 * yA2) + fB * (XB0 * yB2 - YB0 * xB2 + XC0 * yC2 - YC0 * xC2)
-    gamma = fA * (XA0 * YA1) + fB * (XB0 * YB1 - YB0 * XB1 + XC0 * YC1 - YC0 * XC1)
-
-    D = alpha * alpha + beta * beta
-    S2 = D - gamma * gamma
-    (isfinite(D) && isfinite(S2) && D > D_min && S2 >= 0.0) || return trial, false
-    S = sqrt(S2)
-    invD = inv(D)
-    sth = (alpha * gamma - beta * S) * invD
-    cth = (beta * gamma + alpha * S) * invD
-
-    xA3 = -yA2 * sth;            yA3 = yA2 * cth
-    xB3 = xB2 * cth - yB2 * sth; yB3 = xB2 * sth + yB2 * cth
-    xC3 = xC2 * cth - yC2 * sth; yC3 = xC2 * sth + yC2 * cth
-
-    a3 = d0 + xA3 * ex + yA3 * ey + ZA1 * ez
-    b3 = d0 + xB3 * ex + yB3 * ey + ZB1 * ez
-    c3 = d0 + xC3 * ex + yC3 * ey + ZC1 * ez
-    ok = isfinite(a3[1]) & isfinite(a3[2]) & isfinite(a3[3]) &
-         isfinite(b3[1]) & isfinite(b3[2]) & isfinite(b3[3]) &
-         isfinite(c3[1]) & isfinite(c3[2]) & isfinite(c3[3])
-    return ok ? ((a3, b3, c3), true) : (trial, false)
-end
-
-"""
-    constrain_water_f64(old, trial, inverse_masses, squared_lengths, tolerance, maxiter)
-
-Solve three-site rigid-water position constraints in Float64 using closed-form
-analytic `settle_water` for symmetric waters, falling back to Float64 `shake_water`
-for asymmetric waters or extreme rotations. Honors `maxiter <= 0`.
-"""
 struct SettleConsts
     rc::Float64
     inv_2rc::Float64
@@ -544,21 +424,13 @@ end
     return shake_water(old, trial, w, lengths2, min(tolerance, 1e-13), maxiter)
 end
 
-@inline function constrain_water_f64(old::NTuple{3,SVector{3,Float64}},
-                                     trial::NTuple{3,SVector{3,Float64}},
-                                     w::NTuple{3,Float64},
-                                     lengths2::NTuple{3,Float64},
-                                     tolerance::Float64,
-                                     maxiter::Integer)
-    if maxiter <= 0
-        err = distance_error(trial, lengths2)
-        return trial, isfinite(err) && err <= tolerance, Int32(0)
-    end
-    x, ok = settle_water(old, trial, w, lengths2)
-    ok && return x, true, Int32(0)
-    return _shake_water_fallback(old, trial, w, lengths2, tolerance, Int32(maxiter))
-end
+"""
+    constrain_water_f64(old, trial, inverse_masses, squared_lengths, sc, tolerance, maxiter)
 
+Solve three-site rigid-water position constraints in Float64 using closed-form
+analytic `settle_water_fast` for symmetric waters, falling back to Float64 `shake_water`
+for asymmetric waters or extreme rotations. Honors `maxiter <= 0`.
+"""
 @inline function constrain_water_f64(old::NTuple{3,SVector{3,Float64}},
                                      trial::NTuple{3,SVector{3,Float64}},
                                      w::NTuple{3,Float64},
@@ -576,7 +448,7 @@ end
 end
 
 # Closed-form analytic SETTLE in native Float32 (local water frame around O, ~4e-8 nm error,
-# 5-15x finer than Float32 coordinate storage). Falls back to @noinline shake_water if
+# 5-15x finer than Float32 coordinate storage). Falls back to shake_water if
 # asymmetric or extreme rotation.
 @inline function settle_water_fast(old::NTuple{3,SVector{3,Float32}},
                                    trial::NTuple{3,SVector{3,Float32}},
@@ -780,163 +652,6 @@ end
 
 @inline function _sv_f32(v::SVector{3,FloatFloat})
     return SVector{3,Float32}(Float32(v[1]), Float32(v[2]), Float32(v[3]))
-end
-
-@inline function rattle_water_df64(x::NTuple{3,SVector{3,FloatFloat}},
-                                   v::NTuple{3,SVector{3,FloatFloat}},
-                                   sc_df::SettleDF64)
-    d = _edges(x)
-    dv = _edges(v)
-    r1 = -_dot3(d[1], dv[1])
-    r2 = -_dot3(d[2], dv[2])
-    r3 = -_dot3(d[3], dv[3])
-    l1 = sc_df.rm11 * r1 + sc_df.rm12 * r2 + sc_df.rm13 * r3
-    l2 = sc_df.rm12 * r1 + sc_df.rm11 * r2 + sc_df.rm13 * r3
-    l3 = sc_df.rm13 * (r1 + r2) + sc_df.rm33 * r3
-    ok = isfinite(l1) & isfinite(l2) & isfinite(l3)
-    ok || return v, false
-    p1 = l1 * d[1]; p2 = l2 * d[2]; p3 = l3 * d[3]
-    u1 = v[1] + sc_df.wO * (p1 + p2)
-    u2 = v[2] + sc_df.wH * (p3 - p1)
-    u3 = v[3] - sc_df.wH * (p2 + p3)
-    return (u1, u2, u3), true
-end
-
-@inline function settle_water_df64(old::NTuple{3,SVector{3,FloatFloat}},
-                                   trial::NTuple{3,SVector{3,FloatFloat}},
-                                   sc_df::SettleDF64)
-    h_hi = sc_df.ra.hi + sc_df.rb.hi
-    oh2_hi = sc_df.rc.hi * sc_df.rc.hi + h_hi * h_hi
-    oh4_hi = oh2_hi * oh2_hi
-    ra2_hi = sc_df.ra.hi * sc_df.ra.hi
-    zn2_min = max(1.0f-24 * oh4_hi, floatmin(Float32))
-    xn2_min = max(1.0f-24 * ra2_hi, floatmin(Float32))
-    D_min = max(1.0f-24 * oh4_hi, floatmin(Float32))
-
-    a0, b0, c0 = old
-    a1, b1, c1 = trial
-    b0a = b0 - a0
-    c0a = c0 - a0
-    zvec = _cross3(b0a, c0a)
-    zn2 = _dot3(zvec, zvec)
-    (isfinite(zn2) && zn2 > zn2_min) || return trial, false
-    ez = zvec * rsqrt(zn2)
-
-    d0 = sc_df.fA * a1 + sc_df.fB * (b1 + c1)
-    a1p = a1 - d0
-    b1p = b1 - d0
-    c1p = c1 - d0
-
-    xvec = _cross3(a1p, ez)
-    xn2 = _dot3(xvec, xvec)
-    (isfinite(xn2) && xn2 > xn2_min) || return trial, false
-    ex = xvec * rsqrt(xn2)
-    ey = _cross3(ez, ex)
-
-    a0p = -sc_df.fB * (b0a + c0a)
-    b0p = a0p + b0a
-    c0p = a0p + c0a
-    XA0 = _dot3(a0p, ex); YA0 = _dot3(a0p, ey)
-    XB0 = _dot3(b0p, ex); YB0 = _dot3(b0p, ey)
-    XC0 = _dot3(c0p, ex); YC0 = _dot3(c0p, ey)
-
-    YA1 = _dot3(a1p, ey); ZA1 = _dot3(a1p, ez)
-    XB1 = _dot3(b1p, ex); YB1 = _dot3(b1p, ey); ZB1 = _dot3(b1p, ez)
-    XC1 = _dot3(c1p, ex); YC1 = _dot3(c1p, ey); ZC1 = _dot3(c1p, ez)
-
-    sphi = ZA1 * sc_df.inv_ra
-    cphi2 = FloatFloat(1.0f0, 0.0f0) - sphi * sphi
-    (isfinite(cphi2) && cphi2 > 1.0f-12) || return trial, false
-    inv_cphi = rsqrt(cphi2)
-    cphi = cphi2 * inv_cphi
-
-    spsi = (ZB1 - ZC1) * sc_df.inv_2rc * inv_cphi
-    cpsi2 = FloatFloat(1.0f0, 0.0f0) - spsi * spsi
-    (isfinite(cpsi2) && cpsi2 > 1.0f-12) || return trial, false
-    cpsi = sqrt(cpsi2)
-
-    yA2 = sc_df.ra * cphi
-    xB2 = -sc_df.rc * cpsi; yB2 = -sc_df.rb * cphi - sc_df.rc * spsi * sphi
-    xC2 =  sc_df.rc * cpsi; yC2 = -sc_df.rb * cphi + sc_df.rc * spsi * sphi
-
-    alpha = sc_df.fA * (YA0 * yA2) + sc_df.fB * (XB0 * xB2 + YB0 * yB2 + XC0 * xC2 + YC0 * yC2)
-    beta  = sc_df.fA * (XA0 * yA2) + sc_df.fB * (XB0 * yB2 - YB0 * xB2 + XC0 * yC2 - YC0 * xC2)
-    gamma = sc_df.fA * (XA0 * YA1) + sc_df.fB * (XB0 * YB1 - YB0 * XB1 + XC0 * YC1 - YC0 * XC1)
-
-    D = alpha * alpha + beta * beta
-    S2 = alpha * alpha + (beta - gamma) * (beta + gamma)
-    (isfinite(D) && isfinite(S2) && D > D_min && S2 >= 0.0f0) || return trial, false
-    S = sqrt(S2)
-    invD = inv(D)
-    sth = (alpha * gamma - beta * S) * invD
-    cth = (beta * gamma + alpha * S) * invD
-
-    xA3 = -yA2 * sth;            yA3 = yA2 * cth
-    xB3 = xB2 * cth - yB2 * sth; yB3 = xB2 * sth + yB2 * cth
-    xC3 = xC2 * cth - yC2 * sth; yC3 = xC2 * sth + yC2 * cth
-
-    a3 = d0 + xA3 * ex + yA3 * ey + ZA1 * ez
-    b3 = d0 + xB3 * ex + yB3 * ey + ZB1 * ez
-    c3 = d0 + xC3 * ex + yC3 * ey + ZC1 * ez
-    ok = isfinite(a3[1]) & isfinite(a3[2]) & isfinite(a3[3]) &
-         isfinite(b3[1]) & isfinite(b3[2]) & isfinite(b3[3]) &
-         isfinite(c3[1]) & isfinite(c3[2]) & isfinite(c3[3])
-    return ok ? ((a3, b3, c3), true) : (trial, false)
-end
-
-# 3-lane warp-cooperative FloatFloat RATTLE on pure scalar components (zero SVector .local spills).
-# `sub` ∈ {0, 1, 2} = (O, H1, H2); `L0` is the 1-based lane index of atom O (`L1=L0+1, L2=L0+2`).
-# All 32 lanes MUST enter converged with no early returns before shfl_sync.
-@inline function rattle_water_warp_df64_s(rx::FloatFloat, ry::FloatFloat, rz::FloatFloat,
-                                          ux::FloatFloat, uy::FloatFloat, uz::FloatFloat,
-                                          sc_df::SettleDF64, sub::Int32, L0::Int32)
-    L1 = L0 + Int32(1)
-    L2 = L0 + Int32(2)
-    src_a = sub == Int32(2) ? L1 : L0
-    src_b = sub == Int32(0) ? L1 : L2
-    dax = shfl_ff(rx, src_a) - shfl_ff(rx, src_b)
-    day = shfl_ff(ry, src_a) - shfl_ff(ry, src_b)
-    daz = shfl_ff(rz, src_a) - shfl_ff(rz, src_b)
-    dvx = shfl_ff(ux, src_a) - shfl_ff(ux, src_b)
-    dvy = shfl_ff(uy, src_a) - shfl_ff(uy, src_b)
-    dvz = shfl_ff(uz, src_a) - shfl_ff(uz, src_b)
-    r_my = -ff_dot3(dax, day, daz, dvx, dvy, dvz)
-    r1 = shfl_ff(r_my, L0)
-    r2 = shfl_ff(r_my, L1)
-    r3 = shfl_ff(r_my, L2)
-    # 3-lane parallel row solve: each lane computes only its own edge multiplier l_my.
-    a1 = sub == Int32(0) ? sc_df.rm11 : (sub == Int32(1) ? sc_df.rm12 : sc_df.rm13)
-    a2 = sub == Int32(0) ? sc_df.rm12 : (sub == Int32(1) ? sc_df.rm11 : sc_df.rm13)
-    a3 = sub == Int32(2) ? sc_df.rm33 : sc_df.rm13
-    l_my = ff_dot3(a1, a2, a3, r1, r2, r3)
-    px = l_my * dax; py = l_my * day; pz = l_my * daz
-    pax = shfl_ff(px, src_a); pay = shfl_ff(py, src_a); paz = shfl_ff(pz, src_a)
-    pbx = shfl_ff(px, src_b); pby = shfl_ff(py, src_b); pbz = shfl_ff(pz, src_b)
-    pax_s = sub == Int32(0) ? pax : -pax
-    pay_s = sub == Int32(0) ? pay : -pay
-    paz_s = sub == Int32(0) ? paz : -paz
-    pbx_s = sub == Int32(2) ? -pbx : pbx
-    pby_s = sub == Int32(2) ? -pby : pby
-    pbz_s = sub == Int32(2) ? -pbz : pbz
-    w_my = sub == Int32(0) ? sc_df.wO : sc_df.wH
-    unx = ux + w_my * (pax_s + pbx_s)
-    uny = uy + w_my * (pay_s + pby_s)
-    unz = uz + w_my * (paz_s + pbz_s)
-    ok_l = isfinite(l_my) & isfinite(unx) & isfinite(uny) & isfinite(unz)
-    ok_i = CUDA.shfl_sync(0xffffffff, Int32(ok_l), L0) &
-           CUDA.shfl_sync(0xffffffff, Int32(ok_l), L1) &
-           CUDA.shfl_sync(0xffffffff, Int32(ok_l), L2)
-    ok = ok_i != Int32(0)
-    return (ok ? unx : ux), (ok ? uny : uy), (ok ? unz : uz), ok
-end
-
-@inline function rattle_water_warp_df64(old_my::SVector{3,FloatFloat},
-                                        u_my::SVector{3,FloatFloat},
-                                        sc_df::SettleDF64,
-                                        sub::Int32, L0::Int32, L1::Int32, L2::Int32)
-    unx, uny, unz, ok = rattle_water_warp_df64_s(
-        old_my[1], old_my[2], old_my[3], u_my[1], u_my[2], u_my[3], sc_df, sub, L0)
-    return SVector{3,FloatFloat}(unx, uny, unz), ok
 end
 
 # 3-lane warp-cooperative FloatFloat SETTLE on pure scalar components (zero SVector .local spills).

@@ -149,7 +149,7 @@ end
     end
 end
 
-@testset "ClusterBackend split spread vs. gather order (SPREAD_STRIDE)" begin
+@testset "ClusterBackend split spread vs. gather order" begin
     rng = MersenneTwister(31)
     n, a = 8, 0.5
     L = (n * a, n * a, n * a)
@@ -167,19 +167,28 @@ end
     mesh = (32, 32, 32)
     DE = ParticleDynamics.DeviceEngine
 
-    function eval_cluster_spread(stride::Bool, ::Type{T}, with_disp::Bool) where {T}
-        old = DE.SPREAD_STRIDE[]
-        DE.SPREAD_STRIDE[] = stride
+    function eval_cluster_spread(smem::Bool, ::Type{T}, with_disp::Bool; check_order_parity::Bool=false, tol::Float64=1e-6) where {T}
         try
             st = build_simulation(; N=N, box=L, nonbonded=:lj, epsilon=0.65, sigma=0.3166, cutoff=rc, skin=0.1,
                                   cap=Int32(256), precision=T === Float64 ? :f64 : :f32, spatial_reorder=false,
                                   use_neighborlist=false, nonbonded_backend=:cluster, charges=q, dt=1e-4)
             copyto!(st.rx, T.(R[1, :])); copyto!(st.ry, T.(R[2, :])); copyto!(st.rz, T.(R[3, :]))
             fill!(st.vx, zero(T)); fill!(st.vy, zero(T)); fill!(st.vz, zero(T))
-            attach_electrostatics!(st, ESP(coulomb_prefactor=138.935, real_cutoff=rc, tolerance=1e-5, continuity=:c2,
-                                           order=P, window_shape=c1, mesh=mesh))
+            sp = electrostatics_spec(ESP(coulomb_prefactor=138.935, real_cutoff=rc, tolerance=1e-5, continuity=:c2,
+                                         order=P, window_shape=c1, mesh=mesh), T)
+            attach_electrostatics!(st, sp)
+            if !smem
+                st.electrostatics = ES.ElectrostaticsSolver(sp, T, st.box3, Array(st.charge),
+                    Tuple{Int32,Int32,Float64}[], collect(1:N); smem_mesh=false)
+            end
             if with_disp
-                attach_dispersion!(st, DispersionESP(real_cutoff=rc, tolerance=1e-5, order=P, window_shape=c1, mesh=mesh))
+                dsp = dispersion_spec(DispersionESP(real_cutoff=rc, tolerance=1e-5, order=P, window_shape=c1, mesh=mesh), T)
+                attach_dispersion!(st, dsp)
+                if !smem
+                    s6_host = Array(st.dispersion_s6)[Array(st.typeid)]
+                    st.dispersion = ES.DispersionSolver(dsp, T, st.box3, s6_host,
+                        Tuple{Int32,Int32,Float64}[], collect(1:N); smem_mesh=false)
+                end
                 @test ES.dual_mesh_compatible(st.electrostatics, st.dispersion)
             end
             @test nonbonded_backend(st) === :cluster
@@ -187,12 +196,32 @@ end
             b = st.engine.run.cluster
             @test b !== nothing
             @test with_disp ? (b.dual !== nothing) : (b.dual === nothing)
-            if stride
-                @test b.spread_order !== b.order
-                @test sort(Array(b.spread_order)) == collect(Int32, 1:N)
-            else
-                @test b.spread_order === b.order
+            @test b.spread_order !== b.order
+            @test sort(Array(b.spread_order)) == collect(Int32, 1:N)
+
+            if check_order_parity
+                # Direct parity between strided `b.spread_order` and unstrided `b.order`
+                fx1 = CUDA.zeros(T, N); fy1 = CUDA.zeros(T, N); fz1 = CUDA.zeros(T, N); ep1 = CUDA.zeros(T, N); V1 = CUDA.zeros(T, 6)
+                fx0 = CUDA.zeros(T, N); fy0 = CUDA.zeros(T, N); fz0 = CUDA.zeros(T, N); ep0 = CUDA.zeros(T, N); V0 = CUDA.zeros(T, 6)
+                if with_disp
+                    ES.dual_mesh_transform!(b.dual, b.solver, b.dsolver, st.rx, st.ry, st.rz, b.q, b.dw, true, b.spread_order; perm=nothing, nsup=nothing)
+                    ES.dual_mesh_gather!(b.dual, b.solver, b.dsolver, st.rx, st.ry, st.rz, b.q, b.dw, fx1, fy1, fz1, ep1, V1, true, b.order; set=true, perm=nothing, nsup=nothing)
+                    ES.dual_mesh_transform!(b.dual, b.solver, b.dsolver, st.rx, st.ry, st.rz, b.q, b.dw, true, b.order; perm=nothing, nsup=nothing)
+                    ES.dual_mesh_gather!(b.dual, b.solver, b.dsolver, st.rx, st.ry, st.rz, b.q, b.dw, fx0, fy0, fz0, ep0, V0, true, b.order; set=true, perm=nothing, nsup=nothing)
+                else
+                    ES.mesh_transform!(b.solver, st.rx, st.ry, st.rz, b.q, true, b.spread_order; perm=nothing, nsup=nothing)
+                    ES.mesh_gather!(b.solver, st.rx, st.ry, st.rz, b.q, fx1, fy1, fz1, ep1, V1, true, b.order; set=true, perm=nothing, nsup=nothing)
+                    ES.mesh_transform!(b.solver, st.rx, st.ry, st.rz, b.q, true, b.order; perm=nothing, nsup=nothing)
+                    ES.mesh_gather!(b.solver, st.rx, st.ry, st.rz, b.q, fx0, fy0, fz0, ep0, V0, true, b.order; set=true, perm=nothing, nsup=nothing)
+                end
+                CUDA.synchronize()
+                Fm1 = Float64.(vcat(Array(fx1)', Array(fy1)', Array(fz1)'))
+                Fm0 = Float64.(vcat(Array(fx0)', Array(fy0)', Array(fz0)'))
+                @test relrms(Fm1, Fm0) < tol
+                @test relrms(Float64.(Array(ep1)), Float64.(Array(ep0))) < tol
+                @test maximum(abs, Float64.(Array(V1)) .- Float64.(Array(V0))) / max(norm(Float64.(Array(V0))), 1.0) < tol
             end
+
             F = Float64.(vcat(Array(st.fx)', Array(st.fy)', Array(st.fz)'))
             E = Float64(SC.total_potential_energy(st))
             w = virial_tensor(st)
@@ -204,7 +233,7 @@ end
             end
             DE.synchronize_state!(st)
             b2 = st.engine.run.cluster
-            @test stride ? (b2.spread_order !== b2.order) : (b2.spread_order === b2.order)
+            @test b2.spread_order !== b2.order
             Fs = Float64.(vcat(Array(st.fx)', Array(st.fy)', Array(st.fz)'))
             Es = Float64(SC.total_potential_energy(st))
             ws = virial_tensor(st)
@@ -213,7 +242,6 @@ end
             @test st.engine === nothing
             return F, E, W, Fs, Es, Ws
         finally
-            DE.SPREAD_STRIDE[] = old
             GC.gc(); CUDA.reclaim()
         end
     end
@@ -222,7 +250,7 @@ end
         for (T, tol, step_tol) in ((Float64, 1e-13, 1e-12), (Float32, 1e-6, 5e-6))
             @testset "$label ($T)" begin
                 F1, E1, W1, Fs1, Es1, Ws1 = eval_cluster_spread(true, T, with_disp)
-                F0, E0, W0, Fs0, Es0, Ws0 = eval_cluster_spread(false, T, with_disp)
+                F0, E0, W0, Fs0, Es0, Ws0 = eval_cluster_spread(false, T, with_disp; check_order_parity=true, tol=tol)
                 @test relrms(F1, F0) < tol
                 @test abs(E1 - E0) / max(abs(E0), 1.0) < tol
                 @test maximum(abs, W1 .- W0) / max(norm(W0), 1.0) < tol
@@ -251,8 +279,6 @@ end
     mesh = (24, 24, 24)
 
     function eval_p4(smem::Bool, ::Type{T}, with_disp::Bool, energy::Bool) where {T}
-        old_sp = ES.SPREAD_SMEM[]; old_ga = ES.GATHER_SMEM[]
-        ES.SPREAD_SMEM[] = smem; ES.GATHER_SMEM[] = smem
         qT = T.(q0)
         qs = sum(Float64, qT)
         i0 = findfirst(!iszero, qT)
@@ -266,10 +292,22 @@ end
             sp = electrostatics_spec(ef, T)
             @test sp.window.order == 4
             attach_electrostatics!(st, sp)
+            if !smem
+                st.electrostatics = ES.ElectrostaticsSolver(sp, T, st.box3, Array(st.charge),
+                    Tuple{Int32,Int32,Float64}[], collect(1:N); smem_mesh=false)
+            end
+            @test st.electrostatics.smem_mesh == smem
             if with_disp
                 df = DispersionESP(real_cutoff=rc, tolerance=1e-3, mesh=mesh,
                                    order=sp.window.order, window_shape=sp.window.shape)
-                attach_dispersion!(st, dispersion_spec(df, T))
+                dsp = dispersion_spec(df, T)
+                attach_dispersion!(st, dsp)
+                if !smem
+                    s6_host = Array(st.dispersion_s6)[Array(st.typeid)]
+                    st.dispersion = ES.DispersionSolver(dsp, T, st.box3, s6_host,
+                        Tuple{Int32,Int32,Float64}[], collect(1:N); smem_mesh=false)
+                end
+                @test st.dispersion.smem_mesh == smem
                 @test ES.dual_mesh_compatible(st.electrostatics, st.dispersion)
             end
             SC.evaluate_forces_into_f!(st, energy)
@@ -279,7 +317,6 @@ end
             W = energy ? [Float64(w.xx), Float64(w.yy), Float64(w.zz), Float64(w.xy), Float64(w.xz), Float64(w.yz)] : zeros(6)
             return F, E, W
         finally
-            ES.SPREAD_SMEM[] = old_sp; ES.GATHER_SMEM[] = old_ga
             GC.gc(); CUDA.reclaim()
         end
     end

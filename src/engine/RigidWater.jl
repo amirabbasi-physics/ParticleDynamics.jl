@@ -48,7 +48,7 @@ function make_feature(::Type{RigidWaterFeature},st::SC.SimulationState{T},spec) 
 end
 feature_signature(::Type{RigidWaterFeature},st,spec)=st.rigid_water===nothing ? nothing :
     (pointer(st.rigid_water.workspace.atoms),st.rigid_water.workspace.lengths2,st.rigid_water.workspace.tolerance,
-     st.rigid_water.workspace.maxiter,RWC.SETTLE_F64[])
+     st.rigid_water.workspace.maxiter,RWC.effective_settle_mode(st.rigid_water.workspace))
 device_part(f::RigidWaterFeature)=(vcons=f.vcons,)
 constrained_dof(f::RigidWaterFeature)=3*length(f.ws.atoms)
 
@@ -72,7 +72,7 @@ function after_position!(run,f::RigidWaterFeature;midpoint::Bool=false,launch::B
     u=f.unwrap===nothing ? run.r : f.unwrap
     args=(ws.atoms,ws.inverse_masses,ws.reference,ws.status,run.r...,run.v...,u...,_box3(run),ws.lengths2,
           ws.lengths2_f64,ws.settle,ws.tolerance,ws.maxiter,T(run.dt),inv(Float64(T(run.dt))),
-          Val(f.unwrap!==nothing),Val(RWC.SETTLE_F64[]))
+          Val(f.unwrap!==nothing),Val(RWC.use_settle_f64(ws)))
     _feature_launch!(run,RWC._shake_water_kernel!,args,n;launch,threads=128)
     _latch_status!(run,f;launch)
     return nothing
@@ -85,7 +85,7 @@ function constrain_velocities!(run,f::RigidWaterFeature;launch::Bool=true)
     write_ekin=th isa LangevinData
     ekin=write_ekin ? th.Ekin : run.v[1]
     args=(ws.atoms,ws.inverse_masses,ws.status,run.r...,run.v...,ekin,_box3(run),ws.settle,
-          Val(write_ekin),Val(RWC.SETTLE_F64[]))
+          Val(write_ekin),Val(RWC.use_settle_f64(ws)))
     _feature_launch!(run,RWC._rattle_water_kernel!,args,length(ws.atoms);launch,threads=128)
     _latch_status!(run,f;launch)
     return nothing

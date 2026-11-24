@@ -10,10 +10,17 @@ mutable struct WaterWorkspace{T}
     maxiter::Int32
     nparticles::Int
     reference_ready::Bool
+    const settle_mode::Symbol
 end
 
+@inline effective_settle_mode(ws::WaterWorkspace{T}) where {T} = T === Float64 ? :f64 : ws.settle_mode
+@inline use_settle_f64(ws::WaterWorkspace) = ws.settle_mode === :f64
+
 function WaterWorkspace(::Type{T}, triples, masses; oh::Real, hh::Real,
-                        tolerance::Real=(T === Float32 ? 2e-6 : 1e-10), maxiter::Integer=50) where {T<:AbstractFloat}
+                        tolerance::Real=(T === Float32 ? 2e-6 : 1e-10), maxiter::Integer=50,
+                        settle_mode::Symbol=:df64) where {T<:AbstractFloat}
+    (settle_mode === :df64 || settle_mode === :f32 || settle_mode === :f64) ||
+        throw(ArgumentError("settle_mode must be :df64, :f32, or :f64; got :$settle_mode"))
     all(m -> isfinite(m) && m > 0, masses) || throw(ArgumentError("Water masses must be finite and positive"))
     T in (Float32, Float64) || throw(ArgumentError("Water kernels require Float32 or Float64"))
     isfinite(oh) && isfinite(hh) && 0 < hh < 2oh || throw(ArgumentError("Require oh > 0 and 0 < hh < 2oh"))
@@ -29,8 +36,9 @@ function WaterWorkspace(::Type{T}, triples, masses; oh::Real, hh::Real,
     w = [ntuple(k -> inv(T(masses[t[k]])), 3) for t in atoms]
     all(v -> all(x -> isfinite(x) && x > 0, v), w) || throw(ArgumentError("Inverse masses are not representable in $T"))
     sc = make_settle_consts(lengths2_f64, atoms, masses)
-    return WaterWorkspace(CuArray(atoms), CuArray(w), CuVector{NTuple{3,SVector{3,T}}}(undef, length(atoms)),
-                          CUDA.zeros(Int32, length(atoms)), lengths2, lengths2_f64, sc, T(tolerance), Int32(maxiter), length(masses), false)
+    return WaterWorkspace{T}(CuArray(atoms), CuArray(w), CuVector{NTuple{3,SVector{3,T}}}(undef, length(atoms)),
+                             CUDA.zeros(Int32, length(atoms)), lengths2, lengths2_f64, sc, T(tolerance),
+                             Int32(maxiter), length(masses), false, settle_mode)
 end
 
 function _validate_buffers(ws::WaterWorkspace{T}, arrays) where {T}
@@ -169,7 +177,7 @@ function constrain_positions!(ws::WaterWorkspace{T}, rx, ry, rz, vx, vy, vz, box
     _validate_buffers(ws, u)
     @cuda threads=128 blocks=cld(length(ws.atoms), 128) _shake_water_kernel!(ws.atoms, ws.inverse_masses,
         ws.reference, ws.status, rx, ry, rz, vx, vy, vz, u..., L, ws.lengths2, ws.lengths2_f64, ws.settle,
-        ws.tolerance, ws.maxiter, T(h), inv(Float64(T(h))), Val(unwrapped !== nothing), Val(SETTLE_F64[]))
+        ws.tolerance, ws.maxiter, T(h), inv(Float64(T(h))), Val(unwrapped !== nothing), Val(use_settle_f64(ws)))
     ws.reference_ready = false
     check_status(ws)
     return nothing
@@ -239,7 +247,7 @@ function constrain_velocities!(ws::WaterWorkspace{T}, rx, ry, rz, vx, vy, vz, bo
     _validate_buffers(ws, (rx,ry,rz,vx,vy,vz))
     L = _water_box(ws, box)
     @cuda threads=128 blocks=cld(length(ws.atoms), 128) _rattle_water_kernel!(ws.atoms, ws.inverse_masses,
-        ws.status, rx, ry, rz, vx, vy, vz, vx, L, ws.settle, Val(false), Val(SETTLE_F64[]))
+        ws.status, rx, ry, rz, vx, vy, vz, vx, L, ws.settle, Val(false), Val(use_settle_f64(ws)))
     check_status(ws)
     return nothing
 end

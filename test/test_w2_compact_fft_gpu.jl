@@ -41,10 +41,13 @@ end
         @test max_thr_sm >= 512
         @test regs_sm >= 32768
 
-        # Plan tier selection
-        @test ES.maybe_compact_fft_plan(Float32, (36, 36, 36)) isa ES.CompactSliceFFTPlan
-        @test ES.maybe_compact_fft_plan(Float32, (63, 63, 63)) isa ES.CompactSliceFFTPlan
-        @test ES.maybe_compact_fft_plan(Float64, (48, 48, 48)) isa ES.CompactSliceFFTPlan
+        # Plan tier selection (unified CompactPencilFFTPlan across all meshes)
+        p36 = ES.maybe_compact_fft_plan(Float32, (36, 36, 36))
+        @test p36 isa ES.CompactPencilFFTPlan && typeof(p36).parameters[8] == 3
+        p63 = ES.maybe_compact_fft_plan(Float32, (63, 63, 63))
+        @test p63 isa ES.CompactPencilFFTPlan && typeof(p63).parameters[8] == 4
+        p48_64 = ES.maybe_compact_fft_plan(Float64, (48, 48, 48))
+        @test p48_64 isa ES.CompactPencilFFTPlan && typeof(p48_64).parameters[8] in (2, 3)
         for m in ((40, 40, 40), (42, 42, 42), (48, 48, 48), (54, 54, 54),
                   (60, 60, 60), (64, 64, 64), (72, 72, 72), (80, 80, 80),
                   (96, 96, 96), (100, 100, 100), (120, 120, 120), (128, 128, 128))
@@ -284,45 +287,46 @@ end
             GC.gc(); CUDA.reclaim()
         end
 
-        # End-to-end dual-mesh LJPME solver toggle parity (48^3 & 80^3)
-        old_flag = ES.COMPACT_FFT[]
-        try
-            for mesh in ((48, 48, 48), (80, 80, 80))
-                rng = MersenneTwister(202611 + mesh[1])
-                L = (5.0, 5.0, 5.0); N = 256
-                rx = CuArray(Float32.(rand(rng, N) .* 5.0 .- 2.5))
-                ry = CuArray(Float32.(rand(rng, N) .* 5.0 .- 2.5))
-                rz = CuArray(Float32.(rand(rng, N) .* 5.0 .- 2.5))
-                q = randn(rng, N); q .-= sum(q) / N; qd = CuArray(Float32.(q))
-                s6 = abs.(randn(rng, N)) .* 0.05; s6d = CuArray(Float32.(s6))
-                espec = electrostatics_spec(ESP(coulomb_prefactor=138.935458, real_cutoff=0.7, tolerance=5e-4,
-                                                continuity=:c2, mesh=mesh), Float32)
-                dforce = DispersionESP(real_cutoff=0.7, tolerance=1e-3, mesh=mesh,
-                                       order=espec.window.order, window_shape=espec.window.shape)
-                dspec = ParticleDynamics.Workflow.dispersion_spec(dforce, Float32)
-                sq = ES.ElectrostaticsSolver(espec, Float32, L, q, Tuple{Int32,Int32,Float64}[], Int32.(1:N))
-                sd = ES.DispersionSolver(dspec, Float32, L, Float32.(s6), Tuple{Int32,Int32,Float64}[], Int32.(1:N))
-                @test ES.dual_mesh_compatible(sq, sd)
-                dw = ES.get_dual_workspace(sq, sd)
-                ord = CuArray(Int32.(1:N))
+        # End-to-end dual-mesh LJPME solver parity (48^3 & 80^3; compact_fft=true vs compact_fft=false)
+        for mesh in ((48, 48, 48), (80, 80, 80))
+            rng = MersenneTwister(202611 + mesh[1])
+            L = (5.0, 5.0, 5.0); N = 256
+            rx = CuArray(Float32.(rand(rng, N) .* 5.0 .- 2.5))
+            ry = CuArray(Float32.(rand(rng, N) .* 5.0 .- 2.5))
+            rz = CuArray(Float32.(rand(rng, N) .* 5.0 .- 2.5))
+            q = randn(rng, N); q .-= sum(q) / N; qd = CuArray(Float32.(q))
+            s6 = abs.(randn(rng, N)) .* 0.05; s6d = CuArray(Float32.(s6))
+            espec = electrostatics_spec(ESP(coulomb_prefactor=138.935458, real_cutoff=0.7, tolerance=5e-4,
+                                            continuity=:c2, mesh=mesh), Float32)
+            dforce = DispersionESP(real_cutoff=0.7, tolerance=1e-3, mesh=mesh,
+                                   order=espec.window.order, window_shape=espec.window.shape)
+            dspec = ParticleDynamics.Workflow.dispersion_spec(dforce, Float32)
+            sq = ES.ElectrostaticsSolver(espec, Float32, L, q, Tuple{Int32,Int32,Float64}[], Int32.(1:N); compact_fft=true)
+            sd = ES.DispersionSolver(dspec, Float32, L, Float32.(s6), Tuple{Int32,Int32,Float64}[], Int32.(1:N); compact_fft=true)
+            sq_cu = ES.ElectrostaticsSolver(espec, Float32, L, q, Tuple{Int32,Int32,Float64}[], Int32.(1:N); compact_fft=false)
+            sd_cu = ES.DispersionSolver(dspec, Float32, L, Float32.(s6), Tuple{Int32,Int32,Float64}[], Int32.(1:N); compact_fft=false)
+            @test ES.dual_mesh_compatible(sq, sd)
+            @test ES.dual_mesh_compatible(sq_cu, sd_cu)
+            @test !ES.dual_mesh_compatible(sq, sd_cu)
+            dw = ES.get_dual_workspace(sq, sd)
+            dw_cu = ES.get_dual_workspace(sq_cu, sd_cu)
+            @test dw.use_compact_fft && !ES.has_cufft_plans(dw)
+            @test !dw_cu.use_compact_fft && ES.has_cufft_plans(dw_cu)
+            ord = CuArray(Int32.(1:N))
 
-                ES.COMPACT_FFT[] = true
-                ES.dual_mesh_transform!(dw, sq, sd, rx, ry, rz, qd, s6d, true, ord; virial=true)
-                CUDA.synchronize()
-                g_comp = Array(dw.grid2); a_comp = Array(dw.acc)
+            ES.dual_mesh_transform!(dw, sq, sd, rx, ry, rz, qd, s6d, true, ord; virial=true)
+            CUDA.synchronize()
+            g_comp = Array(dw.grid2); a_comp = Array(dw.acc)
 
-                ES.COMPACT_FFT[] = false
-                ES.dual_mesh_transform!(dw, sq, sd, rx, ry, rz, qd, s6d, true, ord; virial=true)
-                CUDA.synchronize()
-                g_cufft = Array(dw.grid2); a_cufft = Array(dw.acc)
+            ES.dual_mesh_transform!(dw_cu, sq_cu, sd_cu, rx, ry, rz, qd, s6d, true, ord; virial=true)
+            CUDA.synchronize()
+            g_cufft = Array(dw_cu.grid2); a_cufft = Array(dw_cu.acc)
 
-                @test norm(Float64.(g_comp .- g_cufft)) / norm(Float64.(g_cufft)) < 2e-6
-                @test norm(a_comp .- a_cufft) / max(norm(a_cufft), 1e-30) < 2e-6
-                sq = nothing; sd = nothing; dw = nothing
-                GC.gc(); CUDA.reclaim()
-            end
-        finally
-            ES.COMPACT_FFT[] = old_flag
+            @test norm(Float64.(g_comp .- g_cufft)) / norm(Float64.(g_cufft)) < 2e-6
+            @test norm(a_comp .- a_cufft) / max(norm(a_cufft), 1e-30) < 2e-6
+            sq = nothing; sd = nothing; dw = nothing
+            sq_cu = nothing; sd_cu = nothing; dw_cu = nothing
+            GC.gc(); CUDA.reclaim()
         end
     end
 

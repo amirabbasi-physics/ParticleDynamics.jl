@@ -161,8 +161,8 @@ end
             dforce = DispersionESP(real_cutoff=rc, tolerance=1e-3, mesh=mesh,
                                    order=espec.window.order, window_shape=espec.window.shape)
             dspec = WF.dispersion_spec(dforce, Float32)
-            @test ES._device_alias_order(dspec, Float32) == 1
-            @test ES._device_alias_order(dspec, Float64) == dspec.alias_order
+            @test ES._use_c2fast_alias(dspec, Float32)
+            @test !ES._use_c2fast_alias(dspec, Float64)
 
             # Reference exact Float64 (alias_order = 2)
             nmodes = (mesh[1] ÷ 2 + 1) * mesh[2] * mesh[3]
@@ -246,7 +246,7 @@ end
                 coulomb_prefactor=espec0.coulomb_prefactor, relative_permittivity=espec0.relative_permittivity,
                 real_cutoff=espec0.real_cutoff, split=espec0.split, window=espec0.window, mesh=mesh,
                 influence=:c2_esp, alias_order=2)
-            @test ES._device_alias_order(espec, Float32) == 1
+            @test ES._use_c2fast_alias(espec, Float32)
             nmodes = (mesh[1] ÷ 2 + 1) * mesh[2] * mesh[3]
             G64 = CUDA.zeros(Float64, nmodes); V64 = CUDA.zeros(Float64, 6, nmodes)
             ES.compute_influence!(G64, V64, espec, mesh, box, _FNPT_KE)

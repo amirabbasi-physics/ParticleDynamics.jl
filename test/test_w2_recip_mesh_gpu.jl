@@ -1,6 +1,6 @@
 module W2RecipMeshGPUChecks
 # Comprehensive GPU verification for Wave 2 reciprocal-space spread & gather optimizations:
-# - Single-mesh P=4 (tpa1 64-thr & backwards-compat 128-thr) and P!=4 SMEM spread & gather
+# - Single-mesh P=4 (tpa1 64-thr) and P!=4 SMEM spread & gather
 # - Dual-mesh P=4 (tpa2 128-thr, C8 2-bit atom remap, has_d fast path) and P!=4 SMEM spread & gather
 # - NOWRAP & periodic-wrap (X, Y, Z, XYZ) tile paths, non-cubic meshes, TypeWeights & CuArray s6
 # - Empty/pure-q/pure-d superclusters, padding slots, tail blocks (S_id > ns), SET & ENERGY modes
@@ -151,16 +151,6 @@ end
                         ES._launch_spread_supercluster!(g_sm, rx, ry, rz, q, perm, nsup, box_arg, K1, K2, K3, stencil, nsmax)
                         CUDA.synchronize()
                         @test relrms(Array(g_sm), g_ref_h) < tol_sp
-
-                        if P == 4
-                            # Also verify backwards-compatible 128-thr _spread_p4_supercluster_kernel! directly
-                            g_128 = CUDA.zeros(T, prod(mesh))
-                            @cuda threads=ES.SPREAD_P4_SMEM_THREADS blocks=nsmax ES._spread_p4_supercluster_kernel!(
-                                g_128, rx, ry, rz, q, perm, nsup, box_arg, K1, K2, K3, stencil,
-                                ES._spread_tile_cap(T, Val(4)))
-                            CUDA.synchronize()
-                            @test relrms(Array(g_128), g_ref_h) < tol_sp
-                        end
                     end
 
                     # Gather parity: SET in (true, false), ENERGY in (false, true), tuple & geom box
@@ -218,8 +208,8 @@ end
 
                 fx_r = CUDA.zeros(T, N); fy_r = CUDA.zeros(T, N); fz_r = CUDA.zeros(T, N); ep_r = CUDA.zeros(T, N)
                 fx_s = CUDA.zeros(T, N); fy_s = CUDA.zeros(T, N); fz_s = CUDA.zeros(T, N); ep_s = CUDA.zeros(T, N)
-                @cuda threads=128 blocks=cld(length(ord_h) * ES.MESH_LANES, 128) ES._gather_disp_ad_lines_kernel!(
-                    fx_r, fy_r, fz_r, ep_r, rx, ry, rz, tw, ord, pot, Lgeom, K1, K2, K3, stencil, 0.31, Val(true), Val(true))
+                @cuda threads=128 blocks=cld(length(ord_h) * ES.MESH_LANES, 128) ES._gather_ad_lines_kernel!(
+                    fx_r, fy_r, fz_r, ep_r, rx, ry, rz, tw, ord, pot, Lgeom, K1, K2, K3, stencil, -0.31, Val(true), Val(true))
                 @cuda threads=ES.GATHER_SMEM_THREADS blocks=nsmax ES._gather_ad_lines_smem_kernel!(
                     fx_s, fy_s, fz_s, ep_s, rx, ry, rz, tw, perm, nsup, pot, Lgeom, K1, K2, K3, stencil, -0.31,
                     ES._gather_tile_cap(T), Val(true), Val(true))
@@ -357,17 +347,14 @@ end
             pot_d = CuArray(T.(randn(rng, prod(mesh))))
             stencil = ES.device_stencil(ES.C2ProlateWindow(4, 4.5), T)
 
-            # Single spread (tpa1 & tpa2) with forced CAP=64 overflow
-            g_ref = CUDA.zeros(T, prod(mesh)); g_t1 = CUDA.zeros(T, prod(mesh)); g_t2 = CUDA.zeros(T, prod(mesh))
+            # Single spread (tpa1) with forced CAP=64 overflow
+            g_ref = CUDA.zeros(T, prod(mesh)); g_t1 = CUDA.zeros(T, prod(mesh))
             @cuda threads=128 blocks=cld(N * ES.MESH_LANES, 128) ES._spread_lines_kernel!(
                 g_ref, rx, ry, rz, q, ord, Lt, K1, K2, K3, stencil, nothing)
             @cuda threads=ES.SPREAD_P4_SINGLE_SMEM_THREADS blocks=ns ES._spread_p4_tpa1_supercluster_kernel!(
                 g_t1, rx, ry, rz, q, perm, nsup, Lt, K1, K2, K3, stencil, Val(64))
-            @cuda threads=ES.SPREAD_P4_SMEM_THREADS blocks=ns ES._spread_p4_supercluster_kernel!(
-                g_t2, rx, ry, rz, q, perm, nsup, Lt, K1, K2, K3, stencil, Val(64))
             CUDA.synchronize()
             @test relrms(Array(g_t1), Array(g_ref)) < tol
-            @test relrms(Array(g_t2), Array(g_ref)) < tol
 
             # Single gather with forced CAP=64 overflow (ENERGY=true, SET=true)
             fx_r = CUDA.zeros(T, N); fy_r = CUDA.zeros(T, N); fz_r = CUDA.zeros(T, N); ep_r = CUDA.zeros(T, N)
@@ -443,8 +430,6 @@ end
 
         k_ss1 = @cuda launch=false ES._spread_p4_tpa1_supercluster_kernel!(
             gq, rx, ry, rz, q, perm, nsup, geom, K1, K2, K3, stencil, Val(1280))
-        k_ss2 = @cuda launch=false ES._spread_p4_supercluster_kernel!(
-            gq, rx, ry, rz, q, perm, nsup, geom, K1, K2, K3, stencil, Val(1536))
         k_sg  = @cuda launch=false ES._gather_ad_lines_smem_kernel!(
             fx, fy, fz, ep, rx, ry, rz, q, perm, nsup, gq, geom, K1, K2, K3, stencil, 0.0, Val(1280), Val(false), Val(true))
         k_ds  = @cuda launch=false ES._spread_dual_p4_supercluster_kernel!(
@@ -453,7 +438,6 @@ end
             fx, fy, fz, ep, rx, ry, rz, q, s6, perm, nsup, gq, gd, geom, K1, K2, K3, stencil, 0.0, 0.0, Val(1728), Val(false), Val(true))
 
         @test CUDA.memory(k_ss1).local == 0
-        @test CUDA.memory(k_ss2).local == 0
         @test CUDA.memory(k_sg).local == 0
         @test CUDA.memory(k_ds).local == 0
         @test CUDA.memory(k_dg).local == 0

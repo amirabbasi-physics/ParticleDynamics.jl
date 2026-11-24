@@ -199,10 +199,6 @@ end
            spec.window.order >= 4 && spec.alias_order >= 2
 end
 
-@inline function _device_alias_order(spec, ::Type{R}) where {R}
-    return _use_c2fast_alias(spec, R) ? 1 : spec.alias_order
-end
-
 @inline function _mode_indices(idx::Int32, K1h::Int32, K2::Int32)
     z = idx - Int32(1)
     m1 = z % K1h
@@ -693,9 +689,8 @@ end
 # Device-resident refresh (device-resident barostat): the influence function
 # and virial coefficients at the box held in a run's device geometry vector, written
 # straight into the solver's G and Vc. The window tables and the prolate quadrature
-# live in a per-solver cache built once, so a refresh allocates nothing, never touches
+# live on `s.influence_cache` built once, so a refresh allocates nothing, never touches
 # the host and can be captured in a step graph.
-const _INFLUENCE_CACHE = WeakKeyDict{Any,Any}()
 
 @inline function _stream_is_capturing()
     if isdefined(CUDA, :is_capturing)
@@ -759,9 +754,12 @@ function _build_influence_entry(s, box_ref::NTuple{3,Float64}, shrink_margin::Fl
 end
 
 function _influence_tables(s)
-    get!(_INFLUENCE_CACHE, s) do
-        _build_influence_entry(s, s.box, 0.45)
+    c = s.influence_cache
+    if c === nothing
+        c = _build_influence_entry(s, s.box, 0.45)
+        s.influence_cache = c
     end
+    return c
 end
 
 """Ensure the cached device spectral table covers `box`; rebuilds on host if an
@@ -773,7 +771,7 @@ function ensure_influence_table!(s, box::NTuple{3,<:Real})
     boxF = ntuple(d -> Float64(box[d]), 3)
     kneed = _spectral_kmax_for_box(s.ws.mesh, Int(c.nmax), boxF)
     1.02 * kneed <= c.kmax_table && return false
-    _INFLUENCE_CACHE[s] = _build_influence_entry(s, boxF, 0.70)
+    s.influence_cache = _build_influence_entry(s, boxF, 0.70)
     return true
 end
 

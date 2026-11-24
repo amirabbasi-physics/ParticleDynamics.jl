@@ -28,9 +28,12 @@ end
 @testset "Extended CompactFFT (<= 128^3, 1D-Pencil Tier & Energy-Only Solve)" verbose=true begin
 
     @testset "Plan tier selection & fallback rules" begin
-        @test ES.maybe_compact_fft_plan(Float32, (36, 36, 36)) isa ES.CompactSliceFFTPlan
-        @test ES.maybe_compact_fft_plan(Float32, (63, 63, 63)) isa ES.CompactSliceFFTPlan
-        @test ES.maybe_compact_fft_plan(Float64, (48, 48, 48)) isa ES.CompactSliceFFTPlan
+        p36 = ES.maybe_compact_fft_plan(Float32, (36, 36, 36))
+        p63 = ES.maybe_compact_fft_plan(Float32, (63, 63, 63))
+        p48_64 = ES.maybe_compact_fft_plan(Float64, (48, 48, 48))
+        @test p36 isa ES.CompactPencilFFTPlan && typeof(p36).parameters[8] == 3
+        @test p63 isa ES.CompactPencilFFTPlan && typeof(p63).parameters[8] == 4
+        @test p48_64 isa ES.CompactPencilFFTPlan && typeof(p48_64).parameters[8] == 3
         @test ES.maybe_compact_fft_plan(Float32, (48, 48, 48)) isa ES.CompactPencilFFTPlan
         @test ES.maybe_compact_fft_plan(Float32, (60, 60, 60)) isa ES.CompactPencilFFTPlan
         @test ES.maybe_compact_fft_plan(Float32, (64, 64, 64)) isa ES.CompactPencilFFTPlan
@@ -45,7 +48,7 @@ end
         @test ES.maybe_compact_fft_plan(Float32, (74, 74, 74)) === nothing   # prime factor 37
         @test ES.maybe_compact_fft_plan(Float32, (3, 80, 80)) === nothing
         ws_ik = ES.MeshWorkspace(Float32, (80, 80, 80), true)
-        @test ws_ik.compact_fft === nothing
+        @test ws_ik.compact_fft === nothing && ES.has_cufft_plans(ws_ik)
         GC.gc(); CUDA.reclaim()
     end
 
@@ -186,35 +189,34 @@ end
             GC.gc(); CUDA.reclaim()
         end
 
-        old_flag = ES.COMPACT_FFT[]
-        try
-            rng = MersenneTwister(202611)
-            L = (6.0, 6.0, 6.0); N = 256
-            rx = CuArray(Float32.(rand(rng, N) .* 6.0 .- 3.0))
-            ry = CuArray(Float32.(rand(rng, N) .* 6.0 .- 3.0))
-            rz = CuArray(Float32.(rand(rng, N) .* 6.0 .- 3.0))
-            q = randn(rng, N); q .-= sum(q) / N; qd = CuArray(Float32.(q))
-            spec = electrostatics_spec(ESP(coulomb_prefactor=138.935458, real_cutoff=0.9, tolerance=5e-4,
-                                           continuity=:c2, mesh=(70, 70, 70)), Float32)
-            s = ES.ElectrostaticsSolver(spec, Float32, L, q, Tuple{Int32,Int32,Float64}[], Int32.(1:N))
-            @test s.ws.compact_fft isa ES.CompactPencilFFTPlan
-            ord = CuArray(Int32.(1:N))
+        # End-to-end solver parity: compact_fft=true (zero cuFFT plans) vs compact_fft=false (cuFFT)
+        rng = MersenneTwister(202611)
+        L = (6.0, 6.0, 6.0); N = 256
+        rx = CuArray(Float32.(rand(rng, N) .* 6.0 .- 3.0))
+        ry = CuArray(Float32.(rand(rng, N) .* 6.0 .- 3.0))
+        rz = CuArray(Float32.(rand(rng, N) .* 6.0 .- 3.0))
+        q = randn(rng, N); q .-= sum(q) / N; qd = CuArray(Float32.(q))
+        spec = electrostatics_spec(ESP(coulomb_prefactor=138.935458, real_cutoff=0.9, tolerance=5e-4,
+                                       continuity=:c2, mesh=(70, 70, 70)), Float32)
+        s_comp = ES.ElectrostaticsSolver(spec, Float32, L, q, Tuple{Int32,Int32,Float64}[], Int32.(1:N); compact_fft=true)
+        s_cufft = ES.ElectrostaticsSolver(spec, Float32, L, q, Tuple{Int32,Int32,Float64}[], Int32.(1:N); compact_fft=false)
+        @test s_comp.compact_fft && s_comp.ws.compact_fft isa ES.CompactPencilFFTPlan
+        @test !ES.has_cufft_plans(s_comp.ws)
+        @test !s_cufft.compact_fft && s_cufft.ws.compact_fft === nothing
+        @test ES.has_cufft_plans(s_cufft.ws)
+        ord = CuArray(Int32.(1:N))
 
-            ES.COMPACT_FFT[] = true
-            ES.mesh_transform!(s, rx, ry, rz, qd, true, ord)
-            CUDA.synchronize()
-            g_comp = Array(s.ws.grid); a_comp = Array(s.ws.acc)
+        ES.mesh_transform!(s_comp, rx, ry, rz, qd, true, ord)
+        CUDA.synchronize()
+        g_comp = Array(s_comp.ws.grid); a_comp = Array(s_comp.ws.acc)
 
-            ES.COMPACT_FFT[] = false
-            ES.mesh_transform!(s, rx, ry, rz, qd, true, ord)
-            CUDA.synchronize()
-            g_cufft = Array(s.ws.grid); a_cufft = Array(s.ws.acc)
+        ES.mesh_transform!(s_cufft, rx, ry, rz, qd, true, ord)
+        CUDA.synchronize()
+        g_cufft = Array(s_cufft.ws.grid); a_cufft = Array(s_cufft.ws.acc)
 
-            @test norm(Float64.(g_comp .- g_cufft)) / norm(Float64.(g_cufft)) < 2e-6
-            @test norm(a_comp .- a_cufft) / max(norm(a_cufft), 1e-30) < 2e-6
-        finally
-            ES.COMPACT_FFT[] = old_flag
-        end
+        @test norm(Float64.(g_comp .- g_cufft)) / norm(Float64.(g_cufft)) < 2e-6
+        @test norm(a_comp .- a_cufft) / max(norm(a_cufft), 1e-30) < 2e-6
+        s_comp = nothing; s_cufft = nothing
         GC.gc(); CUDA.reclaim()
     end
 
