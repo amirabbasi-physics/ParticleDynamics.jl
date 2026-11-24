@@ -94,6 +94,8 @@ end
 
 @inline _fixed64_error(::AbstractMatrix) = false
 @inline _fixed64_error(fc::Fixed64ForceMatrix) = (@inbounds fc.counts[CL_ERR] == CL_ERR_FIXED64_NONFINITE)
+@inline _scatter_limit(fc::Fixed64ForceMatrix, nmax::Int32) = min(nmax, (@inbounds fc.counts[CL_NS]) * Int32(SUPER))
+@inline _scatter_limit(::AbstractMatrix, nmax::Int32) = nmax
 @inline function _list_invalid(counts)
     err = @inbounds counts[CL_ERR]
     return err != Int32(0) && err != CL_ERR_FIXED64_OVERFLOW
@@ -101,58 +103,28 @@ end
 
 # ---------- slot coordinate & static parameter packing ----------
 
-function _pack_kernel!(xs, ys, zs, posq, bcx_f, bcy_f, bcz_f, qs, ts, s6s, s12s, perm, rx, ry, rz, q, typ, s6t, s12t,
-                       box::Union{NTuple{3,T},AbstractVector{T}}, ::Val{CHARGED}, ::Val{SEP}, ::Val{BUILD},
-                       ::Val{MIX}, ::Val{DISPTAB}, ::Val{F32S}) where {T,CHARGED,SEP,BUILD,MIX,DISPTAB,F32S}
-    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
-    iLx = F32S && !BUILD ? inv(Lx) : zero(T)
-    iLy = F32S && !BUILD ? inv(Ly) : zero(T)
-    iLz = F32S && !BUILD ? inv(Lz) : zero(T)
-    s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    s > length(perm) && return
+@inline function _pack_posq_f32_body!(s::Int32, n_live::Int32, posq, bcx_f, bcy_f, bcz_f, perm, rx, ry, rz, q,
+                                      box::Union{NTuple{3,Float32},AbstractVector{Float32}},
+                                      ::Val{CHARGED}) where {CHARGED}
+    s > n_live && return
+    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    iLx = inv(Lx); iLy = inv(Ly); iLz = inv(Lz)
+    perm = CUDA.Const(perm)
+    bcx_f = CUDA.Const(bcx_f); bcy_f = CUDA.Const(bcy_f); bcz_f = CUDA.Const(bcz_f)
+    rx = CUDA.Const(rx); ry = CUDA.Const(ry); rz = CUDA.Const(rz)
+    CHARGED && (q = CUDA.Const(q))
     @inbounds begin
         i = perm[s]
         if i == Int32(0)
-            xs[s] = T(NaN); ys[s] = T(NaN); zs[s] = T(NaN)
-            if F32S && !BUILD
-                posq[s] = (T(NaN), T(NaN), T(NaN), zero(T))
-            end
-            qs[s] = zero(T)
-            ts[s] = Int32(1)
-            if SEP || MIX || DISPTAB
-                s6s[s] = zero(T); s12s[s] = zero(T)
-            end
+            _stg_v4f32!(posq, s, (NaN32, NaN32, NaN32, 0.0f0))
         else
+            c = ((s - Int32(1)) >> Int32(3)) + Int32(1)
             x = rx[i]; y = ry[i]; z = rz[i]
-            # Build-time Float32 images are centered in [-L/2, L/2) so `posq` stays Sterbenz-exact;
-            # Float64 builds keep [0, L) for bit-exact clustering parity with v0.8.0.
-            if BUILD
-                xs[s] = _build_wrap(x, Lx)
-                ys[s] = _build_wrap(y, Ly)
-                zs[s] = _build_wrap(z, Lz)
-            else
-                xs[s] = force_coordinate(x, Lx)
-                ys[s] = force_coordinate(y, Ly)
-                zs[s] = force_coordinate(z, Lz)
-            end
-            qi = CHARGED ? q[i] : zero(T)
-            if F32S && !BUILD
-                c = ((s - Int32(1)) >> Int32(3)) + Int32(1)
-                kx = round((x - bcx_f[c] * Lx) * iLx)
-                ky = round((y - bcy_f[c] * Ly) * iLy)
-                kz = round((z - bcz_f[c] * Lz) * iLz)
-                posq[s] = (muladd(-kx, Lx, x), muladd(-ky, Ly, y), muladd(-kz, Lz, z), qi)
-            end
-            ty = typ[i]
-            qs[s] = qi
-            ts[s] = ty
-            if SEP
-                s6s[s] = s6t[ty]; s12s[s] = s12t[ty]
-            elseif DISPTAB
-                s6s[s] = s6t[ty]
-            elseif MIX   # per-particle σ (s6t holds σ by particle)
-                s6s[s] = s6t[i]
-            end
+            kx = round((x - bcx_f[c] * Lx) * iLx)
+            ky = round((y - bcy_f[c] * Ly) * iLy)
+            kz = round((z - bcz_f[c] * Lz) * iLz)
+            _stg_v4f32!(posq, s, (muladd(-kx, Lx, x), muladd(-ky, Ly, y), muladd(-kz, Lz, z),
+                                  CHARGED ? q[i] : 0.0f0))
         end
     end
     return
@@ -163,34 +135,30 @@ end
 # empty slots with NaN so IEEE-754 `r² < rc²` naturally skips padding without extra branches.
 function _pack_posq_f32_kernel!(posq, bcx_f, bcy_f, bcz_f, perm, rx, ry, rz, q,
                                 box::Union{NTuple{3,Float32},AbstractVector{Float32}},
-                                ::Val{CHARGED}) where {CHARGED}
-    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
-    iLx = inv(Lx); iLy = inv(Ly); iLz = inv(Lz)
+                                vc::Val{CHARGED}) where {CHARGED}
     s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    s > length(perm) && return
-    @inbounds begin
-        i = perm[s]
-        if i == Int32(0)
-            posq[s] = (NaN32, NaN32, NaN32, 0.0f0)
-        else
-            c = ((s - Int32(1)) >> Int32(3)) + Int32(1)
-            x = rx[i]; y = ry[i]; z = rz[i]
-            kx = round((x - bcx_f[c] * Lx) * iLx)
-            ky = round((y - bcy_f[c] * Ly) * iLy)
-            kz = round((z - bcz_f[c] * Lz) * iLz)
-            posq[s] = (muladd(-kx, Lx, x), muladd(-ky, Ly, y), muladd(-kz, Lz, z),
-                       CHARGED ? q[i] : 0.0f0)
-        end
-    end
+    _pack_posq_f32_body!(s, unsafe_trunc(Int32, length(perm)), posq, bcx_f, bcy_f, bcz_f, perm, rx, ry, rz, q, box, vc)
     return
 end
 
-# Coordinates-only pack for Float64 / non-F32-shift steps.
-function _pack_coords_only_kernel!(xs, ys, zs, qs, perm, rx, ry, rz, q,
-                                   box::Union{NTuple{3,T},AbstractVector{T}}, ::Val{CHARGED}) where {T,CHARGED}
-    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+function _pack_posq_f32_kernel!(posq, bcx_f, bcy_f, bcz_f, perm, rx, ry, rz, q,
+                                box::Union{NTuple{3,Float32},AbstractVector{Float32}},
+                                counts, vc::Val{CHARGED}) where {CHARGED}
     s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    s > length(perm) && return
+    n_live = min(unsafe_trunc(Int32, length(perm)), (@inbounds counts[CL_NS]) * Int32(SUPER))
+    _pack_posq_f32_body!(s, n_live, posq, bcx_f, bcy_f, bcz_f, perm, rx, ry, rz, q, box, vc)
+    return
+end
+
+# Coordinates-only pack for Float64 / non-F32-shift steps (capped to live super-clusters).
+function _pack_coords_only_kernel!(xs, ys, zs, qs, perm, rx, ry, rz, q,
+                                   box::Union{NTuple{3,T},AbstractVector{T}},
+                                   counts, ::Val{CHARGED}) where {T,CHARGED}
+    s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    n_live = min(unsafe_trunc(Int32, length(perm)), (@inbounds counts[CL_NS]) * Int32(SUPER))
+    s > n_live && return
+    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    perm = CUDA.Const(perm)
     @inbounds begin
         i = perm[s]
         if i == Int32(0)
@@ -209,24 +177,25 @@ end
 # Active-LJ-compacted slot packing kernels: map raw atom types `1..ntypes` through `typ_map`
 # (`0` for zero-LJ/padding, `1..n_act` for deduplicated active LJ types) into `ts`, while keeping
 # raw `ty` for `s6t`/`s12t` lookups.
-function _pack_static_compact_kernel!(qs, ts, s6s, s12s, perm, q, typ, s6t, s12t, typ_map,
+function _pack_static_compact_kernel!(qs, ts, s6s, s12s, perm, q, typ, s6t, s12t, typ_map, counts,
                                       ::Val{CHARGED}, ::Val{SEP}, ::Val{MIX}, ::Val{DISPTAB},
-                                      ::Val{MASK_ZLJ}) where {CHARGED,SEP,MIX,DISPTAB,MASK_ZLJ}
+                                      ::Val{MASK_ZLJ}, ::Val{WRITE_QS}) where {CHARGED,SEP,MIX,DISPTAB,MASK_ZLJ,WRITE_QS}
     s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    s > length(perm) && return
-    perm = CUDA.Const(perm); typ_map = CUDA.Const(typ_map)
+    n_live = min(unsafe_trunc(Int32, length(perm)), (@inbounds counts[CL_NS]) * Int32(SUPER))
+    s > n_live && return
+    perm = CUDA.Const(perm); typ_map = CUDA.Const(typ_map); typ = CUDA.Const(typ)
     T = eltype(qs)
     @inbounds begin
         i = perm[s]
         if i == Int32(0)
-            qs[s] = zero(T)
+            WRITE_QS && (qs[s] = zero(T))
             ts[s] = MASK_ZLJ ? Int32(0) : Int32(1)
             if SEP || MIX || DISPTAB
                 s6s[s] = zero(T); s12s[s] = zero(T)
             end
         else
             ty = typ[i]
-            qs[s] = CHARGED ? q[i] : zero(T)
+            WRITE_QS && (qs[s] = CHARGED ? q[i] : zero(T))
             ts[s] = MASK_ZLJ ? typ_map[ty] : ty
             if SEP
                 s6s[s] = s6t[ty]; s12s[s] = s12t[ty]
@@ -241,22 +210,23 @@ function _pack_static_compact_kernel!(qs, ts, s6s, s12s, perm, q, typ, s6t, s12t
 end
 
 function _pack_lj_compact_kernel!(xs, ys, zs, posq, bcx_f, bcy_f, bcz_f, qs, ts, s6s, s12s, perm, rx, ry, rz,
-                                  q, typ, s6t, s12t, typ_map, box::Union{NTuple{3,T},AbstractVector{T}},
+                                  q, typ, s6t, s12t, typ_map, box::Union{NTuple{3,T},AbstractVector{T}}, counts,
                                   ::Val{CHARGED}, ::Val{SEP}, ::Val{BUILD}, ::Val{MIX}, ::Val{DISPTAB},
                                   ::Val{F32S}, ::Val{MASK_ZLJ}) where {T,CHARGED,SEP,BUILD,MIX,DISPTAB,F32S,MASK_ZLJ}
+    s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    n_live = min(unsafe_trunc(Int32, length(perm)), (@inbounds counts[CL_NS]) * Int32(SUPER))
+    s > n_live && return
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
     iLx = F32S && !BUILD ? inv(Lx) : zero(T)
     iLy = F32S && !BUILD ? inv(Ly) : zero(T)
     iLz = F32S && !BUILD ? inv(Lz) : zero(T)
-    s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    s > length(perm) && return
-    perm = CUDA.Const(perm); typ_map = CUDA.Const(typ_map)
+    perm = CUDA.Const(perm); typ_map = CUDA.Const(typ_map); typ = CUDA.Const(typ)
     @inbounds begin
         i = perm[s]
         if i == Int32(0)
             xs[s] = T(NaN); ys[s] = T(NaN); zs[s] = T(NaN)
             if F32S && !BUILD
-                posq[s] = (T(NaN), T(NaN), T(NaN), zero(T))
+                _stg_v4f32!(posq, s, (NaN32, NaN32, NaN32, 0.0f0))
             end
             qs[s] = zero(T)
             ts[s] = MASK_ZLJ ? Int32(0) : Int32(1)
@@ -280,7 +250,7 @@ function _pack_lj_compact_kernel!(xs, ys, zs, posq, bcx_f, bcy_f, bcz_f, qs, ts,
                 kx = round((x - bcx_f[c] * Lx) * iLx)
                 ky = round((y - bcy_f[c] * Ly) * iLy)
                 kz = round((z - bcz_f[c] * Lz) * iLz)
-                posq[s] = (muladd(-kx, Lx, x), muladd(-ky, Ly, y), muladd(-kz, Lz, z), qi)
+                _stg_v4f32!(posq, s, (muladd(-kx, Lx, x), muladd(-ky, Ly, y), muladd(-kz, Lz, z), qi))
             end
             ty = typ[i]
             qs[s] = qi
@@ -299,53 +269,47 @@ end
 
 # ---------- slot force/energy/virial scatter & zeroing ----------
 
-# Slot buffers → storage order (overwriting the force slot), self energy, and
-# zeroing of the slot buffers for the next evaluation.
-# ADD: the slots already hold the mesh force and energy (a gather in set mode ran first).
-function _scatter_kernel!(fx, fy, fz, Epot, V, fc, Ec, Vc, perm, q, halfCself::T,
-                          ::Val{E}, ::Val{CHARGED}, ::Val{ADD},
-                          s6s, halfdself::T, ::Val{DISP}) where {T,E,CHARGED,ADD,DISP}
-    s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    s > length(perm) && return
+# Slot buffers → storage order (overwriting or adding to the force slot), self energy, and
+# zeroing of occupied slot buffers for the next evaluation. Capped to `counts[CL_NS] * SUPER`
+# and skips `i == 0` padding slots (pair kernels never accumulate into padding or dead slots).
+@inline function _scatter_body!(s::Int32, n_live::Int32, fx, fy, fz, Epot, V, fc, Ec, Vc, perm, q,
+                                halfCself::T, ::Val{E}, ::Val{CHARGED}, ::Val{ADD},
+                                s6s, halfdself::T, ::Val{DISP}) where {T,E,CHARGED,ADD,DISP}
+    s > n_live && return
     perm = CUDA.Const(perm)
     CHARGED && (q = CUDA.Const(q))
     DISP && (s6s = CUDA.Const(s6s))
     Z = eltype(fc)
     @inbounds begin
         i = perm[s]
-        if i != Int32(0)
-            if _fixed64_error(fc)
-                fxs = T(NaN); fys = T(NaN); fzs = T(NaN)
-            else
-                fxs = _read_force(fc, s, 1, T)
-                fys = _read_force(fc, s, 2, T)
-                fzs = _read_force(fc, s, 3, T)
-            end
-            if ADD
-                fx[i] += fxs; fy[i] += fys; fz[i] += fzs
-            else
-                fx[i] = fxs; fy[i] = fys; fz[i] = fzs
-            end
-            if E
-                ei = Ec[s]
-                if CHARGED
-                    qi = q[i]
-                    ei -= halfCself * qi * qi
-                end
-                if DISP   # the mesh's dispersion self-interaction −½ Φ₆(0) s6ᵢ² is removed here
-                    s6i = s6s[s]
-                    ei += T(halfdself) * s6i * s6i
-                end
-                Epot[i] = ADD ? Epot[i] + ei : ei
-                for k in 1:6
-                    V[i, k] = Vc[s, k]
-                end
-            end
+        i == Int32(0) && return
+        if _fixed64_error(fc)
+            fxs = T(NaN); fys = T(NaN); fzs = T(NaN)
+        else
+            fxs = _read_force(fc, s, 1, T)
+            fys = _read_force(fc, s, 2, T)
+            fzs = _read_force(fc, s, 3, T)
+        end
+        if ADD
+            fx[i] += fxs; fy[i] += fys; fz[i] += fzs
+        else
+            fx[i] = fxs; fy[i] = fys; fz[i] = fzs
         end
         fc[s, 1] = zero(Z); fc[s, 2] = zero(Z); fc[s, 3] = zero(Z)
         if E
+            ei = Ec[s]
+            if CHARGED
+                qi = q[i]
+                ei -= halfCself * qi * qi
+            end
+            if DISP   # the mesh's dispersion self-interaction −½ Φ₆(0) s6ᵢ² is removed here
+                s6i = s6s[s]
+                ei += T(halfdself) * s6i * s6i
+            end
+            Epot[i] = ADD ? Epot[i] + ei : ei
             Ec[s] = zero(T)
             for k in 1:6
+                V[i, k] = Vc[s, k]
                 Vc[s, k] = zero(T)
             end
         end
@@ -353,18 +317,38 @@ function _scatter_kernel!(fx, fy, fz, Epot, V, fc, Ec, Vc, perm, q, halfCself::T
     return
 end
 
-function _scatter_scalar_kernel!(fx, fy, fz, E_scalar, fc, perm, q, halfCself::T,
-                                 ::Val{CHARGED}, ::Val{ADD},
-                                 s6s, halfdself::T, ::Val{DISP}) where {T,CHARGED,ADD,DISP}
+function _scatter_kernel!(fx, fy, fz, Epot, V, fc, Ec, Vc, perm, q, halfCself::T,
+                          ve::Val{E}, vc::Val{CHARGED}, va::Val{ADD},
+                          s6s, halfdself::T, vd::Val{DISP}) where {T,E,CHARGED,ADD,DISP}
+    s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    n_live = _scatter_limit(fc, unsafe_trunc(Int32, length(perm)))
+    _scatter_body!(s, n_live, fx, fy, fz, Epot, V, fc, Ec, Vc, perm, q, halfCself, ve, vc, va, s6s, halfdself, vd)
+    return
+end
+
+function _scatter_kernel!(fx, fy, fz, Epot, V, fc, Ec, Vc, perm, q, halfCself::T,
+                          ve::Val{E}, vc::Val{CHARGED}, va::Val{ADD},
+                          s6s, halfdself::T, vd::Val{DISP}, counts) where {T,E,CHARGED,ADD,DISP}
+    s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    n_live = min(unsafe_trunc(Int32, length(perm)), (@inbounds counts[CL_NS]) * Int32(SUPER))
+    _scatter_body!(s, n_live, fx, fy, fz, Epot, V, fc, Ec, Vc, perm, q, halfCself, ve, vc, va, s6s, halfdself, vd)
+    return
+end
+
+@inline function _scatter_scalar_body!(n_live::Int32, fx, fy, fz, E_scalar, fc, perm, q, halfCself::T,
+                                       ::Val{CHARGED}, ::Val{ADD},
+                                       s6s, halfdself::T, ::Val{DISP}) where {T,CHARGED,ADD,DISP}
+    blk_base = (blockIdx().x - Int32(1)) * blockDim().x
+    blk_base >= n_live && return
     tid = threadIdx().x - Int32(1)
     lane = tid & Int32(31)
-    s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    s = blk_base + threadIdx().x
     perm = CUDA.Const(perm)
     CHARGED && (q = CUDA.Const(q))
     DISP && (s6s = CUDA.Const(s6s))
     Z = eltype(fc)
     self_acc = 0.0
-    @inbounds if s <= length(perm)
+    @inbounds if s <= n_live
         i = perm[s]
         if i != Int32(0)
             if _fixed64_error(fc)
@@ -379,6 +363,7 @@ function _scatter_scalar_kernel!(fx, fy, fz, E_scalar, fc, perm, q, halfCself::T
             else
                 fx[i] = fxs; fy[i] = fys; fz[i] = fzs
             end
+            fc[s, 1] = zero(Z); fc[s, 2] = zero(Z); fc[s, 3] = zero(Z)
             if CHARGED
                 qi = Float64(q[i])
                 self_acc -= Float64(halfCself) * qi * qi
@@ -388,11 +373,26 @@ function _scatter_scalar_kernel!(fx, fy, fz, E_scalar, fc, perm, q, halfCself::T
                 self_acc += Float64(halfdself) * s6i * s6i
             end
         end
-        fc[s, 1] = zero(Z); fc[s, 2] = zero(Z); fc[s, 3] = zero(Z)
     end
     if CHARGED || DISP
         s64 = _warp_sum_f64(self_acc)
         lane == Int32(0) && s64 != 0.0 && (Definitions.@red E_scalar[1] += s64)
     end
+    return
+end
+
+function _scatter_scalar_kernel!(fx, fy, fz, E_scalar, fc, perm, q, halfCself::T,
+                                 vc::Val{CHARGED}, va::Val{ADD},
+                                 s6s, halfdself::T, vd::Val{DISP}) where {T,CHARGED,ADD,DISP}
+    n_live = _scatter_limit(fc, unsafe_trunc(Int32, length(perm)))
+    _scatter_scalar_body!(n_live, fx, fy, fz, E_scalar, fc, perm, q, halfCself, vc, va, s6s, halfdself, vd)
+    return
+end
+
+function _scatter_scalar_kernel!(fx, fy, fz, E_scalar, fc, perm, q, halfCself::T,
+                                 vc::Val{CHARGED}, va::Val{ADD},
+                                 s6s, halfdself::T, vd::Val{DISP}, counts) where {T,CHARGED,ADD,DISP}
+    n_live = min(unsafe_trunc(Int32, length(perm)), (@inbounds counts[CL_NS]) * Int32(SUPER))
+    _scatter_scalar_body!(n_live, fx, fy, fz, E_scalar, fc, perm, q, halfCself, vc, va, s6s, halfdself, vd)
     return
 end

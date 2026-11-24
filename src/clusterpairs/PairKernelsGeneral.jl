@@ -116,6 +116,7 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
         elseif LJK == LJ_UNIFORM
             stb[tid + 1] = ts[a] != Int32(0) ? Int32(1) : Int32(0)
         end
+        ty_a_lb = Int32(0)
         if LJK == LJ_TABLE_SHARED
             k = tid + Int32(1)
             while k <= ntypes * ntypes
@@ -128,21 +129,18 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
                 k += Int32(SUPER)
             end
         elseif LJK == LJ_LB_SHARED
-            ty_a = ts[a]
-            if ty_a != Int32(0)
-                lia = ljp[ty_a]
-                sli[tid + 1] = (T(0.5) * lia[1], lia[2])
-            else
-                sli[tid + 1] = (zero(T), zero(T))
-            end
+            ty_a_lb = ts[a]
             k = tid + Int32(1)
             while k <= ntypes
-                lk = ljp[k]
-                slb[k] = (T(0.5) * lk[1], lk[2])
+                slb[k] = ljp[k]
                 k += Int32(SUPER)
             end
         end
         sync_threads()
+        if LJK == LJ_LB_SHARED
+            sli[tid + Int32(1)] = ty_a_lb != Int32(0) ? slb[ty_a_lb] : (zero(T), zero(T))
+            sync_threads()
+        end
         hx = T(0.5) * Lx; hy = T(0.5) * Ly; hz = T(0.5) * Lz
         Base.Cartesian.@nexprs 8 c -> (fxi_c = zero(T); fyi_c = zero(T); fzi_c = zero(T))
         wt = zero(T)   # VT: this thread's Σ f·r² (virial trace of its pairs)

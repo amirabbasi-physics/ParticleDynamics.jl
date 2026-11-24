@@ -6,31 +6,6 @@
 # eliminating the 1024-entry bitonic sort), coalesced scatter into CSR `cjo`, and
 # capacity-checked exclusive scan into `scio`.
 
-# Packs (bcx..bhz) into `bb_lo[1..2nc]` and (sbcx..sbhz) into `bb_hi[1..2ns]` as NTuple{4,Float32}
-# (2 LDG.128 per cluster instead of 6 scalar loads across 6 arrays), and zeroes `counts[CL_NE]`.
-function _pack_bbox_f32_kernel!(bb_lo, bb_hi, counts, bcx, bcy, bcz, bhx, bhy, bhz,
-                                sbcx, sbcy, sbcz, sbhx, sbhy, sbhz, nc::Int32, nsmax::Int32)
-    c = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    bcx_c = CUDA.Const(bcx); bcy_c = CUDA.Const(bcy); bcz_c = CUDA.Const(bcz)
-    bhx_c = CUDA.Const(bhx); bhy_c = CUDA.Const(bhy); bhz_c = CUDA.Const(bhz)
-    @inbounds begin
-        c == Int32(1) && (counts[CL_NE] = Int32(0))
-        if c <= nc
-            idx = (c - Int32(1)) * Int32(2) + Int32(1)
-            _stg_v4f32!(bb_lo, idx, (bcx_c[c], bcy_c[c], bcz_c[c], bhx_c[c]))
-            _stg_v4f32!(bb_lo, idx + Int32(1), (bhy_c[c], bhz_c[c], 0.0f0, 0.0f0))
-        end
-        if c <= nsmax
-            sbcx_c = CUDA.Const(sbcx); sbcy_c = CUDA.Const(sbcy); sbcz_c = CUDA.Const(sbcz)
-            sbhx_c = CUDA.Const(sbhx); sbhy_c = CUDA.Const(sbhy); sbhz_c = CUDA.Const(sbhz)
-            idx = (c - Int32(1)) * Int32(2) + Int32(1)
-            _stg_v4f32!(bb_hi, idx, (sbcx_c[c], sbcy_c[c], sbcz_c[c], sbhx_c[c]))
-            _stg_v4f32!(bb_hi, idx + Int32(1), (sbhy_c[c], sbhz_c[c], 0.0f0, 0.0f0))
-        end
-    end
-    return
-end
-
 @inline function _cj_bb_hit(cj::Int32, ci::Int32, i_ok::Bool,
                             ix::T, iy::T, iz::T, hix::T, hiy::T, hiz::T,
                             bb_lo, bcx_c, bcy_c, bcz_c, bhx_c, bhy_c, bhz_c,
@@ -598,16 +573,6 @@ function _build_search_excl_cjf!(L::ClusterPairList{T}, rx, ry, rz, exo, exj, ex
     th, bl = _launch1(N)
     rl2 = L.rlist^2
     packed = (T === Float32)
-    if packed
-        nc = Int32(CLUSTER * L.NSmax)
-        tp, bp = _launch1(nc)
-        @cuda threads=tp blocks=bp _pack_bbox_f32_kernel!(L.bb_lo, L.bb_hi, c,
-                                                          L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
-                                                          L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz,
-                                                          nc, Int32(L.NSmax))
-    else
-        @cuda threads=1 blocks=1 _fill_kernel!(view(c, CL_NE:CL_NE), Int32(0))
-    end
     bargs = (c, L.sc_col, L.col_sc_off, L.ncx, L.ncy, L.mx, L.my,
              L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
              L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz)
@@ -662,24 +627,17 @@ function build!(L::ClusterPairList{T}, rx, ry, rz; exo=nothing, exj=nothing, exs
     g = L.geom   # device box
     c = L.counts
     _build_bin_and_cols!(L, rx, ry, rz)
-    kfill!(L.perm, Int32(0))
-    @cuda threads=SUPER blocks=L.NSmax _cluster_assign_kernel!(L.perm, L.slot_of, L.border, L.sc_first, L.sc_n, c,
-                                                               rx, ry, rz, g)
+    packed = (T === Float32)
+    @cuda threads=SUPER blocks=L.NSmax _cluster_assign_pack_bbox_kernel!(
+        L.perm, L.slot_of, L.occ, L.xs, L.ys, L.zs,
+        L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
+        L.bcx_f, L.bcy_f, L.bcz_f,
+        L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz,
+        L.bb_lo, L.bb_hi,
+        L.border, L.sc_first, L.sc_n, c, rx, ry, rz, g, Val(packed))
     ts, bs = _launch1(L.nslot)
-    @cuda threads=ts blocks=bs _occupancy_kernel!(L.occ, L.perm)
     rank = scan!(L.scan_slot, L.occ)
-    @cuda threads=ts blocks=bs _order_kernel!(L.order, L.perm, rank)
-    d = L.dummy
-    @cuda threads=ts blocks=bs _pack_kernel!(L.xs, L.ys, L.zs, L.posq, L.bcx_f, L.bcy_f, L.bcz_f,
-                                             L.qs, L.ts, L.s6, L.s12, L.perm,
-                                             rx, ry, rz, d, L.ones, d, d, g, Val(false), Val(false),
-                                             Val(true), Val(false), Val(false), Val(false))
-    t4, b4 = _launch1(CLUSTER * L.NSmax)
-    @cuda threads=t4 blocks=b4 _bbox_kernel!(L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
-                                             L.bcx_f, L.bcy_f, L.bcz_f, L.xs, L.ys, L.zs, g)
-    t5, b5 = _launch1(L.NSmax, 128)
-    @cuda threads=t5 blocks=b5 _super_bbox_kernel!(L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz,
-                                                   L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz)
+    @cuda threads=ts blocks=bs _order_kernel!(L.order, L.perm, rank, c)
     _build_search_excl_cjf!(L, rx, ry, rz, exo, exj, exs, exlj, disp, coul, safe_pad)
     return L
 end
