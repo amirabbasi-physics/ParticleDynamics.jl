@@ -1,12 +1,11 @@
 module W2DirectPairsGPUChecks
-# Comprehensive GPU test suite for Wave 2 Direct-Space Pair Kernel & Zero-LJ Segregation:
+# Comprehensive GPU test suite for Wave 2 Direct-Space Pair Kernel:
 #   - `LJ_UNIFORM` detection & physics (plain, shifted, switches, LJPME, pure LJ, all-zero -> `LJ_NONE`)
-#   - Intra-`C_8` zero-LJ segregation (`ZERO_LJ_SEG[] = 1`) invariants (`0.000 nm` AABB invariance,
-#     `perm`/`slot_of` bijection, low-slot LJ packing, upper-`J_4` zero-LJ rate, force/energy parity)
+#   - Cluster assignment bijection (`perm`/`slot_of`), zero-LJ slot type masking (`ts[s] == 0`), and parity
 #   - Single-kernel `T128_reg` + exact inline `fast_mask`/`slow_mask` + SoA `fc`/`fc_i64` across
 #     all 7 `LJK` modes, exclusions & 1-4 scaling, `DISP` (diagonal `dc6` snap + non-geometric LB),
 #     `VDWMOD ∈ {0,1,2}`, `SAME_RC=false`, `COUL=false`, `sh_id == 27` wrap, `Val(:none)/:scalar/:full`,
-#     `trace=true`, `add=true`, `FAST_PAIR_BODY=false`, `:fixed64` bitwise determinism, `0 B` spill
+#     `trace=true`, `add=true`, `:fixed64` bitwise determinism, `0 B` spill
 #   - Dynamic hardware-general `_split_factor_128` / `_f32shift_maxregs` & multi-step DeviceEngine MD/NPT
 using Test, CUDA, ParticleDynamics, Random, LinearAlgebra
 
@@ -65,6 +64,25 @@ function _liquid_coords(n1::Int, a::Float64; seed::Int=41)
     return R, q, ex, L
 end
 
+function _eval_general_pair_ref!(eng::CP.ClusterPairEngine{T}, rx, ry, rz, q,
+                                 fx_r, fy_r, fz_r, Ep_r, V_r) where {T}
+    L = eng.list
+    rp2 = nextfloat(max(T(Float64(eng.rmax)^2), eng.lrc2u, eng.coul.rc2, eng.disp.rc2))
+    ljk_fb, ljp_fb, n_fb = CP._fallback_lj_args(eng)
+    cx, cy, cz = CP._use_f32_shift_active(eng) ? (L.posq, L.posq, L.posq) : (L.xs, L.ys, L.zs)
+    k = CP._split_factor(L.NSmax)
+    args = (CP._slot_forces(eng), eng.Ec, eng.Vc, cx, cy, cz, L.qs, L.ts, L.s6, L.s12,
+            L.sciw, L.cjw, L.m8w, L.xidw, L.masks, L.counts, L.geom,
+            ljp_fb, eng.lj_uniform, n_fb, eng.lrc2u, eng.irc6, eng.coul, eng.disp, eng.ljsw,
+            k, L.m8o, rp2, Val(k != Int32(1)), Val(ljk_fb), Val(eng.lj_excluded), Val(eng.coulomb),
+            Val(true), Val(eng.irc6 != zero(T)), Val(false), eng.vtrace, Val(false),
+            Val(eng.dispersion), Val(eng.same_rc))
+    @cuda threads=CP.SUPER blocks=(L.NSmax * Int(k)) CP._cluster_pair_kernel!(args...)
+    CP.enqueue_scatter!(eng, rx, ry, rz, q, fx_r, fy_r, fz_r, Ep_r, V_r, true)
+    CUDA.synchronize()
+    return nothing
+end
+
 function _eval_direct_modes(eng::CP.ClusterPairEngine{Float32}, rx, ry, rz, q, typ, box;
                             check_scalar::Bool=true, check_trace::Bool=true, check_add::Bool=false)
     N = length(rx)
@@ -81,16 +99,8 @@ function _eval_direct_modes(eng::CP.ClusterPairEngine{Float32}, rx, ry, rz, q, t
     eng.list.prune_pending = false
     CUDA.synchronize()
 
-    # Reference via fallback `_cluster_pair_kernel!` (`CP4E_OPT[] = false`).
-    old_opt = CP.CP4E_OPT[]
-    try
-        CP.CP4E_OPT[] = false
-        CP.enqueue_pairs!(eng, true, Val(false))
-        CP.enqueue_scatter!(eng, rx, ry, rz, q, fx_r, fy_r, fz_r, Ep_r, V_r, true)
-        CUDA.synchronize()
-    finally
-        CP.CP4E_OPT[] = old_opt
-    end
+    # Reference via general `_cluster_pair_kernel!`.
+    _eval_general_pair_ref!(eng, rx, ry, rz, q, fx_r, fy_r, fz_r, Ep_r, V_r)
 
     # Optimized `T128_reg` `Val(:none)`
     fill!(eng.vtrace, 0.0)
@@ -143,19 +153,8 @@ function _eval_direct_modes(eng::CP.ClusterPairEngine{Float32}, rx, ry, rz, q, t
     )
 end
 
-@testset "Wave 2 Direct-Space Pair Kernel & Zero-LJ Segregation" verbose=true begin
-    old_cm = CP.CELL_MATRIX[]
-    old_seg = CP.ZERO_LJ_SEG[]
-    old_opt = CP.CP4E_OPT[]
-    old_fast = CP.FAST_PAIR_BODY[]
-    old_lb = CP.LB_SHARED[]
+@testset "Wave 2 Direct-Space Pair Kernel" verbose=true begin
     try
-        CP.CELL_MATRIX[] = false
-        CP.ZERO_LJ_SEG[] = 1
-        CP.CP4E_OPT[] = true
-        CP.FAST_PAIR_BODY[] = true
-        CP.LB_SHARED[] = true
-
         @testset "Hardware-general helpers" begin
             mr = CP._f32shift_maxregs()
             @test 1 <= mr <= 72
@@ -213,7 +212,7 @@ end
             @test eng_2.ljk != CP.LJ_UNIFORM
         end
 
-        @testset "Intra-C8 Zero-LJ Segregation (0.000 nm AABB & invariants)" begin
+        @testset "Cluster Assignment Bijection, Zero-LJ Slot Masking & Water Parity" begin
             L = (3.6, 3.6, 3.6)
             R, q, ty, ex, _ = _water_coords(512, L; seed=17)
             N = size(R, 2)
@@ -227,95 +226,47 @@ end
             tab = CP.lj_type_table([0.315061 0.0; 0.0 0.0], [0.636386 0.0; 0.0 0.0], [0.9 0.0; 0.0 0.0]; T=Float32)
             exc_rows = ESX._exception_rows(Float32, N, ex)
 
-            eng0 = CP.ClusterPairEngine(Float32, N, L; lj=(table=tab, ntypes=2), coulomb=cp, rmax=0.9, skin=0.2,
-                                        exceptions=exc_rows, force_accumulation=:fixed64, typ=tyg)
-            eng1 = CP.ClusterPairEngine(Float32, N, L; lj=(table=tab, ntypes=2), coulomb=cp, rmax=0.9, skin=0.2,
-                                        exceptions=exc_rows, force_accumulation=:fixed64, typ=tyg)
-
-            CP.ZERO_LJ_SEG[] = 0
-            CP.update_list!(eng0, rx, ry, rz, qg, tyg, L)
-            CP.ZERO_LJ_SEG[] = 1
-            CP.update_list!(eng1, rx, ry, rz, qg, tyg, L)
+            eng = CP.ClusterPairEngine(Float32, N, L; lj=(table=tab, ntypes=2), coulomb=cp, rmax=0.9, skin=0.2,
+                                       exceptions=exc_rows, force_accumulation=:fixed64, typ=tyg)
+            CP.update_list!(eng, rx, ry, rz, qg, tyg, L)
             CUDA.synchronize()
 
-            L0, L1 = eng0.list, eng1.list
-            ns0 = Int(Array(L0.counts)[CP.CL_NS]); ns1 = Int(Array(L1.counts)[CP.CL_NS])
-            @test ns0 == ns1 && ns1 > 0
-            nc = 8 * ns1
+            L0 = eng.list
+            ns = Int(Array(L0.counts)[CP.CL_NS])
+            @test ns > 0
+            nc = 8 * ns
 
-            # Exact 0.000 nm C8 membership & AABB invariance: compare `_cluster_assign_kernel!`
-            # vs `_cluster_assign_lj_kernel!` on the identical input `L1.border`/`sc_first`/`sc_n`
-            # (independent of `_bin_scatter_kernel!` atomic z-bin order).
-            perm_noseg = CUDA.zeros(Int32, L1.nslot)
-            sof_noseg  = CUDA.zeros(Int32, N)
-            @cuda threads=CP.SUPER blocks=L1.NSmax CP._cluster_assign_kernel!(
-                perm_noseg, sof_noseg, L1.border, L1.sc_first, L1.sc_n, L1.counts, rx, ry, rz, L1.geom)
-            CUDA.synchronize()
-            perm0_same = Array(perm_noseg); perm1 = Array(L1.perm)
-            for c in 0:(nc - 1)
-                base = 8 * c
-                a0 = sort!(filter(!iszero, perm0_same[(base + 1):(base + 8)]))
-                a1 = sort!(filter(!iszero, perm1[(base + 1):(base + 8)]))
-                @test a0 == a1   # exact identical C8 membership -> 0.000 nm AABB inflation!
-            end
-
-            # Bijection & intra-C8 low-slot LJ / high-slot zero-LJ packing & ts[s] == 0
-            sof1 = Array(L1.slot_of); ts1 = Array(L1.ts)
+            # Bijection between perm and slot_of, plus zero-LJ & padding slot masking in ts
+            perm = Array(L0.perm); sof = Array(L0.slot_of); ts = Array(L0.ts)
+            tmap = Array(eng.typ_map)
             seen = falses(N)
             for i in 1:N
-                s = sof1[i]
-                @test 0 <= s < length(perm1)
-                @test perm1[s + 1] == i
+                s = sof[i]
+                @test 0 <= s < length(perm)
+                @test perm[s + 1] == i
                 seen[i] = true
             end
             @test all(seen)
-
-            upper_zlj_0 = 0; upper_zlj_1 = 0; non_empty_c = 0
-            ts0 = Array(L0.ts)
-            for c in 0:(nc - 1)
-                base = 8 * c
-                any_occ = any(perm1[base + k] != 0 for k in 1:8)
-                any_occ || continue
-                non_empty_c += 1
-                seen_zero = false
-                for k in 1:8
-                    s = base + k
-                    p = perm1[s]
-                    if p == 0
-                        @test ts1[s] == Int32(0)
-                        seen_zero = true
-                    else
-                        is_lj = (ty[p] == Int32(1))
-                        @test ts1[s] == (is_lj ? ty[p] : Int32(0))
-                        if is_lj
-                            @test !seen_zero   # LJ atoms strictly precede zero-LJ/padding slots!
-                        else
-                            seen_zero = true
-                        end
-                    end
+            for c in 0:(nc - 1), k in 1:8
+                s = 8 * c + k
+                p = perm[s]
+                if p == 0
+                    @test ts[s] == Int32(0)
+                else
+                    @test ts[s] == tmap[ty[p]]
+                    @test (ty[p] == Int32(1)) ? (ts[s] != Int32(0)) : (ts[s] == Int32(0))
                 end
-                all(ts0[base + k] == Int32(0) for k in 5:8) && (upper_zlj_0 += 1)
-                all(ts1[base + k] == Int32(0) for k in 5:8) && (upper_zlj_1 += 1)
             end
-            @test upper_zlj_1 / non_empty_c > 0.90
-            @test upper_zlj_1 > upper_zlj_0
 
-            # Force & energy parity between SEG=0 and SEG=1
-            fx0 = CUDA.zeros(Float32, N); fy0 = CUDA.zeros(Float32, N); fz0 = CUDA.zeros(Float32, N)
-            fx1 = CUDA.zeros(Float32, N); fy1 = CUDA.zeros(Float32, N); fz1 = CUDA.zeros(Float32, N)
-            Ep0 = CUDA.zeros(Float32, N); V0 = CUDA.zeros(Float32, N, 6)
-            Ep1 = CUDA.zeros(Float32, N); V1 = CUDA.zeros(Float32, N, 6)
-            CP.enqueue_prune!(eng0, rx, ry, rz; mark=true); eng0.list.prune_pending = false
-            CP.enqueue_prune!(eng1, rx, ry, rz; mark=true); eng1.list.prune_pending = false
-            CP.enqueue_pairs!(eng0, Val(:scalar), Val(false))
-            CP.enqueue_scatter!(eng0, rx, ry, rz, qg, fx0, fy0, fz0, Ep0, V0, Val(:scalar))
-            CP.enqueue_pairs!(eng1, Val(:scalar), Val(false))
-            CP.enqueue_scatter!(eng1, rx, ry, rz, qg, fx1, fy1, fz1, Ep1, V1, Val(:scalar))
-            CUDA.synchronize()
-            F0 = vcat(Float64.(Array(fx0))', Float64.(Array(fy0))', Float64.(Array(fz0))')
-            F1 = vcat(Float64.(Array(fx1))', Float64.(Array(fy1))', Float64.(Array(fz1))')
-            @test relF(F1, F0) < 1e-6
-            @test abs(Array(eng1.E_scalar)[1] - Array(eng0.E_scalar)[1]) / abs(Array(eng0.E_scalar)[1]) < 1e-6
+            # Force, scalar energy, full energy & trace virial parity vs general kernel
+            res = _eval_direct_modes(eng, rx, ry, rz, qg, tyg, L; check_add=true)
+            @test res.dF_none < 2e-6
+            @test res.dF_scal < 2e-6
+            @test res.dF_full < 2e-6
+            @test res.dE_scal < 2e-6
+            @test res.dE_full < 2e-6
+            @test res.dV_tr   < 2e-5
+            @test res.add_err < 1e-6
         end
 
         @testset "All 7 LJK modes, DISP, VDWMOD, exclusions, sh_id==27 wrap, determinism & 0B spill" begin
@@ -358,17 +309,13 @@ end
                 @test res.dE_scal < 2e-6
                 @test res.dV_tr   < 2e-5
             end
-            # SAME_RC=false + FAST_PAIR_BODY=false
+            # SAME_RC=false
             tab_u_s = CP.lj_type_table([0.315061 0.0; 0.0 0.0], [0.636386 0.0; 0.0 0.0], [0.80 0.0; 0.0 0.0]; T=Float32)
             eng_src = CP.ClusterPairEngine(Float32, N, L; lj=(table=tab_u_s, ntypes=2), coulomb=cp, rmax=rc, skin=0.2,
                                            exceptions=exc_w, force_accumulation=:fixed64, typ=tyg_w)
             @test eng_src.same_rc == false
             res_src = _eval_direct_modes(eng_src, rx, ry, rz, qg, tyg_w, L)
             @test res_src.dF_none < 2e-6 && res_src.dF_scal < 2e-6 && res_src.dE_scal < 2e-6
-            CP.FAST_PAIR_BODY[] = false
-            res_nf = _eval_direct_modes(eng_src, rx, ry, rz, qg, tyg_w, L)
-            CP.FAST_PAIR_BODY[] = true
-            @test res_nf.dF_none < 2e-6 && res_nf.dF_scal < 2e-6 && res_nf.dE_scal < 2e-6
 
             # Well-separated liquid coordinates (`r_min >= 0.30 nm`) for multi-type LJ modes
             R_liq, q_liq, ex_liq, L_liq = _liquid_coords(10, 0.38; seed=29)
@@ -413,18 +360,25 @@ end
                 res = _eval_direct_modes(eng, rx, ry, rz, qg, tyg4, L)
                 @test res.dF_none < 2e-6 && res.dF_scal < 2e-6 && res.dE_scal < 2e-6 && res.dV_tr < 2e-5
 
-                # Verify 0 B local memory spill on Val(:none) for LJ_TABLE_SHARED (both plain & LJPME DISP)!
+                # Verify 0 B local memory spill on Val(:none) for LJ_TABLE_SHARED (fast & v3, plain & LJPME DISP)!
                 L_e = eng.list
                 ks = Int(CP._split_factor_128(L_e.NSmax))
                 rp2 = nextfloat(max(Float32(Float64(eng.rmax)^2), eng.lrc2u, eng.coul.rc2, eng.disp.rc2))
-                kargs = (CP._slot_forces(eng), eng.E_scalar, L_e.posq, L_e.ts, L_e.s6, L_e.s12,
-                         L_e.sciw, L_e.cjw, L_e.m8w, L_e.xidw, L_e.masks, L_e.counts, L_e.geom,
-                         eng.ljp, eng.s6t, eng.lj_uniform, eng.ntypes, eng.lrc2u, eng.irc6,
-                         eng.coul, eng.disp, eng.ljsw, Int32(trailing_zeros(ks)), rp2,
-                         Val(eng.ljk), Val(eng.lj_excluded), Val(eng.coulomb), Val(eng.irc6 != 0.0f0),
-                         eng.vtrace, Val(false), Val(eng.dispersion), Val(eng.same_rc), Val(true), Val(:none))
-                kobj = @cuda launch=false maxregs=CP._f32shift_maxregs() CP._cluster_pair_kernel_f32shift!(kargs...)
-                @test CUDA.memory(kobj).local == 0
+                kargs_fast = (CP._slot_forces(eng), L_e.posq, L_e.ts, L_e.s6,
+                              L_e.sciw, L_e.cjw, L_e.m8w, L_e.xidw, L_e.masks, L_e.counts, L_e.geom,
+                              eng.ljp2_act, eng.s6t_act, eng.lj_uniform, eng.n_act,
+                              eng.coul, eng.disp, Int32(trailing_zeros(ks)), rp2,
+                              Val(eng.ljk_act), Val(eng.lj_excluded), Val(eng.dispersion), Val(256))
+                kobj_fast = @cuda launch=false maxregs=CP._f32shift_maxregs() CP._cluster_pair_kernel_f32shift_fast!(kargs_fast...)
+                @test CUDA.memory(kobj_fast).local == 0
+                kargs_v3 = (CP._slot_forces(eng), eng.E_scalar, L_e.posq, L_e.ts, L_e.s6, L_e.s12,
+                            L_e.sciw, L_e.cjw, L_e.m8w, L_e.xidw, L_e.masks, L_e.counts, L_e.geom,
+                            eng.ljp_act, eng.ljp2_act, eng.s6t_act, eng.lj_uniform, eng.n_act, eng.lrc2u, eng.irc6,
+                            eng.coul, eng.disp, eng.ljsw, Int32(trailing_zeros(ks)), rp2,
+                            Val(eng.ljk_act), Val(eng.lj_excluded), Val(eng.coulomb), Val(eng.irc6 != 0.0f0),
+                            eng.vtrace, Val(false), Val(eng.dispersion), Val(eng.same_rc), Val(:none), Val(256))
+                kobj_v3 = @cuda launch=false maxregs=CP._f32shift_maxregs() CP._cluster_pair_kernel_f32shift_v3!(kargs_v3...)
+                @test CUDA.memory(kobj_v3).local == 0
             end
 
             # 5. LJ_LB_SHARED (`ntypes = 20` > 16, exact LB) & 6. LJ_TABLE_GLOBAL (`ntypes = 20`, non-LB)
@@ -518,7 +472,7 @@ end
                 @test Array(fz_d0) == ref_z
             end
 
-            # 10. Verify 0 B local spill on LJ_UNIFORM (plain & DISP)
+            # 10. Verify 0 B local spill on LJ_UNIFORM (fast & v3, plain & DISP)
             for disp_arg in (nothing, dp)
                 eng_sp = CP.ClusterPairEngine(Float32, N, L; lj=(table=tab_u, ntypes=2), coulomb=cp,
                                               dispersion=disp_arg, rmax=rc, skin=0.2,
@@ -527,14 +481,21 @@ end
                 L_e = eng_sp.list
                 ks = Int(CP._split_factor_128(L_e.NSmax))
                 rp2 = nextfloat(max(Float32(Float64(eng_sp.rmax)^2), eng_sp.lrc2u, eng_sp.coul.rc2, eng_sp.disp.rc2))
-                kargs = (CP._slot_forces(eng_sp), eng_sp.E_scalar, L_e.posq, L_e.ts, L_e.s6, L_e.s12,
-                         L_e.sciw, L_e.cjw, L_e.m8w, L_e.xidw, L_e.masks, L_e.counts, L_e.geom,
-                         eng_sp.ljp, eng_sp.s6t, eng_sp.lj_uniform, eng_sp.ntypes, eng_sp.lrc2u, eng_sp.irc6,
-                         eng_sp.coul, eng_sp.disp, eng_sp.ljsw, Int32(trailing_zeros(ks)), rp2,
-                         Val(eng_sp.ljk), Val(eng_sp.lj_excluded), Val(eng_sp.coulomb), Val(eng_sp.irc6 != 0.0f0),
-                         eng_sp.vtrace, Val(false), Val(eng_sp.dispersion), Val(eng_sp.same_rc), Val(true), Val(:none))
-                kobj = @cuda launch=false maxregs=CP._f32shift_maxregs() CP._cluster_pair_kernel_f32shift!(kargs...)
-                @test CUDA.memory(kobj).local == 0
+                kargs_fast = (CP._slot_forces(eng_sp), L_e.posq, L_e.ts, L_e.s6,
+                              L_e.sciw, L_e.cjw, L_e.m8w, L_e.xidw, L_e.masks, L_e.counts, L_e.geom,
+                              eng_sp.ljp2_act, eng_sp.s6t_act, eng_sp.lj_uniform, eng_sp.ntypes,
+                              eng_sp.coul, eng_sp.disp, Int32(trailing_zeros(ks)), rp2,
+                              Val(eng_sp.ljk_act), Val(eng_sp.lj_excluded), Val(eng_sp.dispersion), Val(256))
+                kobj_fast = @cuda launch=false maxregs=CP._f32shift_maxregs() CP._cluster_pair_kernel_f32shift_fast!(kargs_fast...)
+                @test CUDA.memory(kobj_fast).local == 0
+                kargs_v3 = (CP._slot_forces(eng_sp), eng_sp.E_scalar, L_e.posq, L_e.ts, L_e.s6, L_e.s12,
+                            L_e.sciw, L_e.cjw, L_e.m8w, L_e.xidw, L_e.masks, L_e.counts, L_e.geom,
+                            eng_sp.ljp, eng_sp.ljp2_act, eng_sp.s6t_act, eng_sp.lj_uniform, eng_sp.ntypes, eng_sp.lrc2u, eng_sp.irc6,
+                            eng_sp.coul, eng_sp.disp, eng_sp.ljsw, Int32(trailing_zeros(ks)), rp2,
+                            Val(eng_sp.ljk_act), Val(eng_sp.lj_excluded), Val(eng_sp.coulomb), Val(eng_sp.irc6 != 0.0f0),
+                            eng_sp.vtrace, Val(false), Val(eng_sp.dispersion), Val(eng_sp.same_rc), Val(:none), Val(256))
+                kobj_v3 = @cuda launch=false maxregs=CP._f32shift_maxregs() CP._cluster_pair_kernel_f32shift_v3!(kargs_v3...)
+                @test CUDA.memory(kobj_v3).local == 0
             end
         end
 
@@ -594,11 +555,6 @@ end
         end
     finally
         CUDA.device_synchronize()
-        CP.CELL_MATRIX[] = old_cm
-        CP.ZERO_LJ_SEG[] = old_seg
-        CP.CP4E_OPT[] = old_opt
-        CP.FAST_PAIR_BODY[] = old_fast
-        CP.LB_SHARED[] = old_lb
     end
 end
 

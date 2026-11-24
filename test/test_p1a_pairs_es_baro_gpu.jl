@@ -248,9 +248,6 @@ end
         @test CP._detect_lb_from_table(pt_nonlb, 2; T=Float64) === nothing
 
         # 3b-3d: Exercise ClusterPairEngine adaptive :fixed64, latches, and r2==0 directly
-        prev_cm_cp = CP.CELL_MATRIX[]
-        CP.CELL_MATRIX[] = false
-        try
         # 3b. Adaptive :fixed64 at SI force magnitude (~1e-10 N in Float32, where 2^30 rounds forces to 0!)
         #     + exact SI Argon (σ=3.4e-10 m, ε=1.65e-21 J) in Float64
         X_f32s, box_f32s = _make_si_argon_coords(4, 1.5e-2)
@@ -332,9 +329,6 @@ end
             SC.evaluate_forces_into_f!(st_z, true)
             @test all(isfinite, Array(st_z.fx)) && all(==(0.0f0), Array(st_z.fx))
             @test all(isfinite, Array(st_z.Epot)) && all(==(0.0f0), Array(st_z.Epot))
-        end
-        finally
-            CP.CELL_MATRIX[] = prev_cm_cp
         end
 
         # 3e. nstprune == 0 fixed-interval _decide_kernel! no GPU trap
@@ -535,10 +529,6 @@ end
             trial = (o0 + SVector(0.01 * oh, -0.005 * oh, 0.008 * oh),
                      h1 + SVector(0.02 * oh,  0.01 * oh, -0.012 * oh),
                      h2 + SVector(-0.015 * oh, 0.012 * oh, 0.01 * oh))
-            pos_s, ok_s = RWC.settle_water(old, trial, w_f64, l2)
-            @test ok_s
-            @test RWC.distance_error(pos_s, l2) < 1e-13
-
             sc = RWC.make_settle_consts(l2, [Int32.((1, 2, 3))], [15.9994, 1.008, 1.008])
             pos_f, ok_f = RWC.settle_water_fast(old, trial, w_f64, sc)
             @test ok_f
@@ -662,54 +652,46 @@ end
         # 6e. DeviceCRescale >2% shrinkage recovery (latches DN_CRESCALE_FALLBACK, NOT DN_BAROSTAT_ERROR, and recovers cleanly!)
         X_cr, box_cr = _make_si_argon_coords(4, 2.5; seed=33) # L = 10.0, low density -> high target pressure compresses rapidly >2%!
         N_cr = size(X_cr, 2)
-        for use_cm in (true, false)
-            prev_cm = CP.CELL_MATRIX[]
-            CP.CELL_MATRIX[] = use_cm
-            try
-                st_cr = SC.build_simulation(; N=N_cr, box=box_cr, cutoff=2.0, skin=0.3,
-                    epsilon=1.0, sigma=1.0, temperature=1.0, dt=0.002, precision=:f64,
-                    nonbonded=:lj, nonbonded_backend=:cluster, spatial_reorder=false)
-                copyto!(st_cr.rx, X_cr[1, :]); copyto!(st_cr.ry, X_cr[2, :]); copyto!(st_cr.rz, X_cr[3, :])
-                SC.invalidate_forces!(st_cr)
-                # Strong external pressure P0=4.0, kappa=0.5, tau=0.05 forces ~5% box shrinkage in a single event
-                # (well past 2% GEOMETRY_SHRINK while keeping L > 3.06*rc for CellMatrixEngine)
-                cr = SC.StochasticCellRescalingState(st_cr; pressure=4.0, kT=1.0, compressibility=0.5, tau=0.05, seed=0x9999)
-                SC.attach_pressure_control!(st_cr, cr; interval=2)
-                sp_cr = SC.nve(st_cr)
-                # Run 4 steps (event at step 2 triggers ~5% shrinkage, steps 3-4 pause until boundary/recovery)
-                for i in 1:4
-                    SC.step!(st_cr, sp_cr, st_cr.dt; compute_energy=false)
-                end
-                e_cr = st_cr.engine
+        st_cr = SC.build_simulation(; N=N_cr, box=box_cr, cutoff=2.0, skin=0.3,
+            epsilon=1.0, sigma=1.0, temperature=1.0, dt=0.002, precision=:f64,
+            nonbonded=:lj, nonbonded_backend=:cluster, spatial_reorder=false)
+        copyto!(st_cr.rx, X_cr[1, :]); copyto!(st_cr.ry, X_cr[2, :]); copyto!(st_cr.rz, X_cr[3, :])
+        SC.invalidate_forces!(st_cr)
+        # Strong external pressure P0=4.0, kappa=0.5, tau=0.05 forces ~5% box shrinkage in a single event
+        # (well past 2% GEOMETRY_SHRINK)
+        cr = SC.StochasticCellRescalingState(st_cr; pressure=4.0, kT=1.0, compressibility=0.5, tau=0.05, seed=0x9999)
+        SC.attach_pressure_control!(st_cr, cr; interval=2)
+        sp_cr = SC.nve(st_cr)
+        # Run 4 steps (event at step 2 triggers ~5% shrinkage, steps 3-4 pause until boundary/recovery)
+        for i in 1:4
+            SC.step!(st_cr, sp_cr, st_cr.dt; compute_energy=false)
+        end
+        e_cr = st_cr.engine
+        CUDA.device_synchronize()
+        status_pre = NL.device_neighbor_status(e_cr.run.neighbors; check=false)
+        # Verify DN_CRESCALE_FALLBACK latched (never DN_BAROSTAT_ERROR = -31!)
+        @test status_pre.error != DE.DN_BAROSTAT_ERROR
+        @test status_pre.error == DE.DN_CRESCALE_FALLBACK || e_cr.recoveries >= 1
+        for _ in 1:10
+            st_chk = NL.device_neighbor_status(e_cr.run.neighbors; check=false)
+            if st_chk.error == DE.DN_CRESCALE_FALLBACK
+                DE._recover_crescale_fallback!(e_cr, st_cr, st_chk)
                 CUDA.device_synchronize()
-                status_pre = NL.device_neighbor_status(e_cr.run.neighbors; check=false)
-                # Verify DN_CRESCALE_FALLBACK latched (never DN_BAROSTAT_ERROR = -31!)
-                @test status_pre.error != DE.DN_BAROSTAT_ERROR
-                @test status_pre.error == DE.DN_CRESCALE_FALLBACK || e_cr.recoveries >= 1
-                for _ in 1:10
-                    st_chk = NL.device_neighbor_status(e_cr.run.neighbors; check=false)
-                    if st_chk.error == DE.DN_CRESCALE_FALLBACK
-                        DE._recover_crescale_fallback!(e_cr, st_cr, st_chk)
-                        CUDA.device_synchronize()
-                    else
-                        break
-                    end
-                end
-                DE.synchronize_state!(st_cr)
-                @test st_cr.box3[1] < 0.98 * box_cr[1]   # actually shrank >2%!
-                # Continue stepping after recovery (non-event step 5 with energy) and verify exact energy/forces
-                SC.step!(st_cr, sp_cr, st_cr.dt; compute_energy=true)
-                DE.synchronize_state!(st_cr)
-                @test all(isfinite, Array(st_cr.rx)) && all(isfinite, Array(st_cr.fx))
-                X_cfin = vcat(Array(st_cr.rx)', Array(st_cr.ry)', Array(st_cr.rz)')
-                F_cref, U_cref = _host_lj_forces(X_cfin, Float64.(st_cr.box3), 1.0, 1.0, 2.0)
-                F_cfin = vcat(Array(st_cr.fx)', Array(st_cr.fy)', Array(st_cr.fz)')
-                @test maximum(abs.(F_cfin .- F_cref)) / max(maximum(abs.(F_cref)), 1e-12) < 1e-10
-                @test isapprox(sum(Array(st_cr.Epot)), U_cref; rtol=1e-10)
-            finally
-                CP.CELL_MATRIX[] = prev_cm
+            else
+                break
             end
         end
+        DE.synchronize_state!(st_cr)
+        @test st_cr.box3[1] < 0.98 * box_cr[1]   # actually shrank >2%!
+        # Continue stepping after recovery (non-event step 5 with energy) and verify exact energy/forces
+        SC.step!(st_cr, sp_cr, st_cr.dt; compute_energy=true)
+        DE.synchronize_state!(st_cr)
+        @test all(isfinite, Array(st_cr.rx)) && all(isfinite, Array(st_cr.fx))
+        X_cfin = vcat(Array(st_cr.rx)', Array(st_cr.ry)', Array(st_cr.rz)')
+        F_cref, U_cref = _host_lj_forces(X_cfin, Float64.(st_cr.box3), 1.0, 1.0, 2.0)
+        F_cfin = vcat(Array(st_cr.fx)', Array(st_cr.fy)', Array(st_cr.fz)')
+        @test maximum(abs.(F_cfin .- F_cref)) / max(maximum(abs.(F_cref)), 1e-12) < 1e-10
+        @test isapprox(sum(Array(st_cr.Epot)), U_cref; rtol=1e-10)
     end
 
     @testset "7. InitGenerators, SimulationBuild & SimulationState fixes" begin

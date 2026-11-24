@@ -6,7 +6,7 @@ module W3DirectPairsGPUChecks
 #     clean fallback to `LJ_LB_SHARED` / `LJ_TABLE_GLOBAL` for `n_act > 32`
 #   - `_cluster_pair_kernel_f32shift_v3!` (LPT grid `(ks, NS)`, `LDG.128`/`LDG.64`, `i_lj_bits`,
 #     alternating `wj`, `0 B` local memory spill across all hot tiers & plain/LJPME/scalar/trace)
-#   - All 7 `LJK` modes, `COUL=false`, `SAME_RC=false`, `FAST_PAIR_BODY=false`, `VDWMOD ∈ {0,1,2}`,
+#   - All 7 `LJK` modes, `COUL=false`, `SAME_RC=false`, `VDWMOD ∈ {0,1,2}`,
 #     `sh_id == 27` periodic wrap, `add=true`, `:float32` & `:fixed64` bitwise determinism
 #   - Optimized `_scatter_kernel!` / `_scatter_scalar_kernel!` and dead `_lj_restore_kernel!` skip
 #   - Multi-step DeviceEngine MD (NVT + NPT) with `n_act = 20` (`CAP=400`) in Float32 & Float64
@@ -53,6 +53,25 @@ function _build_lb_table(n_act::Int, n_zero::Int, rc::Float64; nbfix::Bool=false
     return tab, sig, eps, rcm, nt
 end
 
+function _eval_general_pair_ref!(eng::CP.ClusterPairEngine{T}, rx, ry, rz, q,
+                                 fx_r, fy_r, fz_r, Ep_r, V_r) where {T}
+    L = eng.list
+    rp2 = nextfloat(max(T(Float64(eng.rmax)^2), eng.lrc2u, eng.coul.rc2, eng.disp.rc2))
+    ljk_fb, ljp_fb, n_fb = CP._fallback_lj_args(eng)
+    cx, cy, cz = CP._use_f32_shift_active(eng) ? (L.posq, L.posq, L.posq) : (L.xs, L.ys, L.zs)
+    k = CP._split_factor(L.NSmax)
+    args = (CP._slot_forces(eng), eng.Ec, eng.Vc, cx, cy, cz, L.qs, L.ts, L.s6, L.s12,
+            L.sciw, L.cjw, L.m8w, L.xidw, L.masks, L.counts, L.geom,
+            ljp_fb, eng.lj_uniform, n_fb, eng.lrc2u, eng.irc6, eng.coul, eng.disp, eng.ljsw,
+            k, L.m8o, rp2, Val(k != Int32(1)), Val(ljk_fb), Val(eng.lj_excluded), Val(eng.coulomb),
+            Val(true), Val(eng.irc6 != zero(T)), Val(false), eng.vtrace, Val(false),
+            Val(eng.dispersion), Val(eng.same_rc))
+    @cuda threads=CP.SUPER blocks=(L.NSmax * Int(k)) CP._cluster_pair_kernel!(args...)
+    CP.enqueue_scatter!(eng, rx, ry, rz, q, fx_r, fy_r, fz_r, Ep_r, V_r, true)
+    CUDA.synchronize()
+    return nothing
+end
+
 function _eval_all_modes(eng::CP.ClusterPairEngine{Float32}, rx, ry, rz, q, typ, box;
                          check_trace::Bool=true, check_add::Bool=false)
     N = length(rx)
@@ -68,16 +87,8 @@ function _eval_all_modes(eng::CP.ClusterPairEngine{Float32}, rx, ry, rz, q, typ,
     eng.list.prune_pending = false
     CUDA.synchronize()
 
-    # Reference via fallback `_cluster_pair_kernel!` (`CP4E_OPT[] = false`).
-    old_opt = CP.CP4E_OPT[]
-    try
-        CP.CP4E_OPT[] = false
-        CP.enqueue_pairs!(eng, true, Val(false))
-        CP.enqueue_scatter!(eng, rx, ry, rz, q, fx_r, fy_r, fz_r, Ep_r, V_r, true)
-        CUDA.synchronize()
-    finally
-        CP.CP4E_OPT[] = old_opt
-    end
+    # Reference via general `_cluster_pair_kernel!`.
+    _eval_general_pair_ref!(eng, rx, ry, rz, q, fx_r, fy_r, fz_r, Ep_r, V_r)
 
     # Wave 3 `T128_v3` `Val(:none)`
     fill!(eng.vtrace, 0.0)
@@ -140,7 +151,7 @@ function _compile_v3_spill(eng::CP.ClusterPairEngine{Float32}, cap::Int, em::Sym
             ljp_arg, eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, eng.lrc2u, eng.irc6,
             eng.coul, eng.disp, eng.ljsw, Int32(trailing_zeros(ks)), rp2,
             Val(eng.ljk_act), Val(eng.lj_excluded), Val(eng.coulomb), Val(eng.irc6 != 0.0f0),
-            eng.vtrace, Val(trace), Val(eng.dispersion), Val(eng.same_rc), Val(true), Val(em), Val(cap))
+            eng.vtrace, Val(trace), Val(eng.dispersion), Val(eng.same_rc), Val(em), Val(cap))
     kobj = @cuda launch=false maxregs=CP._f32shift_maxregs() CP._cluster_pair_kernel_f32shift_v3!(args...)
     return CUDA.memory(kobj).local, CUDA.registers(kobj)
 end
@@ -160,18 +171,6 @@ function _compile_fast_spill(eng::CP.ClusterPairEngine{Float32}, cap::Int)
 end
 
 @testset "Wave 3 Direct-Space Pair Kernel Revolution" verbose=true begin
-    old_cm = CP.CELL_MATRIX[]
-    old_seg = CP.ZERO_LJ_SEG[]
-    old_opt = CP.CP4E_OPT[]
-    old_fast = CP.FAST_PAIR_BODY[]
-    old_lb = CP.LB_SHARED[]
-    try
-        CP.CELL_MATRIX[] = false
-        CP.ZERO_LJ_SEG[] = 1
-        CP.CP4E_OPT[] = true
-        CP.FAST_PAIR_BODY[] = true
-        CP.LB_SHARED[] = true
-
         R, q, ex, bonded, Lbox = _liquid_coords(9, 0.39; seed=107)
         N = size(R, 2)
         rx = CuArray(Float32.(R[1, :])); ry = CuArray(Float32.(R[2, :])); rz = CuArray(Float32.(R[3, :]))
@@ -318,7 +317,7 @@ end
                 end
             end
 
-            # SAME_RC=false + FAST_PAIR_BODY=false on promoted 20-active SLJP2
+            # SAME_RC=false on promoted 20-active SLJP2
             tab20_sr, _, _, _, nt20 = _build_lb_table(20, 2, 0.80; nbfix=false, T=Float32)
             ty20 = Int32[1 + (i % nt20) for i in 1:N]
             tyg20 = CuArray(ty20)
@@ -327,10 +326,6 @@ end
             @test eng_sr.same_rc == false && eng_sr.ljk_act == CP.LJ_TABLE_SHARED
             r_sr = _eval_all_modes(eng_sr, rx, ry, rz, qg, tyg20, Lbox)
             @test r_sr.dF_none < 2e-6 && r_sr.dF_scal < 2e-6 && r_sr.dE_scal < 2e-6
-            CP.FAST_PAIR_BODY[] = false
-            r_nf = _eval_all_modes(eng_sr, rx, ry, rz, qg, tyg20, Lbox)
-            CP.FAST_PAIR_BODY[] = true
-            @test r_nf.dF_none < 2e-6 && r_nf.dF_scal < 2e-6 && r_nf.dE_scal < 2e-6
 
             # 1-4 LJ restoration (`n_lj_nz > 0`) vs pure-zero LJ exclusions (`n_lj_nz == 0` skip)
             tab20, sig20, eps20, rcm20, _ = _build_lb_table(20, 2, rc; nbfix=false, T=Float32)
@@ -414,13 +409,6 @@ end
                 st.engine !== nothing && DE._dispose!(st.engine)
             end
         end
-    finally
-        CP.CELL_MATRIX[] = old_cm
-        CP.ZERO_LJ_SEG[] = old_seg
-        CP.CP4E_OPT[] = old_opt
-        CP.FAST_PAIR_BODY[] = old_fast
-        CP.LB_SHARED[] = old_lb
-    end
 end
 
 end # module W3DirectPairsGPUChecks

@@ -54,7 +54,6 @@ mutable struct ClusterPairEngine{T,CP,DP,SW}
     lj_uniform::NTuple{4,T}     # uniform (c6, c12, rc2, esh) when ljk == LJ_UNIFORM
     has_lj_t::CuVector{UInt8}   # per-type 1/0 flag: 1 iff type has any nonzero LJ/esh entry
     has_zero_lj::Bool           # true iff system mixes LJ-active and zero-LJ types
-    typ_ref::Union{Nothing,CuVector{Int32}}  # device type vector for zero-LJ segregation in build!
     typ_map::CuVector{Int32}    # raw type 1..ntypes -> 0 (zero-LJ) or 1..n_act (deduplicated active LJ)
     n_act::Int32                # count of distinct active LJ types
     ljk_act::Int                # effective LJ kind after active compaction (promotes n_act<=32 to LJ_TABLE_SHARED)
@@ -308,7 +307,7 @@ function ClusterPairEngine(::Type{T}, N::Integer, box::NTuple{3,<:Real}; lj=noth
                 lb_shift = false
                 tmap_lb, act_lb = _find_active_lj_types(table, n, has_lj_h, T[], false)
                 na_lb = length(act_lb)
-                if LB_SHARED[] && !wca && na_lb > 0 && na_lb <= MAX_LB_TYPES
+                if !wca && na_lb > 0 && na_lb <= MAX_LB_TYPES
                     if haskey(lj, :sigma) && haskey(lj, :epsilon) && haskey(lj, :rcut)
                         lb = detect_lb_table(lj.sigma[act_lb, act_lb], lj.epsilon[act_lb, act_lb],
                                              lj.rcut[act_lb, act_lb]; T=T)
@@ -431,15 +430,6 @@ function ClusterPairEngine(::Type{T}, N::Integer, box::NTuple{3,<:Real}; lj=noth
     n_lj_nz = exlj === nothing ? Int32(0) : Int32(count(!iszero, Array(exlj)) ÷ 2)
     has_lj_t = CuVector{UInt8}(has_lj_h)
     has_zero_lj = (ljk != LJ_NONE && ljk != LJ_MIXED) && any(==(UInt8(1)), has_lj_h) && any(==(UInt8(0)), has_lj_h)
-    typ_ref = if typ isa CuVector{Int32}
-        typ
-    elseif corrections !== nothing && hasproperty(corrections, :typ) && corrections.typ isa CuVector{Int32}
-        corrections.typ
-    elseif source isa Tuple && length(source) >= 12 && source[12] isa CuVector{Int32} && length(source[12]) == Int(N)
-        source[12]
-    else
-        nothing
-    end
     typ_map, n_act, ljk_act, ljp_act, ljp2_act, lb_ljp_act, s6t_act =
         _compact_lj_types_cp(T, ljp_host, Int(ntypes), has_lj_h, s6_host, lb_host, ljk, has_disp)
     list = ClusterPairList(N, box, T)
@@ -450,7 +440,7 @@ function ClusterPairEngine(::Type{T}, N::Integer, box::NTuple{3,<:Real}; lj=noth
         fixed_scale, inv_fixed_scale,
         CuVector{T}(undef, 0), CuMatrix{T}(undef, 0, 6), source, corrections,
         CUDA.zeros(Float64, 1), CUDA.zeros(Float64, 1), dispersion !== nothing, disp, T(dselfc), ljsw, same_rc, n_coul_nz, n_lj_nz,
-        lj_uniform, has_lj_t, has_zero_lj, typ_ref,
+        lj_uniform, has_lj_t, has_zero_lj,
         typ_map, n_act, ljk_act, ljp_act, ljp2_act, lb_ljp_act, s6t_act)
 end
 
@@ -499,7 +489,7 @@ function _separable(table, n::Int)
 end
 
 @inline function _use_f32_shift_active(eng::ClusterPairEngine{T}) where {T}
-    _use_f32_shift(T) && FAST_PRUNE[] || return false
+    (T === Float32) || return false
     L = eng.list
     rl = L.rlist
     rl > zero(T) || return false
@@ -516,7 +506,6 @@ function _pack!(eng::ClusterPairEngine{T}, rx, ry, rz, q, typ) where {T}
     qq = charged ? q : L.qs
     disptab = eng.dispersion && (eng.ljk == LJ_UNIFORM || eng.ljk == LJ_TABLE_SHARED || eng.ljk == LJ_TABLE_GLOBAL || eng.ljk == LJ_LB_SHARED)
     mask_zlj = eng.ljk != LJ_NONE && eng.ljk != LJ_MIXED
-    typ isa CuVector{Int32} && (eng.typ_ref = typ)
     use_f32s = _use_f32_shift_active(eng)
     @cuda threads=th blocks=bl _pack_lj_compact_kernel!(L.xs, L.ys, L.zs, L.posq, L.bcx_f, L.bcy_f, L.bcz_f,
                                                         L.qs, L.ts, L.s6, L.s12, L.perm,
@@ -534,7 +523,6 @@ function _pack_static!(eng::ClusterPairEngine{T}, q, typ) where {T}
     qq = charged ? q : L.qs
     disptab = eng.dispersion && (eng.ljk == LJ_UNIFORM || eng.ljk == LJ_TABLE_SHARED || eng.ljk == LJ_TABLE_GLOBAL || eng.ljk == LJ_LB_SHARED)
     mask_zlj = eng.ljk != LJ_NONE && eng.ljk != LJ_MIXED
-    typ isa CuVector{Int32} && (eng.typ_ref = typ)
     @cuda threads=th blocks=bl _pack_static_compact_kernel!(L.qs, L.ts, L.s6, L.s12, L.perm, qq, typ, eng.s6t, eng.s12t,
                                                             eng.typ_map, Val(charged), Val(eng.ljk == LJ_SEPARABLE),
                                                             Val(eng.ljk == LJ_MIXED), Val(disptab), Val(mask_zlj))
@@ -577,13 +565,12 @@ function _rebuild!(eng::ClusterPairEngine{T}, rx, ry, rz, box) where {T}
     setup!(eng, box)
     n = L.nbuild
     spad = _safe_pad(eng)
-    seg = eng.has_zero_lj ? ZERO_LJ_SEG[] : 0
     build!(L, rx, ry, rz; exo=eng.exo, exj=eng.exj, exs=eng.exs, exlj=eng.exlj, disp=eng.dispersion, coul=eng.coulomb,
-           safe_pad=spad, typ=eng.typ_ref, has_lj_t=eng.has_lj_t, seg_mode=seg)
+           safe_pad=spad)
     # staged path: boundary check of the outer-list capacity after every build
     while ensure_capacity!(L)
         build!(L, rx, ry, rz; exo=eng.exo, exj=eng.exj, exs=eng.exs, exlj=eng.exlj, disp=eng.dispersion, coul=eng.coulomb,
-               safe_pad=spad, typ=eng.typ_ref, has_lj_t=eng.has_lj_t, seg_mode=seg)
+               safe_pad=spad)
     end
     L.nbuild = n + 1                   # one logical build, however often it was resized
     return nothing
@@ -597,7 +584,6 @@ order. Returns `:built`, `:pruned` or `:kept`.
 """
 function update_list!(eng::ClusterPairEngine{T}, rx, ry, rz, q, typ, box) where {T}
     L = eng.list
-    typ isa CuVector{Int32} && (eng.typ_ref = typ)
     action = :kept
     if L.nbuild == 0 || L.box != T.(box)
         _rebuild!(eng, rx, ry, rz, box)
@@ -803,7 +789,7 @@ function _launch_f32shift_v3_cap!(args, ns::Int, ks::Int, mr::Int, ::Val{CAP}, h
 end
 
 function _launch_f32shift_pairs!(eng::ClusterPairEngine{Float32}, lst, rp2::Float32,
-                                 trace::Bool, same_rc::Bool, fast::Bool, ::Val{EM}) where {EM}
+                                 trace::Bool, same_rc::Bool, ::Val{EM}) where {EM}
     L = eng.list
     L.NSmax == 0 && return nothing
     ks = Int(_split_factor_128(L.NSmax))
@@ -819,7 +805,7 @@ function _launch_f32shift_pairs!(eng::ClusterPairEngine{Float32}, lst, rp2::Floa
     if ljk_use == LJ_TABLE_SHARED
         nn = Int(eng.n_act) * Int(eng.n_act)
         cap = nn <= 256 ? 256 : (nn <= 400 ? 400 : (nn <= 576 ? 576 : 1024))
-        sljp2_on = fast && (EM === :none) && same_rc && eng.coulomb && (_lj_switch_mode(eng.ljsw) != 2)
+        sljp2_on = (EM === :none) && same_rc && eng.coulomb && (_lj_switch_mode(eng.ljsw) != 2)
         est_smem = 5200 + cap * (sljp2_on ? 8 : 16)
         max_smem_blk = _device_caps()[3]
         if est_smem <= max_smem_blk
@@ -839,7 +825,7 @@ function _launch_f32shift_pairs!(eng::ClusterPairEngine{Float32}, lst, rp2::Floa
     end
 
     # Ultra-lean dedicated production force path (zero dead args, zero dynamic dispatch, r=72, 0 B spill)
-    if EM === :none && !trace && fast && same_rc && eng.coulomb && _lj_switch_mode(eng.ljsw) == 0 &&
+    if EM === :none && !trace && same_rc && eng.coulomb && _lj_switch_mode(eng.ljsw) == 0 &&
        (ljk_use == LJ_UNIFORM || ljk_use == LJ_TABLE_SHARED)
         fc = _slot_forces(eng)
         sciw, cjw, m8w, xidw = lst
@@ -876,7 +862,7 @@ function _launch_f32shift_pairs!(eng::ClusterPairEngine{Float32}, lst, rp2::Floa
                 L.geom, ljp_arg, eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, eng.lrc2u, eng.irc6,
                 eng.coul, eng.disp, eng.ljsw, ks_sh, rp2,
                 Val(ljk_use), Val(eng.lj_excluded), Val(eng.coulomb), Val(eng.irc6 != 0.0f0),
-                eng.vtrace, Val(trace), Val(eng.dispersion), Val(same_rc), Val(fast), Val(EM))
+                eng.vtrace, Val(trace), Val(eng.dispersion), Val(same_rc), Val(EM))
     if cap == 256
         _launch_f32shift_v3_cap!(f32_args, L.NSmax, ks, mr, Val(256), high_carve)
     elseif cap == 400
@@ -895,11 +881,10 @@ function enqueue_pairs!(eng::ClusterPairEngine{T}, compute_energy::Bool, ::Val{P
     rp2 = PRUNE ? (eng.rmax + eng.prune_buffer)^2 :
           nextfloat(max(T(Float64(eng.rmax)^2), eng.lrc2u, eng.coul.rc2, eng.disp.rc2))
     lst = PRUNE ? (L.scio, L.cjf, L.m8f, L.xido) : (L.sciw, L.cjw, L.m8w, L.xidw)
-    fast = FAST_PAIR_BODY[]
-    same_rc = fast && eng.same_rc
+    same_rc = eng.same_rc
     use_f32s = _use_f32_shift_active(eng)
-    if use_f32s && CP4E_OPT[] && !PRUNE && !compute_energy
-        _launch_f32shift_pairs!(eng, lst, rp2, trace, same_rc, fast, Val(:none))
+    if use_f32s && !PRUNE && !compute_energy
+        _launch_f32shift_pairs!(eng, lst, rp2, trace, same_rc, Val(:none))
         return nothing
     end
     ljk_fb, ljp_fb, n_fb = _fallback_lj_args(eng)
@@ -908,7 +893,7 @@ function enqueue_pairs!(eng::ClusterPairEngine{T}, compute_energy::Bool, ::Val{P
             L.counts, L.geom, ljp_fb, eng.lj_uniform, n_fb, eng.lrc2u, eng.irc6, eng.coul, eng.disp, eng.ljsw)
     _launch_cluster_kernel!(args, L.m8o, rp2, Val(ljk_fb), Val(eng.lj_excluded), Val(eng.coulomb),
                             Val(compute_energy), Val(eng.irc6 != zero(T)), Val(PRUNE), L.NSmax, eng.vtrace, Val(trace),
-                            Val(eng.dispersion), Val(same_rc), Val(fast))
+                            Val(eng.dispersion), Val(same_rc))
     return nothing
 end
 
@@ -1024,8 +1009,7 @@ end
 # request), prune when one moved more than prune_buffer/2 since the last prune
 # or after a rebuild.
 
-function _decide_kernel!(counts, flags, nstlist::Int32=Int32(0), nstprune::Int32=Int32(0), steps=nothing,
-                        sidx::Int32=Int32(0))
+function _decide_kernel!(counts, flags, nstlist::Int32, nstprune::Int32, steps, sidx::Int32)
     @inbounds begin
         anyr = reinterpret(Float32, flags[1]); br = reinterpret(Float32, flags[2])
         if nstlist > Int32(0)
@@ -1076,9 +1060,7 @@ end
 """Rebuild body (conditional on `counts[CL_BUILD]`)."""
 enqueue_build!(eng::ClusterPairEngine, rx, ry, rz) =
     (build!(eng.list, rx, ry, rz; exo=eng.exo, exj=eng.exj, exs=eng.exs, exlj=eng.exlj,
-            disp=eng.dispersion, coul=eng.coulomb, safe_pad=_safe_pad(eng),
-            typ=eng.typ_ref, has_lj_t=eng.has_lj_t,
-            seg_mode=(eng.has_zero_lj ? ZERO_LJ_SEG[] : 0)); nothing)
+            disp=eng.dispersion, coul=eng.coulomb, safe_pad=_safe_pad(eng)); nothing)
 
 """Pruning body (conditional on `counts[CL_PRUNE]`): prune reference, distance-only pruning pass
 over the outer list, compaction. The pass computes no forces: the caller
@@ -1111,74 +1093,62 @@ function enqueue_prune!(eng::ClusterPairEngine{T}, rx, ry, rz; mark::Union{Nothi
         return nothing
     end
     cx, cy, cz = (L.xs, L.ys, L.zs)
-    if FAST_PRUNE[]
-        k = _split_factor_prune(NS)
-        if k == 1
-            @cuda threads=4*SUPER blocks=NS _prune_only_kernel_fast!(L.m8o, cx, cy, cz, L.qs, L.scio, L.cjf, L.m8f, L.xido, L.masks,
-                                                                     L.counts, L.geom, T(eng.rmax + eng.prune_buffer)^2, Int32(1), Val(4), Val(false))
-        else
-            @cuda threads=4*SUPER blocks=NS * k _prune_only_kernel_fast!(L.m8o, cx, cy, cz, L.qs, L.scio, L.cjf, L.m8f, L.xido, L.masks,
-                                                                         L.counts, L.geom, T(eng.rmax + eng.prune_buffer)^2, k, Val(4), Val(true))
-        end
+    k = _split_factor_prune(NS)
+    if k == 1
+        @cuda threads=4*SUPER blocks=NS _prune_only_kernel_fast!(L.m8o, cx, cy, cz, L.qs, L.scio, L.cjf, L.m8f, L.xido, L.masks,
+                                                                 L.counts, L.geom, T(eng.rmax + eng.prune_buffer)^2, Int32(1), Val(4), Val(false))
     else
-        k = _split_factor(NS)
-        @cuda threads=SUPER blocks=NS * k _prune_only_kernel!(L.m8o, cx, cy, cz, L.qs, L.scio, L.cjf, L.m8f, L.xido, L.masks,
-                                                              L.counts, L.geom, T(eng.rmax + eng.prune_buffer)^2, Int32(k))
+        @cuda threads=4*SUPER blocks=NS * k _prune_only_kernel_fast!(L.m8o, cx, cy, cz, L.qs, L.scio, L.cjf, L.m8f, L.xido, L.masks,
+                                                                     L.counts, L.geom, T(eng.rmax + eng.prune_buffer)^2, k, Val(4), Val(true))
     end
     compact!(L, L.m8o, L.sciw, L.cjw, L.m8w, L.xidw)
     return nothing
 end
 
-const _SM_COUNT = Ref(0)
-
 # Blocks per super-cluster: enough blocks for about two full waves of
 # 64-thread blocks (at most 16 per SM), never more than 32 per super-cluster.
 function _split_factor(NS::Integer)
-    if _SM_COUNT[] == 0
-        _SM_COUNT[] = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
-    end
-    return Int32(clamp(cld(32 * _SM_COUNT[], max(NS, 1)), 1, 32))
+    nsm = _device_caps()[1]
+    return Int32(clamp(cld(32 * nsm, max(NS, 1)), 1, 32))
 end
 
 function _split_factor_prune(NS::Integer)
-    if _SM_COUNT[] == 0
-        _SM_COUNT[] = CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
-    end
-    return Int32(clamp(cld(8 * _SM_COUNT[], max(NS, 1)), 1, 16))
+    nsm = _device_caps()[1]
+    return Int32(clamp(cld(8 * nsm, max(NS, 1)), 1, 16))
 end
 
 function _launch_cluster_kernel!(args, m8out, rp2::T, vlj::Val{LJK}, vljx, vc, ve::Val{E}, vs, vp::Val{PRUNE},
-                                 NS, vtr, vt, vd::Val{DISP}, vsame, vfast) where {T,LJK,E,PRUNE,DISP}
+                                 NS, vtr, vt, vd::Val{DISP}, vsame) where {T,LJK,E,PRUNE,DISP}
     NS == 0 && return nothing
-    if CP4E_OPT[] && !PRUNE
+    if !PRUNE
         if E
             k = max(Int32(1), _split_factor(NS) ÷ Int32(2))
             if T === Float32
                 if k == 1
-                    @cuda threads=2*SUPER blocks=NS maxregs=96 _cluster_pair_kernel_half4!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame, vfast)
+                    @cuda threads=2*SUPER blocks=NS maxregs=96 _cluster_pair_kernel_half4!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame)
                 else
-                    @cuda threads=2*SUPER blocks=NS * k maxregs=96 _cluster_pair_kernel_half4!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame, vfast)
+                    @cuda threads=2*SUPER blocks=NS * k maxregs=96 _cluster_pair_kernel_half4!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame)
                 end
             else
                 if k == 1
-                    @cuda threads=2*SUPER blocks=NS _cluster_pair_kernel_half4!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame, vfast)
+                    @cuda threads=2*SUPER blocks=NS _cluster_pair_kernel_half4!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame)
                 else
-                    @cuda threads=2*SUPER blocks=NS * k _cluster_pair_kernel_half4!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame, vfast)
+                    @cuda threads=2*SUPER blocks=NS * k _cluster_pair_kernel_half4!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame)
                 end
             end
         else
             k = _split_factor(NS)
             if T === Float32 && !(DISP && LJK == LJ_TABLE_SHARED)
                 if k == 1
-                    @cuda threads=SUPER blocks=NS maxregs=64 _cluster_pair_kernel_skip!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame, vfast)
+                    @cuda threads=SUPER blocks=NS maxregs=64 _cluster_pair_kernel_skip!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame)
                 else
-                    @cuda threads=SUPER blocks=NS * k maxregs=64 _cluster_pair_kernel_skip!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame, vfast)
+                    @cuda threads=SUPER blocks=NS * k maxregs=64 _cluster_pair_kernel_skip!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame)
                 end
             else
                 if k == 1
-                    @cuda threads=SUPER blocks=NS _cluster_pair_kernel_skip!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame, vfast)
+                    @cuda threads=SUPER blocks=NS _cluster_pair_kernel_skip!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame)
                 else
-                    @cuda threads=SUPER blocks=NS * k _cluster_pair_kernel_skip!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame, vfast)
+                    @cuda threads=SUPER blocks=NS * k _cluster_pair_kernel_skip!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vtr, vt, vd, vsame)
                 end
             end
         end
@@ -1186,9 +1156,9 @@ function _launch_cluster_kernel!(args, m8out, rp2::T, vlj::Val{LJK}, vljx, vc, v
     end
     k = _split_factor(NS)
     if k == 1
-        @cuda threads=SUPER blocks=NS _cluster_pair_kernel!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vp, vtr, vt, vd, vsame, vfast)
+        @cuda threads=SUPER blocks=NS _cluster_pair_kernel!(args..., k, m8out, rp2, Val(false), vlj, vljx, vc, ve, vs, vp, vtr, vt, vd, vsame)
     else
-        @cuda threads=SUPER blocks=NS * k _cluster_pair_kernel!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vp, vtr, vt, vd, vsame, vfast)
+        @cuda threads=SUPER blocks=NS * k _cluster_pair_kernel!(args..., k, m8out, rp2, Val(true), vlj, vljx, vc, ve, vs, vp, vtr, vt, vd, vsame)
     end
     return nothing
 end
@@ -1225,24 +1195,22 @@ end
 # Zero-virial scalar-energy kernels for MC barostat and lightweight energy sampling:
 # accumulates total pair energy in +1 register per thread and warp-reduces into
 # `eng.E_scalar[1]` via `Definitions.@red` with zero `Ec`/`Vc`/`Epot`/`V` writes.
-# (Float32 shift path uses `_cluster_pair_kernel_f32shift!(..., Val(:scalar))` directly.)
+# (Float32 shift path uses `_cluster_pair_kernel_f32shift_v3!(..., Val(:scalar))` directly.)
 
 function _cluster_pair_kernel_scalar!(fc, E_scalar, xs::AbstractVector{CT}, ys::AbstractVector{CT}, zs::AbstractVector{CT},
                                       qs, ts, s6, s12, sci, cjl, m8, xid, masks, counts,
                                       box::Union{NTuple{3,T},AbstractVector{T}}, ljp, lj_u::NTuple{4,T}, ntypes::Int32, lrc2u::T, irc6::T, coul::CP,
                                       disp::DPL, ljsw::LJSW, nsplit::Int32, m8out, rp2::T, ::Val{SPLIT}, vlj::Val{LJK}, vljx::Val{LJEXCL},
                                       vc::Val{COUL}, ::Val{SHIFT}, ::Val{PRUNE}, vtr,
-                                      ::Val{VT}, vd::Val{DISP}, vsame::Val{SAME_RC},
-                                      vfast::Val{FAST}) where {T,CT,CP,DPL,LJSW,SPLIT,LJK,LJEXCL,COUL,SHIFT,PRUNE,VT,DISP,SAME_RC,FAST}
-    I32 = (CT === Int32) && (T === Float32)
+                                      ::Val{VT}, vd::Val{DISP}, vsame::Val{SAME_RC}) where {T,CT,CP,DPL,LJSW,SPLIT,LJK,LJEXCL,COUL,SHIFT,PRUNE,VT,DISP,SAME_RC}
     F32S = (CT === NTuple{4,Float32}) && (T === Float32)
-    PREFOLD_C = FAST && COUL
+    PREFOLD_C = COUL
     @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
     tid = threadIdx().x - Int32(1)
     ti = tid & Int32(7); tj = tid >> Int32(3); w = tid >> Int32(5); lane = tid & Int32(31)
     S = SPLIT ? (blockIdx().x - Int32(1)) ÷ nsplit : blockIdx().x - Int32(1)
     @inbounds (S >= counts[CL_NS] || _list_invalid(counts)) && return
-    sxq = CuStaticSharedArray(F32S ? NTuple{4,T} : NTuple{4,CT}, SUPER)
+    sxq = CuStaticSharedArray(NTuple{4,T}, SUPER)
     sab = CuStaticSharedArray(NTuple{2,T}, (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || (DISP && LJK != LJ_UNIFORM)) ? SUPER : 1)
     stb = CuStaticSharedArray(Int32, (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL || LJK == LJ_UNIFORM) ? SUPER : 1)
     sljp = CuStaticSharedArray(NTuple{4,T}, LJK == LJ_TABLE_SHARED ? MAX_SHARED_TABLE : 1)
@@ -1258,9 +1226,6 @@ function _cluster_pair_kernel_scalar!(fc, E_scalar, xs::AbstractVector{CT}, ys::
             pq = xs[a]
             sxq[tid + 1] = (pq[1], pq[2], pq[3], PREFOLD_C ? coul.C * pq[4] : pq[4])
             tid < Int32(27) && (ssh[tid + 1] = _shift_vec(tid, Lx, Ly, Lz))
-        elseif I32
-            q_smem = PREFOLD_C ? (coul.C * qs[a]) : qs[a]
-            sxq[tid + 1] = (xs[a], ys[a], zs[a], reinterpret(Int32, q_smem))
         else
             q_smem = PREFOLD_C ? (coul.C * qs[a]) : qs[a]
             sxq[tid + 1] = (xs[a], ys[a], zs[a], q_smem)
@@ -1299,11 +1264,7 @@ function _cluster_pair_kernel_scalar!(fc, E_scalar, xs::AbstractVector{CT}, ys::
             end
         end
         sync_threads()
-        if I32
-            hx = Lx * _INV_2P32_F32; hy = Ly * _INV_2P32_F32; hz = Lz * _INV_2P32_F32
-        else
-            hx = T(0.5) * Lx; hy = T(0.5) * Ly; hz = T(0.5) * Lz
-        end
+        hx = T(0.5) * Lx; hy = T(0.5) * Ly; hz = T(0.5) * Lz
         Base.Cartesian.@nexprs 8 c -> (fxi_c = zero(T); fyi_c = zero(T); fzi_c = zero(T))
         e_acc = 0.0
         wt = zero(T)
@@ -1337,7 +1298,6 @@ function _cluster_pair_kernel_scalar!(fc, E_scalar, xs::AbstractVector{CT}, ys::
                 xj = xs[js]; yj = ys[js]; zj = zs[js]; qj = qs[js]
                 xjr = xj; yjr = yj; zjr = zj
             end
-            live_j = (I32 && !COUL) ? !isnan(qj) : true
             tyj = (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL || LJK == LJ_LB_SHARED || LJK == LJ_UNIFORM) ? ts[js] : Int32(0)
             hsj, e4j = (LJK == LJ_LB_SHARED && tyj != Int32(0)) ? slb[tyj] : (zero(T), zero(T))
             a6j = (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || (DISP && LJK != LJ_UNIFORM)) ? s6[js] : zero(T)
@@ -1346,8 +1306,8 @@ function _cluster_pair_kernel_scalar!(fc, E_scalar, xs::AbstractVector{CT}, ys::
             Base.Cartesian.@nexprs 8 c -> begin
                 if (imask >> (c - 1)) & UInt32(1) != UInt32(0)
                     ii = (c - 1) * 8 + ti + 1
+                    xi, yi, zi, qi = sxq[ii]
                     if F32S
-                        xi, yi, zi, qi = sxq[ii]
                         if use_shift
                             dx = xi - xj; dy = yi - yj; dz = zi - zj
                         else
@@ -1355,14 +1315,7 @@ function _cluster_pair_kernel_scalar!(fc, E_scalar, xs::AbstractVector{CT}, ys::
                             dy = periodic_delta(force_coordinate(yi, Ly), force_coordinate(yjr, Ly), hy, Ly)
                             dz = periodic_delta(force_coordinate(zi, Lz), force_coordinate(zjr, Lz), hz, Lz)
                         end
-                    elseif I32
-                        xi, yi, zi, qib = sxq[ii]
-                        qi = reinterpret(Float32, qib)
-                        dx = Float32(xi - xj) * hx
-                        dy = Float32(yi - yj) * hy
-                        dz = Float32(zi - zj) * hz
                     else
-                        xi, yi, zi, qi = sxq[ii]
                         dx = xi - xj; dy = yi - yj; dz = zi - zj
                         if vote_any_sync(0xffffffff, (abs(dx) > hx) | (abs(dy) > hy) | (abs(dz) > hz))
                             dx = periodic_delta(xi, xj, hx, Lx)
@@ -1373,16 +1326,12 @@ function _cluster_pair_kernel_scalar!(fc, E_scalar, xs::AbstractVector{CT}, ys::
                     r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
                     qq = COUL ? qi * qj : zero(T)
                     excluded = hasx ? (((masks[xb + c] >> (ti * Int32(8) + tj)) & UInt64(1)) != UInt64(0)) : false
-                    if I32
-                        ok = ((cj != S * Int32(8) + Int32(c - 1)) | (tj > ti)) & (COUL ? !isnan(qq) : (!isnan(qi) & live_j)) & ((r2 > zero(T)) | excluded)
-                    else
-                        ok = ((cj != S * Int32(8) + Int32(c - 1)) | (tj > ti)) & (r2 < T(Inf)) & ((r2 > zero(T)) | excluded)
-                    end
+                    ok = ((cj != S * Int32(8) + Int32(c - 1)) | (tj > ti)) & (r2 < T(Inf)) & ((r2 > zero(T)) | excluded)
                     if PRUNE
                         keep = vote_any_sync(0xffffffff, ok & ((r2 < rp2) | excluded))
                         pm |= ifelse(keep, UInt32(1) << (c - 1), UInt32(0))
                     end
-                    rinv = r2 > zero(T) ? ((FAST && T === Float32) ? _rsqrt_ftz(r2) : CUDA.rsqrt(r2)) : zero(T)
+                    rinv = r2 > zero(T) ? (T === Float32 ? _rsqrt_ftz(r2) : CUDA.rsqrt(r2)) : zero(T)
                     if LJK == LJ_UNIFORM
                         if (stb[ii] != Int32(0)) & (tyj != Int32(0))
                             c6 = lj_u[1]; c12 = lj_u[2]; lrc2 = lj_u[3]; esh = lj_u[4]; c6m = c6
@@ -1425,7 +1374,7 @@ function _cluster_pair_kernel_scalar!(fc, E_scalar, xs::AbstractVector{CT}, ys::
                     end
                     f, en = pair_force(r2, rinv, qq, c6, c12, lrc2, esh, excluded, coul, vlj, vljx, vc, Val(true),
                                        disp, vd, c6m, ljsw, Val(PREFOLD_C), Val(false), Val(false),
-                                       vsame, vfast)
+                                       vsame)
                     f = ifelse(ok, f, zero(T))
                     dx = ifelse(ok, dx, zero(T)); dy = ifelse(ok, dy, zero(T)); dz = ifelse(ok, dz, zero(T))
                     ok && (e_acc += Float64(en))
@@ -1535,7 +1484,7 @@ function _scaled_pairs_scalar_kernel!(fx, fy, fz, E_scalar, pi, pj, pc, rx, ry, 
         end
         k += stride
     end
-    e64 = _cm_warp_sum_f64(e_acc)
+    e64 = _warp_sum_f64(e_acc)
     lane == Int32(0) && e64 != 0.0 && (Definitions.@red E_scalar[1] += e64)
     return
 end
@@ -1644,7 +1593,7 @@ function _lj_restore_scalar_kernel!(fx, fy, fz, E_scalar, li, lj, ls, lin, rx, r
         end
         k += stride
     end
-    e64 = _cm_warp_sum_f64(e_acc)
+    e64 = _warp_sum_f64(e_acc)
     lane == Int32(0) && e64 != 0.0 && (Definitions.@red E_scalar[1] += e64)
     return
 end
@@ -1667,7 +1616,7 @@ function _coulomb_shift_scalar_kernel!(E_scalar, ci, cj, rx, ry, rz, q, C::T, rc
             e_acc = -Float64(C * q[i] * q[j] * eshift)
         end
     end
-    e64 = _cm_warp_sum_f64(e_acc)
+    e64 = _warp_sum_f64(e_acc)
     lane == Int32(0) && e64 != 0.0 && (Definitions.@red E_scalar[1] += e64)
     return
 end
@@ -1679,16 +1628,15 @@ function enqueue_pairs!(eng::ClusterPairEngine{T}, ::Val{EM}, vp::Val{PRUNE}=Val
     EM === :full && return enqueue_pairs!(eng, true, vp; trace)
     EM === :scalar || throw(ArgumentError("ClusterPairEngine energy mode must be :none, :scalar or :full (got :$EM)."))
     L = eng.list
-    @cuda threads=1 blocks=1 _cm_zero_f64_kernel!(eng.E_scalar)
+    @cuda threads=1 blocks=1 _zero_f64_kernel!(eng.E_scalar)
     L.NSmax == 0 && return nothing
     rp2 = PRUNE ? (eng.rmax + eng.prune_buffer)^2 :
           nextfloat(max(T(Float64(eng.rmax)^2), eng.lrc2u, eng.coul.rc2, eng.disp.rc2))
     lst = PRUNE ? (L.scio, L.cjf, L.m8f, L.xido) : (L.sciw, L.cjw, L.m8w, L.xidw)
-    fast = FAST_PAIR_BODY[]
-    same_rc = fast && eng.same_rc
+    same_rc = eng.same_rc
     use_f32s = _use_f32_shift_active(eng)
-    if use_f32s && CP4E_OPT[] && !PRUNE
-        _launch_f32shift_pairs!(eng, lst, rp2, trace, same_rc, fast, Val(:scalar))
+    if use_f32s && !PRUNE
+        _launch_f32shift_pairs!(eng, lst, rp2, trace, same_rc, Val(:scalar))
         return nothing
     end
     ljk_fb, ljp_fb, n_fb = _fallback_lj_args(eng)
@@ -1697,7 +1645,7 @@ function enqueue_pairs!(eng::ClusterPairEngine{T}, ::Val{EM}, vp::Val{PRUNE}=Val
     args = (_slot_forces(eng), eng.E_scalar, cx, cy, cz, L.qs, L.ts, L.s6, L.s12, lst..., L.masks,
             L.counts, L.geom, ljp_fb, eng.lj_uniform, n_fb, eng.lrc2u, eng.irc6, eng.coul, eng.disp, eng.ljsw,
             k, L.m8o, rp2, Val(k != Int32(1)), Val(ljk_fb), Val(eng.lj_excluded), Val(eng.coulomb),
-            Val(eng.irc6 != zero(T)), vp, eng.vtrace, Val(trace), Val(eng.dispersion), Val(same_rc), Val(fast))
+            Val(eng.irc6 != zero(T)), vp, eng.vtrace, Val(trace), Val(eng.dispersion), Val(same_rc))
     @cuda threads=SUPER blocks=(L.NSmax * Int(k)) _cluster_pair_kernel_scalar!(args...)
     return nothing
 end
@@ -1741,118 +1689,18 @@ function enqueue_scatter!(eng::ClusterPairEngine{T}, rx, ry, rz, q, fx, fy, fz, 
 end
 
 # =========================
-#   Polymorphic Accessors (`ClusterPairEngine` / `CellMatrixEngine`)
+#   Engine Accessors (`ClusterPairEngine`)
 # =========================
-@inline mesh_order(cm::CellMatrixEngine) = cm.order
 @inline mesh_perm(eng::ClusterPairEngine) = eng.list.perm
-@inline mesh_perm(cm::CellMatrixEngine) = cm.orig
 @inline mesh_nsup_src(eng::ClusterPairEngine) = (eng.list.counts, CL_NS)
-@inline mesh_nsup_src(cm::CellMatrixEngine) = (cm.alloc_cnt, 1)
 @inline engine_geom(eng::ClusterPairEngine) = eng.list.geom
-@inline engine_geom(cm::CellMatrixEngine) = cm.geom
 @inline set_engine_geom!(eng::ClusterPairEngine, g) = (eng.list.geom = g)
-@inline set_engine_geom!(cm::CellMatrixEngine, g) = (cm.geom = g)
 @inline set_engine_box!(eng::ClusterPairEngine, box) = (eng.list.box = box)
-@inline set_engine_box!(cm::CellMatrixEngine, box) = (cm.box = box)
 @inline engine_rlist(eng::ClusterPairEngine) = eng.list.rlist
-@inline engine_rlist(cm::CellMatrixEngine) = cm.rlist
 @inline engine_nstlist(eng::ClusterPairEngine) = eng.list.nstlist
-@inline engine_nstlist(cm::CellMatrixEngine) = cm.nstlist
 @inline engine_nstprune(eng::ClusterPairEngine) = eng.list.nstprune
-@inline engine_nstprune(cm::CellMatrixEngine) = cm.nstprune
 @inline set_intervals!(eng::ClusterPairEngine, nl::Integer, np::Integer) =
     (eng.list.nstlist = Int32(nl); eng.list.nstprune = Int32(np); nothing)
-@inline set_intervals!(cm::CellMatrixEngine, nl::Integer, np::Integer) =
-    (cm.nstlist = Int32(nl); cm.nstprune = Int32(np); nothing)
 @inline request_rebuild!(eng::ClusterPairEngine) = request_build!(eng.list)
-@inline request_rebuild!(cm::CellMatrixEngine) = (fill!(cm.need_rebuild, Int32(1)); nothing)
 @inline engine_counts(eng::ClusterPairEngine) = eng.list.counts
-@inline engine_counts(cm::CellMatrixEngine) = cm.counts
 @inline engine_capacity_sig(eng::ClusterPairEngine) = (eng.list.necap, 0, 0, 0)
-@inline engine_capacity_sig(cm::CellMatrixEngine) = (Int(cm.cap_col), Int(cm.cap_t), cm.max_sup, cm.ncols)
-
-# =========================
-#   `CellMatrixEngine` Top-Level Dispatch Interface
-# =========================
-"""Return `true` when `box` is wide enough for a `>= 3x3x3` zero-skin cell grid at `rmax`."""
-@inline cell_matrix_eligible(box::NTuple{3,<:Real}, rmax::Real) =
-    min(Float64(box[1]), Float64(box[2]), Float64(box[3])) >= 3.0 * Float64(rmax)
-
-"""Return `true` when `CellMatrixEngine` can host `N` particles in `box` at `(rmax, skin)`
-within the current device's shared-memory column bitonic-sort limit and `>= 3×3×3` grid."""
-function cell_matrix_eligible(::Type{T}, N::Integer, box::NTuple{3,<:Real}, rmax::Real, skin::Real) where {T}
-    CELL_MATRIX[] || return false
-    rc = Float64(rmax)
-    rc > 0.0 || return false
-    Lx, Ly, Lz = Float64(box[1]), Float64(box[2]), Float64(box[3])
-    Lmin = min(Lx, Ly, Lz)
-    Lmin >= 3.06 * rc || return false
-    skin_eff = min(Float64(skin), max(0.0, Lmin / 3.06 - rc))
-    rlist = rc + skin_eff
-    nx = max(3, floor(Int, GEOMETRY_SHRINK * Lx / rlist))
-    ny = max(3, floor(Int, GEOMETRY_SHRINK * Ly / rlist))
-    avg_c = Int(N) / max(nx * ny, 1)
-    raw_col = ceil(Int, max(1.40 * avg_c + 48.0, avg_c + 64.0))
-    return raw_col <= _cm_max_smem_cap(T)
-end
-
-"""
-    compute_forces!(cm::CellMatrixEngine, rx, ry, rz, q, typ, fx, fy, fz, Epot, V, em;
-                    trace=false, add=false)
-
-Run pair evaluation, coalesced unsort scatter, and water/solute exclusions on
-cell buffers already populated by [`enqueue_prepare!`](@ref). `em` is a `Bool`
-or `Val(:none)` / `Val(:scalar)` / `Val(:full)`.
-"""
-function compute_forces!(cm::CellMatrixEngine, rx, ry, rz, q, typ, fx, fy, fz, Epot, V,
-                         em::Val{EM}; trace::Bool=false, add::Bool=false) where {EM}
-    enqueue_pairs!(cm, em; trace)
-    enqueue_unsort_scatter!(cm, rx, ry, rz, q, fx, fy, fz, Epot, V, em; add)
-    enqueue_exclusions!(cm, rx, ry, rz, q, typ, fx, fy, fz, Epot, V, em; trace)
-    return nothing
-end
-
-compute_forces!(cm::CellMatrixEngine, rx, ry, rz, q, typ, fx, fy, fz, Epot, V,
-                compute_energy::Bool; trace::Bool=false, add::Bool=false) =
-    compute_forces!(cm, rx, ry, rz, q, typ, fx, fy, fz, Epot, V,
-                    compute_energy ? Val(:full) : Val(:none); trace, add)
-
-"""
-    compute!(cm::CellMatrixEngine, rx, ry, rz, q, typ, fx, fy, fz, Epot, V, box, em;
-             trace=false, add=false)
-
-Eager host-level evaluation: updates the device box, runs `enqueue_prepare!`
-with automatic capacity / band-cross recovery, then evaluates forces/energies.
-"""
-function compute!(cm::CellMatrixEngine{T}, rx, ry, rz, q, typ, fx, fy, fz, Epot, V,
-                  box::NTuple{3,<:Real}, em::Val{EM}; trace::Bool=false, add::Bool=false) where {T,EM}
-    copyto!(cm.geom, T[T(box[1]), T(box[2]), T(box[3])])
-    enqueue_prepare!(cm, rx, ry, rz, q, typ)
-    while ensure_capacity!(cm)
-        enqueue_prepare!(cm, rx, ry, rz, q, typ)
-    end
-    compute_forces!(cm, rx, ry, rz, q, typ, fx, fy, fz, Epot, V, em; trace, add)
-    return nothing
-end
-
-compute!(cm::CellMatrixEngine, rx, ry, rz, q, typ, fx, fy, fz, Epot, V,
-         box::NTuple{3,<:Real}, compute_energy::Bool; trace::Bool=false, add::Bool=false) =
-    compute!(cm, rx, ry, rz, q, typ, fx, fy, fz, Epot, V, box,
-             compute_energy ? Val(:full) : Val(:none); trace, add)
-
-"""
-    statistics(cm::CellMatrixEngine) -> NamedTuple
-
-Grid dimensions, capacities, live LJ / zero-LJ cell occupancies, and exclusion counts.
-"""
-function statistics(cm::CellMatrixEngine)
-    ns = Int(Array(cm.alloc_cnt)[1])
-    tc = ns > 0 ? Array(cm.tile_cnt)[1:ns] : Int32[]
-    return (grid=(Int(cm.nx), Int(cm.ny), Int(cm.nz)), ncols=cm.ncols,
-            nsup=ns, max_sup=cm.max_sup,
-            cap_col=Int(cm.cap_col), cap_t=Int(cm.cap_t),
-            tiles=sum(Int, tc), max_tiles=isempty(tc) ? 0 : Int(maximum(tc)),
-            n_lj_total=cm.n_lj_total, n_nolj_total=cm.n_nolj_total,
-            n_waters=cm.n_waters, n_sol_excl=cm.n_sol_excl,
-            skin_eff=Float64(cm.skin_eff), ljk=cm.ljk)
-end
