@@ -176,134 +176,197 @@ function _super_meta_kernel!(sc_first, sc_n, sc_col, colstart, cnt, col_sc_off)
     return
 end
 
-# One block of 64 threads per super-cluster: x halves, y halves, z halves.
-function _cluster_assign_kernel!(perm, slot_of, order, sc_first, sc_n, counts, rx, ry, rz,
-                                 box::Union{NTuple{3,T},AbstractVector{T}}) where {T}
+# Fused super-cluster assignment + slot coordinate pack + occupancy + cluster/super-cluster
+# AABB + optional Float32 packed bbox + `CL_NE` zero (1 block of 64 threads per super-cluster).
+# Eliminates `kfill!(perm)`, `_occupancy_kernel!`, build-time `_pack_kernel!`, `_bbox_kernel!`,
+# `_super_bbox_kernel!`, and `_pack_bbox_f32_kernel!` (6 launches + redundant `rx/ry/rz` gather).
+function _cluster_assign_pack_bbox_kernel!(perm, slot_of, occ, xs, ys, zs,
+                                           bcx, bcy, bcz, bhx, bhy, bhz,
+                                           bcx_f, bcy_f, bcz_f,
+                                           sbcx, sbcy, sbcz, sbhx, sbhy, sbhz,
+                                           bb_lo, bb_hi,
+                                           order, sc_first, sc_n, counts, rx, ry, rz,
+                                           box::Union{NTuple{3,T},AbstractVector{T}},
+                                           ::Val{PACKED}) where {T,PACKED}
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
     S = blockIdx().x
     t = threadIdx().x - Int32(1)
+    s = (S - Int32(1)) * Int32(SUPER) + t + Int32(1)
+    @inbounds begin
+        S == Int32(1) && t == Int32(0) && (counts[CL_NE] = Int32(0))
+        if S > counts[CL_NS]
+            perm[s] = Int32(0)
+            occ[s] = Int32(0)
+            xs[s] = T(NaN); ys[s] = T(NaN); zs[s] = T(NaN)
+            if t < Int32(CLUSTER)
+                c = (S - Int32(1)) * Int32(CLUSTER) + t + Int32(1)
+                bcx[c] = T(NaN); bcy[c] = T(NaN); bcz[c] = T(NaN)
+                bhx[c] = zero(T); bhy[c] = zero(T); bhz[c] = zero(T)
+                bcx_f[c] = zero(T); bcy_f[c] = zero(T); bcz_f[c] = zero(T)
+                if PACKED
+                    idx = (c - Int32(1)) * Int32(2) + Int32(1)
+                    _stg_v4f32!(bb_lo, idx, (NaN32, NaN32, NaN32, 0.0f0))
+                    _stg_v4f32!(bb_lo, idx + Int32(1), (0.0f0, 0.0f0, 0.0f0, 0.0f0))
+                end
+            end
+            if t == Int32(0)
+                sbcx[S] = T(NaN); sbcy[S] = T(NaN); sbcz[S] = T(NaN)
+                sbhx[S] = zero(T); sbhy[S] = zero(T); sbhz[S] = zero(T)
+                if PACKED
+                    idx = (S - Int32(1)) * Int32(2) + Int32(1)
+                    _stg_v4f32!(bb_hi, idx, (NaN32, NaN32, NaN32, 0.0f0))
+                    _stg_v4f32!(bb_hi, idx + Int32(1), (0.0f0, 0.0f0, 0.0f0, 0.0f0))
+                end
+            end
+            return
+        end
+    end
+
     sx = CuStaticSharedArray(T, SUPER); sy = CuStaticSharedArray(T, SUPER); sz = CuStaticSharedArray(T, SUPER)
     shx = CuStaticSharedArray(Int32, SUPER); shy = CuStaticSharedArray(Int32, SUPER)
-    @inbounds S > counts[CL_NS] && return
+    s_perm = CuStaticSharedArray(Int32, SUPER)
+    s_ox = CuStaticSharedArray(T, SUPER); s_oy = CuStaticSharedArray(T, SUPER); s_oz = CuStaticSharedArray(T, SUPER)
+    s_sb = CuStaticSharedArray(T, (6, CLUSTER))
+    rx_c = CUDA.Const(rx); ry_c = CUDA.Const(ry); rz_c = CUDA.Const(rz)
+
     @inbounds begin
+        s_perm[t + Int32(1)] = Int32(0)
+        s_ox[t + Int32(1)] = T(NaN); s_oy[t + Int32(1)] = T(NaN); s_oz[t + Int32(1)] = T(NaN)
         n = sc_n[S]
         i = Int32(0)
+        xt = zero(T); yt = zero(T); zt = zero(T)
         if t < n
             i = Int32(order[sc_first[S] + t + Int32(1)])
-            sx[t + 1] = _build_wrap(rx[i], Lx); sy[t + 1] = _build_wrap(ry[i], Ly); sz[t + 1] = _build_wrap(rz[i], Lz)
+            xt = _build_wrap(rx_c[i], Lx); yt = _build_wrap(ry_c[i], Ly); zt = _build_wrap(rz_c[i], Lz)
+            sx[t + Int32(1)] = xt; sy[t + Int32(1)] = yt; sz[t + Int32(1)] = zt
         end
         sync_threads()
         hx = Int32(0); hy = Int32(0)
         if t < n
-            xt = sx[t + 1]; r = Int32(0)
+            r = Int32(0)
             for u in Int32(0):(n - Int32(1))
-                xu = sx[u + 1]
+                xu = sx[u + Int32(1)]
                 r += ((xu < xt) | ((xu == xt) & (u < t))) ? Int32(1) : Int32(0)
             end
             hx = r >= (n + Int32(1)) >> 1 ? Int32(1) : Int32(0)
-            shx[t + 1] = hx
+            shx[t + Int32(1)] = hx
         end
         sync_threads()
         if t < n
-            m = Int32(0); r = Int32(0); yt = sy[t + 1]
+            m = Int32(0); r = Int32(0)
             for u in Int32(0):(n - Int32(1))
-                if shx[u + 1] == hx
+                if shx[u + Int32(1)] == hx
                     m += Int32(1)
-                    yu = sy[u + 1]
+                    yu = sy[u + Int32(1)]
                     r += ((yu < yt) | ((yu == yt) & (u < t))) ? Int32(1) : Int32(0)
                 end
             end
             hy = r >= (m + Int32(1)) >> 1 ? Int32(1) : Int32(0)
-            shy[t + 1] = hy
+            shy[t + Int32(1)] = hy
         end
         sync_threads()
         if t < n
-            m = Int32(0); r = Int32(0); zt = sz[t + 1]
+            m = Int32(0); r = Int32(0)
             for u in Int32(0):(n - Int32(1))
-                if (shx[u + 1] == hx) & (shy[u + 1] == hy)
+                if (shx[u + Int32(1)] == hx) & (shy[u + Int32(1)] == hy)
                     m += Int32(1)
-                    zu = sz[u + 1]
+                    zu = sz[u + Int32(1)]
                     r += ((zu < zt) | ((zu == zt) & (u < t))) ? Int32(1) : Int32(0)
                 end
             end
             m0 = (m + Int32(1)) >> 1
             hz = r >= m0 ? Int32(1) : Int32(0)
             pos = r - hz * m0
-            slot = (S - Int32(1)) * Int32(SUPER) + (hx * Int32(4) + hy * Int32(2) + hz) * Int32(CLUSTER) + pos
-            perm[slot + 1] = i
-            slot_of[i] = slot
+            loc = (hx * Int32(4) + hy * Int32(2) + hz) * Int32(CLUSTER) + pos
+            s_perm[loc + Int32(1)] = i
+            s_ox[loc + Int32(1)] = xt; s_oy[loc + Int32(1)] = yt; s_oz[loc + Int32(1)] = zt
+            slot_of[i] = (S - Int32(1)) * Int32(SUPER) + loc
+        end
+        sync_threads()
+
+        pi = s_perm[t + Int32(1)]
+        x = s_ox[t + Int32(1)]; y = s_oy[t + Int32(1)]; z = s_oz[t + Int32(1)]
+        perm[s] = pi
+        occ[s] = pi != Int32(0) ? Int32(1) : Int32(0)
+        xs[s] = x; ys[s] = y; zs[s] = z
+
+        live = (pi != Int32(0)) & !isnan(x) & !isnan(y) & !isnan(z)
+        lx = live ? x : T(Inf); ux = live ? x : T(-Inf)
+        ly = live ? y : T(Inf); uy = live ? y : T(-Inf)
+        lz = live ? z : T(Inf); uz = live ? z : T(-Inf)
+        for off in (Int32(1), Int32(2), Int32(4))
+            lx = min(lx, shfl_xor_sync(0xffffffff, lx, off))
+            ux = max(ux, shfl_xor_sync(0xffffffff, ux, off))
+            ly = min(ly, shfl_xor_sync(0xffffffff, ly, off))
+            uy = max(uy, shfl_xor_sync(0xffffffff, uy, off))
+            lz = min(lz, shfl_xor_sync(0xffffffff, lz, off))
+            uz = max(uz, shfl_xor_sync(0xffffffff, uz, off))
+        end
+        if (t & Int32(7)) == Int32(0)
+            k = (t >> Int32(3)) + Int32(1)
+            c = (S - Int32(1)) * Int32(CLUSTER) + k
+            if lx == T(Inf)
+                bcx[c] = T(NaN); bcy[c] = T(NaN); bcz[c] = T(NaN)
+                bhx[c] = zero(T); bhy[c] = zero(T); bhz[c] = zero(T)
+                bcx_f[c] = zero(T); bcy_f[c] = zero(T); bcz_f[c] = zero(T)
+                if PACKED
+                    idx = (c - Int32(1)) * Int32(2) + Int32(1)
+                    _stg_v4f32!(bb_lo, idx, (NaN32, NaN32, NaN32, 0.0f0))
+                    _stg_v4f32!(bb_lo, idx + Int32(1), (0.0f0, 0.0f0, 0.0f0, 0.0f0))
+                end
+                s_sb[1, k] = T(Inf); s_sb[2, k] = T(-Inf)
+                s_sb[3, k] = T(Inf); s_sb[4, k] = T(-Inf)
+                s_sb[5, k] = T(Inf); s_sb[6, k] = T(-Inf)
+            else
+                cx = T(0.5) * (lx + ux); cy = T(0.5) * (ly + uy); cz = T(0.5) * (lz + uz)
+                hx_c = T(0.5) * (ux - lx); hy_c = T(0.5) * (uy - ly); hz_c = T(0.5) * (uz - lz)
+                bcx[c] = cx; bcy[c] = cy; bcz[c] = cz
+                bhx[c] = hx_c; bhy[c] = hy_c; bhz[c] = hz_c
+                bcx_f[c] = hx_c < T(0.35) * Lx ? cx / Lx : zero(T)
+                bcy_f[c] = hy_c < T(0.35) * Ly ? cy / Ly : zero(T)
+                bcz_f[c] = hz_c < T(0.35) * Lz ? cz / Lz : zero(T)
+                if PACKED
+                    idx = (c - Int32(1)) * Int32(2) + Int32(1)
+                    _stg_v4f32!(bb_lo, idx, (cx, cy, cz, hx_c))
+                    _stg_v4f32!(bb_lo, idx + Int32(1), (hy_c, hz_c, 0.0f0, 0.0f0))
+                end
+                s_sb[1, k] = cx - hx_c; s_sb[2, k] = cx + hx_c
+                s_sb[3, k] = cy - hy_c; s_sb[4, k] = cy + hy_c
+                s_sb[5, k] = cz - hz_c; s_sb[6, k] = cz + hz_c
+            end
+        end
+        sync_threads()
+        if t == Int32(0)
+            slx = s_sb[1, 1]; sux = s_sb[2, 1]
+            sly = s_sb[3, 1]; suy = s_sb[4, 1]
+            slz = s_sb[5, 1]; suz = s_sb[6, 1]
+            for k in Int32(2):Int32(CLUSTER)
+                slx = min(slx, s_sb[1, k]); sux = max(sux, s_sb[2, k])
+                sly = min(sly, s_sb[3, k]); suy = max(suy, s_sb[4, k])
+                slz = min(slz, s_sb[5, k]); suz = max(suz, s_sb[6, k])
+            end
+            scx = T(0.5) * (slx + sux); scy = T(0.5) * (sly + suy); scz = T(0.5) * (slz + suz)
+            shx_s = T(0.5) * (sux - slx); shy_s = T(0.5) * (suy - sly); shz_s = T(0.5) * (suz - slz)
+            sbcx[S] = scx; sbcy[S] = scy; sbcz[S] = scz
+            sbhx[S] = shx_s; sbhy[S] = shy_s; sbhz[S] = shz_s
+            if PACKED
+                idx = (S - Int32(1)) * Int32(2) + Int32(1)
+                _stg_v4f32!(bb_hi, idx, (scx, scy, scz, shx_s))
+                _stg_v4f32!(bb_hi, idx + Int32(1), (shy_s, shz_s, 0.0f0, 0.0f0))
+            end
         end
     end
     return
 end
 
 # particles in slot order (mesh traversal): order[rank of occupied slot s] = perm[s]
-function _occupancy_kernel!(occ, perm)
+function _order_kernel!(order, perm, rank, counts)
     s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    s > length(perm) && return
-    @inbounds occ[s] = perm[s] != Int32(0) ? Int32(1) : Int32(0)
-    return
-end
-
-function _order_kernel!(order, perm, rank)
-    s = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    s > length(perm) && return
+    n_live = min(unsafe_trunc(Int32, length(perm)), (@inbounds counts[CL_NS]) * Int32(SUPER))
+    s > n_live && return
     @inbounds begin
         i = perm[s]
         i != Int32(0) && (order[rank[s]] = i)
-    end
-    return
-end
-
-function _bbox_kernel!(bcx, bcy, bcz, bhx, bhy, bhz, bcx_f, bcy_f, bcz_f, xs, ys, zs,
-                       box::Union{NTuple{3,T},AbstractVector{T}}) where {T}
-    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
-    c = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    c > length(bcx) && return
-    @inbounds begin
-        lx = T(Inf); ly = T(Inf); lz = T(Inf); ux = T(-Inf); uy = T(-Inf); uz = T(-Inf)
-        for k in 1:CLUSTER
-            s = (c - 1) * CLUSTER + k
-            x = xs[s]
-            if !isnan(x)
-                y = ys[s]; z = zs[s]
-                lx = min(lx, x); ux = max(ux, x); ly = min(ly, y); uy = max(uy, y); lz = min(lz, z); uz = max(uz, z)
-            end
-        end
-        if lx == T(Inf)
-            bcx[c] = T(NaN); bcy[c] = T(NaN); bcz[c] = T(NaN)
-            bhx[c] = zero(T); bhy[c] = zero(T); bhz[c] = zero(T)
-            bcx_f[c] = zero(T); bcy_f[c] = zero(T); bcz_f[c] = zero(T)
-        else
-            cx = T(0.5) * (lx + ux); cy = T(0.5) * (ly + uy); cz = T(0.5) * (lz + uz)
-            hx = T(0.5) * (ux - lx); hy = T(0.5) * (uy - ly); hz = T(0.5) * (uz - lz)
-            bcx[c] = cx; bcy[c] = cy; bcz[c] = cz
-            bhx[c] = hx; bhy[c] = hy; bhz[c] = hz
-            bcx_f[c] = hx < T(0.35) * Lx ? cx / Lx : zero(T)
-            bcy_f[c] = hy < T(0.35) * Ly ? cy / Ly : zero(T)
-            bcz_f[c] = hz < T(0.35) * Lz ? cz / Lz : zero(T)
-        end
-    end
-    return
-end
-
-function _super_bbox_kernel!(sbcx, sbcy, sbcz, sbhx, sbhy, sbhz, bcx, bcy, bcz, bhx, bhy, bhz)
-    S = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    S > length(sbcx) && return
-    T = eltype(bcx)
-    @inbounds begin
-        lx = T(Inf); ly = T(Inf); lz = T(Inf); ux = T(-Inf); uy = T(-Inf); uz = T(-Inf)
-        for k in 1:CLUSTER
-            c = (S - 1) * CLUSTER + k
-            x = bcx[c]
-            if !isnan(x)
-                lx = min(lx, x - bhx[c]); ux = max(ux, x + bhx[c])
-                ly = min(ly, bcy[c] - bhy[c]); uy = max(uy, bcy[c] + bhy[c])
-                lz = min(lz, bcz[c] - bhz[c]); uz = max(uz, bcz[c] + bhz[c])
-            end
-        end
-        sbcx[S] = T(0.5) * (lx + ux); sbcy[S] = T(0.5) * (ly + uy); sbcz[S] = T(0.5) * (lz + uz)
-        sbhx[S] = T(0.5) * (ux - lx); sbhy[S] = T(0.5) * (uy - ly); sbhz[S] = T(0.5) * (uz - lz)
     end
     return
 end

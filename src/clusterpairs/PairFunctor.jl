@@ -478,10 +478,10 @@ end
                 E && (en += c12 * ir6 * ir6 - esh)
             end
             if in_d
-                pf6 = poly_eval(disp, disp.pf, x6, Val(true))
+                pf6 = poly_eval(disp, disp.pf, x6, Val(!E))
                 f = muladd(-c6m, muladd(T(6), ir8, -pf6), f)
                 if E
-                    pe6 = poly_eval(disp, disp.pe, x6, Val(true))
+                    pe6 = poly_eval(disp, disp.pe, x6, Val(false))
                     en += -c6m * (ir6 - pe6)
                 end
             end

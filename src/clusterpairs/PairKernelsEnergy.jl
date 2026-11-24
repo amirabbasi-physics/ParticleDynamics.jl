@@ -42,6 +42,7 @@ function _cluster_pair_kernel_half4!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abs
             k_sh = tid - Int32(64)
             ssh[k_sh + 1] = _shift_vec(k_sh, Lx, Ly, Lz)
         end
+        ty_a_lb = Int32(0)
         if half == Int32(0)
             a_loc = ltid + Int32(1)
             a = S * Int32(SUPER) + a_loc
@@ -64,15 +65,8 @@ function _cluster_pair_kernel_half4!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abs
                 stb[a_loc] = ty_a != Int32(0) ? (ty_a - Int32(1)) * ntypes : Int32(-1)
             elseif LJK == LJ_UNIFORM
                 stb[a_loc] = ts[a] != Int32(0) ? Int32(1) : Int32(0)
-            end
-            if LJK == LJ_LB_SHARED
-                ty_a = ts[a]
-                if ty_a != Int32(0)
-                    lia = ljp[ty_a]
-                    sli[a_loc] = (T(0.5) * lia[1], lia[2])
-                else
-                    sli[a_loc] = (zero(T), zero(T))
-                end
+            elseif LJK == LJ_LB_SHARED
+                ty_a_lb = ts[a]
             end
         end
         mix4e, _, mixf2, mixsh = LJK == LJ_MIXED ? ljp[1] : (zero(T), zero(T), zero(T), zero(T))
@@ -90,12 +84,17 @@ function _cluster_pair_kernel_half4!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abs
         elseif LJK == LJ_LB_SHARED
             k = tid + Int32(1)
             while k <= ntypes
-                lk = ljp[k]
-                slb[k] = (T(0.5) * lk[1], lk[2])
+                slb[k] = ljp[k]
                 k += Int32(2 * SUPER)
             end
         end
         sync_threads()
+        if LJK == LJ_LB_SHARED
+            if half == Int32(0)
+                sli[ltid + Int32(1)] = ty_a_lb != Int32(0) ? slb[ty_a_lb] : (zero(T), zero(T))
+            end
+            sync_threads()
+        end
         hx = T(0.5) * Lx; hy = T(0.5) * Ly; hz = T(0.5) * Lz
         Base.Cartesian.@nexprs 4 c -> (fxi_c = zero(T); fyi_c = zero(T); fzi_c = zero(T))
         wt = zero(T)
@@ -273,6 +272,7 @@ function _cluster_pair_kernel_scalar!(fc, E_scalar, xs::AbstractVector{CT}, ys::
         elseif LJK == LJ_UNIFORM
             stb[tid + 1] = ts[a] != Int32(0) ? Int32(1) : Int32(0)
         end
+        ty_a_lb = Int32(0)
         if LJK == LJ_TABLE_SHARED
             k = tid + Int32(1)
             while k <= ntypes * ntypes
@@ -280,21 +280,18 @@ function _cluster_pair_kernel_scalar!(fc, E_scalar, xs::AbstractVector{CT}, ys::
                 k += Int32(SUPER)
             end
         elseif LJK == LJ_LB_SHARED
-            ty_a = ts[a]
-            if ty_a != Int32(0)
-                lia = ljp[ty_a]
-                sli[tid + 1] = (T(0.5) * lia[1], lia[2])
-            else
-                sli[tid + 1] = (zero(T), zero(T))
-            end
+            ty_a_lb = ts[a]
             k = tid + Int32(1)
             while k <= ntypes
-                lk = ljp[k]
-                slb[k] = (T(0.5) * lk[1], lk[2])
+                slb[k] = ljp[k]
                 k += Int32(SUPER)
             end
         end
         sync_threads()
+        if LJK == LJ_LB_SHARED
+            sli[tid + Int32(1)] = ty_a_lb != Int32(0) ? slb[ty_a_lb] : (zero(T), zero(T))
+            sync_threads()
+        end
         hx = T(0.5) * Lx; hy = T(0.5) * Ly; hz = T(0.5) * Lz
         Base.Cartesian.@nexprs 8 c -> (fxi_c = zero(T); fyi_c = zero(T); fzi_c = zero(T))
         e_acc = 0.0

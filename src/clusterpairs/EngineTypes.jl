@@ -59,7 +59,7 @@ mutable struct ClusterPairEngine{T,CP,DP,SW}
     ljk_act::Int                # effective LJ kind after active compaction (promotes n_act<=32 to LJ_TABLE_SHARED)
     ljp_act::CuVector{NTuple{4,T}}        # compacted n_act×n_act LJ pair table
     ljp2_act::CuVector{NTuple{2,Float32}} # pre-folded (6*c6 or c6, 12*c12) for LDG.64 SLJP2 copy
-    lb_ljp_act::CuVector{NTuple{4,T}}     # compacted n_act LB (σ, 4ε, 0, 0) table
+    lb_ljp_act::CuVector{NTuple{2,T}}     # compacted n_act LB (0.5*σ, √(4ε)) table (8B LDG.64 on F32)
     s6t_act::CuVector{T}                  # compacted n_act √c6_aa dispersion weights
 end
 
@@ -190,10 +190,12 @@ function _compact_lj_types_cp(::Type{T}, ljp_host::Vector{NTuple{4,T}}, n::Int,
     if ljk == LJ_NONE || ljk == LJ_MIXED || isempty(ljp_host)
         tmap_h = Int32[Int32(a) for a in 1:max(n, 1)]
         n_act = ljk == LJ_NONE ? Int32(0) : Int32(n)
+        lb_empty = isempty(lb_host) ? [NTuple{2,T}((0, 0))] :
+                   NTuple{2,T}[(T(0.5) * e[1], e[2]) for e in lb_host]
         return CuVector{Int32}(tmap_h), n_act, ljk,
                CuVector{NTuple{4,T}}(isempty(ljp_host) ? [NTuple{4,T}((0, 0, 0, 0))] : ljp_host),
                CuVector{NTuple{2,Float32}}([(0.0f0, 0.0f0)]),
-               CuVector{NTuple{4,T}}(isempty(lb_host) ? [NTuple{4,T}((0, 0, 0, 0))] : lb_host),
+               CuVector{NTuple{2,T}}(lb_empty),
                CuVector{T}(isempty(s6_host) ? [zero(T)] : s6_host)
     end
     tmap_h, act = _find_active_lj_types(ljp_host, n, has_lj_h, s6_host, has_disp)
@@ -219,11 +221,11 @@ function _compact_lj_types_cp(::Type{T}, ljp_host::Vector{NTuple{4,T}}, n::Int,
         T[zero(T)]
     end
     lb_act_h = if na > 0 && length(lb_host) >= n
-        NTuple{4,T}[lb_host[act[ia]] for ia in 1:na]
+        NTuple{2,T}[(T(0.5) * lb_host[act[ia]][1], lb_host[act[ia]][2]) for ia in 1:na]
     else
-        NTuple{4,T}[NTuple{4,T}((0, 0, 0, 0))]
+        NTuple{2,T}[NTuple{2,T}((0, 0))]
     end
-    ljk_act = if (ljk == LJ_TABLE_SHARED || ljk == LJ_LB_SHARED || ljk == LJ_TABLE_GLOBAL) &&
+    ljk_act = if (ljk == LJ_TABLE_SHARED || ljk == LJ_LB_SHARED || ljk == LJ_TABLE_GLOBAL || ljk == LJ_SEPARABLE) &&
                  na > 0 && (na * na <= MAX_SHARED_TABLE_ACT)
         LJ_TABLE_SHARED
     else
@@ -231,7 +233,7 @@ function _compact_lj_types_cp(::Type{T}, ljp_host::Vector{NTuple{4,T}}, n::Int,
     end
     return CuVector{Int32}(tmap_h), n_act, ljk_act,
            CuVector{NTuple{4,T}}(ljp_act_h), CuVector{NTuple{2,Float32}}(ljp2_act_h),
-           CuVector{NTuple{4,T}}(lb_act_h), CuVector{T}(s6t_act_h)
+           CuVector{NTuple{2,T}}(lb_act_h), CuVector{T}(s6t_act_h)
 end
 
 # Diagonal √c6_aa and single cutoff² for arbitrary (e.g. Lorentz–Berthelot) LJ pair tables.
@@ -248,6 +250,8 @@ end
 # all pairs that interact (and any nonzero energy shifts equal `u(r_c)` so WCA
 # tables with custom cutoffs keep their `-ε` shift via table lookup); `nothing` otherwise.
 function _separable(table, n::Int)
+    Ttab = eltype(eltype(table))
+    rtol = Ttab === Float64 ? 1e-6 : 2e-5
     c6 = [Float64(table[(a - 1) * n + b][1]) for a in 1:n, b in 1:n]
     c12 = [Float64(table[(a - 1) * n + b][2]) for a in 1:n, b in 1:n]
     rc2 = [Float64(table[(a - 1) * n + b][3]) for a in 1:n, b in 1:n]
@@ -258,8 +262,8 @@ function _separable(table, n::Int)
     rcs = unique(rc2[a, b] for a in 1:n, b in 1:n if c6[a, b] != 0 || c12[a, b] != 0)
     length(rcs) <= 1 || return nothing
     for a in 1:n, b in 1:n
-        isapprox(c6[a, b], s6[a] * s6[b]; rtol=1e-6, atol=0.0) || return nothing
-        isapprox(c12[a, b], s12[a] * s12[b]; rtol=1e-6, atol=0.0) || return nothing
+        isapprox(c6[a, b], s6[a] * s6[b]; rtol=rtol, atol=0.0) || return nothing
+        isapprox(c12[a, b], s12[a] * s12[b]; rtol=rtol, atol=0.0) || return nothing
     end
     rc2_u = isempty(rcs) ? 0.0 : rcs[1]
     if any(!iszero, esh)
@@ -527,11 +531,12 @@ _slot_forces(eng::ClusterPairEngine) = eng.use_fixed64 ?
 @inline _is_mono_poly(::CoulombPolynomial{T,NE,NF,M}) where {T,NE,NF,M} = M
 @inline _is_mono_poly(::DispersionPolynomial{T,NE,NF,M}) where {T,NE,NF,M} = M
 
-# Per-device hardware capability cache `(nsm, max_regs_per_block, max_smem_per_block, max_smem_optin)`
+# Per-device hardware capability cache
+# `(nsm, max_regs_per_block, max_smem_per_block, max_smem_optin, max_regs_per_sm, max_blocks_per_sm)`
 # so direct-space launch helpers are 100% hardware-general without per-step CUDA attribute queries.
 const _DEV_CAPS_ID = Ref{Int}(-1)
-const _DEV_CAPS_VAL = Ref{NTuple{4,Int}}((0, 0, 0, 0))
-const _DEV_CAPS_MAP = Dict{Int,NTuple{4,Int}}()
+const _DEV_CAPS_VAL = Ref{NTuple{6,Int}}((0, 0, 0, 0, 0, 0))
+const _DEV_CAPS_MAP = Dict{Int,NTuple{6,Int}}()
 
 @inline function _device_caps()
     dev = CUDA.device()
@@ -548,16 +553,13 @@ function _device_caps_slow(dev, did::Int)
         rblk = CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK)
         max_blk = CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)
         max_opt = CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
-        (Int(nsm), Int(rblk), Int(max_blk), Int(max_opt))
+        rsm = CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR)
+        bsm = CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR)
+        (Int(nsm), Int(rblk), Int(max_blk), Int(max_opt), Int(rsm), Int(bsm))
     end
     _DEV_CAPS_ID[] = did
     _DEV_CAPS_VAL[] = caps
     return caps
-end
-
-function _split_factor_128(NS::Integer)
-    nsm = _device_caps()[1]
-    return Int32(prevpow(2, clamp(cld(32 * nsm, max(Int(NS), 1)), 1, 16)))
 end
 
 # Dynamic hardware-general register cap for 128-thread (`4`-warp) direct-space CTAs:
@@ -573,7 +575,7 @@ const _F32SHIFT_CARVEOUT_DONE = Set{Any}()
 function _configure_f32shift_carveout!(kobj)
     f = kobj.fun
     f in _F32SHIFT_CARVEOUT_DONE && return nothing
-    _, _, max_blk, max_opt = _device_caps()
+    _, _, max_blk, max_opt, _, _ = _device_caps()
     if max_opt > max_blk
         CUDA.attributes(f)[CUDA.FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT] = 100
     end

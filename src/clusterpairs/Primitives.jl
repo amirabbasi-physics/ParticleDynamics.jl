@@ -250,6 +250,17 @@ end
     return nothing
 end
 
+# Zero-overhead typed views into a single 16-byte-aligned static shared-memory slab so
+# disjoint kernel phases (e.g. pair-loop tables and epilogue reduction) alias SMEM cleanly.
+@inline _smem_ptr(buf, ::Type{E}, byte_off::Int) where {E} =
+    reinterpret(Core.LLVMPtr{E,CUDA.AS.Shared}, pointer(buf) + byte_off)
+
+@inline _smem_vec(buf, ::Type{E}, byte_off::Int, len::Int) where {E} =
+    CUDA.CuDeviceArray{E,1,CUDA.AS.Shared}(_smem_ptr(buf, E, byte_off), (len,))
+
+@inline _smem_mat(buf, ::Type{E}, byte_off::Int, r::Int, c::Int) where {E} =
+    CUDA.CuDeviceArray{E,2,CUDA.AS.Shared}(_smem_ptr(buf, E, byte_off), (r, c))
+
 # ---------- math, geometry & periodic helpers ----------
 
 # IEEE-754 Float32 minnum/maxnum intrinsics

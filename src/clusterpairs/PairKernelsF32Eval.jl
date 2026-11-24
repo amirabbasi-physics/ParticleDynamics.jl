@@ -6,7 +6,7 @@
 # general slow-path evaluator (`_f32_eval_slow`), and lean fast-path evaluators
 # (`_f32_eval_fast_coul`, `_f32_eval_fast_lj`, `_f32_eval_fast_slow`).
 
-@inline _read_sljp2(sljp2::CuDeviceVector{NTuple{2,Float32}}, idx::Int32) = @inbounds sljp2[idx]
+@inline _read_sljp2(sljp2::CuDeviceVector{NTuple{2,Float32}}, idx::Int32) = _ldg_v2f32(sljp2, idx)
 @inline _read_sljp2(sljp2::CuDeviceVector{UInt64}, idx::Int32) = _lds_v2f32(sljp2, idx)
 
 @inline function _compute_slow_mask_f32(imask::UInt32, ent::UInt32, cj::Int32, sh_id::Int32,
@@ -84,11 +84,15 @@ end
                         c6, c12, lrc2, esh = ljp[ti_off + tyj]
                         c6m = ss6[ii] * a6j
                     elseif LJK == LJ_LB_SHARED
-                        hsi, e4i = sli[ii]
-                        sij = hsi + hsj; s2 = sij * sij; s6v = s2 * s2 * s2
-                        c6 = (e4i * e4j) * s6v; c12 = c6 * s6v
-                        c6m = ss6[ii] * a6j; lrc2 = lrc2u
-                        esh = E_SC ? (c12 * irc6 * irc6) : 0.0f0
+                        hsi, e4i = _read_sljp2(sli, ii)
+                        if e4i != 0.0f0
+                            sij = hsi + hsj; s2 = sij * sij; s6v = s2 * s2 * s2
+                            c6 = (e4i * e4j) * s6v; c12 = c6 * s6v
+                            c6m = ss6[ii] * a6j; lrc2 = lrc2u
+                            esh = E_SC ? (c12 * irc6 * irc6) : 0.0f0
+                        else
+                            c6 = 0.0f0; c12 = 0.0f0; c6m = 0.0f0; lrc2 = lrc2u; esh = 0.0f0
+                        end
                     else
                         a6i, a12i = sab[ii]
                         c6 = a6i * a6j; c12 = a12i * a12j
@@ -140,10 +144,14 @@ end
                         elseif LJK == LJ_TABLE_GLOBAL
                             c6, c12, lrc2, esh = ljp[ti_off + tyj]
                         elseif LJK == LJ_LB_SHARED
-                            hsi, e4i = sli[ii]
-                            sij = hsi + hsj; s2 = sij * sij; s6v = s2 * s2 * s2
-                            c6 = (e4i * e4j) * s6v; c12 = c6 * s6v; lrc2 = lrc2u
-                            esh = E_SC ? (SHIFT ? (c12 * irc6 - c6) * irc6 : 0.0f0) : 0.0f0
+                            hsi, e4i = _read_sljp2(sli, ii)
+                            if e4i != 0.0f0
+                                sij = hsi + hsj; s2 = sij * sij; s6v = s2 * s2 * s2
+                                c6 = (e4i * e4j) * s6v; c12 = c6 * s6v; lrc2 = lrc2u
+                                esh = E_SC ? (SHIFT ? (c12 * irc6 - c6) * irc6 : 0.0f0) : 0.0f0
+                            else
+                                c6 = 0.0f0; c12 = 0.0f0; lrc2 = 0.0f0; esh = 0.0f0
+                            end
                         elseif LJK == LJ_SEPARABLE
                             a6i, a12i = sab[ii]
                             c6 = a6i * a6j; c12 = a12i * a12j; lrc2 = lrc2u
@@ -203,7 +211,7 @@ end
             return muladd(c12_u, ir6, -c6_u) * (ir6 * ir2)
         end
     else
-        c6, c12 = _lds_v2f32(sljp2, ti_off + tyj)
+        c6, c12 = _read_sljp2(sljp2, ti_off + tyj)
         if DISP
             c6m = s6i * (@inbounds ss6t[tyj])
             ir8 = ir6 * ir2
@@ -246,7 +254,7 @@ end
             if LJK == LJ_UNIFORM
                 c6 = c6m_u; c12 = c12_u; c6m = c6m_u
             else
-                c6, c12 = _lds_v2f32(sljp2, ti_off + tyj)
+                c6, c12 = _read_sljp2(sljp2, ti_off + tyj)
                 c6m = s6i * (@inbounds ss6t[tyj])
             end
             use = inr_c_pos & !exl
@@ -271,7 +279,7 @@ end
             if LJK == LJ_UNIFORM
                 c6 = c6_u; c12 = c12_u
             else
-                c6, c12 = _lds_v2f32(sljp2, ti_off + tyj)
+                c6, c12 = _read_sljp2(sljp2, ti_off + tyj)
             end
             ir6 = ir2 * ir2 * ir2
             f = muladd(muladd(c12, ir6, -c6), ir6 * ir2, f)
