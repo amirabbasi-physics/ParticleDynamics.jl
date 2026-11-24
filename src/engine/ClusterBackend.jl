@@ -750,7 +750,7 @@ function _cluster_error_kernel!(state,counts)
     @inbounds begin
         state[NL.DN_ERROR]!=Int64(0) && return nothing
         err=counts[CP.CL_ERR]
-        if err==CP.CL_ERR_CAPACITY || err==CP.CL_ERR_BAND_CROSS
+        if err==CP.CL_ERR_CAPACITY
             state[NL.DN_ERROR]=NL.DN_CAPACITY_ERROR
             state[NL.DN_VALID]=0
             state[NL.DN_REQUIRED]=Int64(counts[CP.CL_REQ])

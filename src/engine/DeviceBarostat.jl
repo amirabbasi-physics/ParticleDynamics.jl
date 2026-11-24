@@ -344,7 +344,7 @@ function _baro_check_grid_kernel!(buf, state, counts)
             state[NL.DN_SECTION] = Int64(1)
         end
         if counts !== nothing && counts[CP.CL_ERR] == Int32(0)
-            counts[CP.CL_ERR] = CP.CL_ERR_BAND_CROSS
+            counts[CP.CL_ERR] = CP.CL_ERR_CAPACITY
         end
     end
     return nothing
