@@ -139,6 +139,10 @@ using .TestUtils
         include("test_p1a_pairs_es_baro_gpu.jl")
         include("test_p1a_engine_core_gpu.jl")
         include("test_p1a_workflow_io_gpu.jl")
+        include("test_p1de_custom_potentials_gpu.jl")
+        include("test_p1de_workflow_npt_gpu.jl")
+        include("test_p1de_solute_dry_fuse_gpu.jl")
+        include("test_p1de_cluster_perf_gpu.jl")
         include("test_regressions.jl")
     end
 end

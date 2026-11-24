@@ -81,7 +81,12 @@ using .SimulationCore: SimulationState, build_simulation, step!, step_graph!, st
 using .SimulationCore: collect_step_observables, reset_bath_exchange_accumulators!
 using .SimulationCore: IntegratorSpec, VVSpec, BAOABSpec, BAOASpec, GSMSpec, BrownianSpec, EMSpec, NVESpec, NHCParams, NHCSpec, CSVRParams, CSVRSpec
 using .SimulationCore: velocityverlet, baoab, baoab_fast, baoa, gsm, eulerheun, eulermaruyama, nve, nosehooverchain, csvr
-using .SimulationCore: AbstractExternalPotential, external_forces!, attach_external_potential!, detach_external_potential!
+using .SimulationCore: AbstractExternalPotential, external_forces!, attach_external_potential!, detach_external_potential!,
+    external_force_mode, provides_virial, external_energy, is_device_capturable, enqueue_external_forces!,
+    needs_neighbor_list, external_fingerprint,
+    AbstractPairPotential, pair_cutoff, pair_data, sorted_particle_arrays, pair_context, pair_eval,
+    pair_self_energy, pair_fingerprint, attach_pair_potential!, detach_pair_potential!,
+    MorsePotential, YukawaPotential
 using .SimulationCore: attach_electrostatics!, detach_electrostatics!, set_charges!, charges, electrostatic_energy, set_box!
 using .SimulationCore: attach_dispersion!, detach_dispersion!, dispersion_energy
 using .SimulationCore: set_nonbonded_backend!, nonbonded_backend, set_vdw_modifier!, vdw_modifier, set_force_accumulation!, force_accumulation, set_lj_exceptions!, lj_exceptions
@@ -134,6 +139,11 @@ export Filters, BondedForces, ParticleGroups, SimulationCore,
        IntegratorSpec, VVSpec, BAOABSpec, BAOASpec, GSMSpec, BrownianSpec, EMSpec, NVESpec, NHCParams, NHCSpec, CSVRParams, CSVRSpec,
        velocityverlet, baoab, baoab_fast, baoa, gsm, eulerheun, eulermaruyama, nve, nosehooverchain, csvr,
        AbstractExternalPotential, external_forces!, attach_external_potential!, detach_external_potential!,
+       external_force_mode, provides_virial, external_energy, is_device_capturable, enqueue_external_forces!,
+       needs_neighbor_list, external_fingerprint,
+       AbstractPairPotential, pair_cutoff, pair_data, sorted_particle_arrays, pair_context, pair_eval,
+       pair_self_energy, pair_fingerprint, attach_pair_potential!, detach_pair_potential!,
+       MorsePotential, YukawaPotential,
        # Conservative configuration evaluation
        EvaluationRequest, evaluate_configuration!, total_potential_energy, total_virial_trace, total_configurational_virial,
        attach_bonded_terms!, detach_bonded_terms!, bonded_energy_components,
