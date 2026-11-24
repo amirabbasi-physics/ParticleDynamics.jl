@@ -1,25 +1,26 @@
 # Check the domain before any force/energy output is accumulated. A host-side
 # error avoids a device assertion (which would poison the CUDA context).
-@inline function _fene_r2(coords::NTuple{2}, i, j, box)
-    dx = mic_fast(coords[1][i] - coords[1][j], box[1]/2, box[1])
-    dy = mic_fast(coords[2][i] - coords[2][j], box[2]/2, box[2])
-    return muladd(dx, dx, dy*dy)
+@inline function _fene_r2(coords::NTuple{2}, i, j, box::NTuple{2,T}) where {T<:AbstractFloat}
+    dx = Definitions.periodic_delta(coords[1][i], coords[1][j], T(0.5) * box[1], box[1])
+    dy = Definitions.periodic_delta(coords[2][i], coords[2][j], T(0.5) * box[2], box[2])
+    return muladd(dx, dx, dy * dy)
 end
-@inline function _fene_r2(coords::NTuple{3}, i, j, box)
-    dx = mic_fast(coords[1][i] - coords[1][j], box[1]/2, box[1])
-    dy = mic_fast(coords[2][i] - coords[2][j], box[2]/2, box[2])
-    dz = mic_fast(coords[3][i] - coords[3][j], box[3]/2, box[3])
-    return muladd(dx, dx, muladd(dy, dy, dz*dz))
+@inline function _fene_r2(coords::NTuple{3}, i, j, box::NTuple{3,T}) where {T<:AbstractFloat}
+    dx = Definitions.periodic_delta(coords[1][i], coords[1][j], T(0.5) * box[1], box[1])
+    dy = Definitions.periodic_delta(coords[2][i], coords[2][j], T(0.5) * box[2], box[2])
+    dz = Definitions.periodic_delta(coords[3][i], coords[3][j], T(0.5) * box[3], box[3])
+    return muladd(dx, dx, muladd(dy, dy, dz * dz))
 end
-function _fene_domain_kernel!(invalid, coords, index, flat, counts, box, R02, tag, slot_of)
+function _fene_domain_kernel!(invalid, coords::NTuple{D}, index, flat, counts, box, R02, tag, slot_of) where {D}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     i > length(index) && return
+    L = @inbounds Definitions.box_lengths(box, Val(D))
     row = _brow(i, tag)
     @inbounds for t in 0:Int(counts[row]-1)
         j = _bslot(flat[index[row]+t+1], slot_of)
-        r2 = _fene_r2(coords, i, j, box)
+        r2 = _fene_r2(coords, i, j, L)
         if !(isfinite(r2) && r2 < R02)
-            CUDA.@atomic invalid[1] = min(invalid[1], Int32(row))   # the particle id
+            CUDA.atomic_min!(pointer(invalid, 1), Int32(row))   # the particle id
         end
     end
     return
@@ -54,13 +55,16 @@ function _fene2_E!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, E::CuDeviceVector{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    Lx::T, Ly::T, halfLx::T, halfLy::T,
+    box,
     k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx)
     if i > N
         return
     end
+    Lx, Ly = @inbounds Definitions.box_lengths(box, Val(2))
+    halfLx = T(0.5) * Lx
+    halfLy = T(0.5) * Ly
     xi = rx[i]
     yi = ry[i]
     accx = zero(T)
@@ -72,8 +76,8 @@ function _fene2_E!(
     R02 = R0*R0
     @inbounds for t in 0:Int(nb - 1)
         j = _bslot(flat[base + t + 1], slot_of)
-        dx = mic_fast(xi - rx[j], halfLx, Lx)
-        dy = mic_fast(yi - ry[j], halfLy, Ly)
+        dx = Definitions.periodic_delta(xi, rx[j], halfLx, Lx)
+        dy = Definitions.periodic_delta(yi, ry[j], halfLy, Ly)
         r2 = muladd(dx, dx, dy * dy)
         if r2 > zero(T)
             denom = _fene_denom(r2, R02)
@@ -93,13 +97,16 @@ function _fene2_EV!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, E::CuDeviceVector{T}, V::CuDeviceMatrix{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    Lx::T, Ly::T, halfLx::T, halfLy::T,
+    box,
     k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx)
     if i > N
         return
     end
+    Lx, Ly = @inbounds Definitions.box_lengths(box, Val(2))
+    halfLx = T(0.5) * Lx
+    halfLy = T(0.5) * Ly
     xi = rx[i]
     yi = ry[i]
     accx = zero(T)
@@ -114,8 +121,8 @@ function _fene2_EV!(
     R02 = R0*R0
     @inbounds for t in 0:Int(nb - 1)
         j = _bslot(flat[base + t + 1], slot_of)
-        dx = mic_fast(xi - rx[j], halfLx, Lx)
-        dy = mic_fast(yi - ry[j], halfLy, Ly)
+        dx = Definitions.periodic_delta(xi, rx[j], halfLx, Lx)
+        dy = Definitions.periodic_delta(yi, ry[j], halfLy, Ly)
         r2 = muladd(dx, dx, dy * dy)
         if r2 > zero(T)
             denom = _fene_denom(r2, R02)
@@ -144,13 +151,17 @@ function _fene3_E!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T}, E::CuDeviceVector{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    Lx::T, Ly::T, Lz::T, halfLx::T, halfLy::T, halfLz::T,
+    box,
     k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx)
     if i > N
         return
     end
+    Lx, Ly, Lz = @inbounds Definitions.box_lengths(box, Val(3))
+    halfLx = T(0.5) * Lx
+    halfLy = T(0.5) * Ly
+    halfLz = T(0.5) * Lz
     xi = rx[i]
     yi = ry[i]
     zi = rz[i]
@@ -164,9 +175,9 @@ function _fene3_E!(
     R02 = R0*R0
     @inbounds for t in 0:Int(nb - 1)
         j = _bslot(flat[base + t + 1], slot_of)
-        dx = mic_fast(xi - rx[j], halfLx, Lx)
-        dy = mic_fast(yi - ry[j], halfLy, Ly)
-        dz = mic_fast(zi - rz[j], halfLz, Lz)
+        dx = Definitions.periodic_delta(xi, rx[j], halfLx, Lx)
+        dy = Definitions.periodic_delta(yi, ry[j], halfLy, Ly)
+        dz = Definitions.periodic_delta(zi, rz[j], halfLz, Lz)
         r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
         if r2 > zero(T)
             denom = _fene_denom(r2, R02)
@@ -188,13 +199,17 @@ function _fene3_EV!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T}, E::CuDeviceVector{T}, V::CuDeviceMatrix{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    Lx::T, Ly::T, Lz::T, halfLx::T, halfLy::T, halfLz::T,
+    box,
     k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx)
     if i > N
         return
     end
+    Lx, Ly, Lz = @inbounds Definitions.box_lengths(box, Val(3))
+    halfLx = T(0.5) * Lx
+    halfLy = T(0.5) * Ly
+    halfLz = T(0.5) * Lz
     xi = rx[i]
     yi = ry[i]
     zi = rz[i]
@@ -214,9 +229,9 @@ function _fene3_EV!(
     R02 = R0*R0
     @inbounds for t in 0:Int(nb - 1)
         j = _bslot(flat[base + t + 1], slot_of)
-        dx = mic_fast(xi - rx[j], halfLx, Lx)
-        dy = mic_fast(yi - ry[j], halfLy, Ly)
-        dz = mic_fast(zi - rz[j], halfLz, Lz)
+        dx = Definitions.periodic_delta(xi, rx[j], halfLx, Lx)
+        dy = Definitions.periodic_delta(yi, ry[j], halfLy, Ly)
+        dz = Definitions.periodic_delta(zi, rz[j], halfLz, Lz)
         r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
         if r2 > zero(T)
             denom = _fene_denom(r2, R02)
@@ -254,13 +269,16 @@ function _fene2_noE!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    Lx::T, Ly::T, halfLx::T, halfLy::T,
+    box,
     k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx)
     if i > N
         return
     end
+    Lx, Ly = @inbounds Definitions.box_lengths(box, Val(2))
+    halfLx = T(0.5) * Lx
+    halfLy = T(0.5) * Ly
     xi = rx[i]
     yi = ry[i]
     accx = zero(T)
@@ -271,8 +289,8 @@ function _fene2_noE!(
     R02 = R0*R0
     @inbounds for t in 0:Int(nb - 1)
         j = _bslot(flat[base + t + 1], slot_of)
-        dx = mic_fast(xi - rx[j], halfLx, Lx)
-        dy = mic_fast(yi - ry[j], halfLy, Ly)
+        dx = Definitions.periodic_delta(xi, rx[j], halfLx, Lx)
+        dy = Definitions.periodic_delta(yi, ry[j], halfLy, Ly)
         r2 = muladd(dx, dx, dy * dy)
         if r2 > zero(T)
             denom = _fene_denom(r2, R02)
@@ -290,13 +308,17 @@ function _fene3_noE!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    Lx::T, Ly::T, Lz::T, halfLx::T, halfLy::T, halfLz::T,
+    box,
     k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx)
     if i > N
         return
     end
+    Lx, Ly, Lz = @inbounds Definitions.box_lengths(box, Val(3))
+    halfLx = T(0.5) * Lx
+    halfLy = T(0.5) * Ly
+    halfLz = T(0.5) * Lz
     xi = rx[i]
     yi = ry[i]
     zi = rz[i]
@@ -309,9 +331,9 @@ function _fene3_noE!(
     R02 = R0*R0
     @inbounds for t in 0:Int(nb - 1)
         j = _bslot(flat[base + t + 1], slot_of)
-        dx = mic_fast(xi - rx[j], halfLx, Lx)
-        dy = mic_fast(yi - ry[j], halfLy, Ly)
-        dz = mic_fast(zi - rz[j], halfLz, Lz)
+        dx = Definitions.periodic_delta(xi, rx[j], halfLx, Lx)
+        dy = Definitions.periodic_delta(yi, ry[j], halfLy, Ly)
+        dz = Definitions.periodic_delta(zi, rz[j], halfLz, Lz)
         r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
         if r2 > zero(T)
             denom = _fene_denom(r2, R02)
@@ -347,17 +369,14 @@ function fene_forces_soa!(
     N == 0 && return nothing
     threads = min(_bond_threads(N), N)
     blocks = cld(N, threads)
-    Lx, Ly = box
-    halfLx = T(0.5) * Lx
-    halfLy = T(0.5) * Ly
     k = CUDA.@cuda launch=false _fene2_E!(
         rx, ry, fx, fy, E,
         bonds.index, bonds.flat, bonds.counts,
-        Lx, Ly, halfLx, halfLy,
+        box,
         params.k, params.R0, nothing, nothing)
     k(rx, ry, fx, fy, E,
       bonds.index, bonds.flat, bonds.counts,
-      Lx, Ly, halfLx, halfLy,
+      box,
       params.k, params.R0, nothing, nothing; threads, blocks)
     return nothing
 end
@@ -372,17 +391,14 @@ function fene_forces_soa!(
     N == 0 && return nothing
     threads = min(_bond_threads(N), N)
     blocks = cld(N, threads)
-    Lx, Ly = box
-    halfLx = T(0.5) * Lx
-    halfLy = T(0.5) * Ly
     k = CUDA.@cuda launch=false _fene2_EV!(
         rx, ry, fx, fy, E, V,
         bonds.index, bonds.flat, bonds.counts,
-        Lx, Ly, halfLx, halfLy,
+        box,
         params.k, params.R0, nothing, nothing)
     k(rx, ry, fx, fy, E, V,
       bonds.index, bonds.flat, bonds.counts,
-      Lx, Ly, halfLx, halfLy,
+      box,
       params.k, params.R0, nothing, nothing; threads, blocks)
     return nothing
 end
@@ -402,17 +418,14 @@ function fene_forces_soa_noE!(
     N == 0 && return nothing
     threads = min(_bond_threads(N), N)
     blocks = cld(N, threads)
-    Lx, Ly = box
-    halfLx = T(0.5) * Lx
-    halfLy = T(0.5) * Ly
     k = CUDA.@cuda launch=false _fene2_noE!(
         rx, ry, fx, fy,
         bonds.index, bonds.flat, bonds.counts,
-        Lx, Ly, halfLx, halfLy,
+        box,
         params.k, params.R0, nothing, nothing)
     k(rx, ry, fx, fy,
       bonds.index, bonds.flat, bonds.counts,
-      Lx, Ly, halfLx, halfLy,
+      box,
       params.k, params.R0, nothing, nothing; threads, blocks)
     return nothing
 end
@@ -427,18 +440,14 @@ function fene_forces_soa!(
     N == 0 && return nothing
     threads = min(_bond_threads(N), N)
     blocks = cld(N, threads)
-    Lx, Ly, Lz = box
-    halfLx = T(0.5) * Lx
-    halfLy = T(0.5) * Ly
-    halfLz = T(0.5) * Lz
     k = CUDA.@cuda launch=false _fene3_E!(
         rx, ry, rz, fx, fy, fz, E,
         bonds.index, bonds.flat, bonds.counts,
-        Lx, Ly, Lz, halfLx, halfLy, halfLz,
+        box,
         params.k, params.R0, nothing, nothing)
     k(rx, ry, rz, fx, fy, fz, E,
       bonds.index, bonds.flat, bonds.counts,
-      Lx, Ly, Lz, halfLx, halfLy, halfLz,
+      box,
       params.k, params.R0, nothing, nothing; threads, blocks)
     return nothing
 end
@@ -453,18 +462,14 @@ function fene_forces_soa!(
     N == 0 && return nothing
     threads = min(_bond_threads(N), N)
     blocks = cld(N, threads)
-    Lx, Ly, Lz = box
-    halfLx = T(0.5) * Lx
-    halfLy = T(0.5) * Ly
-    halfLz = T(0.5) * Lz
     k = CUDA.@cuda launch=false _fene3_EV!(
         rx, ry, rz, fx, fy, fz, E, V,
         bonds.index, bonds.flat, bonds.counts,
-        Lx, Ly, Lz, halfLx, halfLy, halfLz,
+        box,
         params.k, params.R0, nothing, nothing)
     k(rx, ry, rz, fx, fy, fz, E, V,
       bonds.index, bonds.flat, bonds.counts,
-      Lx, Ly, Lz, halfLx, halfLy, halfLz,
+      box,
       params.k, params.R0, nothing, nothing; threads, blocks)
     return nothing
 end
@@ -479,18 +484,14 @@ function fene_forces_soa_noE!(
     N == 0 && return nothing
     threads = min(_bond_threads(N), N)
     blocks = cld(N, threads)
-    Lx, Ly, Lz = box
-    halfLx = T(0.5) * Lx
-    halfLy = T(0.5) * Ly
-    halfLz = T(0.5) * Lz
     k = CUDA.@cuda launch=false _fene3_noE!(
         rx, ry, rz, fx, fy, fz,
         bonds.index, bonds.flat, bonds.counts,
-        Lx, Ly, Lz, halfLx, halfLy, halfLz,
+        box,
         params.k, params.R0, nothing, nothing)
     k(rx, ry, rz, fx, fy, fz,
       bonds.index, bonds.flat, bonds.counts,
-      Lx, Ly, Lz, halfLx, halfLy, halfLz,
+      box,
       params.k, params.R0, nothing, nothing; threads, blocks)
     return nothing
 end

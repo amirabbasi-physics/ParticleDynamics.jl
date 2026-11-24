@@ -184,6 +184,14 @@ Base.isempty(terms::BondedTerms) = isempty(terms.families)
 @inline _mic_vec(d::SVector{3,T}, L::NTuple{3,T}, h::NTuple{3,T}) where {T} =
     SVector(mic_fast(d[1], h[1], L[1]), mic_fast(d[2], h[2], L[2]), mic_fast(d[3], h[3], L[3]))
 
+@inline _mic_delta(a::SVector{2,T}, b::SVector{2,T}, L::NTuple{2,T}, h::NTuple{2,T}) where {T} =
+    SVector(Definitions.periodic_delta(a[1], b[1], h[1], L[1]),
+            Definitions.periodic_delta(a[2], b[2], h[2], L[2]))
+@inline _mic_delta(a::SVector{3,T}, b::SVector{3,T}, L::NTuple{3,T}, h::NTuple{3,T}) where {T} =
+    SVector(Definitions.periodic_delta(a[1], b[1], h[1], L[1]),
+            Definitions.periodic_delta(a[2], b[2], h[2], L[2]),
+            Definitions.periodic_delta(a[3], b[3], h[3], L[3]))
+
 @inline _coeffs_at(coeffs::NTuple{2,Any}, p) = @inbounds (CUDA.Const(coeffs[1])[p], CUDA.Const(coeffs[2])[p])
 @inline _coeffs_at(coeffs::NTuple{4,Any}, p) = @inbounds (CUDA.Const(coeffs[1])[p], CUDA.Const(coeffs[2])[p], CUDA.Const(coeffs[3])[p], CUDA.Const(coeffs[4])[p])
 @inline _coeffs_at(coeffs::NTuple{6,Any}, p) = @inbounds (CUDA.Const(coeffs[1])[p], CUDA.Const(coeffs[2])[p], CUDA.Const(coeffs[3])[p], CUDA.Const(coeffs[4])[p], CUDA.Const(coeffs[5])[p], CUDA.Const(coeffs[6])[p])
@@ -231,18 +239,18 @@ end
             _load(rx, ry, rz, slots[3], Val(D)), _load(rx, ry, rz, slots[4], Val(D)))
 end
 
-# Locally unwrapped chain: p1 = 0, p(a+1) = p(a) + mic(r(a+1) - r(a)).
+# Locally unwrapped chain: p1 = 0, p(a+1) = p(a) + periodic_delta(r(a+1), r(a)).
 @inline function _chain_positions(r::NTuple{2}, L, h)
-    p1 = zero(r[1]); p2 = _mic_vec(r[2] - r[1], L, h)
+    p1 = zero(r[1]); p2 = _mic_delta(r[2], r[1], L, h)
     return (p1, p2)
 end
 @inline function _chain_positions(r::NTuple{3}, L, h)
-    p1 = zero(r[1]); p2 = _mic_vec(r[2] - r[1], L, h); p3 = p2 + _mic_vec(r[3] - r[2], L, h)
+    p1 = zero(r[1]); p2 = _mic_delta(r[2], r[1], L, h); p3 = p2 + _mic_delta(r[3], r[2], L, h)
     return (p1, p2, p3)
 end
 @inline function _chain_positions(r::NTuple{4}, L, h)
-    p1 = zero(r[1]); p2 = _mic_vec(r[2] - r[1], L, h)
-    p3 = p2 + _mic_vec(r[3] - r[2], L, h); p4 = p3 + _mic_vec(r[4] - r[3], L, h)
+    p1 = zero(r[1]); p2 = _mic_delta(r[2], r[1], L, h)
+    p3 = p2 + _mic_delta(r[3], r[2], L, h); p4 = p3 + _mic_delta(r[4], r[3], L, h)
     return (p1, p2, p3, p4)
 end
 
@@ -517,7 +525,7 @@ end
     @inbounds begin
         slots, p = _load_packed_slots_p(packed_atoms, ptype, t, slot_of, Val(2))
         r = _load_coords(rx, ry, rz, slots, Val(D))
-        d12 = _mic_vec(r[2] - r[1], L, h)
+        d12 = _mic_delta(r[2], r[1], L, h)
         F, U, ok = _local_forces_vecs(kind, coeffs, p, d12)
         if !ok
             CUDA.atomic_min!(pointer(status, fam_idx), t % Int32)
@@ -545,8 +553,8 @@ end
     @inbounds begin
         slots, p = _load_packed_slots_p(packed_atoms, ptype, t, slot_of, Val(3))
         r = _load_coords(rx, ry, rz, slots, Val(D))
-        a = _mic_vec(r[1] - r[2], L, h)
-        b = _mic_vec(r[3] - r[2], L, h)
+        a = _mic_delta(r[1], r[2], L, h)
+        b = _mic_delta(r[3], r[2], L, h)
         F, U, ok = _local_forces_vecs(kind, coeffs, p, a, b)
         if !ok
             CUDA.atomic_min!(pointer(status, fam_idx), t % Int32)
@@ -574,9 +582,9 @@ end
     @inbounds begin
         slots, p = _load_packed_slots_p(packed_atoms, ptype, t, slot_of, Val(4))
         r = _load_coords(rx, ry, rz, slots, Val(D))
-        b1 = _mic_vec(r[2] - r[1], L, h)
-        b2 = _mic_vec(r[3] - r[2], L, h)
-        b3 = _mic_vec(r[4] - r[3], L, h)
+        b1 = _mic_delta(r[2], r[1], L, h)
+        b2 = _mic_delta(r[3], r[2], L, h)
+        b3 = _mic_delta(r[4], r[3], L, h)
         F, U, ok = _local_forces_vecs(kind, coeffs, p, b1, b2, b3)
         if !ok
             CUDA.atomic_min!(pointer(status, fam_idx), t % Int32)

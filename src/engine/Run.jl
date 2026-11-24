@@ -229,11 +229,11 @@ function _enqueue_pair_force!(run::Run{T,G,L,D};energy::Bool=false) where {T,G,L
         @cuda threads=threads blocks=cld(N,threads) NL._device_if_valid!(ws.state,
             NB._lj3_ell_kernel_virial!,run.r...,run.f...,run.energy,run.virial,
             nb.neighbors_index,nb.neighbors_flat,nb.counts,nb.cap,box...,half...,
-            run.epsilon,run.sigma,nb.cutoff^2,run.model.eshift)
+            run.epsilon,run.sigma,run.model.rc2,run.model.eshift)
     else
         @cuda threads=threads blocks=cld(N,threads) NL._device_if_valid!(ws.state,
             NB._lj3_ell_noE_kernel!,run.r...,run.f...,nb.neighbors_index,
-            nb.neighbors_flat,nb.counts,nb.cap,box...,half...,run.epsilon,run.sigma,nb.cutoff^2)
+            nb.neighbors_flat,nb.counts,nb.cap,box...,half...,run.epsilon,run.sigma,run.model.rc2)
     end
     return nothing
 end

@@ -55,9 +55,11 @@ function engine_settings(N::Integer,density::Real;cutoff::Real=2.5,dims::Integer
 end
 
 # Charged states on the dense list (15 Oct 2026): charges, a mesh solver without Coulomb
-# exceptions (excluded pairs run on the cluster backend), 3D.
+# exceptions or bonded exclusions (excluded pairs need reciprocal-space subtraction on the
+# cluster backend), 3D.
 _ell_charged_ok(st)=st.electrostatics!==nothing && st.charge!==nothing && st.rz!==nothing &&
-    length(st.electrostatics.exj)==0 && isempty(st.electrostatics.lj_exceptions) && isempty(st.lj_exceptions)
+    length(st.electrostatics.exj)==0 && isempty(st.electrostatics.lj_exceptions) && isempty(st.lj_exceptions) &&
+    !(st.bonds!==nothing && st.exclude_bonded)
 
 """Device pair model, its coefficient arrays and the neighbor-list cutoff
 (largest pair cutoff) for the state's nonbonded description."""
@@ -120,12 +122,12 @@ function engine_supported(st::SC.SimulationState,spec)
     (st.dispersion===nothing || st.nonbonded_backend===:cluster) || return false
     spec isa SC.NVESpec || langevin_supported(st,spec) || csvr_supported(st,spec) || nhc_supported(st,spec) ||
         brownian_supported(st,spec) || return false
+    _pressure_control_reason(st,spec)===nothing || return false   # device pressure control
     st.external_potential===nothing || return external_supported(st)
     st.nonbonded_backend===:cluster && return cluster_supported(st,spec)
     kind_ok=st.nb_kind in (SC.NB_KIND_LJ,SC.NB_KIND_WCA,SC.NB_KIND_NONE) ||
         (st.nb_kind==SC.NB_KIND_SOFTREP && st.softrep!==nothing && st.sigma_pair===nothing && st.sigma_particle===nothing)
     pairs_ok=st.sigma_pair===nothing || (st.epsilon_pair!==nothing && st.rcut_pair!==nothing)
-    _pressure_control_reason(st,spec)===nothing || return false   # device pressure control
     return (st.rz!==nothing ? st.box3!==nothing : st.box2!==nothing) && kind_ok && pairs_ok &&
         st.nonbonded_backend===:ell && st.nbh isa Union{NL.NeighborMatrix,NL.AllPairsNeighborMatrix,NL.StencilNeighborMatrix} &&
         bonded_supported(st) &&
@@ -138,17 +140,19 @@ end
 public step runs on the engine (no staged fallback), so these become errors."""
 function engine_unsupported_reason(st::SC.SimulationState,spec)
     r=_integrator_reason(st,spec); r===nothing || return r
+    r=_pressure_control_reason(st,spec); r===nothing || return r
     if st.external_potential!==nothing
         external_supported(st) && return nothing
-        return "external force providers need an unsorted state without bonds, electrostatics, rigid water or " *
-            "the cluster backend; collision counting with a provider needs the cell-list backend"
+        return "external force providers need an unsorted state without bonds, electrostatics, dispersion, " *
+            "rigid water, constraint clusters or the cluster backend; collision counting with a provider needs the cell-list backend"
     end
-    r=_pressure_control_reason(st,spec); r===nothing || return r
+    (st.dispersion===nothing || st.nonbonded_backend===:cluster) ||
+        return "long-range dispersion runs on the cluster-pair backend (set_nonbonded_backend!(st, :cluster))"
     if st.nonbonded_backend===:cluster
         cluster_supported(st,spec) && return nothing
         try SC._cluster_supported(st) catch err; return sprint(showerror,err) end
         bonded_supported(st) || return _bonded_reason(st)
-        _rigid_ok(st,spec) || return "holonomic constraints (rigid water / constraint clusters) run with NVE, CSVR or BAOAB"
+        _rigid_ok(st,spec) || return _rigid_reason()
         return "this cluster-pair configuration (charges without a solver?) is not supported"
     end
     (st.rz!==nothing ? st.box3!==nothing : st.box2!==nothing) || return "the state has no periodic box"
@@ -157,13 +161,15 @@ function engine_unsupported_reason(st::SC.SimulationState,spec)
     st.sigma_pair===nothing || (st.epsilon_pair!==nothing && st.rcut_pair!==nothing) ||
         return "pair-matrix coefficients need sigma_pair, epsilon_pair and rcut_pair"
     (st.electrostatics===nothing || _ell_charged_ok(st)) ||
-        return "long-range electrostatics with pair exceptions run on the cluster-pair backend (set_nonbonded_backend!(st, :cluster))"
+        return (st.bonds!==nothing && st.exclude_bonded) ?
+            "long-range electrostatics with excluded bonds run on the cluster-pair backend (set_nonbonded_backend!(st, :cluster))" :
+            "long-range electrostatics with pair exceptions run on the cluster-pair backend (set_nonbonded_backend!(st, :cluster))"
     isempty(st.lj_exceptions) ||
         return "per-pair LJ exceptions run on the cluster-pair backend (set_nonbonded_backend!(st, :cluster))"
     st.nbh isa Union{NL.NeighborMatrix,NL.AllPairsNeighborMatrix,NL.StencilNeighborMatrix} ||
         return "unknown neighbor container $(typeof(st.nbh))"
     bonded_supported(st) || return _bonded_reason(st)
-    _rigid_ok(st,spec) || return "holonomic constraints (rigid water / constraint clusters) run with NVE, CSVR or BAOAB"
+    _rigid_ok(st,spec) || return _rigid_reason()
     _list_feasible(st) || return "the pair cutoff exceeds half the box (no periodic image is unique)"
     return engine_supported(st,spec) ? nothing : "unsupported configuration"
 end
@@ -199,20 +205,24 @@ _is_mc_barostat(pc) = pc !== nothing && pc.control isa SC.MonteCarloBarostatSpec
 
 function _pressure_control_reason(st,spec)
     st.pressure_control===nothing && return nothing
+    st.external_potential===nothing || return "device pressure control does not support external force providers"
+    st.coll_enabled && return "device pressure control does not support collision counting"
+    st.freeze_mode==SC.FREEZE_NONE || return "device pressure control requires all particles mobile (no freeze controls)"
     if _is_mc_barostat(st.pressure_control)
-        st.rz===nothing && return "device Monte Carlo barostat requires a 3D periodic system"
-        st.coll_enabled && return "device pressure control does not support collision counting"
-        st.freeze_mask===nothing || return "device Monte Carlo barostat requires all particles mobile (no freeze controls)"
+        (st.rz!==nothing && st.box3!==nothing) || return "device Monte Carlo barostat requires a 3D periodic system"
         return nothing
     end
     if st.nonbonded_backend!==:cluster   # ELL (device pressure control on the dense list): 3D pair potentials without topology
-        st.rz===nothing && return "device pressure control on the dense list is 3D"
+        (st.rz!==nothing && st.box3!==nothing) || return "device pressure control on the dense list is 3D"
         (st.bonds===nothing && st.bonded===nothing && (st.electrostatics===nothing || _ell_charged_ok(st)) &&
-         st.rigid_water===nothing && st.constraint_clusters===nothing && st.freeze_mask===nothing) ||
-            return "device pressure control with bonds, electrostatics, rigid water or freezing runs on the cluster-pair backend (set_nonbonded_backend!(st, :cluster))"
+         st.rigid_water===nothing && st.constraint_clusters===nothing) ||
+            return "device pressure control with bonds, electrostatics or rigid water runs on the cluster-pair backend (set_nonbonded_backend!(st, :cluster))"
+        if (st.sigma_pair===nothing || (st.epsilon_pair!==nothing && st.rcut_pair!==nothing)) &&
+           !(st.nb_kind==SC.NB_KIND_SOFTREP && st.softrep===nothing)
+            first(_ell_list_mode(st)) &&
+                return "device pressure control needs a cell grid (the box is too small for the list radius)"
+        end
     end
-    st.coll_enabled && return "device pressure control does not support collision counting"
-    st.external_potential===nothing || return "device pressure control does not support external force providers"
     spec isa Union{SC.NVESpec,SC.CSVRSpec,SC.NHCSpec,SC.VVSpec,SC.BAOABSpec,SC.GSMSpec} ||
         return "device pressure control supports NVE, CSVR, Nosé–Hoover and the Langevin (BAOAB/GSM/VV) integrators"
     return nothing
@@ -231,8 +241,15 @@ function cluster_supported(st::SC.SimulationState,spec)
         (st.electrostatics===nothing || st.charge!==nothing)
 end
 
-# Holonomic constraints (rigid water and constraint clusters) support NVE, CSVR and BAOAB (LangevinMiddle).
-_rigid_ok(st,spec)=(st.rigid_water===nothing && st.constraint_clusters===nothing) || spec isa Union{SC.NVESpec,SC.CSVRSpec,SC.BAOABSpec}
+# Holonomic constraints (rigid water and constraint clusters) support NVE, CSVR, BAOAB (LangevinMiddle),
+# and NHC once `NHCData` carries `cdof`.
+_nhc_rigid_ok()=hasfield(NHCData,:cdof)
+_rigid_ok(st,spec)=(st.rigid_water===nothing && st.constraint_clusters===nothing) ||
+    spec isa Union{SC.NVESpec,SC.CSVRSpec,SC.BAOABSpec} ||
+    (_nhc_rigid_ok() && spec isa SC.NHCSpec)
+_rigid_reason()=_nhc_rigid_ok() ?
+    "holonomic constraints (rigid water / constraint clusters) run with NVE, CSVR, NHC or BAOAB" :
+    "holonomic constraints (rigid water / constraint clusters) run with NVE, CSVR or BAOAB"
 
 const LangevinSpec=Union{SC.BAOABSpec,SC.GSMSpec,SC.BAOASpec,SC.VVSpec}
 
@@ -276,8 +293,10 @@ function brownian_supported(st::SC.SimulationState,spec)
         minimum(p.gamma)>0
 end
 
-# The dense cell list needs >= 3 cells per dimension: cell size rc+skin <= L/3.
-_max_skin(st)=0.999*(minimum(Float64.(_box(st)))/3-pair_model(st)[3])
+# The dense cell list needs >= 3 cells per dimension: cell size rc+skin <= margin*L/3
+# (matching Run's CP.GEOMETRY_SHRINK allowance when device pressure control is attached).
+_cell_margin(st)=st.pressure_control===nothing ? 1.0 : Float64(CP.GEOMETRY_SHRINK)
+_max_skin(st)=0.999*(_cell_margin(st)*minimum(Float64.(_box(st)))/3-pair_model(st)[3])
 # All-pairs rows: the list radius must stay within half the box (one image per pair).
 _max_allpairs_skin(st)=0.999*(minimum(Float64.(_box(st)))/2-pair_model(st)[3])
 _list_feasible(st)=_max_skin(st)>0 || _max_allpairs_skin(st)>=0
@@ -287,18 +306,38 @@ capacity recovery). Above the 500 traced steps of a residency audit, which start
 boundary."""
 const BOUNDARY_LAUNCHES=1000
 """Neighbor rows for a box: cells with the desired skin while at least 3 cells per
-side fit it; all pairs when the cell skin would be under a quarter of the desired one
+side fit it; all pairs when the cell skin would be under a quarter of the policy skin
 (the list would be rebuilt almost every step) or no cell grid fits; else cells with
 the largest fitting skin. All-pairs rows cost O(N²) per rebuild, so they are used up
 to `ALLPAIRS_MAX_N` particles while a cell grid remains possible."""
-function _list_mode(st,skin)
+function _desired_skin(st::SC.SimulationState{T},policy_skin::Float64) where {T}
+    isnan(ENGINE_SKIN[]) || return Float64(ENGINE_SKIN[])
+    # `build_simulation` / `CellList` default to `skin = 0.4` (reduced LJ units). Respect an
+    # explicit user-supplied wider skin on `st.nbh` (never shrinking it down to `policy_skin`)
+    # while preserving benchmark defaults and cell-grid/allpairs thresholds.
+    if hasproperty(st.nbh,:skin)
+        uskin=Float64(st.nbh.skin)
+        if isfinite(uskin) && uskin>policy_skin && st.nbh.skin!=T(0.4)
+            return uskin
+        end
+    end
+    return policy_skin
+end
+function _list_mode(st,skin,policy_skin=skin)
     cells=_max_skin(st)
     cells>=skin && return (false,skin)
     pairs=_max_allpairs_skin(st)
-    if cells<=0 || (cells<0.25*skin && length(st.rx)<=ALLPAIRS_MAX_N && pairs>=0)
+    if cells<=0 || (cells<0.25*policy_skin && length(st.rx)<=ALLPAIRS_MAX_N && pairs>=0)
         return (true,max(min(skin,pairs),0.0))
     end
     return (false,cells)
+end
+function _ell_list_mode(st::SC.SimulationState)
+    N=length(st.rx); box=_box(st); D=length(box); density=N/prod(Float64.(box))
+    _,_,list_cutoff=pair_model(st)
+    s=engine_settings(N,density;cutoff=list_cutoff,dims=D)
+    skin=_desired_skin(st,s.skin)
+    return _list_mode(st,skin,s.skin)
 end
 _box(st)=st.rz===nothing ? st.box2 : st.box3
 _coords(st)=st.rz===nothing ? (st.rx,st.ry) : (st.rx,st.ry,st.rz)
@@ -397,27 +436,28 @@ _particle_arrays(st)=(st.rx,st.ry,st.rz,st.vx,st.vy,st.vz,st.fx,st.fy,st.fz,st.f
 
 # Anything a captured graph depends on: buffer addresses and physical/graph
 # parameters, and the integrator (its kind and, for Langevin, its arrays).
+_param_ver(spec)=isdefined(SC,:_param_version) ? SC._param_version(spec) : UInt64(0)
 _spec_signature(spec::SC.NVESpec)=(:nve,)
 # Keyed on the parameter arrays, not the spec object: `step!(st, ::BAOABParams, dt)`
 # wraps the same parameters in a new spec on every call.
 _spec_signature(spec::LangevinSpec)=(typeof(spec).name.name,pointer(spec.params.gamma),
     pointer(spec.params.noise_scale),spec.params.mass,spec.params.dt,
-    spec.params isa SC.BAOABParams ? spec.params.track_thermo : true)
+    spec.params isa SC.BAOABParams ? spec.params.track_thermo : true,_param_ver(spec))
 function _spec_signature(spec::SC.CSVRSpec)
     ws=spec.workspace; p=spec.params
     return (:csvr,map(pointer,(ws.particle_bath_id,ws.target_temperature,ws.tau,ws.kinetic_total_per_bath,
         ws.cumulative_energy_exchange_per_bath,ws.last_velocity_scale_per_bath,ws.dof_per_bath)),
-        Tuple(p.target_temperature),Tuple(p.tau),p.mass)
+        Tuple(p.target_temperature),Tuple(p.tau),p.mass,p.interval,_param_ver(spec))
 end
 function _spec_signature(spec::SC.NHCSpec)
     ws=spec.workspace; p=spec.params
     return (:nhc,map(pointer,(ws.xi,ws.eta,ws.chain_force,ws.chain_masses,ws.target_temperature,ws.particle_bath_id,
         ws.dof_per_bath,ws.kinetic_total_per_bath,ws.kinetic_stage_start_per_bath,ws.cumulative_energy_exchange_per_bath,
         ws.thermostat_kinetic_per_bath,ws.thermostat_potential_per_bath,ws.last_velocity_scale_per_bath)),
-        Tuple(p.target_temperature),Tuple(p.tau),p.substeps,p.chain_length,Tuple(p.chain_masses),p.propagator,p.mass)
+        Tuple(p.target_temperature),Tuple(p.tau),p.substeps,p.chain_length,Tuple(p.chain_masses),p.propagator,p.mass,_param_ver(spec))
 end
 _spec_signature(spec::BrownianFamily)=(typeof(spec).name.name,pointer(spec.params.gamma),
-    pointer(spec.params.noise_scale),spec.params.dt)
+    pointer(spec.params.noise_scale),spec.params.dt,_param_ver(spec))
 _spec_signature(spec)=(:unsupported,objectid(spec))
 _fingerprint(st,dt,spec)=(_spec_signature(spec),feature_signatures(st,spec),_fingerprint(st,dt))
 _fingerprint(st,dt)=(map(a->a===nothing ? nothing : pointer(a),_particle_arrays(st)),
@@ -435,10 +475,12 @@ _feature_signature(st)=((st.rz===nothing,st.nonbonded_backend,typeof(st.nbh),st.
     st.bonds===nothing,st.bonding===nothing,st.bonded===nothing,st.charge===nothing,st.electrostatics===nothing,
     st.dispersion===nothing,st.external_potential===nothing,st.freeze_mask===nothing),
     (st.coll_enabled,st.rigid_water===nothing,st.constraint_clusters===nothing,st.rx_unwrap===nothing,st.cluster===nothing,
-     st.cluster===nothing ? nothing : objectid(st.cluster),st.electrostatics===nothing ? nothing : objectid(st.electrostatics),
+     st.cluster===nothing ? nothing : objectid(st.cluster),
+     st.electrostatics===nothing ? nothing : (objectid(st.electrostatics),st.electrostatics.qtotal),
      st.dispersion===nothing ? nothing : objectid(st.dispersion),
      st.pressure_control===nothing ? nothing : objectid(st.pressure_control),
-     objectid(st.lj_exceptions),length(st.lj_exceptions)))
+     objectid(st.lj_exceptions),length(st.lj_exceptions),
+     hasproperty(st.nbh,:skin) ? st.nbh.skin : nothing))
 
 _thermostat(st,spec::SC.NVESpec)=nothing
 function _thermostat(st,spec::SC.CSVRSpec)
@@ -483,12 +525,35 @@ function _constraint_dof_per_bath(st,bath_id,B)
     end
     return c
 end
+function _nhc_cdof_arg(st,bath_id,B)
+    hasfield(NHCData,:cdof) || return nothing
+    (st.rigid_water===nothing && st.constraint_clusters===nothing) && return nothing
+    cd=_constraint_dof_per_bath(st,bath_id,B)
+    ft=fieldtype(NHCData,:cdof)
+    et=if ft isa Union
+        nn=Base.typesplit(ft,Nothing)
+        nn<:AbstractArray ? eltype(nn) : Float64
+    elseif ft<:AbstractArray
+        eltype(ft)
+    else
+        Float64
+    end
+    return CuArray(et<:Integer ? et.(round.(Int,cd)) : et.(cd))
+end
 function _thermostat(st,spec::SC.NHCSpec)
     SC.ensure_integrator_workspace!(spec,st)
     SC._nhc_update_dof_per_bath!(spec,st)        # dof for the first pre-stage
     SC._ensure_nhc_kinetic_initialized!(spec,st) # K for the first pre-stage (host flag, once)
     B=length(spec.params.target_temperature)
-    return NHCData(spec,st.Ekin,CUDA.zeros(Float64,B),CUDA.zeros(Int32,B))
+    kacc=CUDA.zeros(Float64,B); nacc=CUDA.zeros(Int32,B)
+    if hasfield(NHCData,:cdof)
+        cdof=_nhc_cdof_arg(st,spec.workspace.particle_bath_id,B)
+        if applicable(NHCData,spec,st.Ekin,kacc,nacc,cdof)
+            return NHCData(spec,st.Ekin,kacc,nacc,cdof)
+        end
+        return NHCData(spec,st.Ekin,kacc,nacc;cdof=cdof)
+    end
+    return NHCData(spec,st.Ekin,kacc,nacc)
 end
 _thermostat(st,spec::BrownianFamily)=BrownianData(spec isa SC.BrownianSpec,spec.params.gamma,
     spec.params.noise_scale,st.dq,st.dU,st.tag,rand(UInt64))
@@ -554,8 +619,9 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
     N=length(st.rx); box=_box(st); D=length(box); density=N/prod(Float64.(box))
     model,model_data,list_cutoff=pair_model(st)
     s=engine_settings(N,density;cutoff=list_cutoff,dims=D)
+    policy_skin=s.skin
     evaluation && (s=merge(s,(;fused=false)))
-    isnan(ENGINE_SKIN[]) || (s=merge(s,(;skin=ENGINE_SKIN[])))
+    s=merge(s,(;skin=_desired_skin(st,policy_skin)))
     CELL_SUB[]>0 && (s=merge(s,(;cell_sub=CELL_SUB[])))
     thermostat=_thermostat(st,spec,dt)
     features=make_features(st,spec)  # Features.jl registry (unwrap, masses, freeze, OU, …)
@@ -572,7 +638,7 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
     spec_int=thermostat isa CSVRData ? (thermostat.bath_id,) :
         thermostat isa NHCData ? (spec.workspace.particle_bath_id,) : ()
     lj=st.pair_lj
-    allpairs,skin_=_list_mode(st,s.skin)            # small boxes: all-pairs rows
+    allpairs,skin_=_list_mode(st,s.skin,policy_skin)            # small boxes: all-pairs rows
     allpairs && st.pressure_control!==nothing && !_is_mc_barostat(st.pressure_control) && !evaluation &&
         throw(ArgumentError("Device pressure control needs a cell grid (the box is too small for the list radius)"))
     s=merge(s,(;skin=skin_)); allpairs && (s=merge(s,(;build_lanes=1)))
@@ -592,10 +658,11 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
         nothing
     elseif pc.control isa SC.MonteCarloBarostatSpec
         solver_rc=st.electrostatics===nothing ? 0.0 : 2.0*Float64(st.electrostatics.spec.real_cutoff)
+        rlist=Float64(list_cutoff)+Float64(skin)
         min_box,chk_grid=if allpairs
-            (max(2.0*(Float64(list_cutoff)+Float64(skin))+1e-4,solver_rc+1e-4,1e-6),false)
+            (max(max(2.0*rlist,solver_rc)*(1.0+1e-4),floatmin(Float64)),false)
         else
-            (max(3.0*(Float64(list_cutoff)+Float64(skin))+1e-4,solver_rc+1e-4,1e-6),true)
+            (max(max(3.0*rlist,solver_rc)*(1.0+1e-4),floatmin(Float64)),true)
         end
         DeviceMonteCarloBarostat(st,pc.control;min_box_cutoff=min_box,check_grid=chk_grid)
     else
@@ -605,6 +672,7 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
         (solver=st.electrostatics,q=st.charge,Vglobal=st.virial_global,order=CuArray(Int32.(1:N)),
          sorder=CuArray(_spread_order(N,prod(st.electrostatics.ws.mesh)*sizeof(T))),   # spread visit order
          xq=CuArray{NTuple{4,VecElement{T}}}(undef,N))   # packed (x, y, z, q), written by the spread
+    _wrap_into_box!(st)   # guard initial ELL binning against 1-ulp out-of-box coordinates (e.g. InitGenerators)
     make(cap)=Run(_coords(st),_velocities(st),box;cutoff=T(list_cutoff),skin,cap,dt,mass=st.mass,barostat=baro,mesh,
         sigma=lj.σ,epsilon=lj.ϵ,step=st.step,spatial_reorder=!evaluation && st.tag!==nothing && !allpairs,allpairs,
         reorder_interval=st.reorder_interval,force_lanes=s.force_lanes,build_lanes=s.build_lanes,
@@ -634,6 +702,7 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
     event=(evaluation || !(baro isa DeviceCRescale)) ? nothing : capture_event_graph(run)
     sortg=(evaluation || !host_sorted(run)) ? nothing : capture_sort_graph(run)
     status=NL.device_neighbor_status(run.neighbors)
+    sync_ordering_state!(run,st)
     fp=evaluation ? _evaluation_fingerprint(st,dt) : _fingerprint(st,dt,spec)
     due=sortg===nothing ? 0 : status.step+run.ordering.interval
     return StateEngine(run,plain,sampled,fp,evaluation ? nothing : spec,s,0,status.step,false,Int8[],0,box,false,false,false,event,nothing,nothing,
@@ -653,7 +722,7 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
     elseif pc.control isa SC.MonteCarloBarostatSpec
         solver_rc=st.electrostatics===nothing ? 0.0 : 2.0*Float64(st.electrostatics.spec.real_cutoff)
         dsolver_rc=st.dispersion===nothing ? 0.0 : 2.0*Float64(st.dispersion.spec.real_cutoff)
-        min_box=max(2.0*Float64(CP.engine_rlist(eng))+1e-4,solver_rc+1e-4,dsolver_rc+1e-4,1e-6)
+        min_box=max(max(2.0*Float64(CP.engine_rlist(eng)),solver_rc,dsolver_rc)*(1.0+1e-4),floatmin(Float64))
         DeviceMonteCarloBarostat(st,pc.control;min_box_cutoff=min_box,check_grid=true)
     else
         DeviceCRescale(st,pc.control,pc.interval,dt)
@@ -759,6 +828,8 @@ function SC._engine_boundary!(e::StateEngine,st)
             e.run.cluster===nothing ? _recover_capacity!(e,st,status) : _recover_cluster!(e,st,status)
         elseif status.error==DN_MC_FALLBACK
             _recover_mc_fallback!(e,st,status)
+        elseif @isdefined(DN_CRESCALE_FALLBACK) && status.error==DN_CRESCALE_FALLBACK
+            _recover_crescale_fallback!(e,st,status)
         else
             break
         end
@@ -772,6 +843,7 @@ function SC._engine_boundary!(e::StateEngine,st)
     csvr_lazy_report(e.run) && !st.energy_valid && enqueue_csvr_report!(e.run,e.run.thermostat)
     !st.energy_valid && refresh_rw_ekin!(e.run)
     empty!(e.flags)
+    sync_ordering_state!(e.run,st)
     _sync_pressure_control!(e,st)
     return nothing
 end
@@ -919,6 +991,11 @@ function _recover_cluster!(e::StateEngine,st,status)
             NL.rearm_capacity_rebuild!(ws)
         end
     end
+    # If a concurrent-branch capacity overflow skipped the guarded CSVR side bath on the
+    # failed step, finish consuming its pending half-step K before the resume kick reads scale[1].
+    if rw_fast_path(run) && run.thermostat isa CSVRData && Int(only(Array(run.thermostat.nacc)))>0
+        enqueue_rw_bath!(run)
+    end
     # the failed step resumes at its rebuild section (a pressure event before it already ran)
     if flags[1]==5 && e.mc_step!==nothing
         CUDA.launch(capture_mc_step_graph(run;resume=section,high=_fast_high(e),warm=false))
@@ -1037,7 +1114,12 @@ function _wrap_into_box_kernel!(x,L::T) where {T}
     i>length(x) && return nothing
     @inbounds begin
         v=x[i]; h=T(0.5)*L
-        (isfinite(v) && (v<-h || v>h)) && (x[i]=v-L*round(v/L))
+        if isfinite(v) && (v<-h || v>h)
+            w=v-L*round(v/L)
+            w<-h && (w+=L)
+            w>h && (w-=L)
+            x[i]=clamp(w,-h,h)
+        end
     end
     return nothing
 end
@@ -1219,6 +1301,123 @@ function force_rebuild!(st)
     return st
 end
 
+_safe_free!(::Nothing)=nothing
+_safe_free!(a::CuArray)=(CUDA.unsafe_free!(a); nothing)
+_safe_free!(t::Tuple)=(foreach(_safe_free!,t); nothing)
+_safe_free!(v::AbstractVector)=(eltype(v)<:CuArray && foreach(_safe_free!,v); nothing)
+_safe_free!(x)=nothing
+
+_dispose_ordering!(::Nothing)=nothing
+function _dispose_ordering!(ow::OrderingWorkspace)
+    _safe_free!(ow.scratch)
+    _safe_free!(ow.virial_scratch)
+    _safe_free!(ow.tag_scratch)
+    _safe_free!(ow.cell_scratch)
+    _safe_free!(ow.state)
+    _safe_free!(ow.extra_real_scratch)
+    _safe_free!(ow.extra_int_scratch)
+    _safe_free!(ow.extra_mat_scratch)
+    return nothing
+end
+
+_dispose_feature!(::EngineFeature)=nothing
+function _dispose_feature!(f::RigidWaterFeature)
+    _safe_free!(f.vcons)
+    _safe_free!(f.solute_ids)
+    _safe_free!(f.solute_imass)
+    return nothing
+end
+function _dispose_feature!(f::ConstraintClustersFeature)
+    _safe_free!(f.vclust)
+    if f.ws.free_cache!==nothing
+        _,fids,fim=f.ws.free_cache
+        _safe_free!(fids)
+        _safe_free!(fim)
+        f.ws.free_cache=nothing
+    end
+    return nothing
+end
+_dispose_feature!(f::OUFeature)=(_safe_free!(f.col); nothing)
+_dispose_feature!(f::BondFeature)=(_safe_free!(f.invalid); nothing)
+
+_dispose_thermostat!(::Any)=nothing
+function _dispose_thermostat!(th::LangevinData)
+    _safe_free!(th.c64)
+    _safe_free!(th.rr64)
+    th.cT!==th.c64 && _safe_free!(th.cT)
+    th.rrT!==th.rr64 && _safe_free!(th.rrT)
+    return nothing
+end
+function _dispose_thermostat!(th::CSVRData)
+    _safe_free!(th.kacc)
+    _safe_free!(th.nacc)
+    _safe_free!(th.cdof)
+    _safe_free!(th.kfull)
+    _safe_free!(th.nfull)
+    return nothing
+end
+function _dispose_thermostat!(th::NHCData)
+    _safe_free!(th.kacc)
+    _safe_free!(th.nacc)
+    hasproperty(th,:cdof) && _safe_free!(getproperty(th,:cdof))
+    return nothing
+end
+
+_dispose_barostat!(::Nothing)=nothing
+function _dispose_barostat!(bar::DeviceCRescale)
+    _safe_free!(bar.buf)
+    _safe_free!(bar.water_f23)
+    # `in_water` is freshly allocated by `rw.in_water .| cc.in_cluster` only when both exist;
+    # otherwise it aliases `st.rigid_water.in_water` or `st.constraint_clusters.in_cluster`.
+    (bar.waters!==nothing && bar.clusters!==nothing) && _safe_free!(bar.in_water)
+    return nothing
+end
+function _dispose_barostat!(bar::DeviceMonteCarloBarostat)
+    bar.mc_fast_graph[]=nothing
+    if bar.wlist_save[]!==nothing
+        foreach(_safe_free!,bar.wlist_save[])
+        bar.wlist_save[]=nothing
+    end
+    _safe_free!(bar.buf)
+    _safe_free!(bar.reduce_scratch)
+    _safe_free!(bar.r_save)
+    _safe_free!(bar.unwrap_save)
+    _safe_free!(bar.f_save)
+    _safe_free!(bar.Epot_save)
+    _safe_free!(bar.Vglobal_save)
+    _safe_free!(bar.G_save)
+    _safe_free!(bar.Vc_save)
+    _safe_free!(bar.dG_save)
+    _safe_free!(bar.dVc_save)
+    _safe_free!(bar.free_idx)
+    _safe_free!(bar.water_f23)
+    _safe_free!(bar.mol_off)
+    _safe_free!(bar.mol_atoms)
+    _safe_free!(bar.mol_parent)
+    _safe_free!(bar.mol_mass)
+    _safe_free!(bar.mol_mass_T)
+    _safe_free!(bar.whole_x)
+    _safe_free!(bar.whole_y)
+    _safe_free!(bar.whole_z)
+    _safe_free!(bar.lmol_atom_off)
+    _safe_free!(bar.lmol_lvl_ptr)
+    _safe_free!(bar.lmol_lvl_off)
+    _safe_free!(bar.lmol_atoms)
+    _safe_free!(bar.lmol_parent)
+    _safe_free!(bar.lmol_parent_atom)
+    _safe_free!(bar.lmol_in)
+    _safe_free!(bar.lmol_out)
+    _safe_free!(bar.lmol_tour_len)
+    _safe_free!(bar.lmol_mass)
+    _safe_free!(bar.lmol_mass_T)
+    _safe_free!(bar.lmol_invM)
+    _safe_free!(bar.lwhole_x)
+    _safe_free!(bar.lwhole_y)
+    _safe_free!(bar.lwhole_z)
+    _safe_free!(bar.mc_flags)
+    return nothing
+end
+
 """Free the GPU workspaces a replaced engine owns (never the state's arrays), in stream
 order on the task stream. Otherwise their finalizers run later on other threads and can
 land inside a graph capture of the replacing engine, invalidating it (seen 13 Oct once R3
@@ -1233,38 +1432,36 @@ function _dispose!(e::StateEngine)
     for x in (run.neighbors,run.neighbors.list,run.traversal,run.observables,run.fusion)
         x===nothing || _free_fields!(x)
     end
-    if run.thermostat isa LangevinData
-        th=run.thermostat
-        isempty(th.c64) || CUDA.unsafe_free!(th.c64)
-        isempty(th.rr64) || CUDA.unsafe_free!(th.rr64)
-        (th.cT!==th.c64 && !isempty(th.cT)) && CUDA.unsafe_free!(th.cT)
-        (th.rrT!==th.rr64 && !isempty(th.rrT)) && CUDA.unsafe_free!(th.rrT)
+    _dispose_ordering!(run.ordering)
+    foreach(_dispose_feature!,run.features)
+    _dispose_thermostat!(run.thermostat)
+    if run.mesh!==nothing
+        _safe_free!(run.mesh.order)
+        run.mesh.sorder!==run.mesh.order && _safe_free!(run.mesh.sorder)
+        _safe_free!(run.mesh.xq)
     end
+    run.barostat!==nothing && _dispose_barostat!(run.barostat)
     if run.cluster!==nothing
+        if run.cluster.barostat!==nothing && run.cluster.barostat!==run.barostat
+            _dispose_barostat!(run.cluster.barostat)
+        end
+        run.cluster.barostat=nothing
         run.cluster.spread_order!==nothing && run.cluster.spread_order!==run.cluster.order &&
-            CUDA.unsafe_free!(run.cluster.spread_order)
-        run.cluster.order===nothing || CUDA.unsafe_free!(run.cluster.order)
-        run.cluster.perm===nothing || CUDA.unsafe_free!(run.cluster.perm)
-        run.cluster.nsup===nothing || CUDA.unsafe_free!(run.cluster.nsup)
+            _safe_free!(run.cluster.spread_order)
+        _safe_free!(run.cluster.order)
+        _safe_free!(run.cluster.perm)
+        _safe_free!(run.cluster.nsup)
+        run.cluster.spread_order=nothing; run.cluster.order=nothing
+        run.cluster.perm=nothing; run.cluster.nsup=nothing
         if run.cluster.static14!==nothing
             s14=run.cluster.static14
-            CUDA.unsafe_free!(s14.ij); CUDA.unsafe_free!(s14.c0)
-            CUDA.unsafe_free!(s14.ce); CUDA.unsafe_free!(s14.static_ok)
+            _safe_free!(s14.ij); _safe_free!(s14.c0)
+            _safe_free!(s14.ce); _safe_free!(s14.static_ok)
             run.cluster.static14=nothing
         end
     end
     empty!(e.batches)
-    if _has_barostat(run)
-        bar=_baro_ctx(run).barostat
-        if bar isa DeviceMonteCarloBarostat
-            bar.mc_fast_graph[]=nothing
-            if bar.wlist_save[]!==nothing
-                CUDA.synchronize()
-                foreach(CUDA.unsafe_free!,bar.wlist_save[])
-                bar.wlist_save[]=nothing
-            end
-        end
-    end
+    e.tune===nothing || (e.tune.alt=nothing; empty!(e.tune.samples))
     e.plain=nothing; e.sampled=nothing; e.event=nothing; e.virial=nothing; e.fast=nothing; e.sort=nothing; e.tune=nothing
     e.prune=nothing; e.build=nothing; e.mc_step=nothing
     CUDA.device_synchronize()
@@ -1272,12 +1469,7 @@ function _dispose!(e::StateEngine)
 end
 function _free_fields!(x)
     for f in fieldnames(typeof(x))
-        v=getfield(x,f)
-        if v isa CuArray
-            CUDA.unsafe_free!(v)
-        elseif v isa AbstractVector && eltype(v)<:CuArray
-            foreach(CUDA.unsafe_free!,v)
-        end
+        _safe_free!(getfield(x,f))
     end
     return nothing
 end
@@ -1335,6 +1527,7 @@ function _engine_step!(st::SC.SimulationState{T},spec,dt::Real,compute_energy::B
     # host-scheduled sorting: a plain step at or past the due step is the sort step (flag 4)
     if kind==0 && e.sort!==nothing && e.device_step0+e.launched>=e.sort_due
         g=e.sort; kind=Int8(4); e.sort_due=e.device_step0+e.launched+e.run.ordering.interval
+        st.last_reorder_step=max(st.last_reorder_step,st.step)
     end
     if g===e.fast && e.tune!==nothing && !e.tune.decided
         _tuned_launch!(e.tune,e)   # the first fast steps choose the mesh priority
@@ -1411,8 +1604,8 @@ SC.step_graph!(st::SC.SimulationState{T},spec::Union{SC.NVESpec{T},SC.BAOABSpec{
 function _plain_batch_limit(st,e::StateEngine,limit::Int)
     cap=min(limit,BOUNDARY_LAUNCHES-length(e.flags))
     cap<=0 && return 0
-    if st.freeze_mode!=SC.FREEZE_NONE && st.freeze_until_step!==nothing && st.step<st.freeze_until_step
-        cap=min(cap,st.freeze_until_step-st.step)
+    if st.freeze_mode!=SC.FREEZE_NONE && st.freeze_until>=0
+        cap=min(cap,max(0,st.freeze_until-st.step))
     end
     if e.sort!==nothing
         dstep=e.device_step0+e.launched
@@ -1453,8 +1646,7 @@ function _select_super_batch_plan(st,e::StateEngine,rem::Int)
     pc===nothing && return nothing
     iv=pc.interval
     (2<=iv<=MAX_SUPER_BATCH_STEPS[] && rem>=iv && (st.step%iv)==0) || return nothing
-    if st.freeze_mode!=SC.FREEZE_NONE && st.freeze_until_step!==nothing && st.step<st.freeze_until_step &&
-       (st.freeze_until_step-st.step)<iv
+    if st.freeze_mode!=SC.FREEZE_NONE && st.freeze_until>=0 && (st.freeze_until-st.step)<iv
         return nothing
     end
     if e.sort!==nothing && (e.sort_due-(e.device_step0+e.launched))<iv
@@ -1571,6 +1763,7 @@ function _engine_step_many!(st::SC.SimulationState{T},spec,dt::Real,nsteps::Int,
     dtT=T(dt)
     isfinite(dtT) && dtT>zero(T) || throw(ArgumentError("dt must be finite and positive"))
     done=0
+    all_before_step!(st)
     if !(st.engine isa StateEngine) || !st.force_valid || st.engine.stale ||
        st.engine.fingerprint!=_fingerprint(st,dtT,spec)
         _engine_step!(st,spec,dt,false)
@@ -1586,6 +1779,7 @@ function _engine_step_many!(st::SC.SimulationState{T},spec,dt::Real,nsteps::Int,
         return nothing
     end
     while done<nsteps
+        all_before_step!(st)
         e=st.engine
         if !(e isa StateEngine) || !st.force_valid || e.stale ||
            e.fingerprint!=_fingerprint(st,dtT,spec) ||

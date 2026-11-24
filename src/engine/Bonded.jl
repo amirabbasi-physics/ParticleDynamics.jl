@@ -126,17 +126,17 @@ _bond_kernel(fene::Bool,::Val{3},energy::Bool)=fene ? (energy ? BondedForces._fe
     (energy ? BondedForces._harmonic3_EV! : BondedForces._harmonic3_noE!)
 
 function after_force!(run,f::BondFeature;energy::Bool,launch::Bool=true)
-    T=eltype(run.r[1]); N=length(run.r[1]); D=length(run.r); box=run.neighbors.box
-    half=map(L->T(0.5)*L,box); b=f.bonds; threads=BondedForces._bond_threads(N)
+    N=length(run.r[1]); D=length(run.r); geom=run.neighbors.geom
+    b=f.bonds; threads=BondedForces._bond_threads(N)
     if f.fene && !isempty(b.flat)   # staged `_require_fene_domain!`, before any bond force
         _feature_launch!(run,_fill_kernel!,(f.invalid,typemax(Int32)),1;launch)
-        _feature_launch!(run,BondedForces._fene_domain_kernel!,(f.invalid,run.r,b.index,b.flat,b.counts,box,f.r0*f.r0,
+        _feature_launch!(run,BondedForces._fene_domain_kernel!,(f.invalid,run.r,b.index,b.flat,b.counts,geom,f.r0*f.r0,
             f.tag,f.slot_of),N;launch)
         _feature_launch!(run,_latch_kernel!,(run.neighbors.state,f.invalid,typemax(Int32)),1;launch)
     end
     kernel=_bond_kernel(f.fene,Val(D),energy)
-    args=energy ? (run.r...,run.f...,run.energy,f.virial,b.index,b.flat,b.counts,box...,half...,f.k,f.r0,f.tag,f.slot_of) :
-                  (run.r...,run.f...,b.index,b.flat,b.counts,box...,half...,f.k,f.r0,f.tag,f.slot_of)
+    args=energy ? (run.r...,run.f...,run.energy,f.virial,b.index,b.flat,b.counts,geom,f.k,f.r0,f.tag,f.slot_of) :
+                  (run.r...,run.f...,b.index,b.flat,b.counts,geom,f.k,f.r0,f.tag,f.slot_of)
     _feature_launch!(run,kernel,args,N;launch,threads)
     return nothing
 end
