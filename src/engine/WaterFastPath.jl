@@ -35,9 +35,6 @@ struct StepCaptureOpts
 end
 const DEFAULT_CAPTURE_OPTS=StepCaptureOpts(true,false,false)
 
-# TODO(merge-drop): temporary pre-merge shim for untouched ConstraintClustersFeature.jl:116
-const _RW_CC_SKIP_KICK=Ref(false)
-
 function _features_after_kick!(run;energy::Bool,opts::StepCaptureOpts=DEFAULT_CAPTURE_OPTS,launch::Bool=true)
     for f in run.features
         opts.cc_skip_kick && f isa ConstraintClustersFeature && continue

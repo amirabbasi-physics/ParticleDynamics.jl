@@ -178,19 +178,6 @@ end
                         r2[2]*f[2][3] + r3[2]*f[3][3])
 end
 
-# TODO(merge-drop): temporary shims until p1b-engine-clean merges (never read by RigidWaterConstraints)
-const SETTLE_F64 = Ref(false)
-const SETTLE_MODE = Ref(:df64)
-
-@inline function effective_settle_mode(::Type{T}) where {T}
-    T === Float64 && return :f64
-    SETTLE_F64[] && return :f64
-    m = SETTLE_MODE[]
-    (m === :df64 || m === :f32 || m === :f64) ||
-        throw(ArgumentError("SETTLE_MODE must be :df64, :f32, or :f64; got :$m"))
-    return m
-end
-
 @inline _sv64(v::SVector{3,T}) where {T} = SVector{3,Float64}(Float64(v[1]), Float64(v[2]), Float64(v[3]))
 @inline _w3_64(x::NTuple{3,SVector{3,T}}) where {T} = (_sv64(x[1]), _sv64(x[2]), _sv64(x[3]))
 @inline _t3_64(t::NTuple{3,T}) where {T} = (Float64(t[1]), Float64(t[2]), Float64(t[3]))

@@ -42,18 +42,4 @@ include("clusterpairs/Kernels.jl")
 include("clusterpairs/FastPrune.jl")
 include("clusterpairs/Engine.jl")
 
-# TODO(merge-drop): temporary shims until p1b-engine-clean merges
-abstract type CellMatrixEngine{T} end
-const CL_ERR_BAND_CROSS = Int32(3)
-const CELL_MATRIX = Ref(false)
-cell_matrix_eligible(args...) = false
-const FAST_PAIR_BODY = Ref(true)
-const ZERO_LJ_SEG = Ref(0)
-const CP4E_OPT = Ref(true)
-const FAST_PRUNE = Ref(true)
-const FAST_BUILD = Ref(true)
-const FAST_SEARCH = Ref(true)
-const LB_SHARED = Ref(true)
-const INT32_SLOTS = Ref(true)
-
 end # module ClusterPairs

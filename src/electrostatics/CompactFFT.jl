@@ -21,9 +21,6 @@
 # Supports both single-mesh (B = 1) and fused dual-mesh (B = 2) workspaces,
 # Float32 and Float64, and optional virial-free energy-only solves.
 
-# TODO(merge-drop): temporary shim until p1b-engine-clean merges (never read by Electrostatics)
-const COMPACT_FFT = Ref(true)
-
 const _COMPACT_FFT_MAX_DIM = 128
 const _COMPACT_FFT_STATIC_HEADROOM = 2_048
 

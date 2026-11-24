@@ -26,9 +26,6 @@ import ..Definitions
 # Allocation-free local algebra (parametric precision P ∈ {Float32, Float64}; CPU & CUDA)
 # ==============================================================================
 
-# TODO(merge-drop): temporary shim until p1b-engine-clean merges (never read by ConstraintClusters)
-const CONSTRAINT_F64 = Ref(false)
-
 @inline function _fma3(a::P, b::SVector{3,P}, c::SVector{3,P}) where {P<:AbstractFloat}
     return SVector{3,P}(fma(a, b[1], c[1]), fma(a, b[2], c[2]), fma(a, b[3], c[3]))
 end

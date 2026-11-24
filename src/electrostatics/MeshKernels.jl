@@ -392,8 +392,6 @@ end
 # non-zero voxel once to the global grid. Super-clusters whose tile exceeds the
 # static SMEM budget (or wraps a full box axis) fall back inline to direct
 # global relaxed atomics with zero host round-trips.
-# TODO(merge-drop): temporary shims until p1b-engine-clean merges (never read by Electrostatics)
-const SPREAD_SMEM = Ref(true)
 const SPREAD_SMEM_THREADS = 256
 const SPREAD_P4_SMEM_THREADS = 128       # tpa2 (2 threads/atom, 4 warps/block; dual-mesh & compat)
 const SPREAD_P4_SINGLE_SMEM_THREADS = 64 # tpa1 (1 thread/atom, 2 warps/block; single-mesh P=4)
@@ -1238,8 +1236,6 @@ end
 # factored 1D→2D→3D contraction (stride-1 along x in SMEM, zero shuffles, zero
 # dynamic tuple indexing). Wide super-clusters exceeding the SMEM tile cap (or
 # wrapping a full box axis) fall back inline to factored global reads.
-# TODO(merge-drop): temporary shim until p1b-engine-clean merges (never read by Electrostatics)
-const GATHER_SMEM = Ref(true)
 const GATHER_SMEM_THREADS = 64
 const GATHER_P4_SMEM_THREADS = 128       # tpa2 (2 threads/atom, 4 warps/block; dual-mesh P=4)
 const GATHER_P4_SMALL_TILE_CAP_F32 = 1280 # 5.0 KiB Float32 (max active blocks/SM on standard P=4 meshes)
