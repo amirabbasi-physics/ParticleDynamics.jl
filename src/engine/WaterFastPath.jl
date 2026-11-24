@@ -22,33 +22,40 @@
 # one atomic per warp and block.
 
 const RW_FAST_FEATURES=(UnwrapFeature,MassFeature,BondFeature,BondedTermsFeature,RigidWaterFeature,ConstraintClustersFeature)
-"""Use the fast path when it applies (diagnostics: `RW_FAST[] = false` for the generic path)."""
-const RW_FAST=Ref(true)
-"""Fuse inter-step `kick(t) + drift(t+1)` across interior boundaries of K-step cluster BAOAB
-batches (diagnostics: `RW_INTERSTEP_FUSE[] = false` keeps per-step separate kick & drift)."""
-const RW_INTERSTEP_FUSE=Ref(true)
-"""Register cap for 3-lane warp-cooperative `:df64` rigid-water kernels (`0` disables the cap;
-negative values derive a cap dynamically from `CUDA.attribute`). Defaults to `80` so
-64K-register SMs sustain 24 warps/SM with minimal local traffic."""
-const RW_DF64_MAXREGS=Ref(80)
-"""Use 3-lane warp-cooperative native Float32 SETTLE (with exact PBC `_mic_ff` + zero-COM-impulse
-projection) and Float32 RATTLE in Float32 rigid-water fast-path kernels (`false` keeps full FloatFloat
-SETTLE with Float32 RATTLE)."""
-const RW_WARP_F32=Ref(true)
-"""Use 1-atom-per-lane warp-cooperative star-cluster BAOAB kernel for Float32 ConstraintClusters
-(`false` falls back to 1-thread-per-cluster `_cc_baoab_fused_step_kernel!`)."""
-const CC_WARP_FUSE=Ref(true)
-"""Fuse `L.posq` coordinate packing directly into rigid-water & ConstraintClusters integrator kernels
-on non-build Float32 cluster steps (`false` keeps separate `_pack_posq_f32_kernel!`)."""
-const FUSED_POSQ=Ref(true)
+"""Compile-time register cap constant for 3-lane warp-cooperative `:df64` rigid-water kernels."""
+const RW_DF64_MAXREGS=80
 
-# Capture-time control flags (always restored in try...finally during graph capture):
-# - `_RW_WRITE_EKIN`: plain BAOAB steps skip per-atom `Ekin` stores (refreshed at boundaries).
-# - `_RW_CC_SKIP_DRIFT` / `_RW_CC_SKIP_KICK`: allow `_append_cluster_step!` to place water
-#   and solute+ConstraintClusters on concurrent child-graph branches without editing ClusterBackend.
-const _RW_WRITE_EKIN=Ref(true)
-const _RW_CC_SKIP_DRIFT=Ref(false)
+"""Explicit capture-time control options for step graph construction (immutable, reentrant).
+- `write_ekin`: plain BAOAB steps skip per-atom `Ekin` stores (refreshed at boundaries).
+- `cc_skip_drift` / `cc_skip_kick`: place water and solute+ConstraintClusters on concurrent child-graph branches."""
+struct StepCaptureOpts
+    write_ekin::Bool
+    cc_skip_drift::Bool
+    cc_skip_kick::Bool
+end
+const DEFAULT_CAPTURE_OPTS=StepCaptureOpts(true,false,false)
+
+# TODO(merge-drop): temporary pre-merge shim for untouched ConstraintClustersFeature.jl:116
 const _RW_CC_SKIP_KICK=Ref(false)
+
+function _features_after_kick!(run;energy::Bool,opts::StepCaptureOpts=DEFAULT_CAPTURE_OPTS,launch::Bool=true)
+    for f in run.features
+        opts.cc_skip_kick && f isa ConstraintClustersFeature && continue
+        after_kick!(run,f;energy,launch)
+    end
+    return nothing
+end
+
+@inline function _rw_settle_mode(::Type{T},ws) where {T}
+    T===Float64 && return :f64
+    return (isdefined(RWC,:effective_settle_mode) && applicable(RWC.effective_settle_mode,ws)) ?
+        RWC.effective_settle_mode(ws) : RWC.effective_settle_mode(T)
+end
+@inline function _cc_use_f64(::Type{T},ws) where {T}
+    T===Float64 && return true
+    return (isdefined(CC,:use_constraint_f64) && applicable(CC.use_constraint_f64,ws)) ?
+        CC.use_constraint_f64(ws) : CC.CONSTRAINT_F64[]
+end
 
 _cc_feature(run)=(i=findfirst(f->f isa ConstraintClustersFeature,run.features); i===nothing ? nothing : run.features[i])
 
@@ -56,7 +63,6 @@ _cc_feature(run)=(i=findfirst(f->f isa ConstraintClustersFeature,run.features); 
 with masses/bonded terms/unwrapping, NVE, single-bath CSVR without constraint clusters,
 or BAOAB with or without constraint clusters)?"""
 function rw_fast_path(run)
-    RW_FAST[] || return false
     run.cluster===nothing && return false
     th=run.thermostat
     has_cc=_cc_feature(run)!==nothing
@@ -955,23 +961,18 @@ end
 
 _rw_unwrap(run)=(i=findfirst(f->f isa UnwrapFeature,run.features); i===nothing ? nothing : run.features[i].arrays)
 _rw_uniform(w)=w.maxiter>Int32(0) && w.settle.symmetric_geom && w.settle.uniform_mass
-_rw_use_df64(::Type{T},w) where {T}=(T===Float32) && (RWC.effective_settle_mode(T)===:df64) && _rw_uniform(w)
+_rw_use_df64(::Type{T},w) where {T}=(T===Float32) && (_rw_settle_mode(T,w)===:df64) && _rw_uniform(w)
 _rw_df64_blocks(nw::Int,nsol::Int,sol::Bool)=cld(cld(nw,10)+(sol ? cld(nsol,32) : 0),4)
 
-# Dynamic occupancy-aware `(maxregs, threads, blocks)` for 3-lane rigid-water kernels
+# Dynamic occupancy-aware `(threads, blocks)` for 3-lane warp-cooperative rigid-water kernels
 # (queries `CUDA.attribute` on the active GPU; zero hardcoded device constants).
-function _rw_df64_launch_cfg(nw::Int,nsol::Int,sol::Bool,fast_f32::Bool)
+function _rw_df64_launch_cfg(nw::Int,nsol::Int,sol::Bool)
     dev=CUDA.device()
     warp_sz=CUDA.attribute(dev,CUDA.DEVICE_ATTRIBUTE_WARP_SIZE)
     max_regs_sm=CUDA.attribute(dev,CUDA.DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR)
     max_blks_sm=CUDA.attribute(dev,CUDA.DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR)
     max_thr_sm=CUDA.attribute(dev,CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR)
-    mr=fast_f32 ? 0 : RW_DF64_MAXREGS[]
-    if !fast_f32 && mr<0
-        target_warps=max(16,(max_thr_sm÷warp_sz)÷2)
-        mr=min(80,(max_regs_sm÷(target_warps*warp_sz)) & ~7)
-    end
-    reg_est=fast_f32 ? 48 : (mr>0 ? mr : 88)
+    reg_est=48
     best_thr=4*warp_sz; best_occ=0
     for thr in (2*warp_sz,3*warp_sz,4*warp_sz)
         blks_reg=max_regs_sm÷(reg_est*thr)
@@ -983,7 +984,7 @@ function _rw_df64_launch_cfg(nw::Int,nsol::Int,sol::Bool,fast_f32::Bool)
     end
     total_warps=cld(nw,10)+(sol ? cld(nsol,warp_sz) : 0)
     bl=cld(total_warps,best_thr÷warp_sz)
-    return mr,best_thr,bl
+    return best_thr,bl
 end
 
 function _cc_warp_launch_cfg(total_warps::Int)
@@ -1068,12 +1069,12 @@ end
 function _rw_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,unwrap,geom,dfcfg,thermo,flags,
                                 ref0,pref0,posq_cfg,tb2::Float32,tp2::Float32,
                                 ::Val{CSVR},::Val{UNWRAP},::Val{FIXED},::Val{SOLUTE},
-                                ::Val{FAST_F32},::Val{PACK_POSQ},::Val{CHARGED}) where {CSVR,UNWRAP,FIXED,SOLUTE,FAST_F32,PACK_POSQ,CHARGED}
+                                ::Val{PACK_POSQ},::Val{CHARGED}) where {CSVR,UNWRAP,FIXED,SOLUTE,PACK_POSQ,CHARGED}
     rx,ry,rz=r; vx,vy,vz=v
     fx_c=CUDA.Const(f[1]); fy_c=CUDA.Const(f[2]); fz_c=CUDA.Const(f[3])
     atoms_c=CUDA.Const(atoms); sids_c=CUDA.Const(solute_ids); sim_c=CUDA.Const(solute_imass)
     bath_id,kacc,nacc=thermo
-    sc_df,dt_df,_,_,dtT,inv_dt_f32=dfcfg
+    sc_df,_,_,_,dtT,inv_dt_f32=dfcfg
     rx0,ry0,rz0=ref0; px0,py0,pz0=pref0
     sbox=CuStaticSharedArray(Float32,6)
     tid=threadIdx().x-Int32(1)
@@ -1107,24 +1108,13 @@ function _rw_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f
             oz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
             hw32=(0.5f0*dtT)*(sub==Int32(0) ? sc_df.wO.hi : sc_df.wH.hi)
             vhx=muladd(hw32,fx_j,vx_j); vhy=muladd(hw32,fy_j,vy_j); vhz=muladd(hw32,fz_j,vz_j)
-            if FAST_F32
-                oldx32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rx_j,ox,sbox[1],sbox[4]))
-                oldy32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(ry_j,oy,sbox[2],sbox[5]))
-                oldz32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rz_j,oz,sbox[3],sbox[6]))
-                tx32=fma(dtT,vhx,oldx32); ty32=fma(dtT,vhy,oldy32); tz32=fma(dtT,vhz,oldz32)
-                nx32,ny32,nz32,dxx,dxy,dxz,ok=RWC.settle_water_warp_f32_s(oldx32,oldy32,oldz32,tx32,ty32,tz32,sc_df,sub,L0)
-                p1_raw=ox+nx32; p2_raw=oy+ny32; p3_raw=oz+nz32
-                du1=nx32-oldx32; du2=ny32-oldy32; du3=nz32-oldz32
-            else
-                ff0=RWC.FloatFloat(0.0f0,0.0f0)
-                oldx=sub==Int32(0) ? ff0 : RWC._mic_ff(rx_j,ox,sbox[1],sbox[4])
-                oldy=sub==Int32(0) ? ff0 : RWC._mic_ff(ry_j,oy,sbox[2],sbox[5])
-                oldz=sub==Int32(0) ? ff0 : RWC._mic_ff(rz_j,oz,sbox[3],sbox[6])
-                tx=oldx+dt_df*vhx; ty=oldy+dt_df*vhy; tz=oldz+dt_df*vhz
-                nx,ny,nz,dxx,dxy,dxz,ok=RWC.settle_water_warp_df64_s(oldx,oldy,oldz,tx,ty,tz,sc_df,sub,L0)
-                p1_raw=Float32(ox+nx); p2_raw=Float32(oy+ny); p3_raw=Float32(oz+nz)
-                du1=Float32(nx-oldx); du2=Float32(ny-oldy); du3=Float32(nz-oldz)
-            end
+            oldx32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rx_j,ox,sbox[1],sbox[4]))
+            oldy32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(ry_j,oy,sbox[2],sbox[5]))
+            oldz32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rz_j,oz,sbox[3],sbox[6]))
+            tx32=fma(dtT,vhx,oldx32); ty32=fma(dtT,vhy,oldy32); tz32=fma(dtT,vhz,oldz32)
+            nx32,ny32,nz32,dxx,dxy,dxz,ok=RWC.settle_water_warp_f32_s(oldx32,oldy32,oldz32,tx32,ty32,tz32,sc_df,sub,L0)
+            p1_raw=ox+nx32; p2_raw=oy+ny32; p3_raw=oz+nz32
+            du1=nx32-oldx32; du2=ny32-oldy32; du3=nz32-oldz32
             if valid
                 if sub==Int32(0)
                     status[w]=ok ? Int32(0) : Int32(1)
@@ -1312,11 +1302,11 @@ end
 function _rw_baoab_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,unwrap,geom,dfcfg,lcfg,
                                       flags,ref0,pref0,posq_cfg,tb2::Float32,tp2::Float32,
                                       ::Val{UNWRAP},::Val{FIXED},::Val{SOLUTE},::Val{TRACK},::Val{UNIF_BATH},
-                                      ::Val{FAST_F32},::Val{PACK_POSQ},::Val{CHARGED}) where {UNWRAP,FIXED,SOLUTE,TRACK,UNIF_BATH,FAST_F32,PACK_POSQ,CHARGED}
+                                      ::Val{PACK_POSQ},::Val{CHARGED}) where {UNWRAP,FIXED,SOLUTE,TRACK,UNIF_BATH,PACK_POSQ,CHARGED}
     rx,ry,rz=r; vx,vy,vz=v
     fx_c=CUDA.Const(f[1]); fy_c=CUDA.Const(f[2]); fz_c=CUDA.Const(f[3])
     atoms_c=CUDA.Const(atoms); sids_c=CUDA.Const(solute_ids); sim_c=CUDA.Const(solute_imass)
-    sc_df,_,h_df,_,dtT,inv_dt_f32=dfcfg
+    sc_df,_,_,_,dtT,inv_dt_f32=dfcfg
     gamma,noise,_,_,cT_arr,rrT_arr,wdf,dq,dU,tags,seed=lcfg
     gamma_c=CUDA.Const(gamma); noise_c=CUDA.Const(noise); cT_c=CUDA.Const(cT_arr); rrT_c=CUDA.Const(rrT_arr)
     rx0,ry0,rz0=ref0; px0,py0,pz0=pref0
@@ -1376,25 +1366,14 @@ function _rw_baoab_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass
                 vbb=muladd(vb1,b1,muladd(vb2,b2,vb3*b3))
                 dq[j]+=muladd(-g_my,vb2n,vbb*inv_dt_f32)
             end
-            if FAST_F32
-                oldx32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rx_j,ox,sbox[1],sbox[4]))
-                oldy32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(ry_j,oy,sbox[2],sbox[5]))
-                oldz32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rz_j,oz,sbox[3],sbox[6]))
-                h32=0.5f0*dtT
-                tx32=fma(h32,v1x+v2x,oldx32); ty32=fma(h32,v1y+v2y,oldy32); tz32=fma(h32,v1z+v2z,oldz32)
-                nx32,ny32,nz32,dxx,dxy,dxz,ok=RWC.settle_water_warp_f32_s(oldx32,oldy32,oldz32,tx32,ty32,tz32,sc_df,sub,L0)
-                p1_raw=ox+nx32; p2_raw=oy+ny32; p3_raw=oz+nz32
-                du1=nx32-oldx32; du2=ny32-oldy32; du3=nz32-oldz32
-            else
-                ff0=RWC.FloatFloat(0.0f0,0.0f0)
-                oldx=sub==Int32(0) ? ff0 : RWC._mic_ff(rx_j,ox,sbox[1],sbox[4])
-                oldy=sub==Int32(0) ? ff0 : RWC._mic_ff(ry_j,oy,sbox[2],sbox[5])
-                oldz=sub==Int32(0) ? ff0 : RWC._mic_ff(rz_j,oz,sbox[3],sbox[6])
-                tx=oldx+h_df*(v1x+v2x); ty=oldy+h_df*(v1y+v2y); tz=oldz+h_df*(v1z+v2z)
-                nx,ny,nz,dxx,dxy,dxz,ok=RWC.settle_water_warp_df64_s(oldx,oldy,oldz,tx,ty,tz,sc_df,sub,L0)
-                p1_raw=Float32(ox+nx); p2_raw=Float32(oy+ny); p3_raw=Float32(oz+nz)
-                du1=Float32(nx-oldx); du2=Float32(ny-oldy); du3=Float32(nz-oldz)
-            end
+            oldx32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rx_j,ox,sbox[1],sbox[4]))
+            oldy32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(ry_j,oy,sbox[2],sbox[5]))
+            oldz32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rz_j,oz,sbox[3],sbox[6]))
+            h32=0.5f0*dtT
+            tx32=fma(h32,v1x+v2x,oldx32); ty32=fma(h32,v1y+v2y,oldy32); tz32=fma(h32,v1z+v2z,oldz32)
+            nx32,ny32,nz32,dxx,dxy,dxz,ok=RWC.settle_water_warp_f32_s(oldx32,oldy32,oldz32,tx32,ty32,tz32,sc_df,sub,L0)
+            p1_raw=ox+nx32; p2_raw=oy+ny32; p3_raw=oz+nz32
+            du1=nx32-oldx32; du2=ny32-oldy32; du3=nz32-oldz32
             if valid
                 if sub==Int32(0)
                     status[w]=ok ? Int32(0) : Int32(1)
@@ -1565,11 +1544,11 @@ end
 function _rw_baoab_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,unwrap,geom,dfcfg,lcfg,
                                            flags,ref0,pref0,posq_cfg,tb2::Float32,tp2::Float32,
                                            ::Val{UNWRAP},::Val{FIXED},::Val{SOLUTE},::Val{TRACK},::Val{UNIF_BATH},
-                                           ::Val{FAST_F32},::Val{PACK_POSQ},::Val{CHARGED}) where {UNWRAP,FIXED,SOLUTE,TRACK,UNIF_BATH,FAST_F32,PACK_POSQ,CHARGED}
+                                           ::Val{PACK_POSQ},::Val{CHARGED}) where {UNWRAP,FIXED,SOLUTE,TRACK,UNIF_BATH,PACK_POSQ,CHARGED}
     rx,ry,rz=r; vx,vy,vz=v
     fx_c=CUDA.Const(f[1]); fy_c=CUDA.Const(f[2]); fz_c=CUDA.Const(f[3])
     atoms_c=CUDA.Const(atoms); sids_c=CUDA.Const(solute_ids); sim_c=CUDA.Const(solute_imass)
-    sc_df,_,h_df,_,dtT,inv_dt_f32=dfcfg
+    sc_df,_,_,_,dtT,inv_dt_f32=dfcfg
     gamma,noise,_,_,cT_arr,rrT_arr,wdf,dq,dU,tags,seed=lcfg
     gamma_c=CUDA.Const(gamma); noise_c=CUDA.Const(noise); cT_c=CUDA.Const(cT_arr); rrT_c=CUDA.Const(rrT_arr)
     rx0,ry0,rz0=ref0; px0,py0,pz0=pref0
@@ -1603,11 +1582,9 @@ function _rw_baoab_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_
             ox=CUDA.shfl_sync(0xffffffff,rx_j,L0)
             oy=CUDA.shfl_sync(0xffffffff,ry_j,L0)
             oz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
-            ff0=RWC.FloatFloat(0.0f0,0.0f0)
-            oldx_ff=sub==Int32(0) ? ff0 : RWC._mic_ff(rx_j,ox,sbox[1],sbox[4])
-            oldy_ff=sub==Int32(0) ? ff0 : RWC._mic_ff(ry_j,oy,sbox[2],sbox[5])
-            oldz_ff=sub==Int32(0) ? ff0 : RWC._mic_ff(rz_j,oz,sbox[3],sbox[6])
-            oldx32=Float32(oldx_ff); oldy32=Float32(oldy_ff); oldz32=Float32(oldz_ff)
+            oldx32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rx_j,ox,sbox[1],sbox[4]))
+            oldy32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(ry_j,oy,sbox[2],sbox[5]))
+            oldz32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rz_j,oz,sbox[3],sbox[6]))
             # B2(t-1) + RATTLE(t-1)
             hw32=(0.5f0*dtT)*(sub==Int32(0) ? sc_df.wO.hi : sc_df.wH.hi)
             ux0=muladd(hw32,fx_j,vx_j); uy0=muladd(hw32,fy_j,vy_j); uz0=muladd(hw32,fz_j,vz_j)
@@ -1641,18 +1618,11 @@ function _rw_baoab_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_
                 vbb=muladd(vb1,b1,muladd(vb2,b2,vb3*b3))
                 dq[j]+=muladd(-g_my,vb2n,vbb*inv_dt_f32)
             end
-            if FAST_F32
-                h32=0.5f0*dtT
-                tx32=fma(h32,v1x+v2x,oldx32); ty32=fma(h32,v1y+v2y,oldy32); tz32=fma(h32,v1z+v2z,oldz32)
-                nx32,ny32,nz32,dxx,dxy,dxz,ok_s=RWC.settle_water_warp_f32_s(oldx32,oldy32,oldz32,tx32,ty32,tz32,sc_df,sub,L0)
-                p1_raw=ox+nx32; p2_raw=oy+ny32; p3_raw=oz+nz32
-                du1=nx32-oldx32; du2=ny32-oldy32; du3=nz32-oldz32
-            else
-                tx=oldx_ff+h_df*(v1x+v2x); ty=oldy_ff+h_df*(v1y+v2y); tz=oldz_ff+h_df*(v1z+v2z)
-                nx,ny,nz,dxx,dxy,dxz,ok_s=RWC.settle_water_warp_df64_s(oldx_ff,oldy_ff,oldz_ff,tx,ty,tz,sc_df,sub,L0)
-                p1_raw=Float32(ox+nx); p2_raw=Float32(oy+ny); p3_raw=Float32(oz+nz)
-                du1=Float32(nx-oldx_ff); du2=Float32(ny-oldy_ff); du3=Float32(nz-oldz_ff)
-            end
+            h32=0.5f0*dtT
+            tx32=fma(h32,v1x+v2x,oldx32); ty32=fma(h32,v1y+v2y,oldy32); tz32=fma(h32,v1z+v2z,oldz32)
+            nx32,ny32,nz32,dxx,dxy,dxz,ok_s=RWC.settle_water_warp_f32_s(oldx32,oldy32,oldz32,tx32,ty32,tz32,sc_df,sub,L0)
+            p1_raw=ox+nx32; p2_raw=oy+ny32; p3_raw=oz+nz32
+            du1=nx32-oldx32; du2=ny32-oldy32; du3=nz32-oldz32
             ok=ok_r & ok_s
             if valid
                 if sub==Int32(0)
@@ -2969,10 +2939,8 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
 end
 
 function _can_fuse_posq(run,b)
-    FUSED_POSQ[] || return false
     b===nothing && return false
     eng=b.eng
-    eng isa ClusterPairs.CellMatrixEngine && return false
     ClusterPairs._use_f32_shift_active(eng) || return false
     rw_fast_path(run) || return false
     return _rw_use_df64(eltype(run.r[1]),_rw_feature(run).ws)
@@ -3014,7 +2982,6 @@ function _get_cc_free_solute(rw::RigidWaterFeature,cc::ConstraintClustersFeature
 end
 
 function _baoab_interstep_fusable(run)
-    RW_INTERSTEP_FUSE[] || return false
     run.cluster===nothing && return false
     rw_fast_path(run) || return false
     th=run.thermostat
@@ -3022,7 +2989,7 @@ function _baoab_interstep_fusable(run)
     any(needs_neighbors,run.features) && return false
     cc=_cc_feature(run)
     if cc!==nothing
-        (RW_CC_PARALLEL[] && cc.ws.general.n==0) || return false
+        cc.ws.general.n==0 || return false
     end
     return true
 end
@@ -3030,10 +2997,6 @@ end
 @inline function _rw_list_args(::Type{T},eng::ClusterPairs.ClusterPairEngine) where {T}
     L=eng.list
     return L.flags,(L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),T(eng.skin/2)^2,T(eng.prune_buffer/2)^2,L.nstlist>0
-end
-@inline function _rw_list_args(::Type{T},cm::ClusterPairs.CellMatrixEngine) where {T}
-    r=(cm.ref_x,cm.ref_y,cm.ref_z)
-    return cm.rw_flags,r,r,zero(T),zero(T),true
 end
 
 """W1 (+ the CSVR bath update unless `bath=false`): the whole drift phase of a fast-path step."""
@@ -3047,23 +3010,21 @@ function enqueue_rw_drift!(run;launch::Bool=true,bath::Bool=true,solute::Bool=tr
     u=_rw_unwrap(run)
     un=u===nothing ? run.r : u
     use_df64=_rw_use_df64(T,w)
-    f64=Val(RWC.effective_settle_mode(T)===:f64); unif=Val(_rw_uniform(w))
+    f64=Val(_rw_settle_mode(T,w)===:f64); unif=Val(_rw_uniform(w))
     dtT=T(run.dt); dt64=Float64(dtT); inv_dt64=inv(dt64)
     if use_df64
         sc_df=RWC.make_settle_df64(w.settle)
         dfcfg=(sc_df,RWC.FloatFloat(dt64),RWC.FloatFloat(0.5*dt64),RWC.FloatFloat(inv_dt64),dtT,Float32(inv_dt64))
-        fast_f32=RW_WARP_F32[]
         posq_cfg,charged=_rw_posq_cfg(run,pack_posq)
-        mr,thr,bl=_rw_df64_launch_cfg(nw,nsol,sol,fast_f32)
+        thr,bl=_rw_df64_launch_cfg(nw,nsol,sol)
         if th isa LangevinData
             wdf=_make_water_baoab_df64(th.wconsts)
             lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,wdf,th.dq,th.dU,th.tags,th.seed)
             args=(ws.state,w.atoms,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
                   dfcfg,lcfg,lflags,lref0,lpref0,posq_cfg,Float32(tb2),Float32(tp2),
                   Val(u!==nothing),Val(lfixed),Val(sol),Val(th.track_thermo),Val(wdf.uniform),
-                  Val(fast_f32),Val(pack_posq),Val(charged))
-            k=mr>0 ? (@cuda launch=false maxregs=mr NL._device_if_valid!(ws.state,_rw_baoab_drift_df64_kernel!,args...)) :
-                     (@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_drift_df64_kernel!,args...))
+                  Val(pack_posq),Val(charged))
+            k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_drift_df64_kernel!,args...)
             launch && k(ws.state,_rw_baoab_drift_df64_kernel!,args...;threads=thr,blocks=bl)
             return nothing
         end
@@ -3073,9 +3034,8 @@ function enqueue_rw_drift!(run;launch::Bool=true,bath::Bool=true,solute::Bool=tr
         args=(ws.state,w.atoms,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
               dfcfg,(bid,kacc,nacc),lflags,lref0,lpref0,posq_cfg,
               Float32(tb2),Float32(tp2),Val(csvr),Val(u!==nothing),Val(lfixed),Val(sol),
-              Val(fast_f32),Val(pack_posq),Val(charged))
-        k=mr>0 ? (@cuda launch=false maxregs=mr NL._device_if_valid!(ws.state,_rw_drift_df64_kernel!,args...)) :
-                 (@cuda launch=false NL._device_if_valid!(ws.state,_rw_drift_df64_kernel!,args...))
+              Val(pack_posq),Val(charged))
+        k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_drift_df64_kernel!,args...)
         launch && k(ws.state,_rw_drift_df64_kernel!,args...;threads=thr,blocks=bl)
         if csvr && bath
             a2=_rw_bath_args(run)
@@ -3120,7 +3080,7 @@ function enqueue_rw_solute_drift!(run;launch::Bool=true)
     dtT=T(run.dt); dt64=Float64(dtT); inv_dt64=inv(dt64)
     if th isa LangevinData
         lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,th.wconsts,th.dq,th.dU,th.tags,th.seed)
-        f64=Val(RWC.effective_settle_mode(T)===:f64)
+        f64=Val(_rw_settle_mode(T,rw.ws)===:f64)
         args=(ws.state,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,dtT,dt64,inv_dt64,
               lcfg,lflags,lref0,lpref0,tb2,tp2,
               Val(u!==nothing),Val(lfixed),f64,Val(th.track_thermo))
@@ -3139,7 +3099,7 @@ end
 _rw_bath_args(run)=(th=run.thermostat; (th.kacc,th.nacc,th.target,th.tau,th.kinetic,th.exchange,th.scale,th.dof,
     run.neighbors.state,th.seed,Float64(run.dt),3.0,th.cdof,th.interval))
 
-"""The CSVR bath update of a fast-path step as its own graph branch (`RW_BATH_SIDE`): it only
+"""The CSVR bath update of a fast-path step as its own graph branch: it only
 produces the scale the final kick applies, so it runs beside the list decision, mesh and pair
 force. Guarded by `_device_if_valid!` so a capacity overflow in a multi-step batch never runs
 subsequent steps' bath updates with zeroed `kacc`/`nacc` and corrupts `scale[1]`."""
@@ -3152,17 +3112,17 @@ function enqueue_rw_bath!(run;launch::Bool=true)
 end
 
 """W2 (+ the CSVR report): the final kick of a fast-path step."""
-function enqueue_rw_kick!(run;launch::Bool=true,advance::Bool=false,solute::Bool=true,write_ekin::Bool=_RW_WRITE_EKIN[])
+function enqueue_rw_kick!(run;launch::Bool=true,advance::Bool=false,solute::Bool=true,write_ekin::Bool=true)
     T=eltype(run.r[1]); ws=run.neighbors; rw=_rw_feature(run); w=rw.ws
     sol=solute && !isempty(rw.solute_ids)
     nw=length(w.atoms); nsol=length(rw.solute_ids)
     ntotal=sol ? nw+nsol : nw
     th=run.thermostat; use_df64=_rw_use_df64(T,w)
-    f64=Val(RWC.effective_settle_mode(T)===:f64); unif=Val(_rw_uniform(w))
+    f64=Val(_rw_settle_mode(T,w)===:f64); unif=Val(_rw_uniform(w))
     if use_df64
         sc_df=RWC.make_settle_df64(w.settle)
         dtT=T(run.dt); h_df=RWC.FloatFloat(0.5*Float64(dtT))
-        _,thr,bl=_rw_df64_launch_cfg(nw,nsol,sol,true)
+        thr,bl=_rw_df64_launch_cfg(nw,nsol,sol)
         if th isa LangevinData
             args=(ws.state,w.atoms,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,ws.geom,
                   sc_df,h_df,dtT,th.dU,th.Ekin,Val(sol),Val(write_ekin),Val(th.track_thermo))
@@ -3210,12 +3170,12 @@ function enqueue_rw_kick!(run;launch::Bool=true,advance::Bool=false,solute::Bool
     return advance
 end
 
-function enqueue_rw_solute_kick!(run;launch::Bool=true,write_ekin::Bool=_RW_WRITE_EKIN[])
+function enqueue_rw_solute_kick!(run;launch::Bool=true,write_ekin::Bool=true)
     rw=_rw_feature(run); nsol=length(rw.solute_ids)
     nsol==0 && return nothing
     T=eltype(run.r[1]); ws=run.neighbors; th=run.thermostat
     if th isa LangevinData
-        f64=Val(RWC.effective_settle_mode(T)===:f64)
+        f64=Val(_rw_settle_mode(T,rw.ws)===:f64)
         args=(rw.solute_ids,rw.solute_imass,run.v,run.f,T(run.dt),th.dU,th.Ekin,f64,Val(write_ekin),Val(th.track_thermo))
         k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_solute_kick_kernel!,args...)
         launch && k(ws.state,_rw_baoab_solute_kick_kernel!,args...;threads=128,blocks=cld(nsol,128))
@@ -3244,19 +3204,17 @@ function enqueue_rw_baoab_fused_step!(run;launch::Bool=true,solute::Bool=true,pa
         dfcfg=(sc_df,RWC.FloatFloat(dt64),RWC.FloatFloat(0.5*dt64),RWC.FloatFloat(inv_dt64),dtT,Float32(inv_dt64))
         wdf=_make_water_baoab_df64(th.wconsts)
         lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,wdf,th.dq,th.dU,th.tags,th.seed)
-        fast_f32=RW_WARP_F32[]
         posq_cfg,charged=_rw_posq_cfg(run,pack_posq)
-        mr,thr,bl=_rw_df64_launch_cfg(nw,nsol,sol,fast_f32)
+        thr,bl=_rw_df64_launch_cfg(nw,nsol,sol)
         args=(ws.state,w.atoms,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
               dfcfg,lcfg,lflags,lref0,lpref0,posq_cfg,Float32(tb2),Float32(tp2),
               Val(u!==nothing),Val(lfixed),Val(sol),Val(th.track_thermo),Val(wdf.uniform),
-              Val(fast_f32),Val(pack_posq),Val(charged))
-        k=mr>0 ? (@cuda launch=false maxregs=mr NL._device_if_valid!(ws.state,_rw_baoab_fused_step_df64_kernel!,args...)) :
-                 (@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_fused_step_df64_kernel!,args...))
+              Val(pack_posq),Val(charged))
+        k=@cuda launch=false NL._device_if_valid!(ws.state,_rw_baoab_fused_step_df64_kernel!,args...)
         launch && k(ws.state,_rw_baoab_fused_step_df64_kernel!,args...;threads=thr,blocks=bl)
         return nothing
     end
-    f64=Val(RWC.effective_settle_mode(T)===:f64); unif=Val(_rw_uniform(w))
+    f64=Val(_rw_settle_mode(T,w)===:f64); unif=Val(_rw_uniform(w))
     wcfg=(w.lengths2,w.lengths2_f64,w.settle,w.tolerance,w.maxiter,dtT,dt64,inv_dt64)
     lcfg=(th.gamma,th.noise,th.c64,th.rr64,th.cT,th.rrT,th.wconsts,th.dq,th.dU,th.tags,th.seed)
     args=(ws.state,w.atoms,w.inverse_masses,w.status,rw.solute_ids,rw.solute_imass,run.r,run.v,run.f,un,ws.geom,
@@ -3281,8 +3239,8 @@ function enqueue_cc_baoab_fused_step!(run,cc::ConstraintClustersFeature;launch::
     lflags,lref0,lpref0,tb2,tp2,lfixed=_rw_list_args(T,eng)
     u=_rw_unwrap(run); un=u===nothing ? run.r : u
     dtT=T(run.dt); dt64=Float64(dtT); inv_dt64=inv(dt64)
-    use_f64=CC.CONSTRAINT_F64[] || T===Float64
-    sol_f64=(RWC.effective_settle_mode(T)===:f64)
+    use_f64=_cc_use_f64(T,cws)
+    sol_f64=(_rw_settle_mode(T,rw.ws)===:f64)
     P=use_f64 ? Float64 : T
     tolP=P===Float32 ? max(Float32(cws.tolerance),8.0f0*eps(Float32)) : P(cws.tolerance)
     ctrl=(tolP,cws.maxiter,dtT,dt64,inv_dt64,P(inv_dt64))
@@ -3298,7 +3256,7 @@ function enqueue_cc_baoab_fused_step!(run,cc::ConstraintClustersFeature;launch::
     unw=Val(u!==nothing); fix=Val(lfixed); f64v=Val(use_f64); sf64v=Val(sol_f64); pmv=Val(per_mass); trk=Val(th.track_thermo)
     pqv=Val(pack_posq); chv=Val(charged)
     if n123>0 || nfree>0
-        if CC_WARP_FUSE[] && T===Float32 && !use_f64 && !sol_f64
+        if T===Float32 && !use_f64 && !sol_f64
             s1,n1=CC.star_range(s,1); s2,n2=CC.star_range(s,2); s3,n3=CC.star_range(s,3)
             w1=cld(n1,16); w2=cld(n2,10); w3=cld(n3,8); wfree=cld(nfree,32)
             counts_w=(Int32(s1),Int32(n1),Int32(s2),Int32(n2),Int32(s3),Int32(n3),Int32(w1),Int32(w2),Int32(w3))

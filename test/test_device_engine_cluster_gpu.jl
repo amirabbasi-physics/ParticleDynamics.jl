@@ -137,7 +137,7 @@ end
 @golden_testset :engine "Molecular: exclusions and scaled pairs, device vs staged golden" begin
     T=Float64; A,B=molecular_states(T); sa=SC.nve(A)
     advance!(A,sa,40)
-    @test A.engine isa DE.StateEngine && (A.cluster isa CP.CellMatrixEngine ? A.cluster.n_sol_excl>0 : A.cluster.list.npairs>0)
+    @test A.engine isa DE.StateEngine && A.cluster isa CP.ClusterPairEngine && A.cluster.list.npairs>0
     ref=staged_reference("cluster_molecular_nve") do
         staged_advance!(B,SC.nve(B),40); B
     end
@@ -160,10 +160,10 @@ end
     T=Float64; A,B=ionic_states(T); sa=SC.nve(A); sb=SC.nve(B)
     advance!(A,sa,5); advance!(B,sb,5)
     DE.tighten_cluster_capacity!(A)
-    n0=A.cluster isa CP.CellMatrixEngine ? Int(A.cluster.cap_t) : A.cluster.list.necap
+    n0=A.cluster.list.necap
     advance!(A,sa,40); advance!(B,sb,40)
     DE.synchronize_state!(A); DE.synchronize_state!(B)
-    n1=A.cluster isa CP.CellMatrixEngine ? Int(A.cluster.cap_t) : A.cluster.list.necap
+    n1=A.cluster.list.necap
     @test A.engine.recoveries>=1 && n1>n0
     compare(A,B;tol=1e-10)
 end

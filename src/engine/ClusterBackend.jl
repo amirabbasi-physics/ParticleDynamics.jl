@@ -16,6 +16,100 @@
 const CP = ClusterPairs
 const ES = Electrostatics
 
+"""
+    EngineConfig(; skin=NaN, cell_sub=0, mesh_priority=false, mesh_parallel=true,
+                   batch_graph=true, max_batch_steps=20, max_super_batch_steps=50,
+                   max_cached_batches=16, diagnostics=false)
+
+Immutable tuning and diagnostic configuration for `DeviceEngine`.
+Hashed into `StateEngine._fingerprint` so cached graphs never desync with active knobs.
+"""
+struct EngineConfig
+    skin::Float64
+    cell_sub::Int
+    mesh_priority::Bool
+    mesh_parallel::Bool
+    batch_graph::Bool
+    max_batch_steps::Int
+    max_super_batch_steps::Int
+    max_cached_batches::Int
+    diagnostics::Bool
+end
+
+function EngineConfig(; skin::Real=NaN,
+                      cell_sub::Integer=0,
+                      mesh_priority::Bool=false,
+                      mesh_parallel::Bool=true,
+                      batch_graph::Bool=true,
+                      max_batch_steps::Integer=20,
+                      max_super_batch_steps::Integer=50,
+                      max_cached_batches::Integer=16,
+                      diagnostics::Bool=false)
+    return EngineConfig(Float64(skin), Int(cell_sub), mesh_priority, mesh_parallel,
+                        batch_graph, Int(max_batch_steps), Int(max_super_batch_steps),
+                        Int(max_cached_batches), diagnostics)
+end
+
+function Base.:(==)(a::EngineConfig, b::EngineConfig)
+    return isequal(a.skin, b.skin) &&
+           a.cell_sub == b.cell_sub &&
+           a.mesh_priority == b.mesh_priority &&
+           a.mesh_parallel == b.mesh_parallel &&
+           a.batch_graph == b.batch_graph &&
+           a.max_batch_steps == b.max_batch_steps &&
+           a.max_super_batch_steps == b.max_super_batch_steps &&
+           a.max_cached_batches == b.max_cached_batches &&
+           a.diagnostics == b.diagnostics
+end
+
+function Base.hash(a::EngineConfig, h::UInt)
+    h = hash(:EngineConfig, h)
+    h = hash(a.skin, h)
+    h = hash(a.cell_sub, h)
+    h = hash(a.mesh_priority, h)
+    h = hash(a.mesh_parallel, h)
+    h = hash(a.batch_graph, h)
+    h = hash(a.max_batch_steps, h)
+    h = hash(a.max_super_batch_steps, h)
+    h = hash(a.max_cached_batches, h)
+    h = hash(a.diagnostics, h)
+    return h
+end
+
+const DEFAULT_ENGINE_CONFIG = Ref(EngineConfig())
+
+"""Return the active `EngineConfig`, or a copy updated with the given keyword overrides."""
+function engine_config(base::EngineConfig;
+                       skin::Real=base.skin,
+                       cell_sub::Integer=base.cell_sub,
+                       mesh_priority::Bool=base.mesh_priority,
+                       mesh_parallel::Bool=base.mesh_parallel,
+                       batch_graph::Bool=base.batch_graph,
+                       max_batch_steps::Integer=base.max_batch_steps,
+                       max_super_batch_steps::Integer=base.max_super_batch_steps,
+                       max_cached_batches::Integer=base.max_cached_batches,
+                       diagnostics::Bool=base.diagnostics)
+    return EngineConfig(; skin, cell_sub, mesh_priority, mesh_parallel,
+                        batch_graph, max_batch_steps, max_super_batch_steps,
+                        max_cached_batches, diagnostics)
+end
+@inline function engine_config(; kwargs...)
+    isempty(kwargs) && return DEFAULT_ENGINE_CONFIG[]
+    return engine_config(DEFAULT_ENGINE_CONFIG[]; kwargs...)
+end
+
+"""Execute `f()` with `DEFAULT_ENGINE_CONFIG[]` temporarily overridden by `kwargs...`,
+restoring the previous configuration in a `finally` block."""
+function with_engine_config(f; kwargs...)
+    prev = DEFAULT_ENGINE_CONFIG[]
+    DEFAULT_ENGINE_CONFIG[] = engine_config(prev; kwargs...)
+    try
+        return f()
+    finally
+        DEFAULT_ENGINE_CONFIG[] = prev
+    end
+end
+
 struct Static14Table{T<:AbstractFloat}
     ij::CuVector{NTuple{2,VecElement{Int32}}}
     c0::CuVector{NTuple{4,VecElement{T}}}    # (qq, 6*slj*c6, 12*slj*c12, lrc2)
@@ -46,22 +140,7 @@ mutable struct ClusterBackend
     static14::Any   # Static14Table{T} or nothing (pre-baked fused static 1-4 exceptions)
 end
 
-"""Fuse the Coulomb and dispersion meshes when both solvers use the same mesh and window
-(`DUAL_MESH[]`, default on); otherwise they run one after the other."""
-const DUAL_MESH=Ref(true)
-"""Overlap bonded forces and 1-4 exceptions onto the parallel Mesh branch right after
-`_mesh_gather!(set=true)` on non-energy, non-virial steps (`MESH_OVERLAP_BONDED[]`, default on)."""
-const MESH_OVERLAP_BONDED=Ref(true)
-"""Evaluate static in-list Coulomb + LJ 1-4 exceptions in one pre-baked fused kernel
-with automatic device out-of-list validation and fallback (`FUSED_14[]`, default on)."""
-const FUSED_14=Ref(true)
-"""Super-cluster shared-memory tile spread (alias of `Electrostatics.SPREAD_SMEM`)."""
-const SPREAD_SMEM=ES.SPREAD_SMEM
-"""Super-cluster shared-memory tile gather (alias of `Electrostatics.GATHER_SMEM`)."""
-const GATHER_SMEM=ES.GATHER_SMEM
-
 function _build_static_14_table(eng::CP.ClusterPairEngine{T},q,typ) where {T}
-    FUSED_14[] || return nothing
     L=eng.list
     (eng.exo===nothing || eng.exj===nothing || eng.exs===nothing || L.npmax==0) && return nothing
     coul_active=eng.coulomb && q!==nothing
@@ -125,7 +204,6 @@ function _build_static_14_table(eng::CP.ClusterPairEngine{T},q,typ) where {T}
     return Static14Table{T}(CuArray(ij_h),CuArray(c0_h),CuArray(ce_h),
                             n_coul_exp,n_lj_exp,coul_active,lj_active,CUDA.zeros(Int32,1))
 end
-_build_static_14_table(::Any,q,typ)=nothing
 
 function _mesh_grid_bytes(solver,dsolver,dual)
     dual!==nothing && return 2*prod(dual.mesh)*sizeof(eltype(dual.grid2))
@@ -139,13 +217,13 @@ function ClusterBackend(eng,solver,q,typ,Vglobal;barostat=nothing,dsolver=nothin
     order=meshed ? copy(CP.mesh_order(eng)) : nothing
     perm=meshed ? copy(CP.mesh_perm(eng)) : nothing
     nsup=meshed ? CUDA.zeros(Int32,1) : nothing
-    dual=(DUAL_MESH[] && solver!==nothing && dsolver!==nothing && q!==nothing &&
+    dual=(solver!==nothing && dsolver!==nothing && q!==nothing &&
           ES.dual_mesh_compatible(solver,dsolver)) ? ES.get_dual_workspace(solver,dsolver) : nothing
     spread_order=if order===nothing
         nothing
     else
         gb=_mesh_grid_bytes(solver,dsolver,dual)
-        (SPREAD_STRIDE[] && length(order)>2 && gb<=SPREAD_STRIDE_BYTES) ?
+        (length(order)>2 && gb<=SPREAD_STRIDE_BYTES) ?
             CuArray(_spread_order(length(order),gb)) : order
     end
     static14=_build_static_14_table(eng,q,typ)
@@ -160,10 +238,6 @@ _has_mesh(b::ClusterBackend)=b.solver!==nothing || b.dsolver!==nothing
 function _exclusions_within_rlist(run,b::ClusterBackend)
     b.ex_in_rlist>=Int8(0) && return b.ex_in_rlist==Int8(1)
     eng=b.eng
-    if eng isa CP.CellMatrixEngine
-        b.ex_in_rlist=Int8(1)
-        return true
-    end
     L=eng.list
     if eng.exo===nothing || L.npmax==0
         b.ex_in_rlist=Int8(1)
@@ -220,11 +294,6 @@ end
     return need_coul,need_lj
 end
 
-@inline function _has_active_exceptions(cm::CP.CellMatrixEngine,q,::Bool)
-    charged=cm.coulomb && q!==nothing
-    return (charged && cm.n_waters>0), (cm.n_sol_atoms>0)
-end
-
 function _enqueue_scatter_only!(eng::CP.ClusterPairEngine{T},rx,ry,rz,q,fx,fy,fz,Epot,V,
                                 compute_energy::Bool;add::Bool=false) where {T}
     L=eng.list
@@ -234,12 +303,6 @@ function _enqueue_scatter_only!(eng::CP.ClusterPairEngine{T},rx,ry,rz,q,fx,fy,fz
                                                    charged ? q : L.qs,T(0.5)*eng.coul.C*eng.selfc,
                                                    Val(compute_energy),Val(charged),Val(add),
                                                    L.s6,T(0.5)*eng.dselfc,Val(eng.dispersion))
-    return nothing
-end
-
-function _enqueue_scatter_only!(cm::CP.CellMatrixEngine,rx,ry,rz,q,fx,fy,fz,Epot,V,
-                                compute_energy::Bool;add::Bool=false)
-    CP.enqueue_unsort_scatter!(cm,rx,ry,rz,q,fx,fy,fz,Epot,V,compute_energy ? Val(:full) : Val(:none);add)
     return nothing
 end
 
@@ -591,12 +654,6 @@ function _enqueue_exceptions!(eng::CP.ClusterPairEngine{T},rx,ry,rz,q,typ,fx,fy,
     return nothing
 end
 
-function _enqueue_exceptions!(cm::CP.CellMatrixEngine,rx,ry,rz,q,typ,fx,fy,fz,Epot,V,
-                              compute_energy::Bool;trace::Bool=false,in_rlist::Bool=false,static14=nothing)
-    CP.enqueue_exclusions!(cm,rx,ry,rz,q,typ,fx,fy,fz,Epot,V,compute_energy ? Val(:full) : Val(:none);trace)
-    return nothing
-end
-
 function _copy_mesh_perm_kernel!(dst_perm,src_perm,dst_nsup,src_nsup,nsup_idx::Int32)
     i=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
     @inbounds begin
@@ -625,13 +682,17 @@ function _copy_mesh_order_perm_kernel!(dst_order,src_order,dst_perm,src_perm,dst
     end
     return nothing
 end
+@inline function _solver_smem_mesh(s)
+    s===nothing && return false
+    hasfield(typeof(s),:smem_mesh) && return Bool(getfield(s,:smem_mesh))
+    hasfield(typeof(s),:ws) && hasfield(typeof(s.ws),:smem_mesh) && return Bool(getfield(s.ws,:smem_mesh))
+    return true
+end
+@inline _mesh_any_smem(b::ClusterBackend)=_solver_smem_mesh(b.solver) || _solver_smem_mesh(b.dsolver)
+
 function _kcopy_mesh_order_perm!(b::ClusterBackend,always::Bool)
     eng=b.eng
-    copy_perm=ES.SPREAD_SMEM[] || ES.GATHER_SMEM[]
-    if eng isa CP.CellMatrixEngine
-        copy_perm && _kcopy_mesh_perm!(b)
-        return nothing
-    end
+    copy_perm=_mesh_any_smem(b)
     src_order=CP.mesh_order(eng)
     if copy_perm
         src_perm=CP.mesh_perm(eng)
@@ -661,16 +722,14 @@ end
 # Mesh transforms (Coulomb, then dispersion) and gathers. With both meshes the dispersion gather adds
 # to the Coulomb one (`set` applies to the first gather only) and adds its virial to the global one.
 function _mesh_transform!(b::ClusterBackend,r,e::Bool,order;geom=nothing,virial::Bool=e)
-    perm=ES.SPREAD_SMEM[] ? b.perm : nothing
-    nsup=ES.SPREAD_SMEM[] ? b.nsup : nothing
+    perm=b.perm; nsup=b.nsup
     b.dual===nothing || return ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom,perm,nsup,virial)
     b.solver===nothing || ES.mesh_transform!(b.solver,r...,b.q,e,order;geom,perm,nsup,virial)
     b.dsolver===nothing || ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom,perm,nsup,virial)
     return nothing
 end
 function _mesh_gather!(b::ClusterBackend,r,f,energy,e::Bool,order;geom=nothing,set::Bool=false)
-    perm=ES.GATHER_SMEM[] ? b.perm : nothing
-    nsup=ES.GATHER_SMEM[] ? b.nsup : nothing
+    perm=b.perm; nsup=b.nsup
     b.dual===nothing || return ES.dual_mesh_gather!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,f...,energy,b.Vglobal,e,order;
                                                     geom,set,perm,nsup)
     b.solver===nothing || ES.mesh_gather!(b.solver,r...,b.q,f...,energy,b.Vglobal,e,order;geom,set,perm,nsup)
@@ -713,35 +772,26 @@ control_valid!(ws)=(@cuda threads=1 blocks=1 _control_valid_kernel!(ws.state); n
 evaluation outside `step!`): the device decision is read back, the outer list grows
 here if it overflowed. Ends with forces (energies, virials) in the run's buffers."""
 function cluster_forces!(run,b::ClusterBackend;energy::Bool=false)
-    eng=b.eng; r=run.r
-    if eng isa CP.CellMatrixEngine
-        CP.enqueue_prepare!(eng,r...,b.q,b.typ)
-        while CP.ensure_capacity!(eng)
-            CP.enqueue_prepare!(eng,r...,b.q,b.typ)
-        end
-        CP.compute_forces!(eng,r...,b.q,b.typ,run.f...,run.energy,run.virial,energy)
-    else
-        L=eng.list
-        CP.enqueue_decide!(eng,r...;fixed=false)   # outside the step schedule: exact triggers
-        c=Array(L.counts)
-        if c[CP.CL_BUILD]!=0
+    eng=b.eng; r=run.r; L=eng.list
+    CP.enqueue_decide!(eng,r...;fixed=false)   # outside the step schedule: exact triggers
+    c=Array(L.counts)
+    if c[CP.CL_BUILD]!=0
+        CP.enqueue_build!(eng,r...)
+        while CP.ensure_capacity!(L)
             CP.enqueue_build!(eng,r...)
-            while CP.ensure_capacity!(L)
-                CP.enqueue_build!(eng,r...)
-            end
         end
-        _validate_static_14!(b)
-        CP._pack!(eng,r...,b.q,b.typ)
-        if c[CP.CL_PRUNE]!=0
-            CP.enqueue_prune!(eng,r...;mark=true)   # the next eager decision measures from here
-        end
-        # The prune updates the working list only; as in the graph suffix, the pair pass on that
-        # list follows before the scatter.
-        CP.enqueue_pairs!(eng,energy,Val(false))
-        _enqueue_scatter_only!(eng,r...,b.q,run.f...,run.energy,run.virial,energy;add=false)
-        in_rlist=_exclusions_within_rlist(run,b)
-        _enqueue_exceptions!(eng,r...,b.q,b.typ,run.f...,run.energy,run.virial,energy;trace=false,in_rlist,static14=b.static14)
     end
+    _validate_static_14!(b)
+    CP._pack!(eng,r...,b.q,b.typ)
+    if c[CP.CL_PRUNE]!=0
+        CP.enqueue_prune!(eng,r...;mark=true)   # the next eager decision measures from here
+    end
+    # The prune updates the working list only; as in the graph suffix, the pair pass on that
+    # list follows before the scatter.
+    CP.enqueue_pairs!(eng,energy,Val(false))
+    _enqueue_scatter_only!(eng,r...,b.q,run.f...,run.energy,run.virial,energy;add=false)
+    in_rlist=_exclusions_within_rlist(run,b)
+    _enqueue_exceptions!(eng,r...,b.q,b.typ,run.f...,run.energy,run.virial,energy;trace=false,in_rlist,static14=b.static14)
     if _has_mesh(b)
         order=CP.mesh_order(eng)
         _sync_mesh_perm!(b)
@@ -764,9 +814,9 @@ recovery: the moves before it already ran) — a cluster section from its decisi
 ELL section from its re-armed request."""
 function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0,event::Bool=false,virial::Bool=false,
                             fast::Bool=false,known::Symbol=:none,allow_exc_post::Bool=false,
-                            skip_pack::Bool=false,skip_drift::Bool=false)
-    eng=b.eng; is_cm=eng isa CP.CellMatrixEngine; ws=run.neighbors; r=run.r; th=run.thermostat
-    L=is_cm ? nothing : eng.list
+                            skip_pack::Bool=false,skip_drift::Bool=false,
+                            opts::StepCaptureOpts=DEFAULT_CAPTURE_OPTS)
+    eng=b.eng; L=eng.list; ws=run.neighbors; r=run.r; th=run.thermostat
     heun=th isa BrownianData && th.midpoint
     # Collision counting keeps ELL contact rows in the control block: an ELL check
     # after every physical move (and after A1 when the BAOAB family samples there).
@@ -775,74 +825,50 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     # host-scheduled fixed intervals: decisions follow the device step counter, which the host
     # mirrors, so between scheduled steps it launches `fast` graphs without any decision
     hs=host_scheduled(run)
-    fold=FOLD_TAIL[]
     (fast && !hs) && throw(ArgumentError("fast cluster steps need host-scheduled fixed list intervals"))
-    # known schedule (KNOWN_SCHEDULE): on a scheduled step the decision prunes (`:prune`), on a build step
+    # known schedule: on a scheduled step the decision prunes (`:prune`), on a build step
     # it also rebuilds (`:build`); those bodies run without conditional nodes. A `:prune` step keeps the
     # rebuild conditional for host requests and non-finite motion.
     known in (:none,:prune,:build) || throw(ArgumentError("known must be :none, :prune or :build"))
     (known!==:none && !(hs && !fast && resume==0 && !heun && !keep)) &&
         throw(ArgumentError("known-schedule cluster steps need host-scheduled steps"))
-    # FUSED_POSQ: on non-build Float32 cluster steps where the integrator already wrote L.posq,
+    # Fused posq packing: on non-build Float32 cluster steps where the integrator already wrote L.posq,
     # omit the separate `_pack_posq_f32_kernel!` launch and repack only inside a conditional build.
     self_pack=!skip_drift && !skip_pack && _can_fuse_posq(run,b) && _cc_feature(run)===nothing && !event && !heun && !keep && resume==0 && known!==:build
     do_skip_pack=skip_pack || self_pack
     hstep=hs ? (ws.state,NL.DN_STEP) : nothing
-    decide=is_cm ?
-        (() -> (CP.enqueue_refresh_check!(eng,r...,b.q); nothing)) :
-        (() -> CP.enqueue_decide!(eng,r...;step=hstep))
+    decide=() -> CP.enqueue_decide!(eng,r...;step=hstep)
     # fast path (W1 reduced the displacements): only the decision, except after a pressure
     # event (positions scaled after W1) and on recovery resumes, which re-measure.
     # With fixed intervals (`nstlist > 0`), `_decide_kernel!` only checks non-finite `br`,
     # which the fast-path kernels already reduce even when ConstraintClusters are attached.
-    dstep=if is_cm
-        if fast
-            () -> (CP.enqueue_refresh_posq!(eng,r...,b.q); @cuda threads=1 blocks=1 _cluster_error_kernel!(ws.state,eng.counts))
-        elseif known===:build
-            () -> nothing
-        else
-            decide
-        end
-    else
-        d0=rw_fast_path(run) && !event && (_cc_feature(run)===nothing || L.nstlist>0) ? () -> CP.enqueue_decide_only!(eng;step=hstep) : decide
-        fast ? (() -> nothing) : d0
-    end
+    d0=rw_fast_path(run) && !event && (_cc_feature(run)===nothing || L.nstlist>0) ? () -> CP.enqueue_decide_only!(eng;step=hstep) : decide
+    dstep=fast ? (() -> nothing) : d0
     edecide=() -> decide_policy!(ws,r,Val(run.rebuild_policy))
-    build(k)=if is_cm
-        () -> begin
-            NL.mark_section!(ws,k)
-            CP.enqueue_build_only!(eng,r...,b.q,b.typ;save_ref=(eng.skin_eff>zero(eltype(r[1])) && known!==:build))
-            @cuda threads=1 blocks=1 _cluster_error_kernel!(ws.state,eng.counts)
-            features_after_rebuild!(run)
-        end
-    else
-        () -> begin
-            NL.mark_section!(ws,k)
-            CP.enqueue_build!(eng,r...)
-            CP._pack_static!(eng,b.q,b.typ)
-            do_skip_pack && CP._pack_coords!(eng,r...,b.q)
-            _validate_static_14!(b)
-            @cuda threads=1 blocks=1 _cluster_error_kernel!(ws.state,L.counts)
-            features_after_rebuild!(run)
-        end
+    build(k)=() -> begin
+        NL.mark_section!(ws,k)
+        CP.enqueue_build!(eng,r...)
+        CP._pack_static!(eng,b.q,b.typ)
+        do_skip_pack && CP._pack_coords!(eng,r...,b.q)
+        _validate_static_14!(b)
+        @cuda threads=1 blocks=1 _cluster_error_kernel!(ws.state,L.counts)
+        features_after_rebuild!(run)
     end
     ebuild(k)=() -> (NL.mark_section!(ws,k); enqueue_rebuild!(run;reorder=false))
-    pack(sample::Bool)=is_cm ?
-        (() -> (sample && features_position_sample!(run); nothing)) :
-        (() -> begin
-            sample && features_position_sample!(run)   # physical positions only (not the Heun midpoint)
-            do_skip_pack || CP._pack_coords!(eng,r...,b.q)
-        end)
-    prune=is_cm ? (() -> nothing) : (() -> CP.enqueue_prune!(eng,r...))
+    pack(sample::Bool)=() -> begin
+        sample && features_position_sample!(run)   # physical positions only (not the Heun midpoint)
+        do_skip_pack || CP._pack_coords!(eng,r...,b.q)
+    end
+    prune=() -> CP.enqueue_prune!(eng,r...)
     # virial: a barostat sampling step accumulates only the virial trace Σ r·f of the
-    # pairs (one register per thread) instead of energies and per-particle virial tensors
-    # GATHER_EARLY: the final mesh gather writes the forces in the parallel node, beside the
-    # pair pass; the pair scatter (in the join) adds to them
+    # pairs (one register per thread) instead of energies and per-particle virial tensors.
+    # Early gather: the final mesh gather writes the forces in the parallel node, beside the
+    # pair pass; the pair scatter (in the join) adds to them.
     in_rlist=_exclusions_within_rlist(run,b)
     need_coul,need_lj=_has_active_exceptions(eng,b.q,in_rlist)
     has_exc=need_coul || need_lj
-    early=GATHER_EARLY[] && _has_mesh(b) && _gather_sets(b)
-    overlap_ok=MESH_OVERLAP_BONDED[] && early && !energy && !virial && !heun && !keep && resume==0 && MESH_PARALLEL[]
+    early=_has_mesh(b) && _gather_sets(b)
+    overlap_ok=early && !energy && !virial && !heun && !keep && resume==0 && engine_config().mesh_parallel
     overlap_bonded=overlap_ok
     overlap_exc_inline=overlap_ok && fast && has_exc
     overlap_exc_post_build=overlap_ok && !fast && has_exc && allow_exc_post
@@ -855,11 +881,7 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
         nothing
     end
     pairs(e::Bool;scattered::Bool=true)=() -> begin
-        if is_cm
-            CP.enqueue_pairs!(eng,e ? Val(:full) : Val(:none);trace=virial)
-        else
-            CP.enqueue_pairs!(eng,e,Val(false);trace=virial)
-        end
+        CP.enqueue_pairs!(eng,e,Val(false);trace=virial)
         scattered && scatter(e)()
     end
     # The mesh gather traverses its own copy of the cluster order (a rebuild may rewrite
@@ -888,41 +910,35 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     function rebuild!(prefix,kind)
         n=count(!iszero,marks)+1
         if kind===:cluster   # fast steps: the prefix alone (no decision, no conditional body)
-            if is_cm
-                push!(sections,(prefix,known===:build ? nothing : eng.need_rebuild,Int32(1),fast ? nothing : build(n)))
-            else
-                push!(sections,(prefix,known===:build ? nothing : L.counts,CP.CL_BUILD,fast ? nothing : build(n)))
-            end
+            push!(sections,(prefix,known===:build ? nothing : L.counts,CP.CL_BUILD,fast ? nothing : build(n)))
             push!(resumes,decide)
         else
             push!(sections,(prefix,ws.state,NL.DN_REQUEST,ebuild(n))); push!(resumes,() -> nothing)
         end
         push!(marks,n)
     end
-    pruning!(prefix)=if is_cm
-        nothing
-    else
+    pruning!(prefix)=begin
         push!(sections,(prefix,known===:none ? L.counts : nothing,CP.CL_PRUNE,fast ? nothing : prune))
         push!(marks,0); push!(resumes,nothing)
     end
-    # RW_BATH_SIDE: the rigid-water CSVR bath as a side branch beside the step's force work (not on
+    # Rigid-water CSVR bath as a side branch beside the step's force work (not on
     # pressure-event steps, whose cell scaling follows the bath, nor in recovery graphs)
-    sidebath=RW_BATH_SIDE[] && rw_fast_path(run) && th isa CSVRData && !event && !split && !keep && !heun && resume==0
+    sidebath=rw_fast_path(run) && th isa CSVRData && !event && !split && !keep && !heun && resume==0
     event && (split || keep) && throw(ArgumentError(
         "Device pressure control does not support collision counting or the split BAOA family"))
     if split
         # B·A, ELL check | sample, O·A, ELL check | cluster decision (staged collisions)
         rebuild!(() -> (enqueue_ba!(run,th); features_after_position!(run); edecide()),:ell)
         rebuild!(() -> (features_position_sample!(run); enqueue_oa!(run,th); features_after_position!(run); edecide()),:ell)
-        rebuild!(is_cm ? (() -> (features_position_sample!(run); decide())) : decide,:cluster)
+        rebuild!(decide,:cluster)
     elseif keep && !heun
-        rebuild!(() -> (enqueue_drift!(run); edecide()),:ell)
-        rebuild!(is_cm ? (() -> (features_position_sample!(run); decide())) : decide,:cluster)
+        rebuild!(() -> (enqueue_drift!(run;opts); edecide()),:ell)
+        rebuild!(decide,:cluster)
     else
         # a pressure event scales the cell after the move and its constraints, before
         # the list decision (it requests a rebuild) and the forces of the step
         event && (heun && throw(ArgumentError("Device pressure control does not support Euler–Heun runs")))
-        rebuild!(() -> (enqueue_drift!(run;csvr=!sidebath,pack_posq=self_pack); event && enqueue_crescale!(run,b); is_cm && !heun && features_position_sample!(run); dstep()),:cluster)   # Heun: the midpoint move
+        rebuild!(() -> (enqueue_drift!(run;csvr=!sidebath,pack_posq=self_pack,opts); event && enqueue_crescale!(run,b); dstep()),:cluster)   # Heun: the midpoint move
     end
     pruning!(pack(!heun))
     if heun
@@ -935,13 +951,13 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
         final_move=() -> (enqueue_bd_step!(run,th); features_after_position!(run))
         if keep
             rebuild!(() -> (midpoint_force(); final_move(); edecide()),:ell)
-            rebuild!(is_cm ? (() -> (features_position_sample!(run); decide())) : decide,:cluster)
+            rebuild!(decide,:cluster)
         else
-            rebuild!(() -> (midpoint_force(); final_move(); is_cm && features_position_sample!(run); decide()),:cluster)
+            rebuild!(() -> (midpoint_force(); final_move(); decide()),:cluster)
         end
         pruning!(pack(true))
     end
-    after=is_cm ? length(sections) : length(sections)-1   # the final evaluation's cluster rebuild section
+    after=length(sections)-1   # the final evaluation's cluster rebuild section
     if resume>0
         i=findfirst(==(resume),marks)
         i===nothing && error("Device engine recovery: no rebuild section $resume in this step")
@@ -952,16 +968,16 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
         early ? scatter(energy;add=true)() : gather(energy)()
         # the mesh's copy of the cluster order/perm changes only at a build: skip on fast steps
         # and guard on `counts[CL_BUILD] != 0` on prune/plain steps.
-        if _has_mesh(b) && !(fold && fast)
+        if _has_mesh(b) && !fast
             _kcopy_mesh_order_perm!(b,known===:build)
         end
         overlap_bonded || features_after_force!(run;energy)
         energy && enqueue_virial_sample!(run,b)   # device pressure control: virial for the next event
         virial && !energy && enqueue_virial_trace_sample!(run,b)
-        # FOLD_TAIL: the kick's last kernel advances the step counter when no after-kick work follows
-        folded=enqueue_kick!(run;advance=fold && quiet_after_kick(run,energy),
-            report=energy || !csvr_lazy_report(run))
-        features_after_kick!(run;energy)
+        # Fold tail: the kick's last kernel advances the step counter when no after-kick work follows
+        folded=enqueue_kick!(run;advance=quiet_after_kick(run,energy),
+            report=energy || !csvr_lazy_report(run),opts)
+        _features_after_kick!(run;energy,opts)
         folded || NL.advance_device_neighbor_step!(ws)
         if energy
             enqueue_observables!(run)
@@ -973,69 +989,26 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     return sections,pairs(energy;scattered=!early),mesh(energy;final=true),join,after,side,exc_post
 end
 
-"""Fewer tail kernels in cluster steps: the kick's last kernel advances the device step counter when
-no after-kick work follows (`quiet_after_kick`), and fast steps skip the copy of the cluster order for
-the mesh (unchanged without a build). Five paired runs with buffered fixed-interval lists: salt 10.6k NVE 1.014×, NVT10 1.012×."""
-const FOLD_TAIL=Ref(true)
-
 # Keep per-particle Ekin current, but reduce full-step bath totals only on sampled
-# steps and host boundaries. Capture this choice in Run: later switch changes must
-# not make boundary reporting disagree with the already captured step graphs.
-# Pressure control, constraints and other feature hooks retain eager reporting.
-const CSVR_LAZY_REPORT=Ref(true)
-_csvr_lazy_report(cluster,thermostat,features)=CSVR_LAZY_REPORT[] && cluster!==nothing &&
+# steps and host boundaries. Capture this choice in Run: pressure control, constraints
+# and other feature hooks retain eager reporting.
+_csvr_lazy_report(cluster,thermostat,features)=cluster!==nothing &&
     cluster.barostat===nothing && thermostat isa CSVRData &&
     all(f->f isa MassFeature || f isa UnwrapFeature,features)
 csvr_lazy_report(run)=run.csvr_lazy_report
 
-"""The mesh branch of cluster step graphs at high stream priority: its blocks go ahead of the pair
-kernel's pending ones. `true` forces it in every step graph. Otherwise, with `MESH_PRIORITY_TUNE`,
-host-scheduled runs with a mesh time both variants of the fast step graph on their first fast steps
-(`MeshTune`) and keep the faster: it pays when the mesh chain is the critical path (salt 10.6k, five
-paired runs: NVE 1.078×, NVT10 1.080×) and costs when the pair kernel is (10k water: 0.968×)."""
-const MESH_PRIORITY=Ref(false)
-const MESH_PRIORITY_TUNE=Ref(true)
 # no after-kick kernels: no features, or only features without after-kick work
 # (Unwrap/Mass/Bond/BondedTerms have none; RigidWater has none on fast-path non-energy steps)
 quiet_after_kick(run,energy::Bool)=all(f->f isa RigidWaterFeature ? (rw_fast_path(run) && !energy) :
     f isa Union{UnwrapFeature,MassFeature,BondFeature,BondedTermsFeature},run.features)
 
-"""Run the mesh transform as a parallel graph node (default) or in sequence before the
-pair pass (diagnostics: `MESH_PARALLEL[] = false`)."""
-const MESH_PARALLEL=Ref(true)
 """Host-scheduled fixed list intervals: with `list_intervals` (nstlist a multiple of nstprune), the
 rebuild/prune schedule follows the device step counter, and the host launches a `fast` graph without
-list decisions or conditional nodes on the steps between scheduled ones. Five paired runs, buffered
-fixed-interval lists: salt 10.6k NVE 1.10×, NVT10 1.10×, 10k water NPT 1.03× faster."""
-const HOST_SCHEDULE=Ref(true)
-host_scheduled(run)=HOST_SCHEDULE[] && run.cluster!==nothing &&
+list decisions or conditional nodes on the steps between scheduled ones."""
+host_scheduled(run)=run.cluster!==nothing &&
     (nl=CP.engine_nstlist(run.cluster.eng); np=CP.engine_nstprune(run.cluster.eng); nl>0 && np>0 && nl%np==0) &&
     !any(needs_neighbors,run.features) && !(run.thermostat isa BrownianData && run.thermostat.midpoint)
 """Whether a launch at device step `device_step` of a host-scheduled run is a scheduled (decision) step."""
 scheduled_step(run,device_step::Integer)=device_step%CP.engine_nstprune(run.cluster.eng)==0
-"""The final mesh gather runs in the parallel mesh node, beside the pair pass, writing the mesh
-forces; the pair scatter in the join adds to them (`early` in `cluster_step_parts`; not for P3M-ik,
-`ES.gather_sets`). `false` restores the gather after the scatter. 10k water NPT, five paired
-runs: 1.028× faster."""
-const GATHER_EARLY=Ref(true)
-"""The rigid-water CSVR bath update as a side branch beside the list decision, mesh and pair
-force (`enqueue_rw_bath!`): only the final kick reads its scale. `false` keeps it in the drift.
-10k water NPT, five paired runs: 1.02× faster."""
-const RW_BATH_SIDE=Ref(true)
-
-"""Host-scheduled plain steps whose list decision the host knows: on a scheduled step (`nstprune`) the
-pruning pass, on a build step (`nstlist`) the rebuild as well, run without conditional nodes
-(`known` in `cluster_step_parts`; graphs `e.prune` and `e.build`). Same kernels as the conditional step."""
-const KNOWN_SCHEDULE=Ref(true)
 """Whether a scheduled launch at `device_step` of a host-scheduled run rebuilds the list."""
 build_step(run,device_step::Integer)=device_step%CP.engine_nstlist(run.cluster.eng)==0
-
-function cluster_step_graph(run,b::ClusterBackend;energy::Bool,resume::Integer=0,event::Bool=false,virial::Bool=false,
-                            fast::Bool=false,high::Bool=MESH_PRIORITY[],known::Symbol=:none)
-    sections,suffix,parallel,join,after,side,_=cluster_step_parts(run,b;energy,resume,event,virial,fast,known)
-    if parallel!==nothing && !MESH_PARALLEL[]
-        mesh=parallel; pairs=suffix
-        return NL.flag_conditional_graph(sections,() -> (mesh(); pairs());join,parallel_after=after,side)
-    end
-    return NL.flag_conditional_graph(sections,suffix;parallel,join,parallel_after=after,side,parallel_high=high)
-end

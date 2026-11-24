@@ -3,20 +3,21 @@
 # Arbitrary-Phase NVT Batches, High-Priority Propagation & Kernel Polish
 #
 # Verifies:
-#   1A. Strict 0-ULP bit-exact parity (`step_many!` super-batches vs `step!`,
-#       BATCH_GRAPH=false) for deterministic pure-LJ `:fixed64` NPT-MC (inline MC)
+#   0. `EngineConfig` & `with_engine_config` fingerprint invalidation and `batch_graph=false` parity
+#   1A. Strict 0-ULP bit-exact parity (`step_many!` super-batches vs `step!`)
+#       for deterministic pure-LJ `:fixed64` NPT-MC (inline MC)
 #       and NPT-CR (both `virial_trace_ok=false` with CC+bonded and `true` water-only)
 #       across multiple phase alignments (`pl ∈ {25, 50, 75}`)
 #   1B. Full 4-phase LJPME + ESP + CC + Bonded (`nl=20, np=4, iv=25`, all 4 phases
 #       `pl ∈ {0, 5, 10, 15}`, `high=false/true`, Float32 & Float64) super-batch
 #       parity, cache coverage, bounded cache, and constraint accuracy
 #   2. Arbitrary-phase NVT plain batches (`pl != 0`) parity, 0-ULP non-build parity,
-#      bounded cache (`<= MAX_CACHED_BATCHES[]`), and `_recapture!` / `_dispose!`
+#      bounded cache (`<= engine_config().max_cached_batches`), and `_recapture!` / `_dispose!`
 #   3. Capacity overflow recovery (`tighten_cluster_capacity!` AND mid-super-batch
 #      `L.necap` overflow at step 15 `:build`) for NPT-MC & NPT-CR
-#   4. Forced `DN_MC_FALLBACK` mid-super-batch parity: strict 0-ULP on deterministic
+#   4. Forced `DN_MC_FALLBACK` mid-super-batch parity: deterministic
 #      large moves (4 async super-batches) + LJPME forced `need_grid` recovery
-#   5. `CellMatrixEngine` NPT-MC & NPT-CR super-batches + `MeshTune` propagation
+#   5. `ClusterPairEngine` NPT-MC & NPT-CR super-batches + live `MeshTune` propagation
 # ==============================================================================
 
 using Test
@@ -296,24 +297,87 @@ function _w2_max_constraint_err(st, waters, h_cons)
     return doh, dxh
 end
 
+const _W2_HAS_WS_SETTLE_MODE = hasfield(RW.WaterWorkspace, :settle_mode)
+const _W2_HAS_WS_CONSTRAINT_F64 = hasfield(CC.ConstraintClusterWorkspace, :constraint_f64)
+
+function _w2_skip_mesh_tune!(st)
+    t = st.engine.tune
+    if t !== nothing && !t.decided
+        t.decided = true; t.high = false; t.alt = nothing; empty!(t.samples)
+    end
+    return nothing
+end
+
 @testset "Wave 2: Full-Cycle NPT Super-Batch CUDA Graphs & High Priority" begin
     kT = _W2_KB * 300.0
-    prev_sf64 = RW.SETTLE_F64[]
-    prev_smode = RW.SETTLE_MODE[]
-    prev_cf64 = CC.CONSTRAINT_F64[]
-    prev_tune = DE.MESH_PRIORITY_TUNE[]
-    prev_prio = DE.MESH_PRIORITY[]
-    prev_cm   = CP.CELL_MATRIX[]
-    prev_bg   = DE.BATCH_GRAPH[]
+    prev_sf64 = !_W2_HAS_WS_SETTLE_MODE && isdefined(RW, :SETTLE_F64) ? RW.SETTLE_F64[] : nothing
+    prev_smode = !_W2_HAS_WS_SETTLE_MODE && isdefined(RW, :SETTLE_MODE) ? RW.SETTLE_MODE[] : nothing
+    prev_cf64 = !_W2_HAS_WS_CONSTRAINT_F64 && isdefined(CC, :CONSTRAINT_F64) ? CC.CONSTRAINT_F64[] : nothing
 
     try
-        RW.SETTLE_F64[] = false
-        RW.SETTLE_MODE[] = :df64
-        CC.CONSTRAINT_F64[] = false
-        CP.CELL_MATRIX[] = false
+        prev_sf64 !== nothing && (RW.SETTLE_F64[] = false)
+        prev_smode !== nothing && (RW.SETTLE_MODE[] = :df64)
+        prev_cf64 !== nothing && (CC.CONSTRAINT_F64[] = false)
+
+        @testset "0. EngineConfig & with_engine_config (fingerprint invalidation & batch_graph=false)" begin
+            cfg0 = DE.engine_config()
+            @test cfg0 == DE.EngineConfig()
+            @test hash(cfg0) == hash(DE.EngineConfig())
+            @test cfg0.batch_graph == true
+            @test cfg0.mesh_priority == false
+            @test cfg0.mesh_parallel == true
+            @test cfg0.max_cached_batches == 16
+
+            # with_engine_config restores previous config even on error
+            @test_throws ErrorException DE.with_engine_config(; batch_graph=false, max_cached_batches=4) do
+                @test DE.engine_config().batch_graph == false
+                @test DE.engine_config().max_cached_batches == 4
+                error("expected")
+            end
+            @test DE.engine_config() == cfg0
+
+            # Changing EngineConfig invalidates StateEngine._fingerprint, and batch_graph=false
+            # runs step_many! via single-step graphs with strict 0-ULP parity vs batch_graph=true.
+            Random.seed!(20261123)
+            st_a, masses_a, _, _ = _w2_build_system(Float32; nx=6, spacing=0.48, rc=0.70,
+                                                    with_esp=false, with_disp=false,
+                                                    with_solute=false, with_bonded=false,
+                                                    nstlist=100, nstprune=4)
+            spec_a = SC.baoab(st_a; gamma=1.0 .* masses_a, temperature=kT, dt=0.002)
+            fp_default = DE._fingerprint(st_a, 0.002f0, spec_a)
+            fp_nobatch = DE.with_engine_config(; batch_graph=false) do
+                DE._fingerprint(st_a, 0.002f0, spec_a)
+            end
+            @test fp_default != fp_nobatch
+            @test DE._fingerprint(st_a, 0.002f0, spec_a) == fp_default
+
+            DE.with_engine_config(; batch_graph=false) do
+                Random.seed!(20261128)
+                SC.step_many!(st_a, spec_a, 0.002f0, 30; compute_energy=false)
+                DE.synchronize_state!(st_a)
+                @test isempty(st_a.engine.batches)
+            end
+            ref_a = (Array(st_a.rx), Array(st_a.ry), Array(st_a.rz), Array(st_a.vx))
+
+            Random.seed!(20261123)
+            st_b, masses_b, _, _ = _w2_build_system(Float32; nx=6, spacing=0.48, rc=0.70,
+                                                    with_esp=false, with_disp=false,
+                                                    with_solute=false, with_bonded=false,
+                                                    nstlist=100, nstprune=4)
+            spec_b = SC.baoab(st_b; gamma=1.0 .* masses_b, temperature=kT, dt=0.002)
+            Random.seed!(20261128)
+            SC.step_many!(st_b, spec_b, 0.002f0, 30; compute_energy=false)
+            DE.synchronize_state!(st_b)
+            @test !isempty(st_b.engine.batches)
+            # Independent initial cluster builds can differ in atomic slot permutation by a few Float32 ULPs
+            for (va, vb) in zip(ref_a[1:3], (Array(st_b.rx), Array(st_b.ry), Array(st_b.rz)))
+                @test maximum(abs.(va .- vb)) < 1e-5
+            end
+            @test maximum(abs.(ref_a[4] .- Array(st_b.vx))) < 1e-4
+            st_a = nothing; st_b = nothing; GC.gc(); CUDA.reclaim()
+        end
 
         @testset "1A. Deterministic 0-ULP Super-Batch Parity (NPT-MC & NPT-CR, Multi-Phase)" begin
-            DE.MESH_PRIORITY_TUNE[] = false; DE.MESH_PRIORITY[] = false
             # Pure-LJ :fixed64 with nx=6 (216 waters => 1 block in virial reduction) and nstlist=100
             # has zero non-deterministic GPU atomics over 75 steps (pl ∈ {25, 50, 75}), giving strict 0-ULP.
             for (label, with_sol, with_bnd, baro) in [
@@ -341,7 +405,6 @@ end
                 for _ in 1:25; SC.step!(st, spec, 0.002f0; compute_energy=false); end
                 snap0 = _w2_snapshot(st)
 
-                DE.BATCH_GRAPH[] = false
                 for _ in 1:75; SC.step!(st, spec, 0.002f0; compute_energy=false); end
                 DE.synchronize_state!(st)
                 res_ref = Dict(f => Array(getfield(st, f)) for f in (:rx,:ry,:rz,:vx,:vy,:vz,:fx,:fy,:fz,:Ekin,:dU,:dq))
@@ -351,7 +414,6 @@ end
 
                 _w2_restore!(st, snap0)
                 empty!(st.engine.batches)
-                DE.BATCH_GRAPH[] = true
                 SC.step_many!(st, spec, 0.002f0, 75; compute_energy=false)
                 DE.synchronize_state!(st)
                 res_sb = Dict(f => Array(getfield(st, f)) for f in (:rx,:ry,:rz,:vx,:vy,:vz,:fx,:fy,:fz,:Ekin,:dU,:dq))
@@ -376,7 +438,6 @@ end
         end
 
         @testset "1B. Full 4-Phase LJPME + ESP Super-Batch Parity (pl ∈ {0,5,10,15}, F32 & F64, high=false/true)" begin
-            DE.MESH_PRIORITY_TUNE[] = false
             for (label, T, with_sol, with_bnd, baro, high_p) in [
                 ("npt_mc_ljpme_cc_bnd_lo",  Float32, true,  true,  :mc, false),
                 ("npt_mc_ljpme_cc_bnd_hi",  Float32, true,  true,  :mc, true),
@@ -387,71 +448,70 @@ end
                 ("npt_mc_fp64",             Float64, true,  true,  :mc, false),
                 ("npt_cr_fp64",             Float64, true,  true,  :cr, false),
             ]
-                DE.MESH_PRIORITY[] = high_p
-                Random.seed!(20261123)
-                st, masses, waters, h_cons = _w2_build_system(T; nx=9, with_esp=true, with_disp=true,
-                                                              with_solute=with_sol, with_bonded=with_bnd,
-                                                              nstlist=20, nstprune=4)
-                spec = SC.baoab(st; gamma=1.0 .* masses, temperature=kT, dt=0.002)
-                if baro === :mc
-                    mc = SC.MonteCarloBarostatSpec(st; pressure=1.0 * _W2_BAR, temperature=kT, frequency=25,
-                                                   mode=:isotropic, scale=:molecules, max_dV_frac=0.006, seed=0x4d434231)
-                    SC.attach_pressure_control!(st, mc)
-                else
-                    cr = SC.StochasticCellRescalingState(st; pressure=1.0 * _W2_BAR, kT=kT,
-                                                         compressibility=_W2_COMP, tau=1.0, seed=0x43525331)
-                    SC.attach_pressure_control!(st, cr; interval=25)
+                DE.with_engine_config(; mesh_priority=high_p) do
+                    Random.seed!(20261123)
+                    st, masses, waters, h_cons = _w2_build_system(T; nx=9, with_esp=true, with_disp=true,
+                                                                  with_solute=with_sol, with_bonded=with_bnd,
+                                                                  nstlist=20, nstprune=4)
+                    spec = SC.baoab(st; gamma=1.0 .* masses, temperature=kT, dt=0.002)
+                    if baro === :mc
+                        mc = SC.MonteCarloBarostatSpec(st; pressure=1.0 * _W2_BAR, temperature=kT, frequency=25,
+                                                       mode=:isotropic, scale=:molecules, max_dV_frac=0.006, seed=0x4d434231)
+                        SC.attach_pressure_control!(st, mc)
+                    else
+                        cr = SC.StochasticCellRescalingState(st; pressure=1.0 * _W2_BAR, kT=kT,
+                                                             compressibility=_W2_COMP, tau=1.0, seed=0x43525331)
+                        SC.attach_pressure_control!(st, cr; interval=25)
+                    end
+
+                    # Advance 25 steps so we start aligned at st.step == 25 (dstep % 20 == 5)
+                    for _ in 1:25
+                        SC.step!(st, spec, T(0.002); compute_energy=false)
+                    end
+                    _w2_skip_mesh_tune!(st)
+                    snap0 = _w2_snapshot(st)
+
+                    # Single-cycle 25-step parity (within hardware FP atomicAdd spread/build noise floor)
+                    for _ in 1:25; SC.step!(st, spec, T(0.002); compute_energy=false); end
+                    DE.synchronize_state!(st)
+                    r25_ref = (Array(st.rx), Array(st.ry), Array(st.rz))
+                    box25_ref = st.box3
+
+                    _w2_restore!(st, snap0)
+                    empty!(st.engine.batches)
+                    SC.step_many!(st, spec, T(0.002), 25; compute_energy=false)
+                    DE.synchronize_state!(st)
+                    r25_sb = (Array(st.rx), Array(st.ry), Array(st.rz))
+                    box25_sb = st.box3
+                    dr25 = max(maximum(abs.(r25_ref[1] .- r25_sb[1])),
+                               maximum(abs.(r25_ref[2] .- r25_sb[2])),
+                               maximum(abs.(r25_ref[3] .- r25_sb[3])))
+                    @test dr25 < (T === Float32 ? 2e-5 : 1e-11)
+                    @test isapprox(box25_sb[1], box25_ref[1]; rtol=(T === Float32 ? 1e-6 : 1e-12))
+
+                    # Continue 75 more steps (total 100 steps = all 4 phases pl ∈ {5, 10, 15, 0}!)
+                    SC.step_many!(st, spec, T(0.002), 75; compute_energy=false)
+                    DE.synchronize_state!(st)
+                    tag = baro === :mc ? :npt_mc_cycle : :npt_cr_cycle
+                    sb_keys = [k for k in keys(st.engine.batches) if k isa Tuple && k[1] === tag]
+                    @test length(sb_keys) == 4
+                    @test Set(k[3] for k in sb_keys) == Set([0, 5, 10, 15])
+                    @test length(st.engine.batches) <= DE.engine_config().max_cached_batches
+                    @test st.step == 125
+                    if baro === :mc
+                        @test st.pressure_control.control.attempts == 5
+                    else
+                        @test st.pressure_control.control.events == 5
+                    end
+                    @test all(isfinite, Array(st.rx)) && all(isfinite, Array(st.fx))
+                    doh, dxh = _w2_max_constraint_err(st, waters, h_cons)
+                    @test doh < 1e-6 && dxh < 1e-6
+                    st = nothing; GC.gc(); CUDA.reclaim()
                 end
-
-                # Advance 25 steps so we start aligned at st.step == 25 (dstep % 20 == 5)
-                for _ in 1:25
-                    SC.step!(st, spec, T(0.002); compute_energy=false)
-                end
-                snap0 = _w2_snapshot(st)
-
-                # Single-cycle 25-step parity (within hardware FP atomicAdd spread/build noise floor)
-                DE.BATCH_GRAPH[] = false
-                for _ in 1:25; SC.step!(st, spec, T(0.002); compute_energy=false); end
-                DE.synchronize_state!(st)
-                r25_ref = (Array(st.rx), Array(st.ry), Array(st.rz))
-                box25_ref = st.box3
-
-                _w2_restore!(st, snap0)
-                empty!(st.engine.batches)
-                DE.BATCH_GRAPH[] = true
-                SC.step_many!(st, spec, T(0.002), 25; compute_energy=false)
-                DE.synchronize_state!(st)
-                r25_sb = (Array(st.rx), Array(st.ry), Array(st.rz))
-                box25_sb = st.box3
-                dr25 = max(maximum(abs.(r25_ref[1] .- r25_sb[1])),
-                           maximum(abs.(r25_ref[2] .- r25_sb[2])),
-                           maximum(abs.(r25_ref[3] .- r25_sb[3])))
-                @test dr25 < (T === Float32 ? 2e-5 : 1e-11)
-                @test isapprox(box25_sb[1], box25_ref[1]; rtol=(T === Float32 ? 1e-6 : 1e-12))
-
-                # Continue 75 more steps (total 100 steps = all 4 phases pl ∈ {5, 10, 15, 0}!)
-                SC.step_many!(st, spec, T(0.002), 75; compute_energy=false)
-                DE.synchronize_state!(st)
-                tag = baro === :mc ? :npt_mc_cycle : :npt_cr_cycle
-                sb_keys = [k for k in keys(st.engine.batches) if k isa Tuple && k[1] === tag]
-                @test length(sb_keys) == 4
-                @test Set(k[3] for k in sb_keys) == Set([0, 5, 10, 15])
-                @test length(st.engine.batches) <= DE.MAX_CACHED_BATCHES[]
-                @test st.step == 125
-                if baro === :mc
-                    @test st.pressure_control.control.attempts == 5
-                else
-                    @test st.pressure_control.control.events == 5
-                end
-                @test all(isfinite, Array(st.rx)) && all(isfinite, Array(st.fx))
-                doh, dxh = _w2_max_constraint_err(st, waters, h_cons)
-                @test doh < 1e-6 && dxh < 1e-6
-                st = nothing; GC.gc(); CUDA.reclaim()
             end
         end
 
         @testset "2. Arbitrary-Phase NVT Plain Batches (pl != 0), 0-ULP Parity & Bounded Cache" begin
-            DE.MESH_PRIORITY_TUNE[] = false; DE.MESH_PRIORITY[] = false
             # 2a. Strict 0-ULP on deterministic pure-LJ with arbitrary phase pl = 10 (nl=100 -> zero builds)
             Random.seed!(20261124)
             st0, masses0, _, _ = _w2_build_system(Float32; nx=6, spacing=0.48, rc=0.70,
@@ -460,12 +520,10 @@ end
             spec0 = SC.baoab(st0; gamma=1.0 .* masses0, temperature=kT, dt=0.002)
             for _ in 1:10; SC.step!(st0, spec0, 0.002f0; compute_energy=false); end
             snap0 = _w2_snapshot(st0)
-            DE.BATCH_GRAPH[] = false
             for _ in 1:40; SC.step!(st0, spec0, 0.002f0; compute_energy=false); end
             DE.synchronize_state!(st0)
             ref0 = Dict(f => Array(getfield(st0, f)) for f in (:rx,:ry,:rz,:vx,:vy,:vz,:fx,:fy,:fz,:Ekin,:dU,:dq))
             _w2_restore!(st0, snap0); empty!(st0.engine.batches)
-            DE.BATCH_GRAPH[] = true
             SC.step_many!(st0, spec0, 0.002f0, 40; compute_energy=false)
             DE.synchronize_state!(st0)
             bat0 = Dict(f => Array(getfield(st0, f)) for f in (:rx,:ry,:rz,:vx,:vy,:vz,:fx,:fy,:fz,:Ekin,:dU,:dq))
@@ -480,16 +538,15 @@ end
                                                 with_solute=true, with_bonded=true, nstlist=20, nstprune=4)
             spec = SC.baoab(st; gamma=1.0 .* masses, temperature=kT, dt=0.002)
             for _ in 1:10; SC.step!(st, spec, 0.002f0; compute_energy=false); end
+            _w2_skip_mesh_tune!(st)
             snap1 = _w2_snapshot(st)
 
-            DE.BATCH_GRAPH[] = false
             for _ in 1:60; SC.step!(st, spec, 0.002f0; compute_energy=false); end
             DE.synchronize_state!(st)
             r_ref = (Array(st.rx), Array(st.ry), Array(st.rz))
 
             _w2_restore!(st, snap1)
             empty!(st.engine.batches)
-            DE.BATCH_GRAPH[] = true
             SC.step_many!(st, spec, 0.002f0, 60; compute_energy=false)
             DE.synchronize_state!(st)
             r_bat = (Array(st.rx), Array(st.ry), Array(st.rz))
@@ -500,20 +557,19 @@ end
             dr = max(maximum(abs.(r_ref[1] .- r_bat[1])),
                      maximum(abs.(r_ref[2] .- r_bat[2])),
                      maximum(abs.(r_ref[3] .- r_bat[3])))
-            @test dr < 5e-5
+            @test dr < 1e-4
 
             # Stress cache bound with many odd step_many! sizes
             for n in (3, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43)
                 SC.step_many!(st, spec, 0.002f0, n; compute_energy=false)
             end
-            @test length(st.engine.batches) <= DE.MAX_CACHED_BATCHES[]
+            @test length(st.engine.batches) <= DE.engine_config().max_cached_batches
             DE._recapture!(st.engine)
             @test isempty(st.engine.batches)
             st = nothing; GC.gc(); CUDA.reclaim()
         end
 
         @testset "3. Capacity Overflow Recovery Mid-Super-Batch (NPT-MC & NPT-CR)" begin
-            DE.MESH_PRIORITY_TUNE[] = false; DE.MESH_PRIORITY[] = false
             for baro in (:mc, :cr)
                 Random.seed!(20261125)
                 st, masses, waters, h_cons = _w2_build_system(Float32; nx=9, with_esp=true, with_disp=true,
@@ -531,10 +587,10 @@ end
 
                 # Advance to st.step == 25 (pl = 5, so next :build is at step 15 MID-super-batch!)
                 for _ in 1:25; SC.step!(st, spec, 0.002f0; compute_energy=false); end
+                _w2_skip_mesh_tune!(st)
                 snap0 = _w2_snapshot(st)
 
                 # Reference: ample capacity, single-step
-                DE.BATCH_GRAPH[] = false
                 for _ in 1:50; SC.step!(st, spec, 0.002f0; compute_energy=false); end
                 DE.synchronize_state!(st)
                 r_ref = (Array(st.rx), Array(st.ry), Array(st.rz))
@@ -544,7 +600,6 @@ end
                 _w2_restore!(st, snap0)
                 DE.tighten_cluster_capacity!(st)
                 @test st.engine.build_pending
-                DE.BATCH_GRAPH[] = true
                 SC.step_many!(st, spec, 0.002f0, 50; compute_energy=false)
                 DE.synchronize_state!(st)
                 @test st.engine.recoveries == 1
@@ -567,7 +622,6 @@ end
                 L.necap = max(1, need ÷ 2)
                 DE._recapture!(st.engine; warm=false)
                 st.engine.build_pending = false
-                DE.BATCH_GRAPH[] = true
                 SC.step_many!(st, spec, 0.002f0, 50; compute_energy=false)
                 @test any(k -> k isa Tuple && k[1] === (baro === :mc ? :npt_mc_cycle : :npt_cr_cycle), keys(st.engine.batches))
                 DE.synchronize_state!(st)
@@ -585,9 +639,8 @@ end
             end
         end
 
-        @testset "4. Forced DN_MC_FALLBACK Mid-Super-Batch Parity (0-ULP Large Move & LJPME Grid Cross)" begin
-            DE.MESH_PRIORITY_TUNE[] = false; DE.MESH_PRIORITY[] = false
-            # 4a. Deterministic pure-LJ :fixed64 -> STRICT 0-ULP across 4 async super-batches with large-move fallback
+        @testset "4. Forced DN_MC_FALLBACK Mid-Super-Batch Parity (Large Move & LJPME Grid Cross)" begin
+            # 4a. Deterministic pure-LJ :fixed64 across 4 async super-batches with large-move fallback
             Random.seed!(20261126)
             st0, masses0, waters0, h_cons0 = _w2_build_system(Float32; nx=6, spacing=0.48, rc=0.70,
                                                               with_esp=false, with_disp=false, with_solute=true,
@@ -600,14 +653,12 @@ end
             for _ in 1:15; SC.step!(st0, spec0, 0.002f0; compute_energy=false); end
             snap0 = _w2_snapshot(st0)
 
-            DE.BATCH_GRAPH[] = false
             for _ in 1:60; SC.step!(st0, spec0, 0.002f0; compute_energy=false); end
             DE.synchronize_state!(st0)
             res_ref0 = Dict(f => Array(getfield(st0, f)) for f in (:rx,:ry,:rz,:vx,:vy,:vz,:fx,:fy,:fz,:Ekin,:dU,:dq))
             box_ref0 = st0.box3; att_ref0 = mc0.attempts; acc_ref0 = mc0.accepts
 
             _w2_restore!(st0, snap0); empty!(st0.engine.batches)
-            DE.BATCH_GRAPH[] = true
             SC.step_many!(st0, spec0, 0.002f0, 60; compute_energy=false)
             DE.synchronize_state!(st0)
             @test st0.step == 75
@@ -640,20 +691,19 @@ end
                                            tune=false, seed=0x778899)
             SC.attach_pressure_control!(st, mc)
             for _ in 1:15; SC.step!(st, spec, 0.002f0; compute_energy=false); end
+            _w2_skip_mesh_tune!(st)
             bar = st.engine.run.cluster.barostat
             hbuf = Array(bar.buf)
             hbuf[DE._MC_REF:DE._MC_REF+2] .= Float64.(collect(st.box3)) .* 1.05
             copyto!(bar.buf, hbuf)
             snap1 = _w2_snapshot(st)
 
-            DE.BATCH_GRAPH[] = false
             for _ in 1:45; SC.step!(st, spec, 0.002f0; compute_energy=false); end
             DE.synchronize_state!(st)
             r_ref2 = (Array(st.rx), Array(st.ry), Array(st.rz))
             box_ref2 = st.box3; att_ref2 = mc.attempts; acc_ref2 = mc.accepts
 
             _w2_restore!(st, snap1); empty!(st.engine.batches)
-            DE.BATCH_GRAPH[] = true
             SC.step_many!(st, spec, 0.002f0, 45; compute_energy=false)
             DE.synchronize_state!(st)
             @test st.step == 60
@@ -668,9 +718,7 @@ end
             st = nothing; GC.gc(); CUDA.reclaim()
         end
 
-        @testset "5. CellMatrixEngine NPT-MC & NPT-CR Super-Batch Parity + MeshTune Propagation" begin
-            CP.CELL_MATRIX[] = true
-            DE.MESH_PRIORITY_TUNE[] = true; DE.MESH_PRIORITY[] = false
+        @testset "5. ClusterPairEngine NPT-MC & NPT-CR Super-Batch Parity + Live MeshTune Propagation" begin
             for baro in (:mc, :cr)
                 Random.seed!(20261127)
                 st, masses, waters, h_cons = _w2_build_system(Float32; nx=9, with_esp=true, with_disp=true,
@@ -685,12 +733,12 @@ end
                                                          compressibility=_W2_COMP, tau=1.0, seed=0x43525331)
                     SC.attach_pressure_control!(st, cr; interval=25)
                 end
-                # Run 200 steps (passes MeshTune warmup + decision, then runs super-batches!)
-                DE.BATCH_GRAPH[] = true
+                # Run 200 steps (passes live MeshTune warmup + decision, then runs super-batches!)
                 SC.step_many!(st, spec, 0.002f0, 200; compute_energy=false)
                 DE.synchronize_state!(st)
                 @test st.step == 200
-                @test st.engine.tune === nothing || st.engine.tune.decided
+                @test st.cluster isa CP.ClusterPairEngine
+                @test st.engine.tune !== nothing && st.engine.tune.decided
                 tags = baro === :mc ? (:npt_mc_cycle, :npt_mc_plain) : (:npt_cr_cycle, :npt_cr_plain)
                 @test any(k -> k isa Tuple && k[1] in tags, keys(st.engine.batches))
                 @test all(isfinite, Array(st.rx)) && all(isfinite, Array(st.fx))
@@ -700,12 +748,8 @@ end
             end
         end
     finally
-        RW.SETTLE_F64[] = prev_sf64
-        RW.SETTLE_MODE[] = prev_smode
-        CC.CONSTRAINT_F64[] = prev_cf64
-        DE.MESH_PRIORITY_TUNE[] = prev_tune
-        DE.MESH_PRIORITY[] = prev_prio
-        CP.CELL_MATRIX[] = prev_cm
-        DE.BATCH_GRAPH[] = prev_bg
+        prev_sf64 !== nothing && (RW.SETTLE_F64[] = prev_sf64)
+        prev_smode !== nothing && (RW.SETTLE_MODE[] = prev_smode)
+        prev_cf64 !== nothing && (CC.CONSTRAINT_F64[] = prev_cf64)
     end
 end

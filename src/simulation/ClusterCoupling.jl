@@ -141,7 +141,7 @@ end
 function _cluster_source(st::SimulationState)
     return (st.electrostatics, st.dispersion, st.nb_kind, st.pair_lj, st.sigma_pair, st.epsilon_pair, st.rcut_pair,
             st.cluster_config, st.vdw_modifier, st.bonds, st.exclude_bonded, st.typeid, st.sigma_particle, st.rcut_factor,
-            st.vdw_switch_distance, st.force_accumulation, ClusterPairs.CELL_MATRIX[], ClusterPairs.LB_SHARED[],
+            st.vdw_switch_distance, st.force_accumulation,
             st.lj_exceptions, st.rigid_water === nothing ? nothing : objectid(st.rigid_water))
 end
 
@@ -204,28 +204,13 @@ function _cluster_engine!(st::SimulationState{T}) where {T}
         lj_excluded = true
     end
     nl, np = get(cfg, :intervals, (0, 0))
-    cm_skin = (cfg.prune_buffer > 0 && cfg.prune_buffer < cfg.skin) ? cfg.prune_buffer : cfg.skin
-    if ClusterPairs.cell_matrix_eligible(T, length(st.rx), st.box3, rmax, cm_skin)
-        waters_h = st.rigid_water === nothing ? nothing : Array(st.rigid_water.workspace.atoms)
-        st.cluster = ClusterPairs.CellMatrixEngine(T, length(st.rx), st.box3; lj=lj, coulomb=coulomb, selfc=selfc,
-                                                   rmax=rmax, skin=cm_skin,
-                                                   exceptions=exceptions, lj_excluded=lj_excluded,
-                                                   corrections=corrections, source=src,
-                                                   dispersion=dispersion, dselfc=dselfc, ljsw=ljsw,
-                                                   force_accumulation=st.force_accumulation,
-                                                   typ=st.typeid, waters=waters_h)
-        if nl > 0 && (np == 0 || np == nl)
-            ClusterPairs.set_intervals!(st.cluster, nl, nl)
-        end
-    else
-        st.cluster = ClusterPairs.ClusterPairEngine(T, length(st.rx), st.box3; lj=lj, coulomb=coulomb, selfc=selfc,
-                                                    rmax=rmax, skin=cfg.skin, prune_buffer=cfg.prune_buffer,
-                                                    exceptions=exceptions, lj_excluded=lj_excluded,
-                                                    corrections=corrections, source=src,
-                                                    dispersion=dispersion, dselfc=dselfc, ljsw=ljsw,
-                                                    force_accumulation=st.force_accumulation)
-        ClusterPairs.set_intervals!(st.cluster, nl, np)
-    end
+    st.cluster = ClusterPairs.ClusterPairEngine(T, length(st.rx), st.box3; lj=lj, coulomb=coulomb, selfc=selfc,
+                                                rmax=rmax, skin=cfg.skin, prune_buffer=cfg.prune_buffer,
+                                                exceptions=exceptions, lj_excluded=lj_excluded,
+                                                corrections=corrections, source=src,
+                                                dispersion=dispersion, dselfc=dselfc, ljsw=ljsw,
+                                                force_accumulation=st.force_accumulation)
+    ClusterPairs.set_intervals!(st.cluster, nl, np)
     return st.cluster
 end
 
