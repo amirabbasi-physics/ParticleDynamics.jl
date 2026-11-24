@@ -8,6 +8,7 @@ using CUDA
 using CUDA: CuArray, CuDeviceVector
 using ..Backends
 import ..ParticleGroups
+using ..ParticleGroups: _assign_scalar_kernel!, _assign_vector_kernel!, _gather_kernel!
 import ..SimulationCore
 using ..Definitions
 using ..SimulationCore: SimulationState, IntegratorSpec, VVSpec, BAOABSpec, BAOASpec, GSMSpec, BrownianSpec, EMSpec, NVESpec, NHCSpec, CSVRSpec,
@@ -23,35 +24,8 @@ export Filter, All, TypeIDs, Indices, Selection,
 include("filters/FilterSelections.jl")
 
 # -----------------------------------------------------------------------------
-# GPU kernels
+# GPU kernels (scalar/vector/gather kernels shared via ParticleGroups)
 # -----------------------------------------------------------------------------
-
-function _assign_scalar_kernel!(dest::CuDeviceVector{T}, idx::CuDeviceVector{Int32}, value::T) where {T}
-    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
-    N = length(idx)
-    i > N && return
-    j = Int(idx[i])
-    dest[j] = value
-    return
-end
-
-function _assign_vector_kernel!(dest::CuDeviceVector{T}, idx::CuDeviceVector{Int32}, values::CuDeviceVector{T}) where {T}
-    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
-    N = length(idx)
-    i > N && return
-    j = Int(idx[i])
-    dest[j] = values[i]
-    return
-end
-
-function _gather_kernel!(out::CuDeviceVector{T}, src::CuDeviceVector{T}, idx::CuDeviceVector{Int32}) where {T}
-    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
-    N = length(idx)
-    i > N && return
-    j = Int(idx[i])
-    out[i] = src[j]
-    return
-end
 
 function _set_noise_gamma_kernel!(noise_scale::CuDeviceVector{T},
                                   gamma::CuDeviceVector{T},
@@ -203,7 +177,9 @@ end
 
 include("filters/GroupOperationsCompat.jl")
 include("filters/StochasticControls.jl")
-include("filters/ThermostatControls.jl")
+include("filters/ThermostatHelpers.jl")
+include("filters/NHCControls.jl")
+include("filters/CSVRControls.jl")
 include("filters/FreezeControls.jl")
 
 end # module Filters

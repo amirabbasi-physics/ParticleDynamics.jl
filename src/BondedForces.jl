@@ -45,6 +45,7 @@ include("bonded/HarmonicBondCUDA.jl")
 include("bonded/FENEBondCUDA.jl")
 include("bonded/BondedGeometry.jl")
 include("bonded/InteractionTables.jl")
-include("bonded/BondedKernels.jl")
+include("bonded/BondedTermsCore.jl")
+include("bonded/BondedGroupedKernels.jl")
 
 end # module BondedForces
