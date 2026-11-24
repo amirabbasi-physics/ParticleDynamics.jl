@@ -10,162 +10,10 @@
 #   (`_scan_tiles_warp_kernel!`)
 # - Coalesced 2x-unrolled RO-cached UInt16 + parallel `cjf` prefetch compaction with full-live
 #   fast path and hasx-only xid copy (`_compact_from_cjf_kernel!`)
-# - Fast outer list rebuild (`FAST_BUILD[]`): fused column key+histogram, 1-block column->super
+# - Fast outer list rebuild: fused column key+histogram, 1-block column->super
 #   metadata, `LDG.128`-packed single-pass 128-thread search with 1-warp S2 bitonic pre-sort +
 #   lock-free 4-warp ordered Phase 2 (`ns2 <= 128`, eliminating the 1024-entry bitonic sort), and
 #   edge-parallel warp-aggregated 2-pass exclusion mapping.
-
-const FAST_BUILD = Ref(true)
-
-# ---------- relaxed device/block atomic & packed UInt16 helpers ----------
-
-@inline function _atomic_add_i32_dev!(p::Core.LLVMPtr{Int32,1}, v::Int32)
-    return Base.llvmcall(("""
-    define i32 @entry(ptr addrspace(1) %p, i32 %v) #0 {
-        %old = atomicrmw add ptr addrspace(1) %p, i32 %v syncscope("device") monotonic
-        ret i32 %old
-    }
-    attributes #0 = { alwaysinline }
-    """, "entry"), Int32, Tuple{Core.LLVMPtr{Int32,1},Int32}, p, v)
-end
-
-@inline function _atomic_add_i32_blk!(p::Core.LLVMPtr{Int32,3}, v::Int32)
-    return Base.llvmcall(("""
-    define i32 @entry(ptr addrspace(3) %p, i32 %v) #0 {
-        %old = atomicrmw add ptr addrspace(3) %p, i32 %v syncscope("block") monotonic
-        ret i32 %old
-    }
-    attributes #0 = { alwaysinline }
-    """, "entry"), Int32, Tuple{Core.LLVMPtr{Int32,3},Int32}, p, v)
-end
-
-@inline function _atomic_or_u64_dev!(p::Core.LLVMPtr{UInt64,1}, v::UInt64)
-    Base.llvmcall(("""
-    define void @entry(ptr addrspace(1) %p, i64 %v) #0 {
-        %old = atomicrmw or ptr addrspace(1) %p, i64 %v syncscope("device") monotonic
-        ret void
-    }
-    attributes #0 = { alwaysinline }
-    """, "entry"), Cvoid, Tuple{Core.LLVMPtr{UInt64,1},UInt64}, p, v)
-    return nothing
-end
-
-@inline function _atomic_cas_i32_dev!(p::Core.LLVMPtr{Int32,1}, cmp::Int32, val::Int32)
-    return Base.llvmcall(("""
-    define i32 @entry(ptr addrspace(1) %p, i32 %cmp, i32 %val) #0 {
-        %res = cmpxchg ptr addrspace(1) %p, i32 %cmp, i32 %val syncscope("device") monotonic monotonic
-        %old = extractvalue { i32, i1 } %res, 0
-        ret i32 %old
-    }
-    attributes #0 = { alwaysinline }
-    """, "entry"), Int32, Tuple{Core.LLVMPtr{Int32,1},Int32,Int32}, p, cmp, val)
-end
-
-@inline function _load_u16_aligned(a, e::Int32)
-    p16 = reinterpret(Core.LLVMPtr{UInt16,1}, pointer(a))
-    return unsafe_load(p16, e)
-end
-
-@inline function _ldg_u16_aligned(a, e::Int32)
-    p16 = reinterpret(Core.LLVMPtr{UInt16,1}, pointer(a)) + (Int64(e) - Int64(1)) * Int64(2)
-    return Base.llvmcall(("""
-    define i16 @entry(ptr addrspace(1) %p) #0 {
-        %v = load i16, ptr addrspace(1) %p, align 2, !invariant.load !0
-        ret i16 %v
-    }
-    attributes #0 = { alwaysinline nounwind readonly }
-    !0 = !{}
-    """, "entry"), UInt16, Tuple{Core.LLVMPtr{UInt16,1}}, p16)
-end
-
-@inline function _store_u16_aligned!(a, e::Int32, v::UInt16)
-    p16 = reinterpret(Core.LLVMPtr{UInt16,1}, pointer(a))
-    unsafe_store!(p16, v, e)
-    return nothing
-end
-
-# True 16-byte aligned 128-bit vector loads/stores (NVPTX LDG.E.CONSTANT.128 / STG.E.128 / LDS.128 / STS.128)
-@inline function _ldg_v4f32(a, idx::Int32)
-    p = pointer(a, idx)
-    return Base.llvmcall(("""
-    define [4 x float] @entry(ptr addrspace(1) %p) #0 {
-        %v = load <4 x float>, ptr addrspace(1) %p, align 16, !invariant.load !0
-        %x = extractelement <4 x float> %v, i32 0
-        %y = extractelement <4 x float> %v, i32 1
-        %z = extractelement <4 x float> %v, i32 2
-        %w = extractelement <4 x float> %v, i32 3
-        %r0 = insertvalue [4 x float] undef, float %x, 0
-        %r1 = insertvalue [4 x float] %r0, float %y, 1
-        %r2 = insertvalue [4 x float] %r1, float %z, 2
-        %r3 = insertvalue [4 x float] %r2, float %w, 3
-        ret [4 x float] %r3
-    }
-    attributes #0 = { alwaysinline nounwind readonly }
-    !0 = !{}
-    """, "entry"), NTuple{4,Float32}, Tuple{Core.LLVMPtr{NTuple{4,Float32},1}}, p)
-end
-
-@inline function _stg_v4f32!(a, idx::Int32, v::NTuple{4,Float32})
-    p = pointer(a, idx)
-    Base.llvmcall(("""
-    define void @entry(ptr addrspace(1) %p, [4 x float] %s) #0 {
-        %x = extractvalue [4 x float] %s, 0
-        %y = extractvalue [4 x float] %s, 1
-        %z = extractvalue [4 x float] %s, 2
-        %w = extractvalue [4 x float] %s, 3
-        %v0 = insertelement <4 x float> undef, float %x, i32 0
-        %v1 = insertelement <4 x float> %v0, float %y, i32 1
-        %v2 = insertelement <4 x float> %v1, float %z, i32 2
-        %v3 = insertelement <4 x float> %v2, float %w, i32 3
-        store <4 x float> %v3, ptr addrspace(1) %p, align 16
-        ret void
-    }
-    attributes #0 = { alwaysinline nounwind }
-    """, "entry"), Cvoid, Tuple{Core.LLVMPtr{NTuple{4,Float32},1},NTuple{4,Float32}}, p, v)
-    return nothing
-end
-
-@inline function _lds_v4f32(a, idx::Int32)
-    p = pointer(a, idx)
-    return Base.llvmcall(("""
-    define [4 x float] @entry(ptr addrspace(3) %p) #0 {
-        %v = load <4 x float>, ptr addrspace(3) %p, align 16
-        %x = extractelement <4 x float> %v, i32 0
-        %y = extractelement <4 x float> %v, i32 1
-        %z = extractelement <4 x float> %v, i32 2
-        %w = extractelement <4 x float> %v, i32 3
-        %r0 = insertvalue [4 x float] undef, float %x, 0
-        %r1 = insertvalue [4 x float] %r0, float %y, 1
-        %r2 = insertvalue [4 x float] %r1, float %z, 2
-        %r3 = insertvalue [4 x float] %r2, float %w, 3
-        ret [4 x float] %r3
-    }
-    attributes #0 = { alwaysinline nounwind readonly }
-    """, "entry"), NTuple{4,Float32}, Tuple{Core.LLVMPtr{UInt128,3}}, p)
-end
-
-@inline function _sts_v4f32!(a, idx::Int32, v::NTuple{4,Float32})
-    p = pointer(a, idx)
-    Base.llvmcall(("""
-    define void @entry(ptr addrspace(3) %p, [4 x float] %s) #0 {
-        %x = extractvalue [4 x float] %s, 0
-        %y = extractvalue [4 x float] %s, 1
-        %z = extractvalue [4 x float] %s, 2
-        %w = extractvalue [4 x float] %s, 3
-        %v0 = insertelement <4 x float> undef, float %x, i32 0
-        %v1 = insertelement <4 x float> %v0, float %y, i32 1
-        %v2 = insertelement <4 x float> %v1, float %z, i32 2
-        %v3 = insertelement <4 x float> %v2, float %w, i32 3
-        store <4 x float> %v3, ptr addrspace(3) %p, align 16
-        ret void
-    }
-    attributes #0 = { alwaysinline nounwind }
-    """, "entry"), Cvoid, Tuple{Core.LLVMPtr{UInt128,3},NTuple{4,Float32}}, p, v)
-    return nothing
-end
-
-@inline _fmax(a::Float32, b::Float32) = ccall("llvm.maxnum.f32", llvmcall, Float32, (Float32, Float32), a, b)
-@inline _fmin(a::Float32, b::Float32) = ccall("llvm.minnum.f32", llvmcall, Float32, (Float32, Float32), a, b)
 
 # ---------- warp-shuffle scans ----------
 
@@ -485,7 +333,7 @@ function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, 
         while true
             base_e = Int32(0)
             if lane == Int32(0)
-                base_e = _atomic_add_i32_blk!(pointer(sh_ctl, 2), Int32(16))
+                base_e = _fetch_add_blk!(pointer(sh_ctl, 2), Int32(16))
             end
             base_e = shfl_sync(0xffffffff, base_e, Int32(1))
             base_e > eb && break
@@ -559,7 +407,7 @@ function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, 
                 end
             elseif in_b && h_e == Int32(0)
                 if m16 != UInt16(0)
-                    qs = _atomic_add_i32_blk!(pointer(sh_ctl, 1), Int32(1))
+                    qs = _fetch_add_blk!(pointer(sh_ctl, 1), Int32(1))
                     qs < Int32(256) && (slow_e[qs + Int32(1)] = e_g)
                 else
                     _store_u16_aligned!(m8o, e_g, UInt16(0))
@@ -729,7 +577,7 @@ function _bin_scatter_fast_kernel!(order, cursor, bin)
     i > length(bin) && return
     bin_c = CUDA.Const(bin)
     @inbounds begin
-        p = _atomic_add_i32_dev!(pointer(cursor, bin_c[i] + Int32(1)), Int32(1))
+        p = _fetch_add!(pointer(cursor, bin_c[i] + Int32(1)), Int32(1))
         order[p + Int32(1)] = Int32(i)
     end
     return
@@ -966,7 +814,7 @@ function _search_sort_1pass_kernel!(cntc, sciw, cjw, counts, sc_col, col_sc_off,
                     leader = Int32(trailing_zeros(bal))
                     pos0 = Int32(0)
                     if lane == leader
-                        pos0 = _atomic_add_i32_blk!(pointer(sh_cnt, 1), Int32(count_ones(bal)))
+                        pos0 = _fetch_add_blk!(pointer(sh_cnt, 1), Int32(count_ones(bal)))
                     end
                     pos0 = shfl_sync(0xffffffff, pos0, leader + Int32(1))
                     if ok
@@ -1094,7 +942,7 @@ function _search_sort_1pass_kernel!(cntc, sciw, cjw, counts, sc_col, col_sc_off,
             return
         end
         if tid == Int32(0)
-            off = _atomic_add_i32_dev!(pointer(counts, CL_NE), n)
+            off = _fetch_add!(pointer(counts, CL_NE), n)
             cntc[S] = n
             sciw[S] = off
             sh_cnt[1] = off
@@ -1145,7 +993,7 @@ function _search_sort_1pass_kernel!(cntc, sciw, cjw, counts, sc_col, col_sc_off,
                 leader = Int32(trailing_zeros(ebal))
                 pos0 = Int32(0)
                 if lane == leader
-                    pos0 = _atomic_add_i32_blk!(pointer(sh_cnt, 2), Int32(count_ones(ebal)))
+                    pos0 = _fetch_add_blk!(pointer(sh_cnt, 2), Int32(count_ones(ebal)))
                 end
                 pos0 = shfl_sync(0xffffffff, pos0, leader + Int32(1))
                 if emit
@@ -1184,7 +1032,7 @@ function _search_sort_1pass_kernel!(cntc, sciw, cjw, counts, sc_col, col_sc_off,
                         leader = Int32(trailing_zeros(ebal))
                         pos0 = Int32(0)
                         if lane == leader
-                            pos0 = _atomic_add_i32_blk!(pointer(sh_cnt, 2), Int32(count_ones(ebal)))
+                            pos0 = _fetch_add_blk!(pointer(sh_cnt, 2), Int32(count_ones(ebal)))
                         end
                         pos0 = shfl_sync(0xffffffff, pos0, leader + Int32(1))
                         if emit
@@ -1257,7 +1105,7 @@ function _search_sort_1pass_kernel!(cntc, sciw, cjw, counts, sc_col, col_sc_off,
             end
         end
         if tid == Int32(0)
-            off = _atomic_add_i32_dev!(pointer(counts, CL_NE), n)
+            off = _fetch_add!(pointer(counts, CL_NE), n)
             cntc[S] = n
             sciw[S] = off
             sh_cnt[1] = off
@@ -1353,7 +1201,7 @@ function _scatter_cjw_to_cjo_kernel!(cjo, xido, scio, sciw, cjw, counts, sc_col,
                         leader = Int32(trailing_zeros(ebal))
                         pos0 = Int32(0)
                         if lane == leader
-                            pos0 = _atomic_add_i32_blk!(pointer(sh_pos, 1), Int32(count_ones(ebal)))
+                            pos0 = _fetch_add_blk!(pointer(sh_pos, 1), Int32(count_ones(ebal)))
                         end
                         pos0 = shfl_sync(0xffffffff, pos0, leader + Int32(1))
                         if emit
@@ -1369,8 +1217,8 @@ function _scatter_cjw_to_cjo_kernel!(cjo, xido, scio, sciw, cjw, counts, sc_col,
     return
 end
 
-# 1-block exclusive scan of `cntc[1..nsmax]` -> `scio[1..nsmax+1]` with capacity check + nx zero.
-function _scan_scio_1block_kernel!(scio, cntc, counts, nx_buf, nsmax::Int32, necap::Int32)
+# 1-block exclusive scan of `cntc[1..nsmax]` -> `scio[1..nsmax+1]` with capacity check + CL_NX zero.
+function _scan_scio_1block_kernel!(scio, cntc, counts, nsmax::Int32, necap::Int32)
     t = threadIdx().x - Int32(1)
     lane = t & Int32(31)
     wid = t >> Int32(5)
@@ -1380,7 +1228,7 @@ function _scan_scio_1block_kernel!(scio, cntc, counts, nx_buf, nsmax::Int32, nec
         ns_live = counts[CL_ERR] == Int32(0) ? counts[CL_NS] : Int32(0)
         if t == Int32(0)
             scio[1] = Int32(0)
-            nx_buf[1] = Int32(0)
+            counts[CL_NX] = Int32(0)
         end
         carry = Int32(0)
         ping = Int32(0)
@@ -1430,14 +1278,14 @@ function _scan_scio_1block_kernel!(scio, cntc, counts, nx_buf, nsmax::Int32, nec
     return
 end
 
-# General fallback for NSmax > 16384: sets scio from scanned `incl` + capacity check + nx zero.
-function _entry_offsets_from_sc_kernel!(scio, incl, counts, nx_buf, necap::Int32)
+# General fallback for NSmax > 16384: sets scio from scanned `incl` + capacity check + CL_NX zero.
+function _entry_offsets_from_sc_kernel!(scio, incl, counts, necap::Int32)
     S = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     S > length(incl) && return
     @inbounds begin
         if S == Int32(1)
             scio[1] = Int32(0)
-            nx_buf[1] = Int32(0)
+            counts[CL_NX] = Int32(0)
         end
         scio[S + Int32(1)] = incl[S]
         if S == length(incl)
@@ -1513,7 +1361,7 @@ end
 
 # Pass 1 (1 thread per CSR edge -> 100% load-balanced across all SMs even on solute+water!):
 # Claims unique `xid` per excluded outer entry via relaxed CAS + 1 warp-aggregated counter add.
-function _excl_pass1_edge_kernel!(xido, nx_buf, counts, exo, exj, slot_of, scio, cjo)
+function _excl_pass1_edge_kernel!(xido, counts, exo, exj, slot_of, scio, cjo)
     M = Int32(length(exj))
     N = Int32(length(slot_of))
     @inbounds (counts[CL_ERR] != Int32(0) || M <= Int32(0)) && return
@@ -1547,7 +1395,7 @@ function _excl_pass1_edge_kernel!(xido, nx_buf, counts, exo, exj, slot_of, scio,
             hi = scio_c[S + Int32(2)]
             e = _lookup_outer_entry(cjo_c, lo, hi, cj, k, (cj >> Int32(3)) == S, sorted)
             if e > Int32(0) && xido[e] == Int32(0)
-                won = _atomic_cas_i32_dev!(pointer(xido, e), Int32(0), Int32(-1)) == Int32(0)
+                won = _atomic_cas_i32!(pointer(xido, e), Int32(0), Int32(-1)) == Int32(0)
             end
         end
     end
@@ -1556,7 +1404,7 @@ function _excl_pass1_edge_kernel!(xido, nx_buf, counts, exo, exj, slot_of, scio,
         leader = Int32(trailing_zeros(wbal))
         base_id = Int32(0)
         if lane == leader
-            base_id = _atomic_add_i32_dev!(pointer(nx_buf, 1), Int32(count_ones(wbal)))
+            base_id = _fetch_add!(pointer(counts, CL_NX), Int32(count_ones(wbal)))
         end
         base_id = shfl_sync(0xffffffff, base_id, leader + Int32(1))
         if won
@@ -1568,10 +1416,10 @@ function _excl_pass1_edge_kernel!(xido, nx_buf, counts, exo, exj, slot_of, scio,
 end
 
 # Coalesced zeroing of ONLY the `8 * nx` allocated mask words (typically 5-15% of `nexcap`).
-function _zero_allocated_masks_kernel!(masks, nx_buf, counts)
+function _zero_allocated_masks_kernel!(masks, counts)
     @inbounds counts[CL_ERR] != Int32(0) && return
     idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
-    @inbounds lim = nx_buf[1] * Int32(CLUSTER)
+    @inbounds lim = counts[CL_NX] * Int32(CLUSTER)
     idx <= lim && (@inbounds masks[idx] = UInt64(0))
     return
 end
@@ -1621,7 +1469,7 @@ function _excl_pass2_edge_kernel!(masks, xido, counts, pi, pj, pc, lji, ljj, ljs
             s = exs_c[p]
             if e > Int32(0)
                 bit = UInt64(1) << (si_loc * Int32(8) + sj_loc)
-                _atomic_or_u64_dev!(pointer(masks, (xido_c[e] - Int32(1)) * Int32(8) + k + Int32(1)), bit)
+                _atomic_or_u64!(pointer(masks, (xido_c[e] - Int32(1)) * Int32(8) + k + Int32(1)), bit)
                 if COUL && s != zero(T)
                     need_coul = true; c_val = s
                 end
@@ -1651,7 +1499,7 @@ function _excl_pass2_edge_kernel!(masks, xido, counts, pi, pj, pc, lji, ljj, ljs
             leader = Int32(trailing_zeros(cbal))
             base_n = Int32(0)
             if lane == leader
-                base_n = _atomic_add_i32_dev!(pointer(counts, CL_NP), Int32(count_ones(cbal)))
+                base_n = _fetch_add!(pointer(counts, CL_NP), Int32(count_ones(cbal)))
             end
             base_n = shfl_sync(0xffffffff, base_n, leader + Int32(1))
             if need_coul
@@ -1666,7 +1514,7 @@ function _excl_pass2_edge_kernel!(masks, xido, counts, pi, pj, pc, lji, ljj, ljs
             leader = Int32(trailing_zeros(lbal))
             base_m = Int32(0)
             if lane == leader
-                base_m = _atomic_add_i32_dev!(pointer(counts, CL_NLJ), Int32(count_ones(lbal)))
+                base_m = _fetch_add!(pointer(counts, CL_NLJ), Int32(count_ones(lbal)))
             end
             base_m = shfl_sync(0xffffffff, base_m, leader + Int32(1))
             if need_lj
@@ -1752,42 +1600,22 @@ function _build_bin_and_cols!(L::ClusterPairList{T}, rx, ry, rz) where {T}
     N = L.N; g = L.geom; c = L.counts
     th, bl = _launch1(N)
     tb, bb = _launch1(L.nbin)
-    if FAST_BUILD[]
-        @cuda threads=tb blocks=bb _zero_bcnt_and_err_kernel!(L.bcnt, c)
-        @cuda threads=th blocks=bl _column_key_hist_kernel!(L.bin, L.bcnt, c, rx, ry, rz, g, L.ncx, L.ncy, L.nzb)
-        incl = scan!(L.scan_bin, L.bcnt)
-        @cuda threads=tb blocks=bb _exclusive_kernel!(L.cursor, incl, L.bcnt)
-        @cuda threads=th blocks=bl _bin_scatter_fast_kernel!(L.border, L.cursor, L.bin)
-        if L.ncol <= 1024
-            @cuda threads=256 blocks=1 _cols_to_super_1block_kernel!(
-                L.colstart, L.cnt, L.nsc, L.col_sc_off, L.sc_first, L.sc_n, L.sc_col,
-                c, incl, Int32(L.ncol), L.nzb)
-        else
-            tc, bc = _launch1(L.ncol)
-            @cuda threads=tc blocks=bc _cols_extract_from_bin_kernel!(L.colstart, L.cnt, L.nsc, incl, Int32(L.ncol), L.nzb)
-            incl_sc = scan!(L.scan_col, L.nsc)
-            @cuda threads=tc blocks=bc _super_offsets_kernel!(L.col_sc_off, incl_sc, c)
-            @cuda threads=tc blocks=bc _super_meta_kernel!(L.sc_first, L.sc_n, L.sc_col, L.colstart, L.cnt, L.col_sc_off)
-        end
-        return nothing
-    end
-    # Reference fallback path (`FAST_BUILD[] == false`)
-    @cuda threads=1 blocks=1 _fill_kernel!(view(c, CL_ERR:CL_ERR), Int32(0))
-    @cuda threads=th blocks=bl _column_key_kernel!(L.bin, L.col, c, rx, ry, rz, g, L.ncx, L.ncy, L.nzb)
-    kfill!(L.bcnt, Int32(0))
-    @cuda threads=th blocks=bl _column_histogram_kernel!(L.bcnt, L.bin)
+    @cuda threads=tb blocks=bb _zero_bcnt_and_err_kernel!(L.bcnt, c)
+    @cuda threads=th blocks=bl _column_key_hist_kernel!(L.bin, L.bcnt, c, rx, ry, rz, g, L.ncx, L.ncy, L.nzb)
     incl = scan!(L.scan_bin, L.bcnt)
     @cuda threads=tb blocks=bb _exclusive_kernel!(L.cursor, incl, L.bcnt)
-    @cuda threads=th blocks=bl _bin_scatter_kernel!(L.border, L.cursor, L.bin)
-    kfill!(L.cnt, Int32(0))
-    @cuda threads=th blocks=bl _column_histogram_kernel!(L.cnt, L.col)
-    tc, bc = _launch1(L.ncol)
-    incl = scan!(L.scan_col, L.cnt)
-    @cuda threads=tc blocks=bc _exclusive_kernel!(L.colstart, incl, L.cnt)
-    @cuda threads=tc blocks=bc _super_count_kernel!(L.nsc, L.cnt)
-    incl = scan!(L.scan_col, L.nsc)
-    @cuda threads=tc blocks=bc _super_offsets_kernel!(L.col_sc_off, incl, c)
-    @cuda threads=tc blocks=bc _super_meta_kernel!(L.sc_first, L.sc_n, L.sc_col, L.colstart, L.cnt, L.col_sc_off)
+    @cuda threads=th blocks=bl _bin_scatter_fast_kernel!(L.border, L.cursor, L.bin)
+    if L.ncol <= 1024
+        @cuda threads=256 blocks=1 _cols_to_super_1block_kernel!(
+            L.colstart, L.cnt, L.nsc, L.col_sc_off, L.sc_first, L.sc_n, L.sc_col,
+            c, incl, Int32(L.ncol), L.nzb)
+    else
+        tc, bc = _launch1(L.ncol)
+        @cuda threads=tc blocks=bc _cols_extract_from_bin_kernel!(L.colstart, L.cnt, L.nsc, incl, Int32(L.ncol), L.nzb)
+        incl_sc = scan!(L.scan_col, L.nsc)
+        @cuda threads=tc blocks=bc _super_offsets_kernel!(L.col_sc_off, incl_sc, c)
+        @cuda threads=tc blocks=bc _super_meta_kernel!(L.sc_first, L.sc_n, L.sc_col, L.colstart, L.cnt, L.col_sc_off)
+    end
     return nothing
 end
 
@@ -1796,102 +1624,54 @@ function _build_search_excl_cjf!(L::ClusterPairList{T}, rx, ry, rz, exo, exj, ex
     N = L.N; g = L.geom; c = L.counts
     th, bl = _launch1(N)
     rl2 = L.rlist^2
-    if FAST_BUILD[] && FAST_SEARCH[]
-        packed = (T === Float32)
-        if packed
-            nc = Int32(CLUSTER * L.NSmax)
-            tp, bp = _launch1(nc)
-            @cuda threads=tp blocks=bp _pack_bbox_f32_kernel!(L.bb_lo, L.bb_hi, c,
-                                                              L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
-                                                              L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz,
-                                                              nc, Int32(L.NSmax))
-        else
-            @cuda threads=1 blocks=1 _fill_kernel!(view(c, CL_NE:CL_NE), Int32(0))
-        end
-        bargs = (c, L.sc_col, L.col_sc_off, L.ncx, L.ncy, L.mx, L.my,
-                 L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
-                 L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz)
-        @cuda threads=128 blocks=L.NSmax _search_sort_1pass_kernel!(L.cntc, L.sciw, L.cjw, bargs...,
-                                                                    L.bb_lo, L.bb_hi, g, rl2,
-                                                                    Int32(L.necap), Val(packed))
-        if L.NSmax <= 16384
-            @cuda threads=256 blocks=1 _scan_scio_1block_kernel!(L.scio, L.cntc, c, L.cntS, Int32(L.NSmax), Int32(L.necap))
-        else
-            incl = scan!(L.scan_sc, L.cntc)
-            t6, b6 = _launch1(L.NSmax)
-            @cuda threads=t6 blocks=b6 _entry_offsets_from_sc_kernel!(L.scio, incl, c, L.cntS, Int32(L.necap))
-        end
-        @cuda threads=128 blocks=L.NSmax _scatter_cjw_to_cjo_kernel!(L.cjo, L.xido, L.scio, L.sciw, L.cjw,
-                                                                     bargs..., g, rl2)
-        hasex = exo !== nothing && L.npmax > 0 && length(exj) > 0
-        if hasex
-            haslj = exlj !== nothing
-            exlj_arg = haslj ? exlj : exs
-            M = length(exj)
-            tx, bx = _launch1(M)
-            tm, bm = _launch1(CLUSTER * L.nexcap)
-            @cuda threads=tx blocks=bx _excl_pass1_edge_kernel!(L.xido, L.cntS, c,
-                                                                exo, exj, L.slot_of, L.scio, L.cjo)
-            @cuda threads=tm blocks=bm _zero_allocated_masks_kernel!(L.masks, L.cntS, c)
-            @cuda threads=tx blocks=bx _excl_pass2_edge_kernel!(L.masks, L.xido, c, L.pi, L.pj, L.pc,
-                                                                L.lji, L.ljj, L.ljs, L.ljin,
-                                                                exo, exj, exs, exlj_arg,
-                                                                L.slot_of, L.scio, L.cjo,
-                                                                Val(haslj), Val(disp), Val(coul))
-        end
-        @cuda threads=128 blocks=cld(L.NSmax, 4) _build_cjf_fast_kernel!(L.cjf, L.m8f, L.cjo, c, L.xido, L.scio,
-                                                                         L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
-                                                                         L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz,
-                                                                         L.bb_lo, L.bb_hi,
-                                                                         g, L.rlist, safe_pad, Val(hasex), Val(packed))
-        L.prune_pending = true
-        @cuda threads=th blocks=bl _copy3_kernel!(L.rx0, L.ry0, L.rz0, rx, ry, rz)
-        return nothing
-    end
-    # Reference fallback path (`FAST_BUILD[] == false` or `FAST_SEARCH[] == false`)
-    sargs = (c, L.sc_col, L.col_sc_off, L.ncx, L.ncy, L.mx, L.my, L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
-             L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz, g, rl2)
-    wblocks = cld(L.NSmax * Int(L.ncs), 4)
-    kfill!(L.cntS, Int32(0))
-    if FAST_SEARCH[]
-        @cuda threads=128 blocks=wblocks _search_warp_kernel_fast!(L.cntS, L.cntS, L.cjo, L.ncs, sargs..., Val(false))
-        incl = scan!(L.scan_scs, L.cntS)
-        t6, b6 = _launch1(L.NSmax)
-        @cuda threads=t6 blocks=b6 _entry_offsets_kernel!(L.scio, incl, c, Int32(L.necap), L.ncs)
-        @cuda threads=128 blocks=wblocks _search_warp_kernel_fast!(L.cntS, incl, L.cjo, L.ncs, sargs..., Val(true))
+    packed = (T === Float32)
+    if packed
+        nc = Int32(CLUSTER * L.NSmax)
+        tp, bp = _launch1(nc)
+        @cuda threads=tp blocks=bp _pack_bbox_f32_kernel!(L.bb_lo, L.bb_hi, c,
+                                                          L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
+                                                          L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz,
+                                                          nc, Int32(L.NSmax))
     else
-        @cuda threads=128 blocks=wblocks _search_warp_kernel!(L.cntS, L.cntS, L.cjo, L.ncs, sargs..., Val(false))
-        incl = scan!(L.scan_scs, L.cntS)
-        t6, b6 = _launch1(L.NSmax)
-        @cuda threads=t6 blocks=b6 _entry_offsets_kernel!(L.scio, incl, c, Int32(L.necap), L.ncs)
-        @cuda threads=128 blocks=wblocks _search_warp_kernel!(L.cntS, incl, L.cjo, L.ncs, sargs..., Val(true))
+        @cuda threads=1 blocks=1 _fill_kernel!(view(c, CL_NE:CL_NE), Int32(0))
     end
-    @cuda threads=256 blocks=L.NSmax _sort_entries_kernel!(L.cjo, L.scio, c)
-    te, be = _launch1(L.necap)
-    if exo !== nothing && L.npmax > 0
-        kfill!(L.flag, Int32(0)); kfill!(L.masks, UInt64(0))
+    bargs = (c, L.sc_col, L.col_sc_off, L.ncx, L.ncy, L.mx, L.my,
+             L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
+             L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz)
+    @cuda threads=128 blocks=L.NSmax _search_sort_1pass_kernel!(L.cntc, L.sciw, L.cjw, bargs...,
+                                                                L.bb_lo, L.bb_hi, g, rl2,
+                                                                Int32(L.necap), Val(packed))
+    if L.NSmax <= 16384
+        @cuda threads=256 blocks=1 _scan_scio_1block_kernel!(L.scio, L.cntc, c, Int32(L.NSmax), Int32(L.necap))
+    else
+        incl = scan!(L.scan_sc, L.cntc)
+        t6, b6 = _launch1(L.NSmax)
+        @cuda threads=t6 blocks=b6 _entry_offsets_from_sc_kernel!(L.scio, incl, c, Int32(L.necap))
+    end
+    @cuda threads=128 blocks=L.NSmax _scatter_cjw_to_cjo_kernel!(L.cjo, L.xido, L.scio, L.sciw, L.cjw,
+                                                                 bargs..., g, rl2)
+    hasex = exo !== nothing && L.npmax > 0 && length(exj) > 0
+    if hasex
         haslj = exlj !== nothing
         exlj_arg = haslj ? exlj : exs
-        @cuda threads=th blocks=bl _exclusion_kernel!(L.flag, L.masks, L.xido, c, L.pi, L.pj, L.pc,
-                                                      L.lji, L.ljj, L.ljs, L.ljin,
-                                                      exo, exj, exs, exlj_arg,
-                                                      L.slot_of, L.scio, L.cjo,
-                                                      Val(1), Val(haslj), Val(disp), Val(coul))
-        kcopy!(L.xido, scan!(L.scan_e, L.flag))
-        @cuda threads=te blocks=be _flag_entries_kernel!(L.cjo, L.flag, L.xido, c)
-        @cuda threads=th blocks=bl _exclusion_kernel!(L.flag, L.masks, L.xido, c, L.pi, L.pj, L.pc,
-                                                      L.lji, L.ljj, L.ljs, L.ljin,
-                                                      exo, exj, exs, exlj_arg,
-                                                      L.slot_of, L.scio, L.cjo,
-                                                      Val(2), Val(haslj), Val(disp), Val(coul))
-    else
-        kfill!(L.xido, Int32(0))
+        M = length(exj)
+        tx, bx = _launch1(M)
+        tm, bm = _launch1(CLUSTER * L.nexcap)
+        @cuda threads=tx blocks=bx _excl_pass1_edge_kernel!(L.xido, c,
+                                                            exo, exj, L.slot_of, L.scio, L.cjo)
+        @cuda threads=tm blocks=bm _zero_allocated_masks_kernel!(L.masks, c)
+        @cuda threads=tx blocks=bx _excl_pass2_edge_kernel!(L.masks, L.xido, c, L.pi, L.pj, L.pc,
+                                                            L.lji, L.ljj, L.ljs, L.ljin,
+                                                            exo, exj, exs, exlj_arg,
+                                                            L.slot_of, L.scio, L.cjo,
+                                                            Val(haslj), Val(disp), Val(coul))
     end
-    @cuda threads=128 blocks=cld(L.NSmax, 4) _build_cjf_kernel!(L.cjf, L.m8f, c, L.cjo, L.scio,
-                                                                L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
-                                                                L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz,
-                                                                g, L.rlist, safe_pad)
+    @cuda threads=128 blocks=cld(L.NSmax, 4) _build_cjf_fast_kernel!(L.cjf, L.m8f, L.cjo, c, L.xido, L.scio,
+                                                                     L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
+                                                                     L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz,
+                                                                     L.bb_lo, L.bb_hi,
+                                                                     g, L.rlist, safe_pad, Val(hasex), Val(packed))
     L.prune_pending = true
-    kcopy!(L.rx0, rx); kcopy!(L.ry0, ry); kcopy!(L.rz0, rz)
+    @cuda threads=th blocks=bl _copy3_kernel!(L.rx0, L.ry0, L.rz0, rx, ry, rz)
     return nothing
 end

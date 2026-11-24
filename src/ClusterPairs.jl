@@ -30,18 +30,30 @@ using ..Definitions: periodic_delta, force_coordinate
 using ..Electrostatics
 const ES = Electrostatics
 
-export ClusterPairEngine, CellMatrixEngine, CELL_MATRIX, CL_ERR_BAND_CROSS,
+export ClusterPairEngine,
        CoulombPolynomial, coulomb_polynomial, coulomb_reaction_field,
        DispersionPolynomial, dispersion_polynomial,
-       enqueue_prepare!, enqueue_pairs!, enqueue_unsort_scatter!, enqueue_exclusions!
+       enqueue_pairs!
 
+include("clusterpairs/Primitives.jl")
 include("clusterpairs/PairFunctor.jl")
 include("clusterpairs/List.jl")
 include("clusterpairs/Kernels.jl")
 include("clusterpairs/FastPrune.jl")
-include("clusterpairs/CellMatrix.jl")
-include("clusterpairs/CellMatrixKernels.jl")
-include("clusterpairs/CellMatrixExclusions.jl")
 include("clusterpairs/Engine.jl")
+
+# TODO(merge-drop): temporary shims until p1b-engine-clean merges
+abstract type CellMatrixEngine{T} end
+const CL_ERR_BAND_CROSS = Int32(3)
+const CELL_MATRIX = Ref(false)
+cell_matrix_eligible(args...) = false
+const FAST_PAIR_BODY = Ref(true)
+const ZERO_LJ_SEG = Ref(0)
+const CP4E_OPT = Ref(true)
+const FAST_PRUNE = Ref(true)
+const FAST_BUILD = Ref(true)
+const FAST_SEARCH = Ref(true)
+const LB_SHARED = Ref(true)
+const INT32_SLOTS = Ref(true)
 
 end # module ClusterPairs

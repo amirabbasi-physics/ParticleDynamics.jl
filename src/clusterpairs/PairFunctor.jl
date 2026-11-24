@@ -30,10 +30,6 @@ end
 
 # MONO: monomial coefficients evaluated by Horner (Float32, low degree);
 # otherwise Chebyshev coefficients evaluated by Clenshaw (Float64 accuracy).
-"""Enable fast pair-body optimizations (`X1` FTZ rsqrt, `X3` prefolded C/6/12,
-`X4` unified cutoff when rc_coul == rc_lj, `X7` even-odd Horner) in ClusterPairs."""
-const FAST_PAIR_BODY = Ref(true)
-
 @inline poly_eval(c::CoulombPolynomial{T,NE,NF,true}, p::NTuple, x::T) where {T,NE,NF} = horner(p, x)
 @inline poly_eval(c::CoulombPolynomial{T,NE,NF,false}, p::NTuple, x::T) where {T,NE,NF} = ES.clenshaw(p, x)
 @inline poly_eval(c::CoulombPolynomial{T,NE,NF,true}, p::NTuple, x::T, ::Val{true}) where {T,NE,NF} = horner_evenodd(p, x)
@@ -307,17 +303,18 @@ end
 
 # LJ kinds: 0 none, 1 type table in shared memory, 2 separable (per-atom
 # √c6, √c12, one cutoff), 3 type table read through the read-only cache,
-# 4 per-particle mixed σ, 5 1D Lorentz–Berthelot type table in shared memory.
+# 4 per-particle mixed σ, 5 1D Lorentz–Berthelot type table in shared memory,
+# 6 uniform LJ across all active types.
 const LJ_NONE = 0
 const LJ_TABLE_SHARED = 1
 const LJ_SEPARABLE = 2
 const LJ_TABLE_GLOBAL = 3
 const LJ_MIXED = 4   # per-particle σ: σij = (σi + σj)/2, rc = factor·σij, one ε
 const LJ_LB_SHARED = 5
+const LJ_UNIFORM = 6
 const MAX_SHARED_TABLE = 256
 const MAX_SHARED_TABLE_ACT = 1024
 const MAX_LB_TYPES = 256
-const LB_SHARED = Ref(true)
 
 """
     pair_force(r2, rinv, qq, c6, c12, lrc2, esh, excluded, coul, Val(LJK), Val(LJEXCL), Val(COUL), Val(E)[, disp, Val(DISP), c6m, ljsw])
@@ -349,7 +346,7 @@ end
                             ve::Val{E}, disp::DispersionPolynomial{T}, vd::Val{DISP},
                             c6m::T, ljsw::LJClusterSwitch{T,VDWMOD}) where {T,LJK,LJEXCL,COUL,E,DISP,VDWMOD}
     return pair_force(r2, rinv, qq, c6, c12, lrc2, esh, excluded, coul, vlj, vljx, vc, ve,
-                      disp, vd, c6m, ljsw, Val(false), Val(false), Val(false), Val(false), Val(false))
+                      disp, vd, c6m, ljsw, Val(false), Val(false), Val(false), Val(false))
 end
 
 @inline function pair_force(r2::T, rinv::T, qq::T, c6::T, c12::T, lrc2::T, esh::T, excluded::Bool,
@@ -357,33 +354,33 @@ end
                             ::Val{E}, disp::DispersionPolynomial{T}, ::Val{DISP},
                             c6m::T, ljsw::LJClusterSwitch{T,VDWMOD},
                             ::Val{PREFOLD_C}, ::Val{PREFOLD_LJ6}, ::Val{PREFOLD_LJ12},
-                            ::Val{SAME_RC}, ::Val{FAST}) where {T,LJK,LJEXCL,COUL,E,DISP,VDWMOD,PREFOLD_C,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC,FAST}
+                            ::Val{SAME_RC}) where {T,LJK,LJEXCL,COUL,E,DISP,VDWMOD,PREFOLD_C,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC}
     f = zero(T)
     e = zero(T)
     pos = r2 > zero(T)
     rinv2 = rinv * rinv
     # Share rinv3 = rinv * rinv2 across LJ (ir6 = rinv3²) and Coulomb (saves 1 FMUL when both active)
-    rinv3 = (COUL && FAST && LJK != LJ_NONE) ? (rinv * rinv2) : zero(T)
+    rinv3 = (COUL && LJK != LJ_NONE) ? (rinv * rinv2) : zero(T)
     inr_c = (COUL && SAME_RC) ? (pos & (r2 < coul.rc2)) : false
     x_shared = zero(T)
     if LJK != LJ_NONE
         exl = LJEXCL & excluded
         use = pos & (SAME_RC ? inr_c : (r2 < lrc2)) & !exl
-        ir6 = (COUL && FAST) ? (rinv3 * rinv3) : (rinv2 * rinv2 * rinv2)
+        ir6 = COUL ? (rinv3 * rinv3) : (rinv2 * rinv2 * rinv2)
         if DISP
             inr6 = SAME_RC ? (r2 < coul.rc2) : (r2 < disp.rc2)
             inr6_pos = pos & inr6
             x6 = SAME_RC ? muladd(r2, coul.sx, -one(T)) : muladd(r2, disp.sx, -one(T))
             x_shared = x6
             if (c6m != zero(T)) | (c12 != zero(T)) | (c6 != zero(T))
-                pf6 = poly_eval(disp, disp.pf, x6, Val(FAST))
+                pf6 = poly_eval(disp, disp.pf, x6, Val(true))
                 ir8 = ir6 * rinv2
                 f12 = PREFOLD_LJ12 ? (c12 * ir6 * ir8) : (T(12) * c12 * ir6 * ir8)
                 f += ifelse(use, f12, zero(T))
                 f += ifelse(exl, ifelse(inr6, c6m * pf6, ifelse(pos, T(6) * c6m * ir8, zero(T))),
                             ifelse(inr6_pos, -c6m * (T(6) * ir8 - pf6), zero(T)))
                 if E
-                    pe6 = poly_eval(disp, disp.pe, x6, Val(FAST))
+                    pe6 = poly_eval(disp, disp.pe, x6, Val(true))
                     e += ifelse(use, c12 * ir6 * ir6 - esh, zero(T))
                     e += ifelse(exl, ifelse(inr6, c6m * pe6, ifelse(pos, c6m * ir6, zero(T))),
                                 ifelse(inr6_pos, -c6m * (ir6 - pe6), zero(T)))
@@ -442,17 +439,14 @@ end
         inr = r2 < coul.rc2
         inr_pos = pos & inr
         x = (DISP && SAME_RC && LJK != LJ_NONE) ? x_shared : muladd(r2, coul.sx, -one(T))
-        pf = poly_eval(coul, coul.pf, x, Val(FAST))
-        r3 = (FAST && LJK != LJ_NONE) ? rinv3 : (rinv * rinv2)
-        fx = FAST ?
-             ifelse(excluded, ifelse(inr, -pf, ifelse(coul.has_mesh & pos, -r3, zero(T))),
-                    ifelse(inr_pos, r3 - pf, zero(T))) :
-             ifelse(excluded, ifelse(inr, -pf, ifelse(coul.has_mesh & pos, -r3, zero(T))),
+        pf = poly_eval(coul, coul.pf, x, Val(true))
+        r3 = (LJK != LJ_NONE) ? rinv3 : (rinv * rinv2)
+        fx = ifelse(excluded, ifelse(inr, -pf, ifelse(coul.has_mesh & pos, -r3, zero(T))),
                     ifelse(inr_pos, r3 - pf, zero(T)))
         cq = PREFOLD_C ? qq : (coul.C * qq)
         f = muladd(cq, fx, f)
         if E
-            pe = poly_eval(coul, coul.pe, x, Val(FAST))
+            pe = poly_eval(coul, coul.pe, x, Val(true))
             ex = ifelse(excluded, ifelse(inr, pe, ifelse(coul.has_mesh & pos, -rinv, zero(T))),
                         ifelse(inr_pos, rinv + pe - coul.eshift, zero(T)))
             e = muladd(cq, ex, e)
@@ -461,88 +455,13 @@ end
     return f, e
 end
 
-# Streamlined force-only pair functor for non-excluded (`!hasx`) pairs inside the
-# maximum cutoff: eliminates exclusion predicates, mesh-exclusion selects, and
-# energy/virial bookkeeping from the unrolled fast path while supporting every
-# LJ model, VDWMOD switch, lattice dispersion split, and Coulomb polynomial.
-@inline function pair_force_plain(r2::T, rinv::T, qi::T, qj::T, c6::T, c12::T, lrc2::T,
-                                  coul::CoulombPolynomial{T}, ::Val{LJK}, ::Val{COUL},
-                                  disp::DispersionPolynomial{T}, ::Val{DISP},
-                                  c6m::T, ljsw::LJClusterSwitch{T,VDWMOD},
-                                  ::Val{PREFOLD_C}, ::Val{PREFOLD_LJ6}, ::Val{PREFOLD_LJ12},
-                                  ::Val{SAME_RC}, ::Val{FAST}) where {T,LJK,COUL,DISP,VDWMOD,PREFOLD_C,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC,FAST}
-    r2 > zero(T) || return zero(T)
-    f = zero(T)
-    rinv2 = rinv * rinv
-    rinv3 = (COUL && FAST && LJK != LJ_NONE) ? (rinv * rinv2) : zero(T)
-    if LJK != LJ_NONE
-        ir6 = (COUL && FAST) ? (rinv3 * rinv3) : (rinv2 * rinv2 * rinv2)
-        if DISP
-            if (c6m != zero(T)) | (c12 != zero(T)) | (c6 != zero(T))
-                x6 = SAME_RC ? muladd(r2, coul.sx, -one(T)) : muladd(r2, disp.sx, -one(T))
-                pf6 = poly_eval(disp, disp.pf, x6, Val(FAST))
-                ir8 = ir6 * rinv2
-                f12 = PREFOLD_LJ12 ? (c12 * ir6 * ir8) : (T(12) * c12 * ir6 * ir8)
-                f = SAME_RC ? muladd(f12, one(T), -c6m * muladd(T(6), ir8, -pf6)) :
-                    (ifelse(r2 < lrc2, f12, zero(T)) + ifelse(r2 < disp.rc2, -c6m * muladd(T(6), ir8, -pf6), zero(T)))
-                if LJK != LJ_SEPARABLE && LJK != LJ_UNIFORM
-                    dc6 = c6 - c6m
-                    if dc6 != zero(T)
-                        t = clamp((r2 * rinv - disp.rsw) * disp.inv_dw, zero(T), one(T))
-                        t2 = t * t
-                        sw = one(T) + (t2 * t) * muladd(t, muladd(T(-6), t, T(15)), T(-10))
-                        om = one(T) - t
-                        dsw = T(-30) * t2 * om * om * disp.inv_dw
-                        fdc = sw * (-T(6) * dc6 * ir8) - (dsw * rinv) * (-dc6 * ir6)
-                        f += (SAME_RC ? fdc : ifelse((r2 < lrc2) & (r2 < disp.rc2), fdc, zero(T)))
-                    end
-                end
-            end
-        elseif VDWMOD == 1
-            r = r2 * rinv
-            xs = max(r - ljsw.rsw, zero(T))
-            xs2 = xs * xs; xs3 = xs2 * xs
-            f0 = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
-                 (muladd(c12, ir6, -c6) * ir6 * rinv2) :
-                 ((T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2)
-            df = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
-                 (c12 * muladd(ljsw.B12, xs3, ljsw.A12 * xs2) - c6 * muladd(ljsw.B6, xs3, ljsw.A6 * xs2)) :
-                 (c12 * T(12) * muladd(ljsw.B12, xs3, ljsw.A12 * xs2) - c6 * T(6) * muladd(ljsw.B6, xs3, ljsw.A6 * xs2))
-            flj = f0 - df * rinv
-            f = SAME_RC ? flj : ifelse(r2 < lrc2, flj, zero(T))
-        elseif VDWMOD == 2
-            t = clamp((r2 * rinv - ljsw.rsw) * ljsw.inv_d, zero(T), one(T))
-            t2 = t * t
-            sw = one(T) + (t2 * t) * muladd(t, muladd(T(-6), t, T(15)), T(-10))
-            om = one(T) - t
-            dsw = T(-30) * t2 * om * om * ljsw.inv_d
-            flj = sw * ((T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2) - (dsw * rinv) * ((c12 * ir6 - c6) * ir6)
-            f = SAME_RC ? flj : ifelse(r2 < lrc2, flj, zero(T))
-        else
-            flj = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
-                  (muladd(c12, ir6, -c6) * ir6 * rinv2) :
-                  ((T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2)
-            f = SAME_RC ? flj : ifelse(r2 < lrc2, flj, zero(T))
-        end
-    end
-    if COUL
-        x = muladd(r2, coul.sx, -one(T))
-        pf = poly_eval(coul, coul.pf, x, Val(FAST))
-        r3 = (FAST && LJK != LJ_NONE) ? rinv3 : (rinv * rinv2)
-        fx = SAME_RC ? (r3 - pf) : ifelse(r2 < coul.rc2, r3 - pf, zero(T))
-        cq = PREFOLD_C ? (qi * qj) : (coul.C * (qi * qj))
-        f = muladd(cq, fx, f)
-    end
-    return f
-end
-
 # LJ/dispersion-only force (and optional scalar energy) for non-excluded active LJ pairs,
 # sharing `rinv`, `rinv2`, and (when `SAME_RC && COUL`) `x_c` already computed for Coulomb.
 @inline function pair_force_lj_plain(r2::T, rinv::T, rinv2::T, x_c::T, c6::T, c12::T, lrc2::T, esh::T,
                                      ::Val{LJK}, ::Val{COUL}, disp::DispersionPolynomial{T}, ::Val{DISP},
                                      c6m::T, ljsw::LJClusterSwitch{T,VDWMOD},
                                      ::Val{PREFOLD_LJ6}, ::Val{PREFOLD_LJ12},
-                                     ::Val{SAME_RC}, ::Val{FAST}, ::Val{E}) where {T,LJK,COUL,DISP,VDWMOD,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC,FAST,E}
+                                     ::Val{SAME_RC}, ::Val{E}) where {T,LJK,COUL,DISP,VDWMOD,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC,E}
     r2 > zero(T) || return zero(T), zero(T)
     f = zero(T)
     en = zero(T)
@@ -559,10 +478,10 @@ end
                 E && (en += c12 * ir6 * ir6 - esh)
             end
             if in_d
-                pf6 = poly_eval(disp, disp.pf, x6, Val(FAST))
+                pf6 = poly_eval(disp, disp.pf, x6, Val(true))
                 f = muladd(-c6m, muladd(T(6), ir8, -pf6), f)
                 if E
-                    pe6 = poly_eval(disp, disp.pe, x6, Val(FAST))
+                    pe6 = poly_eval(disp, disp.pe, x6, Val(true))
                     en += -c6m * (ir6 - pe6)
                 end
             end
