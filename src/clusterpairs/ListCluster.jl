@@ -176,18 +176,20 @@ function _super_meta_kernel!(sc_first, sc_n, sc_col, colstart, cnt, col_sc_off)
     return
 end
 
-# Fused super-cluster assignment + slot coordinate pack + occupancy + cluster/super-cluster
-# AABB + optional Float32 packed bbox + `CL_NE` zero (1 block of 64 threads per super-cluster).
-# Eliminates `kfill!(perm)`, `_occupancy_kernel!`, build-time `_pack_kernel!`, `_bbox_kernel!`,
-# `_super_bbox_kernel!`, and `_pack_bbox_f32_kernel!` (6 launches + redundant `rx/ry/rz` gather).
-function _cluster_assign_pack_bbox_kernel!(perm, slot_of, occ, xs, ys, zs,
-                                           bcx, bcy, bcz, bhx, bhy, bhz,
-                                           bcx_f, bcy_f, bcz_f,
-                                           sbcx, sbcy, sbcz, sbhx, sbhy, sbhz,
-                                           bb_lo, bb_hi,
-                                           order, sc_first, sc_n, counts, rx, ry, rz,
-                                           box::Union{NTuple{3,T},AbstractVector{T}},
-                                           ::Val{PACKED}) where {T,PACKED}
+# Fused super-cluster assignment + optional intra-C8 zero-LJ segregation + slot coordinate pack
+# + occupancy + cluster/super-cluster AABB + optional Float32 packed bbox + `CL_NE` zero
+# (1 block of 64 threads per super-cluster). When `SEG_ZLJ` is true, each C8 octant keeps exact
+# 2x2x2 membership (0.000 nm AABB inflation) while partitioning `has_lj == 1` into low slots
+# `0..k-1` and `has_lj == 0` into high slots `k..7` (sorted by z within each group).
+@inline function _cluster_assign_pack_bbox_body!(perm, slot_of, occ, xs, ys, zs,
+                                                 bcx, bcy, bcz, bhx, bhy, bhz,
+                                                 bcx_f, bcy_f, bcz_f,
+                                                 sbcx, sbcy, sbcz, sbhx, sbhy, sbhz,
+                                                 bb_lo, bb_hi,
+                                                 order, sc_first, sc_n, counts, rx, ry, rz,
+                                                 typ, has_lj_t,
+                                                 box::Union{NTuple{3,T},AbstractVector{T}},
+                                                 ::Val{PACKED}, ::Val{SEG_ZLJ}) where {T,PACKED,SEG_ZLJ}
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
     S = blockIdx().x
     t = threadIdx().x - Int32(1)
@@ -224,21 +226,28 @@ function _cluster_assign_pack_bbox_kernel!(perm, slot_of, occ, xs, ys, zs,
 
     sx = CuStaticSharedArray(T, SUPER); sy = CuStaticSharedArray(T, SUPER); sz = CuStaticSharedArray(T, SUPER)
     shx = CuStaticSharedArray(Int32, SUPER); shy = CuStaticSharedArray(Int32, SUPER)
+    soct = CuStaticSharedArray(Int32, SEG_ZLJ ? SUPER : 1)
     s_perm = CuStaticSharedArray(Int32, SUPER)
     s_ox = CuStaticSharedArray(T, SUPER); s_oy = CuStaticSharedArray(T, SUPER); s_oz = CuStaticSharedArray(T, SUPER)
     s_sb = CuStaticSharedArray(T, (6, CLUSTER))
     rx_c = CUDA.Const(rx); ry_c = CUDA.Const(ry); rz_c = CUDA.Const(rz)
+    typ_c = SEG_ZLJ ? CUDA.Const(typ) : typ
+    has_lj_t_c = SEG_ZLJ ? CUDA.Const(has_lj_t) : has_lj_t
 
     @inbounds begin
         s_perm[t + Int32(1)] = Int32(0)
         s_ox[t + Int32(1)] = T(NaN); s_oy[t + Int32(1)] = T(NaN); s_oz[t + Int32(1)] = T(NaN)
         n = sc_n[S]
         i = Int32(0)
+        lj_t = Int32(0)
         xt = zero(T); yt = zero(T); zt = zero(T)
         if t < n
             i = Int32(order[sc_first[S] + t + Int32(1)])
             xt = _build_wrap(rx_c[i], Lx); yt = _build_wrap(ry_c[i], Ly); zt = _build_wrap(rz_c[i], Lz)
             sx[t + Int32(1)] = xt; sy[t + Int32(1)] = yt; sz[t + Int32(1)] = zt
+            if SEG_ZLJ
+                lj_t = has_lj_t_c[typ_c[i]] != UInt8(0) ? Int32(1) : Int32(0)
+            end
         end
         sync_threads()
         hx = Int32(0); hy = Int32(0)
@@ -265,6 +274,7 @@ function _cluster_assign_pack_bbox_kernel!(perm, slot_of, occ, xs, ys, zs,
             shy[t + Int32(1)] = hy
         end
         sync_threads()
+        coct = Int32(0)
         if t < n
             m = Int32(0); r = Int32(0)
             for u in Int32(0):(n - Int32(1))
@@ -276,11 +286,35 @@ function _cluster_assign_pack_bbox_kernel!(perm, slot_of, occ, xs, ys, zs,
             end
             m0 = (m + Int32(1)) >> 1
             hz = r >= m0 ? Int32(1) : Int32(0)
-            pos = r - hz * m0
-            loc = (hx * Int32(4) + hy * Int32(2) + hz) * Int32(CLUSTER) + pos
-            s_perm[loc + Int32(1)] = i
-            s_ox[loc + Int32(1)] = xt; s_oy[loc + Int32(1)] = yt; s_oz[loc + Int32(1)] = zt
-            slot_of[i] = (S - Int32(1)) * Int32(SUPER) + loc
+            coct = hx * Int32(4) + hy * Int32(2) + hz
+            if SEG_ZLJ
+                soct[t + Int32(1)] = (coct << Int32(1)) | lj_t
+            else
+                pos = r - hz * m0
+                loc = coct * Int32(CLUSTER) + pos
+                s_perm[loc + Int32(1)] = i
+                s_ox[loc + Int32(1)] = xt; s_oy[loc + Int32(1)] = yt; s_oz[loc + Int32(1)] = zt
+                slot_of[i] = (S - Int32(1)) * Int32(SUPER) + loc
+            end
+        end
+        if SEG_ZLJ
+            sync_threads()
+            if t < n
+                pos = Int32(0)
+                for u in Int32(0):(n - Int32(1))
+                    ou = soct[u + Int32(1)]
+                    if (ou >> Int32(1)) == coct
+                        lju = ou & Int32(1)
+                        zu = sz[u + Int32(1)]
+                        before = (lju > lj_t) | ((lju == lj_t) & ((zu < zt) | ((zu == zt) & (u < t))))
+                        pos += before ? Int32(1) : Int32(0)
+                    end
+                end
+                loc = coct * Int32(CLUSTER) + pos
+                s_perm[loc + Int32(1)] = i
+                s_ox[loc + Int32(1)] = xt; s_oy[loc + Int32(1)] = yt; s_oz[loc + Int32(1)] = zt
+                slot_of[i] = (S - Int32(1)) * Int32(SUPER) + loc
+            end
         end
         sync_threads()
 
@@ -356,6 +390,44 @@ function _cluster_assign_pack_bbox_kernel!(perm, slot_of, occ, xs, ys, zs,
             end
         end
     end
+    return
+end
+
+function _cluster_assign_pack_bbox_kernel!(perm, slot_of, occ, xs, ys, zs,
+                                           bcx, bcy, bcz, bhx, bhy, bhz,
+                                           bcx_f, bcy_f, bcz_f,
+                                           sbcx, sbcy, sbcz, sbhx, sbhy, sbhz,
+                                           bb_lo, bb_hi,
+                                           order, sc_first, sc_n, counts, rx, ry, rz,
+                                           box::Union{NTuple{3,T},AbstractVector{T}},
+                                           vpack::Val{PACKED}) where {T,PACKED}
+    _cluster_assign_pack_bbox_body!(perm, slot_of, occ, xs, ys, zs,
+                                    bcx, bcy, bcz, bhx, bhy, bhz,
+                                    bcx_f, bcy_f, bcz_f,
+                                    sbcx, sbcy, sbcz, sbhx, sbhy, sbhz,
+                                    bb_lo, bb_hi,
+                                    order, sc_first, sc_n, counts, rx, ry, rz,
+                                    perm, perm, box, vpack, Val(false))
+    return
+end
+
+function _cluster_assign_pack_bbox_kernel!(perm, slot_of, occ, xs, ys, zs,
+                                           bcx, bcy, bcz, bhx, bhy, bhz,
+                                           bcx_f, bcy_f, bcz_f,
+                                           sbcx, sbcy, sbcz, sbhx, sbhy, sbhz,
+                                           bb_lo, bb_hi,
+                                           order, sc_first, sc_n, counts, rx, ry, rz,
+                                           typ, has_lj_t,
+                                           box::Union{NTuple{3,T},AbstractVector{T}},
+                                           vpack::Val{PACKED},
+                                           vseg::Val{SEG_ZLJ}) where {T,PACKED,SEG_ZLJ}
+    _cluster_assign_pack_bbox_body!(perm, slot_of, occ, xs, ys, zs,
+                                    bcx, bcy, bcz, bhx, bhy, bhz,
+                                    bcx_f, bcy_f, bcz_f,
+                                    sbcx, sbcy, sbcz, sbhx, sbhy, sbhz,
+                                    bb_lo, bb_hi,
+                                    order, sc_first, sc_n, counts, rx, ry, rz,
+                                    typ, has_lj_t, box, vpack, vseg)
     return
 end
 

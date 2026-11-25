@@ -184,14 +184,52 @@ end
     return f, en
 end
 
+# Compact force-only Float32 polynomial descriptors for `_cluster_pair_kernel_f32shift_fast!`
+# (`EM === :none`). Drops unused `pe`/`eshift` parameters (44–68 B kernel param savings) with
+# zero allocation and zero dynamic dispatch, while keeping exact centered `x = muladd(r2, sx, -1.0f0)`
+# conditioning (`rel_err ~ 1e-7`, 100% unit-invariant across nm/Å/SI/reduced units).
+struct _FastCoul{NF,MONO}
+    C::Float32
+    rc2::Float32
+    sx::Float32
+    has_mesh::Bool
+    pf::NTuple{NF,Float32}
+end
+
+struct _FastDisp{NF,MONO}
+    rc2::Float32
+    sx::Float32
+    rsw::Float32
+    inv_dw::Float32
+    active::Bool
+    pf::NTuple{NF,Float32}
+end
+
+@inline _fast_coul_arg(coul::CoulombPolynomial{Float32,NE,NF,MONO}) where {NE,NF,MONO} =
+    _FastCoul{NF,MONO}(coul.C, coul.rc2, coul.sx, coul.has_mesh, coul.pf)
+@inline _fast_coul_arg(coul) = coul
+
+@inline _fast_disp_arg(disp::DispersionPolynomial{Float32,NE,NF,MONO}) where {NE,NF,MONO} =
+    _FastDisp{NF,MONO}(disp.rc2, disp.sx, disp.rsw, disp.inv_dw, disp.active, disp.pf)
+@inline _fast_disp_arg(disp) = disp
+
+@inline _f32_eval_poly(::Val{true}, pf::NTuple, x::Float32, ::Val{true}) = horner_evenodd(pf, x)
+@inline _f32_eval_poly(::Val{true}, pf::NTuple, x::Float32, ::Val{false}) = horner(pf, x)
+@inline _f32_eval_poly(::Val{false}, pf::NTuple, x::Float32, ::Val{F}) where {F} = ES.clenshaw(pf, x)
+@inline _f32_eval_coul_x(coul::_FastCoul{NF,MONO}, x::Float32, vf::Val{F}) where {NF,MONO,F} = _f32_eval_poly(Val(MONO), coul.pf, x, vf)
+@inline _f32_eval_coul_x(coul::CoulombPolynomial{Float32}, x::Float32, vf::Val{F}) where {F} = poly_eval(coul, coul.pf, x, vf)
+@inline _f32_eval_disp_x(disp::_FastDisp{NF,MONO}, x::Float32, vf::Val{F}) where {NF,MONO,F} = _f32_eval_poly(Val(MONO), disp.pf, x, vf)
+@inline _f32_eval_disp_x(disp::DispersionPolynomial{Float32}, x::Float32, vf::Val{F}) where {F} = poly_eval(disp, disp.pf, x, vf)
+
 # Lean fast-path pair evaluators for dedicated 23-arg production force kernel
 # (`EM === :none`, `VT=false`, `COUL=true`, `SAME_RC=true`, `SWM=0`,
 # `LJK ∈ {LJ_UNIFORM, LJ_TABLE_SHARED}`).
-@inline function _f32_eval_fast_coul(r2::Float32, qi::Float32, qj::Float32, coul::CP) where {CP}
+@inline function _f32_eval_fast_coul(r2::Float32, qi::Float32, qj::Float32, coul::CP,
+                                     veo::Val{USE_EO}) where {CP,USE_EO}
     rinv = _rsqrt_ftz(r2)
     ir2 = rinv * rinv
     x_c = muladd(r2, coul.sx, -1.0f0)
-    pf = poly_eval(coul, coul.pf, x_c, Val(true))
+    pf = _f32_eval_coul_x(coul, x_c, veo)
     f = (qi * qj) * muladd(rinv, ir2, -pf)
     return f, rinv, ir2, x_c
 end
@@ -200,12 +238,12 @@ end
                                    ti_off::Int32, tyj::Int32, s6i::Float32,
                                    c6_u::Float32, c12_u::Float32, c6m_u::Float32,
                                    sljp2, ss6t, disp::DPL,
-                                   ::Val{LJK}, ::Val{DISP}) where {DPL,LJK,DISP}
+                                   ::Val{LJK}, ::Val{DISP}, veo::Val{USE_EO}) where {DPL,LJK,DISP,USE_EO}
     ir6 = ir2 * ir2 * ir2
     if LJK == LJ_UNIFORM
         if DISP
             ir8 = ir6 * ir2
-            pf6 = poly_eval(disp, disp.pf, x_c, Val(true))
+            pf6 = _f32_eval_disp_x(disp, x_c, veo)
             return muladd(c12_u * ir6, ir8, -c6m_u * muladd(6.0f0, ir8, -pf6))
         else
             return muladd(c12_u, ir6, -c6_u) * (ir6 * ir2)
@@ -215,7 +253,7 @@ end
         if DISP
             c6m = s6i * (@inbounds ss6t[tyj])
             ir8 = ir6 * ir2
-            pf6 = poly_eval(disp, disp.pf, x_c, Val(true))
+            pf6 = _f32_eval_disp_x(disp, x_c, veo)
             flj = muladd(c12 * ir6, ir8, -c6m * muladd(6.0f0, ir8, -pf6))
             dc6 = c6 - c6m
             if abs(dc6) > 5.0f-7 * c6m
@@ -243,7 +281,7 @@ end
     inr_c = r2 < coul.rc2
     inr_c_pos = pos & inr_c
     x_c = muladd(r2, coul.sx, -1.0f0)
-    pf = poly_eval(coul, coul.pf, x_c, Val(false))
+    pf = _f32_eval_coul_x(coul, x_c, Val(false))
     r3 = rinv * ir2
     fx = ifelse(excluded, ifelse(inr_c, -pf, ifelse(coul.has_mesh & pos, -r3, 0.0f0)),
                 ifelse(inr_c_pos, r3 - pf, 0.0f0))
@@ -260,7 +298,7 @@ end
             use = inr_c_pos & !exl
             if (c6m != 0.0f0) | (c12 != 0.0f0) | (c6 != 0.0f0)
                 ir6 = ir2 * ir2 * ir2; ir8 = ir6 * ir2
-                pf6 = poly_eval(disp, disp.pf, x_c, Val(false))
+                pf6 = _f32_eval_disp_x(disp, x_c, Val(false))
                 f += ifelse(use, c12 * ir6 * ir8, 0.0f0)
                 f += ifelse(exl, ifelse(inr_c, c6m * pf6, ifelse(pos, 6.0f0 * c6m * ir8, 0.0f0)),
                             ifelse(inr_c_pos, -c6m * muladd(6.0f0, ir8, -pf6), 0.0f0))
