@@ -150,18 +150,19 @@ UniformSoftRepulsive(ε::T,σ::T) where {T}=UniformSoftRepulsive{T}(ε,σ,σ*σ)
 end
 
 # Returns (inside cutoff, force/r, pair energy).
+# Branchless `ifelse` on uniform/mixed-sigma LJ/WCA avoids a warp-divergent control-flow
+# barrier inside `PairTraversal.jl`'s 2-neighbor software-pipelined dual-load loop (G <= 4)
+# while returning exact `(false, 0, 0)` without division by zero for `r2 == 0` or skin pairs.
 @inline pair_eval(::NoPairs,data,ctx,j,r2::T) where {T} = (false,zero(T),zero(T))
 @inline function pair_eval(m::UniformLJ{T},data,ctx,j,r2::T) where {T}
     inside=(r2>zero(T)) & (r2<m.rc2)
-    inside || return false,zero(T),zero(T)
-    f,u=_lj_terms(r2,m.σ,m.ε)
-    return true,f,u-m.eshift
+    f,u=_lj_terms(ifelse(inside,r2,one(T)),m.σ,m.ε)
+    return inside,ifelse(inside,f,zero(T)),ifelse(inside,u-m.eshift,zero(T))
 end
 @inline function pair_eval(m::UniformWCA{T},data,ctx,j,r2::T) where {T}
     inside=(r2>zero(T)) & (r2<m.rc2)
-    inside || return false,zero(T),zero(T)
-    f,u=_lj_terms(r2,m.σ,m.ε)
-    return true,f,u+m.ε
+    f,u=_lj_terms(ifelse(inside,r2,one(T)),m.σ,m.ε)
+    return inside,ifelse(inside,f,zero(T)),ifelse(inside,u+m.ε,zero(T))
 end
 @inline function pair_eval(m::UniformSoftRepulsive{T},data,ctx,j,r2::T) where {T}
     inside=(r2>zero(T)) & (r2<m.rc2)
@@ -172,16 +173,14 @@ end
 @inline function pair_eval(m::MixedSigmaLJ{T},data,σi,j,r2::T) where {T}
     σij=T(0.5)*(σi+(@inbounds data[1][j])); rc=m.rcut_factor*σij
     inside=(r2>zero(T)) & (r2<rc*rc)
-    inside || return false,zero(T),zero(T)
-    f,u=_lj_terms(r2,σij,m.ε)
-    return true,f,u-m.eshift
+    f,u=_lj_terms(ifelse(inside,r2,one(T)),σij,m.ε)
+    return inside,ifelse(inside,f,zero(T)),ifelse(inside,u-m.eshift,zero(T))
 end
 @inline function pair_eval(m::MixedSigmaWCA{T},data,σi,j,r2::T) where {T}
     σij=T(0.5)*(σi+(@inbounds data[1][j])); rc=m.rcut_factor*σij # staged: factor, not 2^(1/6)
     inside=(r2>zero(T)) & (r2<rc*rc)
-    inside || return false,zero(T),zero(T)
-    f,u=_lj_terms(r2,σij,m.ε)
-    return true,f,u+m.ε
+    f,u=_lj_terms(ifelse(inside,r2,one(T)),σij,m.ε)
+    return inside,ifelse(inside,f,zero(T)),ifelse(inside,u+m.ε,zero(T))
 end
 @inline function pair_eval(::PairMatrixLJ{SHIFT},data,ti,j,r2::T) where {SHIFT,T}
     @inbounds begin
