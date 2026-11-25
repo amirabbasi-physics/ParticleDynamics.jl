@@ -97,13 +97,40 @@ function _split_factor_128(NS::Integer)
     return Int32(prevpow(2, clamp(cld(target_ctas, ns), 1, max_ks)))
 end
 
+# Hardware-agnostic split factors for interleaved direct-space CTAs:
+# interleaved striding supports arbitrary integer split counts (no power-of-two rounding),
+# targeting ~4 full GPU waves of register-limited CTAs/SM.
+function _split_factor_64(NS::Integer, mr::Integer)
+    nsm, rblk, _, _, rsm, bsm = _device_caps()
+    mr_eff = mr > 0 ? min(Int(mr), rblk ÷ SUPER) : min(72, rblk ÷ SUPER)
+    cta_per_sm = max(1, min(bsm, rsm ÷ (mr_eff * SUPER)))
+    ns = max(Int(NS), 1)
+    max_ks = ns >= nsm ? 8 : 16
+    target_ctas = 4 * cta_per_sm * nsm
+    return Int32(clamp(cld(target_ctas, ns), 2, max_ks))
+end
+
+function _split_factor_128_interleaved(NS::Integer, mr::Integer)
+    nsm, rblk, _, _, rsm, bsm = _device_caps()
+    mr_eff = mr > 0 ? min(Int(mr), rblk ÷ (2 * SUPER)) : min(72, rblk ÷ (2 * SUPER))
+    cta_per_sm = max(1, min(bsm, rsm ÷ (mr_eff * 2 * SUPER)))
+    ns = max(Int(NS), 1)
+    max_ks = ns >= nsm ? 8 : 16
+    target_ctas = (15 * cta_per_sm * nsm) ÷ 4
+    return Int32(clamp(cld(target_ctas, ns), 1, max_ks))
+end
+
 function _launch_f32shift_fast_k!(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
                                   ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2,
                                   ns::Int, ks::Int, mr::Int, high_carve::Bool,
                                   vlj::Val{LJK}, vljx::Val{LJEXCL}, vd::Val{DISP},
                                   vcap::Val{CAP}) where {LJK,LJEXCL,DISP,CAP}
+    th = (LJK == LJ_UNIFORM) ? SUPER : (2 * SUPER)
     if high_carve
-        kobj = mr == 72 ? (@cuda launch=false maxregs=72 _cluster_pair_kernel_f32shift_fast!(
+        kobj = mr == 64 ? (@cuda launch=false maxregs=64 _cluster_pair_kernel_f32shift_fast!(
+                              fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
+                              ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)) :
+               mr == 72 ? (@cuda launch=false maxregs=72 _cluster_pair_kernel_f32shift_fast!(
                               fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
                               ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)) :
                mr > 0   ? (@cuda launch=false maxregs=mr _cluster_pair_kernel_f32shift_fast!(
@@ -115,17 +142,21 @@ function _launch_f32shift_fast_k!(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks,
         _configure_f32shift_carveout!(kobj)
         kobj(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
              ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap;
-             threads=2*SUPER, blocks=(ks, ns))
+             threads=th, blocks=(ks, ns))
+    elseif mr == 64
+        @cuda threads=th blocks=(ks, ns) maxregs=64 _cluster_pair_kernel_f32shift_fast!(
+            fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
+            ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)
     elseif mr == 72
-        @cuda threads=2*SUPER blocks=(ks, ns) maxregs=72 _cluster_pair_kernel_f32shift_fast!(
+        @cuda threads=th blocks=(ks, ns) maxregs=72 _cluster_pair_kernel_f32shift_fast!(
             fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
             ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)
     elseif mr > 0
-        @cuda threads=2*SUPER blocks=(ks, ns) maxregs=mr _cluster_pair_kernel_f32shift_fast!(
+        @cuda threads=th blocks=(ks, ns) maxregs=mr _cluster_pair_kernel_f32shift_fast!(
             fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
             ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)
     else
-        @cuda threads=2*SUPER blocks=(ks, ns) _cluster_pair_kernel_f32shift_fast!(
+        @cuda threads=th blocks=(ks, ns) _cluster_pair_kernel_f32shift_fast!(
             fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
             ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)
     end
@@ -229,20 +260,27 @@ function _launch_f32shift_pairs!(eng::ClusterPairEngine{Float32}, lst, rp2::Floa
         n_arg = eng.ntypes
     end
 
-    # Ultra-lean dedicated production force path (zero dead args, zero dynamic dispatch, 0 B spill)
+    # Ultra-lean dedicated interleaved production force path:
+    # - `LJ_UNIFORM`: 64-thread (2-warp) CTA, `maxregs=64`, `1.5 KB` aliased SMEM (`0 B` spill)
+    # - `LJ_TABLE_SHARED`: 128-thread (4-warp) CTA, `maxregs=72`, `4.8 KB` 1-sync SMEM (`0 B` spill)
     if EM === :none && !trace && same_rc && eng.coulomb && _lj_switch_mode(eng.ljsw) == 0 &&
        (ljk_use == LJ_UNIFORM || ljk_use == LJ_TABLE_SHARED)
         fc = _slot_forces(eng)
         sciw, cjw, m8w, xidw = lst
+        c_fast = _fast_coul_arg(eng.coul)
+        d_fast = eng.dispersion ? _fast_disp_arg(eng.disp) : eng.disp
         if ljk_use == LJ_UNIFORM
+            mr_fast = mr > 0 ? min(64, mr) : 0
+            ks_fast = Int(_split_factor_64(L.NSmax, mr_fast))
             _launch_f32shift_fast_disp!(fc, L.posq, L.ts, L.s6, sciw, cjw, m8w, xidw, L.masks, L.counts, L.geom,
-                                        eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, eng.coul, eng.disp,
-                                        ks_sh, rp2, L.NSmax, ks, mr, false,
+                                        eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, c_fast, d_fast,
+                                        Int32(0), rp2, L.NSmax, ks_fast, mr_fast, false,
                                         Val(LJ_UNIFORM), eng.lj_excluded, eng.dispersion, Val(256))
         else
+            ks_fast = Int(_split_factor_128_interleaved(L.NSmax, mr))
             _launch_f32shift_fast_disp!(fc, L.posq, L.ts, L.s6, sciw, cjw, m8w, xidw, L.masks, L.counts, L.geom,
-                                        eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, eng.coul, eng.disp,
-                                        ks_sh, rp2, L.NSmax, ks, mr, false,
+                                        eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, c_fast, d_fast,
+                                        Int32(0), rp2, L.NSmax, ks_fast, mr, false,
                                         Val(LJ_TABLE_SHARED), eng.lj_excluded, eng.dispersion, Val(256))
         end
         return nothing
@@ -496,10 +534,36 @@ function enqueue_decide_only!(eng::ClusterPairEngine; step=nothing)
     return nothing
 end
 
+@inline function _seg_typ_arg(eng::ClusterPairEngine)
+    c = eng.corrections
+    if c !== nothing && hasproperty(c, :typ) && c.typ isa CuVector{Int32} && length(c.typ) == eng.list.N
+        return c.typ
+    end
+    src = eng.source
+    if src isa Tuple && length(src) >= 12
+        t = src[12]
+        if t isa CuVector{Int32} && length(t) == eng.list.N
+            return t
+        end
+    end
+    return nothing
+end
+
 """Rebuild body (conditional on `counts[CL_BUILD]`)."""
-enqueue_build!(eng::ClusterPairEngine, rx, ry, rz) =
-    (build!(eng.list, rx, ry, rz; exo=eng.exo, exj=eng.exj, exs=eng.exs, exlj=eng.exlj,
-            disp=eng.dispersion, coul=eng.coulomb, safe_pad=_safe_pad(eng)); nothing)
+function enqueue_build!(eng::ClusterPairEngine, rx, ry, rz; typ=_seg_typ_arg(eng))
+    # Intra-C8 zero-LJ segregation yields 43–49% zero-LJ J4 halves (skipping dispersion
+    # polynomials, LB/global LJ lookups, and enabling warp-uniform `has_d` in LJPME mesh
+    # spread/gather), while trading ~4% wider per-J4 z-extents in `_prune_aabb_f32_kernel!`.
+    # Auto-enable where per-pair LJ/dispersion cost exceeds that AABB trade-off (LJPME
+    # multi-type dispersion or heavy LB/global LJ tables); keep z-bisected J4 halves for
+    # lightweight plain truncated-LJ tables and uniform LJ.
+    heavy_lj = eng.dispersion || (eng.ljk_act == LJ_LB_SHARED) || (eng.ljk_act == LJ_TABLE_GLOBAL)
+    seg = eng.has_zero_lj && heavy_lj && (eng.ljk_act != LJ_UNIFORM) && typ !== nothing
+    build!(eng.list, rx, ry, rz; exo=eng.exo, exj=eng.exj, exs=eng.exs, exlj=eng.exlj,
+           disp=eng.dispersion, coul=eng.coulomb, safe_pad=_safe_pad(eng),
+           typ=typ, has_lj_t=eng.has_lj_t, seg_zlj=seg)
+    return nothing
+end
 
 """Pruning body (conditional on `counts[CL_PRUNE]`): prune reference, distance-only pruning pass
 over the outer list, compaction. The pass computes no forces: the caller

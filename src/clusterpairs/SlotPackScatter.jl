@@ -69,17 +69,18 @@ end
 end
 
 @inline function _to_fixed64_checked(f::Float32, scale::Float32, counts)
+    s = f * scale
+    if abs(s) <= FIXED64_CLAMP
+        return _f32_to_i64_rni(s)
+    end
     if !isfinite(f)
         @inbounds counts[CL_ERR] = CL_ERR_FIXED64_NONFINITE
         return Int64(0)
     end
-    s = f * scale
     if !(abs(s) <= FIXED64_OVERFLOW_LIMIT)
         @inbounds counts[CL_ERR] == Int32(0) && (counts[CL_ERR] = CL_ERR_FIXED64_OVERFLOW)
-        return f >= 0.0f0 ? FIXED64_CLAMP_I64 : -FIXED64_CLAMP_I64
     end
-    sc = clamp(s, -FIXED64_CLAMP, FIXED64_CLAMP)
-    return _f32_to_i64_rni(sc)
+    return f >= 0.0f0 ? FIXED64_CLAMP_I64 : -FIXED64_CLAMP_I64
 end
 
 @inline _acc_force(::AbstractMatrix{T}, v::T) where {T<:AbstractFloat} = v

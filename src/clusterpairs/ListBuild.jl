@@ -623,18 +623,29 @@ and record the reference coordinates. Device work only, at the geometry of
 the last [`setup!`](@ref); an outer-list overflow latches `counts[CL_ERR]`.
 """
 function build!(L::ClusterPairList{T}, rx, ry, rz; exo=nothing, exj=nothing, exs=nothing,
-                exlj=nothing, disp::Bool=false, coul::Bool=true, safe_pad::T=T(2.5) * L.rlist) where {T}
+                exlj=nothing, disp::Bool=false, coul::Bool=true, safe_pad::T=T(2.5) * L.rlist,
+                typ=nothing, has_lj_t=nothing, seg_zlj::Bool=false) where {T}
     g = L.geom   # device box
     c = L.counts
     _build_bin_and_cols!(L, rx, ry, rz)
     packed = (T === Float32)
-    @cuda threads=SUPER blocks=L.NSmax _cluster_assign_pack_bbox_kernel!(
-        L.perm, L.slot_of, L.occ, L.xs, L.ys, L.zs,
-        L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
-        L.bcx_f, L.bcy_f, L.bcz_f,
-        L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz,
-        L.bb_lo, L.bb_hi,
-        L.border, L.sc_first, L.sc_n, c, rx, ry, rz, g, Val(packed))
+    if seg_zlj && typ !== nothing && has_lj_t !== nothing
+        @cuda threads=SUPER blocks=L.NSmax _cluster_assign_pack_bbox_kernel!(
+            L.perm, L.slot_of, L.occ, L.xs, L.ys, L.zs,
+            L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
+            L.bcx_f, L.bcy_f, L.bcz_f,
+            L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz,
+            L.bb_lo, L.bb_hi,
+            L.border, L.sc_first, L.sc_n, c, rx, ry, rz, typ, has_lj_t, g, Val(packed), Val(true))
+    else
+        @cuda threads=SUPER blocks=L.NSmax _cluster_assign_pack_bbox_kernel!(
+            L.perm, L.slot_of, L.occ, L.xs, L.ys, L.zs,
+            L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
+            L.bcx_f, L.bcy_f, L.bcz_f,
+            L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz,
+            L.bb_lo, L.bb_hi,
+            L.border, L.sc_first, L.sc_n, c, rx, ry, rz, g, Val(packed))
+    end
     ts, bs = _launch1(L.nslot)
     rank = scan!(L.scan_slot, L.occ)
     @cuda threads=ts blocks=bs _order_kernel!(L.order, L.perm, rank, c)
