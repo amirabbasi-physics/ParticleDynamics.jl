@@ -364,12 +364,14 @@ end
         spec = SC.baoab_fast(st; gamma=T(2.0), temperature=T(0.5), dt=st.dt)
         SC.step_many!(st, spec, st.dt, 400; compute_energy=false)
         @test st.engine.settings.fused == true
-        eng_before = st.engine
+        eng_before_id = objectid(st.engine)
 
-        # Mutate temperature in-place mid-run (same graph, no recapture)
+        # Mutate temperature in-place mid-run: param_version bumps, engine recaptures cleanly
+        # with updated thermostat parameters and fused :ell BAOAB remains active.
         F.set_temperature!(spec, st.dt, T(2.5))
         SC.step_many!(st, spec, st.dt, 600; compute_energy=false)
-        @test st.engine === eng_before
+        @test objectid(st.engine) != eng_before_id
+        @test st.engine.settings.fused == true
         T_samples = Float64[]
         for _ in 1:30
             SC.step_many!(st, spec, st.dt, 50; compute_energy=false)

@@ -146,6 +146,7 @@ using .TestUtils
         include("test_p1e2_direct_pairs_gpu.jl")
         include("test_p1e2_scatter_prune_gpu.jl")
         include("test_p1e2_general_constr_gpu.jl")
+        include("test_generalization_units_gpu.jl")
         include("test_regressions.jl")
     end
 end
