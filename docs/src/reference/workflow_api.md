@@ -1,9 +1,14 @@
 # Workflow API
 
-The workflow layer describes a simulation with objects: a particle system,
-groups, forces, an integrator with methods, observables and writers.
-`run!` owns the time loop. The [Quickstart](../../src/quickstart.md) shows a complete
-script; this page is the reference for each object.
+High-level declarative API for configuring and running GPU particle simulations.
+For a conceptual tour, see the [Workflow overview](../manual/workflow.md) and
+[Your first simulation](../quickstart.md).
+
+## Package overview
+
+```@docs
+ParticleDynamics.ParticleDynamics
+```
 
 ## Simulation and system
 
@@ -27,7 +32,12 @@ ParticleDynamics.TypeSelection
 ParticleDynamics.IndexSelection
 ```
 
-## Nonbonded forces
+## Nonbonded and general forces
+
+Bonded force descriptors are documented in
+[Potentials, MLIPs & Bonded Terms](potentials_and_mlip.md); long-range Coulomb
+and `1/r⁶` lattice dispersion forces are documented in
+[Electrostatics, Dispersion & Pair Lists](electrostatics_and_pairs.md).
 
 ```@docs
 ParticleDynamics.Force
@@ -37,19 +47,21 @@ ParticleDynamics.WCA
 ParticleDynamics.SoftRepulsive
 ParticleDynamics.PairTable
 ParticleDynamics.CellList
+ParticleDynamics.ClusterPairList
+ParticleDynamics.ExternalPotentialForce
 ```
 
-`ClusterPairList` is described under [Forces](forces.md). Bonded force
-descriptors are listed under
-[Bonded Terms, Minimization and NPT](bonded_minimization_npt.md), and
-long-range Coulomb forces under [Electrostatics](electrostatics.md).
-
 ## Integrator, schemes and methods
+
+Holonomic constraints, freeze restraints, energy minimization, and barostats
+passed to [`Integrator`](@ref) are documented in
+[Constraints, Minimization & Barostats](constraints_and_barostats.md).
 
 ```@docs
 ParticleDynamics.Integrator
 ParticleDynamics.VelocityVerlet
 ParticleDynamics.BAOAB
+ParticleDynamics.BAOABFast
 ParticleDynamics.BAOA
 ParticleDynamics.GSM
 ParticleDynamics.EulerHeun
@@ -65,21 +77,13 @@ ParticleDynamics.CSVR
 ParticleDynamics.NoseHooverChain
 ```
 
-Barostats are passed as `Integrator(...; barostat=...)`, see
-[Bonded Terms, Minimization and NPT](bonded_minimization_npt.md).
-
-## Running
+## Running and schedules
 
 ```@docs
 ParticleDynamics.run!
 ParticleDynamics.Stage
 ParticleDynamics.reset_step!
 ParticleDynamics.reset_observables!
-```
-
-## Schedules
-
-```@docs
 ParticleDynamics.Every
 ParticleDynamics.AtSteps
 ParticleDynamics.Between
@@ -90,19 +94,14 @@ ParticleDynamics.Between
 ```@docs
 ParticleDynamics.Observable
 ParticleDynamics.ThermodynamicObservable
+ParticleDynamics.BathExchangeObservable
 ParticleDynamics.VirialObservable
+ParticleDynamics.PressureObservable
+ParticleDynamics.BoxObservable
+ParticleDynamics.CollisionObservable
 ParticleDynamics.MSDObservable
 ParticleDynamics.VACFObservable
-ParticleDynamics.CollisionObservable
-ParticleDynamics.BathExchangeObservable
 ```
 
-## Writers
-
-```@docs
-ParticleDynamics.Writer
-ParticleDynamics.TableWriter
-ParticleDynamics.GSDWriter
-```
-
-`InMemoryWriter` and the low-level writers are described under [I/O](io.md).
+Writers and output schedules are documented in
+[I/O & Initial Configurations](io_and_init.md).

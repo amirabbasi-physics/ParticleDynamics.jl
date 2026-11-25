@@ -9,13 +9,14 @@ makedocs(
     format=Documenter.HTML(prettyurls=get(ENV, "CI", nothing) == "true", edit_link=nothing,
                            repolink="https://github.com/amirabbasi-physics/ParticleDynamics.jl",
                            assets=["assets/site.css"], collapselevel=1),
-    checkdocs=:none,
+    checkdocs=:exports,
     doctest=false,
     remotes=nothing,
     pages=[
         "Home" => "index.md",
         "Start here" => [
             "Your first simulation" => "quickstart.md",
+            "Workflow overview" => "manual/workflow.md",
             "Examples" => "examples.md",
         ],
         "Build your simulation" => [
@@ -32,8 +33,13 @@ makedocs(
             "Trajectories and tables" => "manual/io.md",
             "Continue a simulation" => "manual/restarts.md",
         ],
-        "Reference" => [
-            "Workflow API" => "manual/workflow.md",
+        "API Reference" => [
+            "Workflow API" => "reference/workflow_api.md",
+            "SimulationCore & Low-Level API" => "reference/simulation_core.md",
+            "Potentials, MLIPs & Bonded Terms" => "reference/potentials_and_mlip.md",
+            "Electrostatics, Dispersion & Pair Lists" => "reference/electrostatics_and_pairs.md",
+            "Constraints, Minimization & Barostats" => "reference/constraints_and_barostats.md",
+            "I/O & Initial Configurations" => "reference/io_and_init.md",
         ],
     ],
 )
