@@ -153,3 +153,58 @@ end
 
 _rw_bath_args(run)=(th=run.thermostat; (th.kacc,th.nacc,th.target,th.tau,th.kinetic,th.exchange,th.scale,th.dof,
     run.neighbors.state,th.seed,Float64(run.dt),3.0,th.cdof,th.interval))
+
+# Compile-time-specialized inline scatter helpers for inter-step fused BAOAB kernels:
+# - `f::NTuple{3,Any}`: normal unfused `(fx, fy, fz)` (zero overhead, exact signature compatibility).
+# - `f::Tuple{Any,Any,Any,Any,Any,Val{1}}`: meshed fused add-scatter (`f[j] + fc[slot_of[j]+1]`, zeroes `fc`).
+# - `f::Tuple{Any,Any,Any,Any,Any,Val{2}}`: dry pure-pair fused replace-scatter (`fc[slot_of[j]+1]`, zeroes `fc`).
+@inline _rw_force_ro(f::NTuple{3,Any})=(CUDA.Const(f[1]),CUDA.Const(f[2]),CUDA.Const(f[3]))
+@inline _rw_force_ro(f::Tuple{Any,Any,Any,Any,Any,Val{M}}) where {M}=
+    (CUDA.Const(f[1]),CUDA.Const(f[2]),CUDA.Const(f[3]),f[4],CUDA.Const(f[5]),f[6])
+
+@inline _rw_force_rw(f::NTuple{3,Any})=f
+@inline _rw_force_rw(f::Tuple{Any,Any,Any,Any,Any,Val{M}}) where {M}=
+    (f[1],f[2],f[3],f[4],CUDA.Const(f[5]),f[6])
+
+@inline function _rw_load_force!(::Type{T},f::NTuple{3,Any},j::Int32,::Val{WRITE_BACK}) where {T,WRITE_BACK}
+    @inbounds return f[1][j],f[2][j],f[3][j]
+end
+
+@inline function _rw_load_force!(::Type{T},f::Tuple{Any,Any,Any,Any,Any,Val{M}},j::Int32,
+                                 ::Val{WRITE_BACK}) where {T,M,WRITE_BACK}
+    fx,fy,fz,fc,slot_of,_=f
+    Z=eltype(fc)
+    @inbounds begin
+        s=slot_of[j]+Int32(1)
+        if ClusterPairs._fixed64_error(fc)
+            fxs=T(NaN); fys=T(NaN); fzs=T(NaN)
+        else
+            fxs=ClusterPairs._read_force(fc,s,1,T)
+            fys=ClusterPairs._read_force(fc,s,2,T)
+            fzs=ClusterPairs._read_force(fc,s,3,T)
+        end
+        fc[s,1]=zero(Z); fc[s,2]=zero(Z); fc[s,3]=zero(Z)
+        if M==1
+            fxj=fx[j]+fxs; fyj=fy[j]+fys; fzj=fz[j]+fzs
+        else
+            fxj=fxs; fyj=fys; fzj=fzs
+        end
+        if WRITE_BACK
+            fx[j]=fxj; fy[j]=fyj; fz[j]=fzj
+        end
+        return fxj,fyj,fzj
+    end
+end
+
+@inline function _rw_load_water_force!(::Type{T},f,ids) where {T}
+    f1x,f1y,f1z=_rw_load_force!(T,f,Int32(ids[1]),Val(false))
+    f2x,f2y,f2z=_rw_load_force!(T,f,Int32(ids[2]),Val(false))
+    f3x,f3y,f3z=_rw_load_force!(T,f,Int32(ids[3]),Val(false))
+    return (RWC.SVector{3,T}(f1x,f1y,f1z),RWC.SVector{3,T}(f2x,f2y,f2z),RWC.SVector{3,T}(f3x,f3y,f3z))
+end
+
+@inline _rw_scatter_force_arg(run,::Val{0})=run.f
+@inline function _rw_scatter_force_arg(run,::Val{M}) where {M}
+    eng=run.cluster.eng
+    return (run.f[1],run.f[2],run.f[3],ClusterPairs._slot_forces(eng),eng.list.slot_of,Val(M))
+end

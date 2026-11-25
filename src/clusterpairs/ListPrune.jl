@@ -3,18 +3,19 @@
 # =========================
 # Hardware-general GPU kernels for:
 # - Single-pass 1-thread-per-J_4 dynamic-queue exact F32-shift pruning (`_prune_aabb_f32_kernel!`,
-#   `_update_bbox_f32_kernel!`) with tight per-J_4 (4-atom) vs C_8 AABB rejection, 1-sync prologue,
-#   3-FFMA early-exit exact checks (natural 48 regs, 0 B spills, zero missed pairs), and
-#   unlimited-overflow slow drain
+#   `_update_bbox_f32_kernel!`) with tight per-J_4 (4-atom) vs C_8 AABB rejection, prologue
+#   self-cluster fast-path resolution (eliminating slow-drain execution on normal systems),
+#   deferred exclusion mask checks, unrolled 1|(2,3)|(4,5)|(6,7,8) 3-FFMA early-exit exact checks
+#   (0 B PTX `.local` / local-memory spills, zero missed pairs), and unlimited-overflow slow drain
 # - General F32/F64 distance-only pruning (`_prune_only_kernel_fast!`)
 # - Coalesced 2x-unrolled RO-cached UInt16 + parallel `cjf` prefetch compaction with full-live
 #   fast path and hasx-only xid copy (`_compact_from_cjf_kernel!`, `compact!`, `finish_prune!`)
 
 # ---------- tight per-J_4 AABB update & dynamic exact F32-shift prune ----------
 
-# Zeroes `cntc[1..nsmax]` and computes exact tight per-J_4 (4-atom half-cluster) AABBs into
-# `bb_lo[1..2nc]` and `bb_hi[1..2nc]` (1 `LDG.128` per atom, 2 warp shuffles, 0 extra buffers).
-# Empty J_4 halves store NaN32 so downstream AABB comparisons automatically evaluate false.
+# Zeroes `cntc[1..nsmax]` and computes exact tight per-J_4 (4-atom half-cluster) AABBs
+# into `bb_lo[1..2nc]` and `bb_hi[1..2nc]` (1 `LDG.128` per atom, 0 extra buffers).
+# Empty J_4 halves store NaN32 so downstream comparisons automatically evaluate false.
 function _update_bbox_f32_kernel!(bb_lo, bb_hi, cntc, posq, nc::Int32, nsmax::Int32)
     g = (blockIdx().x - Int32(1)) * blockDim().x + (threadIdx().x - Int32(1))
     @inbounds g < nsmax && (cntc[g + Int32(1)] = Int32(0))
@@ -59,11 +60,24 @@ function _update_bbox_f32_kernel!(bb_lo, bb_hi, cntc, posq, nc::Int32, nsmax::In
     return
 end
 
-# Lean warp-cooperative drain for rare slow-path entries (diagonal intra-super-cluster or
-# `sh_id == 27` periodic MIC). Handles both normal `slow_e[1..nslow]` and `nslow > 256`
-# overflow via direct range scan so `slow_e` can never overflow even on giant synthetic boxes.
+@inline function _prune_hit_ai(si_posq, idx::Int32,
+                               nx0::Float32, ny0::Float32, nz0::Float32, m0j::Float32,
+                               nx1::Float32, ny1::Float32, nz1::Float32, m1j::Float32,
+                               nx2::Float32, ny2::Float32, nz2::Float32, m2j::Float32,
+                               nx3::Float32, ny3::Float32, nz3::Float32, m3j::Float32)
+    ip = _lds_v4f32(si_posq, idx)
+    return (muladd(ip[3], nz0, muladd(ip[2], ny0, muladd(ip[1], nx0, ip[4]))) < m0j) |
+           (muladd(ip[3], nz1, muladd(ip[2], ny1, muladd(ip[1], nx1, ip[4]))) < m1j) |
+           (muladd(ip[3], nz2, muladd(ip[2], ny2, muladd(ip[1], nx2, ip[4]))) < m2j) |
+           (muladd(ip[3], nz3, muladd(ip[2], ny3, muladd(ip[1], nx3, ip[4]))) < m3j)
+end
+
+# Lean warp-cooperative drain for rare slow-path entries (`sh_id == 27` periodic MIC, periodic
+# self-images `sh_id != 13`, or huge sparse self-clusters with `diag2 >= rp2_acc`). Handles both
+# normal `slow_e[1..nslow]` and `nslow > 256` overflow via direct range scan (using exact
+# complement `is_slow` of the fast path so entries are never double-counted).
 @inline function _drain_slow_prune!(m8o, slow_e, nslow::Int32, ea::Int32, eb::Int32, S::Int32,
-                                    si_posq, ssh, posq, cjf_c, m8f, xid_c, masks_c,
+                                    self_fl::UInt32, si_posq, ssh, posq, cjf_c, m8f, xid_c, masks_c,
                                     smeta, ci0::Int32, wid::Int32, lane::Int32, ti::Int32, tj4::Int32)
     wadd = Int32(0)
     @inbounds begin
@@ -79,7 +93,9 @@ end
             cj_s = Int32(ent_s >> Int32(6))
             sh_s = Int32((ent_s >> Int32(1)) & UInt32(31))
             m16_s = _ldg_u16_aligned(m8f, e_s)
-            is_slow = !ovf || ((m16_s != UInt16(0)) & ((sh_s >= Int32(27)) | ((cj_s >> Int32(3)) == S)))
+            is_diag_s = (cj_s >> Int32(3)) == S
+            diag_fast_s = is_diag_s & (sh_s == Int32(13)) & (((self_fl >> (cj_s & Int32(7))) & UInt32(1)) != UInt32(0))
+            is_slow = !ovf || ((m16_s != UInt16(0)) & ((sh_s >= Int32(27)) | (is_diag_s & !diag_fast_s)))
             if is_slow
                 hasx_s = (ent_s & UInt32(1)) != UInt32(0)
                 use_shift = sh_s < Int32(27)
@@ -126,15 +142,17 @@ end
 end
 
 # 8-warp (256-thread) single-pass 1-thread-per-J_4 dynamic exact F32-shift pruning kernel:
-# - 1-sync prologue shifts the super-cluster's 64 atoms to its local origin, builds 8 exact
-#   C_8 AABBs in SMEM (`s_ilo`/`s_ihi`), and fuses `-c` into `ssh[1..27]`.
-# - Dynamic 16-entry per-warp work queue (`sh_ctl[2]`) eliminates tail-chunk barrier stalls
-#   with zero mid-loop `sync_threads()` and natural 48-register / 0-spill footprint.
-# - Each thread owns 1 J_4 half-cluster: fast-path handles `sh_id < 27 && offdiag` (including
-#   excluded off-diagonal entries via exact 64-bit half-mask check), culls far tiles via tight
-#   `J_4` vs `C_8` AABB (`~34%` rejected, skipping `posq` completely whenever `unk8 == 0`), and
-#   runs exact 3-FFMA dot-product checks with immediate first-hit early-exit on surviving tiles.
-# - Rare diagonal / `sh_id == 27` entries drain once after the fast loop via `_drain_slow_prune!`.
+# - Prologue shifts the super-cluster's 64 atoms to its local origin, builds 8 exact C_8 AABBs
+#   in SMEM (`s_ilo`/`s_ihi`), resolves self-cluster (`cj == ci0 + k`) upper-triangle live bits
+#   whenever `diag2 < rp2_acc` (`sh_ctl[4]`), and fuses `-c` into `ssh[1..27]`.
+# - Dynamic 16-entry per-warp work queue (`sh_ctl[2]`) eliminates tail-chunk barrier stalls.
+# - Each thread owns 1 J_4 half-cluster: fast-path handles all off-diagonal entries AND all
+#   compact diagonal (`sh_id == 13`) entries (setting `nslow == 0` on 100% of real MD blocks,
+#   completely skipping `_drain_slow_prune!` and 1 CTA barrier), culls far tiles via tight
+#   `J_4` vs `C_8` AABB (`~34%` rejected, skipping `posq` completely whenever `unk8 == 0`), runs
+#   fully unrolled `1 | (2,3) | (4,5) | (6,7,8)` 3-FFMA early-exit exact checks, and defers
+#   exclusion-mask checks (`rem_ex = mh & ~acc8`) out of the hot Stage-1 AABB loop.
+# - Rare `sh_id == 27` / periodic-self / huge-sparse-cluster entries drain via `_drain_slow_prune!`.
 function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, xid, masks, counts,
                                  box::Union{NTuple{3,Float32},AbstractVector{Float32}},
                                  rp::Float32, nsplit_shift::Int32)
@@ -143,7 +161,6 @@ function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, 
     @inbounds (S >= counts[CL_NS] || counts[CL_ERR] != Int32(0)) && return
     tid = threadIdx().x - Int32(1)
     wid = tid >> Int32(5); lane = tid & Int32(31)
-    ti = lane & Int32(7); tj4 = lane >> Int32(3)
 
     si_posq = CuStaticSharedArray(UInt128, SUPER)
     ssh     = CuStaticSharedArray(UInt128, 28)
@@ -151,14 +168,14 @@ function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, 
     s_ihi   = CuStaticSharedArray(UInt128, 8)
     slow_e  = CuStaticSharedArray(Int32, 256)
     swcnt   = CuStaticSharedArray(Int32, 8)
-    smeta   = CuStaticSharedArray(Float32, 4)
-    sh_ctl  = CuStaticSharedArray(Int32, 2) # [1] = slow_n, [2] = next dynamic entry
+    smeta   = CuStaticSharedArray(Float32, 6) # [1..3]=c, [4]=rp2_s, [5]=rp2_dot, [6]=rp2_rej
+    sh_ctl  = CuStaticSharedArray(Int32, 4)   # [1]=slow_n, [2]=next dynamic entry, [3]=ea, [4]=self_fl
 
     scio_c = CUDA.Const(scio)
     cjf_c  = CUDA.Const(cjf)
     xid_c  = CUDA.Const(xid)
     masks_c = CUDA.Const(masks)
-    g_base = S * Int32(SUPER); ci0 = S * Int32(CLUSTER)
+    g_base = S * Int32(SUPER)
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
 
     @inbounds begin
@@ -174,6 +191,7 @@ function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, 
                 smeta[1] = cx; smeta[2] = cy; smeta[3] = cz
                 sh_ctl[1] = Int32(0)
                 sh_ctl[2] = ea + Int32(1)
+                sh_ctl[3] = ea
             end
             p = _ldg_v4f32(posq, g_base + tid + Int32(1))
             px = p[1] - cx; py = p[2] - cy; pz = p[3] - cz
@@ -194,21 +212,32 @@ function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, 
             grp8 = lane & ~Int32(7)
             lb = vote_ballot_sync(0xffffffff, live)
             cbits = (lb >> grp8) & UInt32(0xff)
-            if ti == Int32(0)
-                cid = (tid >> Int32(3)) + Int32(1)
+            if (lane & Int32(7)) == Int32(0)
+                cid0 = tid >> Int32(3)
                 if cbits == UInt32(0)
-                    _sts_v4f32!(s_ilo, cid, (NaN32, NaN32, NaN32, NaN32))
-                    _sts_v4f32!(s_ihi, cid, (NaN32, NaN32, NaN32, NaN32))
+                    _sts_v4f32!(s_ilo, cid0 + Int32(1), (NaN32, NaN32, NaN32, NaN32))
+                    _sts_v4f32!(s_ihi, cid0 + Int32(1), (NaN32, NaN32, NaN32, NaN32))
                 else
-                    _sts_v4f32!(s_ilo, cid, (lx, ly, lz, 0.0f0))
-                    _sts_v4f32!(s_ihi, cid, (ux, uy, uz, 0.0f0))
+                    _sts_v4f32!(s_ilo, cid0 + Int32(1), (lx, ly, lz, 0.0f0))
+                    _sts_v4f32!(s_ihi, cid0 + Int32(1), (ux, uy, uz, 0.0f0))
                 end
+                Lmax = max(Lx, Ly, Lz)
+                rp_acc = rp - eps(Float32) * 32.0f0 * (rp + Lmax)
+                rp2_acc = rp_acc > 0.0f0 ? (rp_acc * rp_acc) : 0.0f0
+                dx = ux - lx; dy = uy - ly; dz = uz - lz
+                diag2 = cbits == UInt32(0) ? 0.0f0 : muladd(dx, dx, muladd(dy, dy, dz * dz))
+                ok_c = (cbits == UInt32(0)) || (diag2 < rp2_acc)
+                h0_l = count_ones(cbits & UInt32(0x0f)) >= 2
+                h1_l = ((cbits & UInt32(0xf0)) != UInt32(0)) & (count_ones(cbits) >= 2)
+                swcnt[cid0 + Int32(1)] = (ok_c ? (Int32(1) << cid0) : Int32(0)) |
+                                         (h0_l ? (Int32(1) << (cid0 + Int32(8))) : Int32(0)) |
+                                         (h1_l ? (Int32(1) << (cid0 + Int32(16))) : Int32(0))
             end
             mr = live ? r2i : 0.0f0
             for off in (16, 8, 4, 2, 1)
                 mr = _fmax(mr, shfl_down_sync(0xffffffff, mr, off))
             end
-            lane == Int32(0) && (swcnt[wid + Int32(1)] = reinterpret(Int32, mr))
+            lane == Int32(0) && (smeta[5 + wid] = mr)
         elseif tid < Int32(SUPER + 27)
             p0 = _ldg_v4f32(posq, g_base + Int32(1))
             live0 = !isnan(p0[1])
@@ -220,19 +249,22 @@ function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, 
     end
     sync_threads()
 
-    @inbounds begin
+    @inbounds if tid == Int32(0)
         Lmax = max(Lx, Ly, Lz)
-        mr = _fmax(reinterpret(Float32, swcnt[1]), reinterpret(Float32, swcnt[2]))
+        mr = _fmax(smeta[5], smeta[6])
+        smr = Base.sqrt_llvm(mr)
         rp2 = rp * rp
         rp2_s = rp2 + eps(Float32) * (32.0f0 * rp * Lmax + 32.0f0 * rp2)
-        dot_pad = eps(Float32) * 32.0f0 * (mr + rp2_s + 2.0f0 * rp * sqrt(mr))
+        dot_pad = eps(Float32) * 32.0f0 * (mr + rp2_s + 2.0f0 * rp * smr)
         rp2_dot = rp2_s + dot_pad
         rp2_rej = rp2_dot + eps(Float32) * 64.0f0 * (mr + rp2_dot + rp * Lmax)
-        if tid == Int32(0)
-            _sts_v4f32!(ssh, Int32(28), (Lx, Ly, Lz, rp2_dot))
-            smeta[4] = rp2_s
-        end
+        _sts_v4f32!(ssh, Int32(28), (Lx, Ly, Lz, rp2_dot))
+        smeta[4] = rp2_s; smeta[5] = rp2_dot; smeta[6] = rp2_rej
+        sh_ctl[4] = swcnt[1] | swcnt[2] | swcnt[3] | swcnt[4] | swcnt[5] | swcnt[6] | swcnt[7] | swcnt[8]
+    end
+    sync_threads()
 
+    @inbounds begin
         wlive = Int32(0)
         h_e = lane & Int32(1)
         k_l = lane >> Int32(1)
@@ -251,36 +283,44 @@ function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, 
             m16 = in_b ? _ldg_u16_aligned(m8f, e_g) : UInt16(0)
             cj = Int32(ent >> Int32(6))
             sh_id = Int32((ent >> Int32(1)) & UInt32(31))
-            hasx = (ent & UInt32(1)) != UInt32(0)
-            fast = in_b & (m16 != UInt16(0)) & (sh_id < Int32(27)) & ((cj >> Int32(3)) != S)
+            is_diag = (cj >> Int32(3)) == S
+            fast = in_b & (m16 != UInt16(0)) & (sh_id < Int32(27))
             acc8 = UInt32(0)
+            if fast && is_diag
+                sfl = reinterpret(UInt32, sh_ctl[4])
+                k_self = cj & Int32(7)
+                if (sh_id == Int32(13)) & (((sfl >> k_self) & UInt32(1)) != UInt32(0))
+                    sb = UInt32(1) << k_self
+                    mh0 = h_e == Int32(0) ? UInt32(m16 & UInt16(0xff)) : UInt32(m16 >> Int32(8))
+                    if (mh0 & sb) != UInt32(0)
+                        sh_off = h_e == Int32(0) ? (k_self + Int32(8)) : (k_self + Int32(16))
+                        (((sfl >> sh_off) & UInt32(1)) != UInt32(0)) && (acc8 = sb)
+                    end
+                else
+                    fast = false
+                end
+            end
 
             if fast
                 mh = h_e == Int32(0) ? UInt32(m16 & UInt16(0xff)) : UInt32(m16 >> Int32(8))
+                is_diag && (mh &= ~(UInt32(1) << (cj & Int32(7))))
                 if mh != UInt32(0)
                     sh = _lds_v4f32(ssh, sh_id + Int32(1))
-                    xb = hasx ? (xid_c[e_g] - Int32(1)) * Int32(8) : Int32(0)
-                    exm = h_e == Int32(0) ? UInt64(0x0f0f0f0f0f0f0f0f) : UInt64(0xf0f0f0f0f0f0f0f0)
                     jh = cj * Int32(2) + h_e + Int32(1)
                     jlo = _ldg_v4f32(bb_lo, jh); jhi = _ldg_v4f32(bb_hi, jh)
                     jlx = jlo[1] + sh[1]; jly = jlo[2] + sh[2]; jlz = jlo[3] + sh[3]
                     jux = jhi[1] + sh[1]; juy = jhi[2] + sh[2]; juz = jhi[3] + sh[3]
-                    unk8 = UInt32(0); mc = mh
+                    unk8 = UInt32(0); mc = mh; rp2_rej = smeta[6]
                     while mc != UInt32(0)
                         kk = unsafe_trunc(Int32, trailing_zeros(mc)); mc &= mc - UInt32(1)
-                        b = UInt32(1) << kk
-                        if hasx && ((masks_c[xb + kk + Int32(1)] & exm) != UInt64(0))
-                            acc8 |= b; continue
-                        end
                         ilo = _lds_v4f32(s_ilo, kk + Int32(1)); ihi = _lds_v4f32(s_ihi, kk + Int32(1))
                         gx = _fmax(0.0f0, _fmax(ilo[1] - jux, jlx - ihi[1]))
                         gy = _fmax(0.0f0, _fmax(ilo[2] - juy, jly - ihi[2]))
                         gz = _fmax(0.0f0, _fmax(ilo[3] - juz, jlz - ihi[3]))
-                        if muladd(gx, gx, muladd(gy, gy, gz * gz)) < rp2_rej
-                            unk8 |= b
-                        end
+                        muladd(gx, gx, muladd(gy, gy, gz * gz)) < rp2_rej && (unk8 |= UInt32(1) << kk)
                     end
                     if unk8 != UInt32(0)
+                        rp2_dot = smeta[5]
                         jbase = cj * Int32(8) + h_e * Int32(4)
                         p0 = _ldg_v4f32(posq, jbase + Int32(1)); p1 = _ldg_v4f32(posq, jbase + Int32(2))
                         p2 = _ldg_v4f32(posq, jbase + Int32(3)); p3 = _ldg_v4f32(posq, jbase + Int32(4))
@@ -298,17 +338,36 @@ function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, 
                         nx3 = -2.0f0 * x3; ny3 = -2.0f0 * y3; nz3 = -2.0f0 * z3
                         while unk8 != UInt32(0)
                             kk = unsafe_trunc(Int32, trailing_zeros(unk8)); unk8 &= unk8 - UInt32(1)
+                            kb = kk * Int32(8)
                             hit = false
-                            for ai in Int32(1):Int32(8)
-                                ip = _lds_v4f32(si_posq, kk * Int32(8) + ai)
-                                if (muladd(ip[3], nz0, muladd(ip[2], ny0, muladd(ip[1], nx0, ip[4]))) < m0j) |
-                                   (muladd(ip[3], nz1, muladd(ip[2], ny1, muladd(ip[1], nx1, ip[4]))) < m1j) |
-                                   (muladd(ip[3], nz2, muladd(ip[2], ny2, muladd(ip[1], nx2, ip[4]))) < m2j) |
-                                   (muladd(ip[3], nz3, muladd(ip[2], ny3, muladd(ip[1], nx3, ip[4]))) < m3j)
-                                    hit = true; break
-                                end
+                            if _prune_hit_ai(si_posq, kb + Int32(1), nx0, ny0, nz0, m0j, nx1, ny1, nz1, m1j, nx2, ny2, nz2, m2j, nx3, ny3, nz3, m3j)
+                                hit = true
+                            elseif _prune_hit_ai(si_posq, kb + Int32(2), nx0, ny0, nz0, m0j, nx1, ny1, nz1, m1j, nx2, ny2, nz2, m2j, nx3, ny3, nz3, m3j) |
+                                   _prune_hit_ai(si_posq, kb + Int32(3), nx0, ny0, nz0, m0j, nx1, ny1, nz1, m1j, nx2, ny2, nz2, m2j, nx3, ny3, nz3, m3j)
+                                hit = true
+                            elseif _prune_hit_ai(si_posq, kb + Int32(4), nx0, ny0, nz0, m0j, nx1, ny1, nz1, m1j, nx2, ny2, nz2, m2j, nx3, ny3, nz3, m3j) |
+                                   _prune_hit_ai(si_posq, kb + Int32(5), nx0, ny0, nz0, m0j, nx1, ny1, nz1, m1j, nx2, ny2, nz2, m2j, nx3, ny3, nz3, m3j)
+                                hit = true
+                            elseif _prune_hit_ai(si_posq, kb + Int32(6), nx0, ny0, nz0, m0j, nx1, ny1, nz1, m1j, nx2, ny2, nz2, m2j, nx3, ny3, nz3, m3j) |
+                                   _prune_hit_ai(si_posq, kb + Int32(7), nx0, ny0, nz0, m0j, nx1, ny1, nz1, m1j, nx2, ny2, nz2, m2j, nx3, ny3, nz3, m3j) |
+                                   _prune_hit_ai(si_posq, kb + Int32(8), nx0, ny0, nz0, m0j, nx1, ny1, nz1, m1j, nx2, ny2, nz2, m2j, nx3, ny3, nz3, m3j)
+                                hit = true
                             end
                             hit && (acc8 |= UInt32(1) << kk)
+                        end
+                    end
+                    if (ent & UInt32(1)) != UInt32(0)
+                        m16_ex = _ldg_u16_aligned(m8f, e_g)
+                        mh_ex = h_e == Int32(0) ? UInt32(m16_ex & UInt16(0xff)) : UInt32(m16_ex >> Int32(8))
+                        is_diag && (mh_ex &= ~(UInt32(1) << (cj & Int32(7))))
+                        rem_ex = mh_ex & ~acc8
+                        if rem_ex != UInt32(0)
+                            xb = (xid_c[e_g] - Int32(1)) * Int32(8)
+                            exm = h_e == Int32(0) ? UInt64(0x0f0f0f0f0f0f0f0f) : UInt64(0xf0f0f0f0f0f0f0f0)
+                            while rem_ex != UInt32(0)
+                                kk = unsafe_trunc(Int32, trailing_zeros(rem_ex)); rem_ex &= rem_ex - UInt32(1)
+                                ((masks_c[xb + kk + Int32(1)] & exm) != UInt64(0)) && (acc8 |= UInt32(1) << kk)
+                            end
                         end
                     end
                 end
@@ -332,15 +391,17 @@ function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, 
             lane == Int32(0) && (wlive += Int32(count_ones(dlbal)))
         end
 
+        lane == Int32(0) && (swcnt[wid + Int32(1)] = wlive)
         sync_threads()
         nslow = sh_ctl[1]
         if nslow > Int32(0)
-            wlive += _drain_slow_prune!(m8o, slow_e, nslow, ea, eb, S, si_posq, ssh, posq,
-                                        cjf_c, m8f, xid_c, masks_c, smeta, ci0, wid, lane, ti, tj4)
+            wadd = _drain_slow_prune!(m8o, slow_e, nslow, sh_ctl[3], eb, S, reinterpret(UInt32, sh_ctl[4]),
+                                      si_posq, ssh, posq, cjf_c, m8f, xid_c, masks_c, smeta,
+                                      S * Int32(CLUSTER), wid, lane, lane & Int32(7), lane >> Int32(3))
+            lane == Int32(0) && (swcnt[wid + Int32(1)] += wadd)
+            sync_threads()
         end
-        lane == Int32(0) && (swcnt[wid + Int32(1)] = wlive)
     end
-    sync_threads()
     if tid == Int32(0)
         @inbounds begin
             tot = swcnt[1] + swcnt[2] + swcnt[3] + swcnt[4] + swcnt[5] + swcnt[6] + swcnt[7] + swcnt[8]

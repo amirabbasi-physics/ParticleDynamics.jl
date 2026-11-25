@@ -81,10 +81,23 @@ final evaluation's mesh runs as a parallel node after the last move; the midpoin
 runs in sequence. With `resume = k` the step restarts at rebuild section `k` (capacity
 recovery: the moves before it already ran) — a cluster section from its decision, an
 ELL section from its re-armed request."""
+function _cluster_scatter_fuse_mode(run,b::ClusterBackend)
+    eng=b.eng
+    in_rlist=_exclusions_within_rlist(run,b)
+    need_coul,need_lj=_has_active_exceptions(eng,b.q,in_rlist)
+    has_exc=need_coul || need_lj
+    if _has_mesh(b)
+        (_gather_sets(b) && engine_config().mesh_parallel) ? 1 : 0
+    else
+        has_bonded=any(f->f isa Union{BondFeature,BondedTermsFeature},run.features)
+        (!has_bonded && !has_exc) ? 2 : 0
+    end
+end
+
 function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0,event::Bool=false,virial::Bool=false,
                             fast::Bool=false,known::Symbol=:none,allow_exc_post::Bool=false,
-                            skip_pack::Bool=false,skip_drift::Bool=false,
-                            opts::StepCaptureOpts=DEFAULT_CAPTURE_OPTS)
+                            skip_pack::Bool=false,skip_drift::Bool=false,skip_scatter::Bool=false,
+                            hoist_kcopy::Bool=false,opts::StepCaptureOpts=DEFAULT_CAPTURE_OPTS)
     eng=b.eng; L=eng.list; ws=run.neighbors; r=run.r; th=run.thermostat
     heun=th isa BrownianData && th.midpoint
     # Collision counting keeps ELL contact rows in the control block: an ELL check
@@ -143,6 +156,11 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     overlap_bonded=overlap_ok
     overlap_exc_inline=overlap_ok && fast && has_exc
     overlap_exc_post_build=overlap_ok && !fast && has_exc && allow_exc_post
+    has_bonded=any(f->f isa Union{BondFeature,BondedTermsFeature},run.features)
+    do_skip_scatter=skip_scatter && !energy && !virial && !heun && !keep && resume==0 &&
+                    (overlap_ok || (!_has_mesh(b) && !has_bonded && !has_exc))
+    do_hoist_kcopy=hoist_kcopy && _has_mesh(b) && !fast && early && !heun && !keep && resume==0 &&
+                   engine_config().mesh_parallel
     exc_pass=() -> _enqueue_exceptions!(eng,r...,b.q,b.typ,run.f...,run.energy,run.virial,false;trace=false,in_rlist,static14=b.static14)
     scatter(e::Bool;add::Bool=false)=() -> begin
         _enqueue_scatter_only!(eng,r...,b.q,run.f...,run.energy,run.virial,e;add)
@@ -235,11 +253,17 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
         sections=[(resumes[i],sections[i][2],sections[i][3],sections[i][4]),sections[i+1:end]...]
         after-=i-1
     end
-    join=() -> begin
-        early ? scatter(energy;add=true)() : gather(energy)()
-        # the mesh's copy of the cluster order/perm changes only at a build: skip on fast steps
-        # and guard on `counts[CL_BUILD] != 0` on prune/plain steps.
-        if _has_mesh(b) && !fast
+    empty_join=do_skip_scatter && opts.cc_skip_kick && !energy && !virial &&
+               (!_has_mesh(b) || fast || do_hoist_kcopy) && (overlap_bonded || !has_bonded)
+    join=empty_join ? nothing : () -> begin
+        if early
+            do_skip_scatter || scatter(energy;add=true)()
+        else
+            gather(energy)()
+        end
+        # the mesh's copy of the cluster order/perm changes only at a build: skip on fast steps,
+        # hoist out of join when parallel early-gather is active, or guard on `counts[CL_BUILD] != 0`.
+        if _has_mesh(b) && !fast && !do_hoist_kcopy
             _kcopy_mesh_order_perm!(b,known===:build)
         end
         overlap_bonded || features_after_force!(run;energy)
@@ -257,7 +281,7 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     end
     side=sidebath ? (() -> enqueue_rw_bath!(run)) : nothing
     exc_post=overlap_exc_post_build ? exc_pass : nothing
-    return sections,pairs(energy;scattered=!early),mesh(energy;final=true),join,after,side,exc_post
+    return sections,pairs(energy;scattered=!early && !do_skip_scatter),mesh(energy;final=true),join,after,side,exc_post
 end
 
 # Keep per-particle Ekin current, but reduce full-step bath totals only on sampled
