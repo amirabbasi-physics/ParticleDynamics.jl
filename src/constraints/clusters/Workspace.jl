@@ -37,6 +37,9 @@ struct GeneralClusterData
     n::Int
     total_atoms::Int
     total_edges::Int
+    max_atoms::Int
+    max_edges::Int
+    use_f64::Bool
     atom_off::CuVector{Int32}
     atom_len::CuVector{Int32}
     edge_off::CuVector{Int32}
@@ -47,6 +50,12 @@ struct GeneralClusterData
     e1::CuVector{Int32}
     e2::CuVector{Int32}
     d_sq::CuVector{Float64}
+    d_len::CuVector{Float64}
+    inv_wsum::CuVector{Float64}
+    inv_mass32::CuVector{Float32}
+    d_sq32::CuVector{Float32}
+    d_len32::CuVector{Float32}
+    inv_wsum32::CuVector{Float32}
     ref_x::CuVector{Float64}
     ref_y::CuVector{Float64}
     ref_z::CuVector{Float64}
@@ -61,6 +70,35 @@ end
 # Compact tuple views keeping every kernel well under Julia's 32-arg varargs limit.
 const STAR_THREADS = 32   # 1 warp/block: saturates SMs for ~1k-4k solute star clusters
 
+# Per-cluster and per-block SMEM fast-path limits for general constraint clusters.
+# Clusters with na <= GEN_MAX_SMEM_ATOMS && ne <= GEN_MAX_SMEM_EDGES run 100% in
+# shared memory (zero global reads/writes inside Gauss-Seidel iterations, native Float32
+# when !use_f64 and exact Float64 when use_f64); arbitrarily larger clusters fall back
+# seamlessly to the global-memory Float64 buffers in the same kernel.
+const GEN_MAX_SMEM_ATOMS       = 32
+const GEN_MAX_SMEM_EDGES       = 48
+const GEN_SHAKE_F32_SMEM_ATOMS = 768  # 768 * 16 B + 640 * 36 B = 34.5 KB static SMEM
+const GEN_SHAKE_F32_SMEM_EDGES = 640
+const GEN_SHAKE_F64_SMEM_ATOMS = 448  # 448 * 32 B + 384 * 68 B = 39.5 KB static SMEM
+const GEN_SHAKE_F64_SMEM_EDGES = 384
+const GEN_RATTLE_F32_SMEM_ATOMS = 768 # 768 * 16 B + 768 * 24 B = 30.0 KB static SMEM
+const GEN_RATTLE_F32_SMEM_EDGES = 768
+const GEN_RATTLE_F64_SMEM_ATOMS = 512 # 512 * 32 B + 512 * 44 B = 38.0 KB static SMEM
+const GEN_RATTLE_F64_SMEM_EDGES = 512
+const GEN_VIRIAL_SMEM_ATOMS    = 512  # 512 * 48 B + 640 * 24 B = 39.0 KB static SMEM
+const GEN_VIRIAL_SMEM_EDGES    = 640
+
+@inline function gen_launch_cfg(g::GeneralClusterData)
+    n = g.n
+    threads = n <= 32 ? 32 : (n <= 64 ? 64 : 128)
+    if g.max_atoms > 8 && g.max_atoms <= GEN_MAX_SMEM_ATOMS && threads > 32
+        threads = 32
+    elseif g.max_atoms > 4 && g.max_atoms <= 8 && threads > 64
+        threads = 64
+    end
+    return threads, cld(n, threads)
+end
+
 star_topo(s::StarClusterData)   = (s.c_idx, s.h1, s.h2, s.h3, s.h4, s.k_bonds)
 star_dsq(s::StarClusterData)    = (s.d1_sq, s.d2_sq, s.d3_sq, s.d4_sq)
 star_invm(s::StarClusterData)   = (s.inv_mc, s.inv_mh1, s.inv_mh2, s.inv_mh3, s.inv_mh4)
@@ -69,8 +107,11 @@ star_invm32(s::StarClusterData) = (s.inv_mc32, s.inv_mh1_32, s.inv_mh2_32, s.inv
 star_refs(s::StarClusterData)   = (s.ref_x, s.ref_y, s.ref_z)
 star_range(s::StarClusterData, k::Int) = (s.k_offsets[k], s.k_offsets[k + 1] - s.k_offsets[k])
 
+# First 10 elements preserve exact tuple contract consumed by external callers (e.g. VirialKernels).
 gen_topo(g::GeneralClusterData) = (g.atom_off, g.atom_len, g.edge_off, g.edge_len,
-                                   g.atoms, g.parent, g.inv_mass, g.e1, g.e2, g.d_sq)
+                                   g.atoms, g.parent, g.inv_mass, g.e1, g.e2, g.d_sq,
+                                   g.d_len, g.inv_wsum, Val(g.use_f64),
+                                   g.inv_mass32, g.d_sq32, g.d_len32, g.inv_wsum32)
 gen_bufs(g::GeneralClusterData) = (g.ref_x, g.ref_y, g.ref_z, g.ox, g.oy, g.oz, g.lx, g.ly, g.lz)
 gen_refs(g::GeneralClusterData) = (g.ref_x, g.ref_y, g.ref_z)
 
@@ -141,7 +182,7 @@ function _build_star_data(stars::Vector{HostStarCluster})
     )
 end
 
-function _build_general_data(generals::Vector{HostGeneralCluster})
+function _build_general_data(generals::Vector{HostGeneralCluster}, use_f64::Bool)
     n = length(generals)
     atom_off = Vector{Int32}(undef, n)
     atom_len = Vector{Int32}(undef, n)
@@ -149,25 +190,36 @@ function _build_general_data(generals::Vector{HostGeneralCluster})
     edge_len = Vector{Int32}(undef, n)
     atoms = Int32[]; parent = Int32[]; inv_mass = Float64[]
     e1 = Int32[]; e2 = Int32[]; d_sq = Float64[]
+    d_len = Float64[]; inv_wsum = Float64[]
+    max_atoms = 0; max_edges = 0
     for (g, cl) in enumerate(generals)
+        na_g = length(cl.atoms); ne_g = length(cl.e1)
+        na_g > max_atoms && (max_atoms = na_g)
+        ne_g > max_edges && (max_edges = ne_g)
         atom_off[g] = Int32(length(atoms))
-        atom_len[g] = Int32(length(cl.atoms))
+        atom_len[g] = Int32(na_g)
         append!(atoms, cl.atoms)
         append!(parent, cl.parent)
         append!(inv_mass, cl.inv_mass)
         edge_off[g] = Int32(length(e1))
-        edge_len[g] = Int32(length(cl.e1))
+        edge_len[g] = Int32(ne_g)
         append!(e1, cl.e1)
         append!(e2, cl.e2)
         append!(d_sq, cl.d_sq)
+        for e in 1:ne_g
+            push!(d_len, sqrt(cl.d_sq[e]))
+            push!(inv_wsum, inv(cl.inv_mass[Int(cl.e1[e])] + cl.inv_mass[Int(cl.e2[e])]))
+        end
     end
     na = length(atoms); ne = length(e1)
     ma = max(na, 1)
     return GeneralClusterData(
-        n, na, ne,
+        n, na, ne, max_atoms, max_edges, use_f64,
         CuArray(atom_off), CuArray(atom_len), CuArray(edge_off), CuArray(edge_len),
         CuArray(atoms), CuArray(parent), CuArray(inv_mass),
-        CuArray(e1), CuArray(e2), CuArray(d_sq),
+        CuArray(e1), CuArray(e2), CuArray(d_sq), CuArray(d_len), CuArray(inv_wsum),
+        CuArray(Float32.(inv_mass)), CuArray(Float32.(d_sq)),
+        CuArray(Float32.(d_len)), CuArray(Float32.(inv_wsum)),
         CUDA.zeros(Float64, ma), CUDA.zeros(Float64, ma), CUDA.zeros(Float64, ma),
         CUDA.zeros(Float64, ma), CUDA.zeros(Float64, ma), CUDA.zeros(Float64, ma),
         CUDA.zeros(Float64, ma), CUDA.zeros(Float64, ma), CUDA.zeros(Float64, ma),
@@ -184,7 +236,7 @@ function ConstraintClusterWorkspace(::Type{T}, constraints, masses::AbstractVect
         throw(ArgumentError("Invalid constraint tolerance/iteration limit"))
     stars, generals, pairs, max_dist = partition_constraints(constraints, masses)
     sdata = _build_star_data(stars)
-    gdata = _build_general_data(generals)
+    gdata = _build_general_data(generals, constraint_f64 || (T === Float64))
     n_clusters = sdata.n + gdata.n
     n_constraints = length(pairs)
     n_reduced = sum(s -> Int(s.k), stars; init=0) + sum(g -> length(g.atoms) - 1, generals; init=0)
