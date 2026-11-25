@@ -190,16 +190,39 @@ function _cluster_simple_sections(run,b::ClusterBackend;resume::Integer=0,fast::
     return sections,do_skip_pack
 end
 
+function _set_dual_flag_condition_kernel!(h1::UInt64,h2::UInt64,flags,idx::Int32)
+    v=UInt32((@inbounds flags[idx])!=zero(eltype(flags)))
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h1,v)
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h2,v)
+    return nothing
+end
+
+function _add_conditional_graph_deps!(parent::CUDA.CuGraph,handle,deps::Vector{NL.ConditionalCUDA.CUgraphNode})
+    CC_G=NL.ConditionalCUDA
+    params=Ref(CC_G.CUgraphNodeParams(ntuple(_->UInt8(0),256)))
+    node=Ref{CC_G.CUgraphNode}()
+    GC.@preserve params parent deps begin
+        p=Base.unsafe_convert(Ptr{CC_G.CUgraphNodeParams},params)
+        p.type=CC_G.CU_GRAPH_NODE_TYPE_CONDITIONAL
+        p.conditional=CC_G.CUDA_CONDITIONAL_NODE_PARAMS(handle,CC_G.CU_GRAPH_COND_TYPE_IF,
+            UInt32(1),C_NULL,Base.unsafe_convert(CC_G.CUcontext,parent.ctx))
+        CC_G.cuGraphAddNode_v2(node,parent,deps,C_NULL,length(deps),params)
+        body=unsafe_load(params[].conditional.phGraph_out)
+        return node[],body
+    end
+end
+
 # Unified cluster-step CUDA Graph DAG appender shared by `_append_cluster_step!`,
 # `_append_mc_energy_step!`, and `_append_crescale_virial_step!`.
 # Emits conditional build/prune nodes, concurrent WaterFastPath || (Solute+CC) drift/kick
-# branches, parallel mesh/side-bath/post-build-exception branches, and deferred inter-step
-# kick advancement.
+# branches, parallel mesh/side-bath/post-build-exception/hoisted-kcopy branches, and deferred
+# inter-step kick advancement.
 function _append_cluster_step_dag!(graph::CUDA.CuGraph,deps,run,sections,suffix,parallel,join,
                                    after::Int,side,exc_post;high::Bool,resume::Integer,
                                    event::Bool,fast::Bool,par_cc::Bool,cc,skip_drift::Bool,
                                    defer_kick::Bool,do_skip_pack::Bool,kick_energy::Bool,
-                                   early_mesh_ok::Bool,heun::Bool=false,keep::Bool=false)
+                                   early_mesh_ok::Bool,heun::Bool=false,keep::Bool=false,
+                                   kcopy_fn=nothing,kcopy_cond::Bool=false)
     CC_G=NL.ConditionalCUDA
     if parallel!==nothing && !engine_config().mesh_parallel
         mesh=parallel; pairs=suffix
@@ -210,6 +233,7 @@ function _append_cluster_step_dag!(graph::CUDA.CuGraph,deps,run,sections,suffix,
     firsts=Vector{Vector{CC_G.CUgraphNode}}()
     build_done=CC_G.CUgraphNode[]
     drift_done=CC_G.CUgraphNode[]
+    kcopy_handle=nothing
 
     for (si,(prefix,flags,idx,body)) in enumerate(sections)
         empty_p1=!event && fast && body===nothing && si==1 && resume==0
@@ -257,11 +281,24 @@ function _append_cluster_step_dag!(graph::CUDA.CuGraph,deps,run,sections,suffix,
         end
         handle=Ref{CC_G.CUgraphConditionalHandle}()
         CC_G.cuGraphConditionalHandleCreate(handle,graph,graph.ctx,UInt32(0),CC_G.CU_GRAPH_COND_ASSIGN_DEFAULT)
-        CUDA.@cuda launch=false NL._device_set_flag_condition_kernel!(handle[],flags,Int32(idx))
-        CUDA.synchronize()
-        before=NL.capture_graph() do
-            prefix()
-            CUDA.@cuda threads=1 blocks=1 NL._device_set_flag_condition_kernel!(handle[],flags,Int32(idx))
+        use_dual=si==after && kcopy_fn!==nothing && kcopy_cond && parallel!==nothing
+        if use_dual
+            kh=Ref{CC_G.CUgraphConditionalHandle}()
+            CC_G.cuGraphConditionalHandleCreate(kh,graph,graph.ctx,UInt32(0),CC_G.CU_GRAPH_COND_ASSIGN_DEFAULT)
+            CUDA.@cuda launch=false _set_dual_flag_condition_kernel!(handle[],kh[],flags,Int32(idx))
+            CUDA.synchronize()
+            before=NL.capture_graph() do
+                prefix()
+                CUDA.@cuda threads=1 blocks=1 _set_dual_flag_condition_kernel!(handle[],kh[],flags,Int32(idx))
+            end
+            kcopy_handle=kh[]
+        else
+            CUDA.@cuda launch=false NL._device_set_flag_condition_kernel!(handle[],flags,Int32(idx))
+            CUDA.synchronize()
+            before=NL.capture_graph() do
+                prefix()
+                CUDA.@cuda threads=1 blocks=1 NL._device_set_flag_condition_kernel!(handle[],flags,Int32(idx))
+            end
         end
         first=NL._add_child_graph!(graph,before,cur)
         push!(firsts,CC_G.CUgraphNode[first])
@@ -272,15 +309,27 @@ function _append_cluster_step_dag!(graph::CUDA.CuGraph,deps,run,sections,suffix,
     end
 
     suffix===nothing || (cur=CC_G.CUgraphNode[NL._add_child_graph!(graph,NL.capture_graph(suffix),cur)])
+    pnode_saved=nothing
     if parallel!==nothing
         early_mesh=early_mesh_ok && !isempty(drift_done)
         pdeps=early_mesh ? drift_done : (after>0 ? firsts[after] : CC_G.CUgraphNode[deps...])
         pnode=NL._add_child_graph!(graph,NL.capture_graph(parallel;high),pdeps)
+        pnode_saved=pnode
         if exc_post!==nothing
             edeps=CC_G.CUgraphNode[pnode,build_done...]
             push!(cur,NL._add_child_graph!(graph,NL.capture_graph(exc_post;high),edeps))
         else
             push!(cur,pnode)
+        end
+        if kcopy_fn!==nothing
+            kdeps=CC_G.CUgraphNode[pnode,build_done...]
+            if kcopy_handle!==nothing
+                knode,kbody=_add_conditional_graph_deps!(graph,kcopy_handle,kdeps)
+                NL._add_child_graph!(kbody,NL.capture_graph(kcopy_fn),CC_G.CUgraphNode[])
+                push!(cur,knode)
+            else
+                push!(cur,NL._add_child_graph!(graph,NL.capture_graph(kcopy_fn),kdeps))
+            end
         end
     end
     if side!==nothing
@@ -290,8 +339,8 @@ function _append_cluster_step_dag!(graph::CUDA.CuGraph,deps,run,sections,suffix,
     if join!==nothing
         if defer_kick && !kick_energy
             jpre=NL._add_child_graph!(graph,NL.capture_graph(join),cur)
-            # Advance DN_STEP concurrently with _scatter_kernel_ so the fused inter-step
-            # boundary kernel(s) observe exact step = t+1 with zero race and zero extra latency.
+            # Advance DN_STEP concurrently with join so fused inter-step boundary kernel(s)
+            # observe exact step = t+1 with zero race and zero extra latency.
             adv=NL._add_child_graph!(graph,NL.capture_graph(() -> NL.advance_device_neighbor_step!(run.neighbors)),cur)
             cur=CC_G.CUgraphNode[jpre,adv]
         elseif par_cc && !kick_energy
@@ -303,6 +352,17 @@ function _append_cluster_step_dag!(graph::CUDA.CuGraph,deps,run,sections,suffix,
             jnode=NL._add_child_graph!(graph,NL.capture_graph(join),cur)
             cur=CC_G.CUgraphNode[jnode]
         end
+    elseif defer_kick && !kick_energy
+        # Empty join (scatter fused into next step's BAOAB kernel, kcopy hoisted/skipped):
+        # advance DN_STEP concurrently with pairs (and mesh when no error-latching bonded terms).
+        has_err_bonded=any(f -> (f isa BondFeature && f.fene) || f isa BondedTermsFeature,run.features)
+        adv_deps=if has_err_bonded
+            pnode_saved!==nothing ? CC_G.CUgraphNode[pnode_saved,build_done...] : cur
+        else
+            !isempty(build_done) ? build_done : CC_G.CUgraphNode[deps...]
+        end
+        adv=NL._add_child_graph!(graph,NL.capture_graph(() -> NL.advance_device_neighbor_step!(run.neighbors)),adv_deps)
+        push!(cur,adv)
     end
     return cur
 end
@@ -313,18 +373,24 @@ end
 function _append_cluster_step!(graph::CUDA.CuGraph,deps,run,b;energy::Bool=false,resume::Integer=0,
                                event::Bool=false,virial::Bool=false,fast::Bool=false,
                                high::Bool=engine_config().mesh_priority,known::Symbol=:none,
-                               skip_drift::Bool=false,defer_kick::Bool=false,skip_pack::Bool=false)
+                               skip_drift::Bool=false,defer_kick::Bool=false,skip_pack::Bool=false,
+                               skip_scatter::Bool=false)
     par_cc=_rw_cc_parallel(run,event,resume)
     cc=par_cc ? _cc_feature(run) : nothing
     opts=StepCaptureOpts(energy,par_cc || skip_drift,(defer_kick || par_cc) && !energy)
-    sections,suffix,parallel,join,after,side,exc_post=cluster_step_parts(run,b;energy,resume,event,virial,fast,known,allow_exc_post=true,skip_pack,skip_drift,opts)
     heun=run.thermostat isa BrownianData && run.thermostat.midpoint
     keep=any(needs_neighbors,run.features)
+    early=_has_mesh(b) && _gather_sets(b)
+    hoist_kcopy=_has_mesh(b) && !fast && early && !heun && !keep && resume==0 && engine_config().mesh_parallel
+    sections,suffix,parallel,join,after,side,exc_post=cluster_step_parts(run,b;energy,resume,event,virial,fast,known,
+        allow_exc_post=true,skip_pack,skip_drift,skip_scatter,hoist_kcopy,opts)
     self_pack=!skip_drift && !skip_pack && rw_fast_path(run) && _can_fuse_posq(run,b) && _cc_feature(run)===nothing && !event && !heun && !keep && resume==0 && known!==:build
     do_skip_pack=skip_pack || self_pack
+    kcopy_fn=hoist_kcopy ? (() -> _kcopy_mesh_order_perm!(b,true)) : nothing
     return _append_cluster_step_dag!(graph,deps,run,sections,suffix,parallel,join,after,side,exc_post;
         high,resume,event,fast,par_cc,cc,skip_drift,defer_kick,do_skip_pack,
-        kick_energy=energy,early_mesh_ok=!event && !heun && !keep && resume==0,heun,keep)
+        kick_energy=energy,early_mesh_ok=!event && !heun && !keep && resume==0,heun,keep,
+        kcopy_fn,kcopy_cond=known!==:build)
 end
 
 function cluster_step_graph(run,b;energy::Bool=false,resume::Integer=0,event::Bool=false,virial::Bool=false,

@@ -87,7 +87,9 @@ function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=e
     isempty(kinds) && throw(ArgumentError("Batch must contain at least one step"))
     compile_integration!(run)
     @cuda launch=false NL._device_neighbor_advance_kernel!(run.neighbors.state)
-    _compile_batch_fused!(run)
+    scatter_mode_pre=(run.cluster!==nothing && length(kinds)>=2 && _baoab_interstep_fusable(run)) ?
+        _cluster_scatter_fuse_mode(run,run.cluster) : 0
+    _compile_batch_fused!(run,scatter_mode_pre)
     has_mc=any(_is_mc_batch_kind,kinds)
     has_virial=any(_is_virial_batch_kind,kinds)
     has_event=any(_is_event_batch_kind,kinds)
@@ -126,32 +128,36 @@ function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=e
         cc=use_fused ? _cc_feature(run) : nothing
         use_cc_high=has_rw && cc!==nothing
         fuse_posq_ok=_can_fuse_posq(run,b)
+        scatter_mode=use_fused ? _cluster_scatter_fuse_mode(run,b) : 0
         CC_G=NL.ConditionalCUDA
+        prev_scatter=0
         for (step_i,kind) in enumerate(kinds)
             is_mc=_is_mc_batch_kind(kind)
             is_vir=_is_virial_batch_kind(kind)
             is_ev=_is_event_batch_kind(kind)
             prev_mc=step_i>1 && _is_mc_batch_kind(kinds[step_i-1])
             fuse_in=use_fused && step_i>1 && !prev_mc
+            scatter_in=fuse_in ? prev_scatter : 0
             fast,known=_batch_kind_schedule(kind)
             pack_in=fuse_in && fuse_posq_ok && !is_ev && !is_mc && known!==:build
             if fuse_in
                 if has_rw && cc!==nothing
-                    nw=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_rw_baoab_fused_step!(run;solute=false,pack_posq=pack_in)),deps)
-                    ns=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_cc_baoab_fused_step!(run,cc;pack_posq=pack_in);high=true),deps)
+                    nw=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_rw_baoab_fused_step!(run;solute=false,pack_posq=pack_in,scatter=scatter_in)),deps)
+                    ns=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_cc_baoab_fused_step!(run,cc;pack_posq=pack_in,scatter=scatter_in);high=true),deps)
                     deps=CC_G.CUgraphNode[nw,ns]
                 elseif has_rw
-                    nw=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_rw_baoab_fused_step!(run;solute=true,pack_posq=pack_in)),deps)
+                    nw=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_rw_baoab_fused_step!(run;solute=true,pack_posq=pack_in,scatter=scatter_in)),deps)
                     deps=CC_G.CUgraphNode[nw]
                 elseif cc!==nothing
-                    ns=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_cc_baoab_fused_step!(run,cc;pack_posq=pack_in)),deps)
+                    ns=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_cc_baoab_fused_step!(run,cc;pack_posq=pack_in,scatter=scatter_in)),deps)
                     deps=CC_G.CUgraphNode[ns]
                 else
-                    nd=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_dry_baoab_fused_step!(run;pack_posq=pack_in)),deps)
+                    nd=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_dry_baoab_fused_step!(run;pack_posq=pack_in,scatter=scatter_in)),deps)
                     deps=CC_G.CUgraphNode[nd]
                 end
             end
             defer=use_fused && step_i<K && !is_mc
+            skip_sc_out=defer && scatter_mode!=0 && !is_vir && !is_ev
             if is_mc
                 deps=_append_mc_energy_step!(graph,deps,run,b;resume=0,fast,known,high,skip_drift=fuse_in)
                 deps=_append_mc_fast_body!(graph,deps,run,b.barostat::DeviceMonteCarloBarostat;high)
@@ -169,8 +175,9 @@ function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=e
                 (kind===:fast || kind===:prune || kind===:build || kind===:plain) ||
                     throw(ArgumentError("Unknown cluster batch step kind: $kind"))
                 deps=_append_cluster_step!(graph,deps,run,b;energy=false,resume=0,event=false,virial=false,fast,high,known,
-                    skip_drift=fuse_in,defer_kick=defer,skip_pack=pack_in)
+                    skip_drift=fuse_in,defer_kick=defer,skip_pack=pack_in,skip_scatter=skip_sc_out)
             end
+            prev_scatter=skip_sc_out ? scatter_mode : 0
         end
     else
         for kind in kinds

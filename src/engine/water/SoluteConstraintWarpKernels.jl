@@ -133,7 +133,7 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
     d1_sq=CUDA.Const(dsqs[1]); d2_sq=CUDA.Const(dsqs[2]); d3_sq=CUDA.Const(dsqs[3])
     inv_mc=CUDA.Const(invm[1]); inv_mh1=CUDA.Const(invm[2]); inv_mh2=CUDA.Const(invm[3]); inv_mh3=CUDA.Const(invm[4])
     rx,ry,rz=r; vx,vy,vz=v
-    fx_c=CUDA.Const(f[1]); fy_c=CUDA.Const(f[2]); fz_c=CUDA.Const(f[3])
+    f_ro=_rw_force_ro(f)
     free_ids_c=CUDA.Const(free_ids); free_im_c=CUDA.Const(free_imass); im_c=CUDA.Const(im_arr)
     tol,maxiter,dtT,_,_,inv_dt=ctrl
     gamma,noise,_,_,cT_arr,rrT_arr,dq,dU,tags,seed=lcfg_cc
@@ -172,7 +172,7 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
                 im_my=PER_MASS ? im_c[j] : scalar_im
                 rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
                 vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
-                fx_j=fx_c[j]; fy_j=fy_c[j]; fz_j=fz_c[j]
+                fx_j,fy_j,fz_j=_rw_load_force!(Float32,f_ro,j,Val(false))
             end
             ocx=CUDA.shfl_sync(0xffffffff,rx_j,L0); ocy=CUDA.shfl_sync(0xffffffff,ry_j,L0); ocz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
             wc=CUDA.shfl_sync(0xffffffff,w_my,L0)
@@ -247,7 +247,7 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
                 im_my=PER_MASS ? im_c[j] : scalar_im
                 rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
                 vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
-                fx_j=fx_c[j]; fy_j=fy_c[j]; fz_j=fz_c[j]
+                fx_j,fy_j,fz_j=_rw_load_force!(Float32,f_ro,j,Val(false))
             end
             ocx=CUDA.shfl_sync(0xffffffff,rx_j,L0); ocy=CUDA.shfl_sync(0xffffffff,ry_j,L0); ocz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
             wc=CUDA.shfl_sync(0xffffffff,w_my,L0)
@@ -359,7 +359,7 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
                 im_my=PER_MASS ? im_c[j] : scalar_im
                 rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
                 vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
-                fx_j=fx_c[j]; fy_j=fy_c[j]; fz_j=fz_c[j]
+                fx_j,fy_j,fz_j=_rw_load_force!(Float32,f_ro,j,Val(false))
             end
             ocx=CUDA.shfl_sync(0xffffffff,rx_j,L0); ocy=CUDA.shfl_sync(0xffffffff,ry_j,L0); ocz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
             wc=CUDA.shfl_sync(0xffffffff,w_my,L0)
@@ -463,7 +463,7 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
                 imj=free_im_c[idx]
                 ci=hT*imj
                 rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
-                fx_j=fx_c[j]; fy_j=fy_c[j]; fz_j=fz_c[j]
+                fx_j,fy_j,fz_j=_rw_load_force!(Float32,f_ro,j,Val(false))
                 ux=fma(ci,fx_j,vx[j]); uy=fma(ci,fy_j,vy[j]); uz=fma(ci,fz_j,vz[j])
                 du_b2=TRACK ? fma(ux,fx_j,fma(uy,fy_j,uz*fz_j)) : 0.0f0
                 v1x=fma(ci,fx_j,ux); v1y=fma(ci,fy_j,uy); v1z=fma(ci,fz_j,uz)

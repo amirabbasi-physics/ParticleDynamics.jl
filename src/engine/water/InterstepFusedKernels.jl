@@ -11,7 +11,7 @@ function _rw_baoab_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_
                                            ::Val{UNWRAP},::Val{FIXED},::Val{SOLUTE},::Val{TRACK},::Val{UNIF_BATH},
                                            ::Val{PACK_POSQ},::Val{CHARGED}) where {UNWRAP,FIXED,SOLUTE,TRACK,UNIF_BATH,PACK_POSQ,CHARGED}
     rx,ry,rz=r; vx,vy,vz=v
-    fx_c=CUDA.Const(f[1]); fy_c=CUDA.Const(f[2]); fz_c=CUDA.Const(f[3])
+    f_ro=_rw_force_ro(f)
     atoms_c=CUDA.Const(atoms); sids_c=CUDA.Const(solute_ids); sim_c=CUDA.Const(solute_imass)
     sc_df,_,_,_,dtT,inv_dt_f32=dfcfg
     gamma,noise,_,_,cT_arr,rrT_arr,wdf,dq,dU,tags,seed=lcfg
@@ -42,7 +42,7 @@ function _rw_baoab_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_
                 j=sub==Int32(0) ? ids[1] : (sub==Int32(1) ? ids[2] : ids[3])
                 rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
                 vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
-                fx_j=fx_c[j]; fy_j=fy_c[j]; fz_j=fz_c[j]
+                fx_j,fy_j,fz_j=_rw_load_force!(Float32,f_ro,j,Val(false))
             end
             ox=CUDA.shfl_sync(0xffffffff,rx_j,L0)
             oy=CUDA.shfl_sync(0xffffffff,ry_j,L0)
@@ -128,7 +128,8 @@ function _rw_baoab_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_
                 hT=dtT*0.5f0
                 ci=hT*imj
                 oldT=CC.SVector{3,Float32}(rx[j],ry[j],rz[j])
-                f0T=CC.SVector{3,Float32}(fx_c[j],fy_c[j],fz_c[j])
+                fx_j,fy_j,fz_j=_rw_load_force!(Float32,f_ro,j,Val(false))
+                f0T=CC.SVector{3,Float32}(fx_j,fy_j,fz_j)
                 uT=CC.SVector{3,Float32}(muladd(ci,f0T[1],vx[j]),muladd(ci,f0T[2],vy[j]),muladd(ci,f0T[3],vz[j]))
                 du_b2=TRACK ? _fp_dot3(uT,f0T) : 0.0f0
                 v2T,trialT,du_b1,dq_j=_rw_baoab_atom_T(oldT,uT,f0T,imj,
@@ -181,7 +182,7 @@ end
 function _rw_baoab_fused_step_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,v,f,unwrap,geom,wcfg,lcfg,
                                       flags,ref0,pref0,tb2::T,tp2::T,
                                       ::Val{UNWRAP},::Val{FIXED},::Val{F64},::Val{SOLUTE},::Val{UNIFORM},::Val{TRACK}) where {T,UNWRAP,FIXED,F64,SOLUTE,UNIFORM,TRACK}
-    rx,ry,rz=r; vx,vy,vz=v; fx,fy,fz=f
+    rx,ry,rz=r; vx,vy,vz=v; f_ro=_rw_force_ro(f)
     lengths2,lengths2_f64,sc,tol,maxiter,dt,dt64,inv_dt64=wcfg
     gamma,noise,c64_arr,rr64_arr,cT_arr,rrT_arr,wc,dq,dU,tags,seed=lcfg
     rx0,ry0,rz0=ref0; px0,py0,pz0=pref0
@@ -206,7 +207,7 @@ function _rw_baoab_fused_step_kernel!(state,atoms,weights,status,solute_ids,solu
         @inbounds begin
             ids=atoms[w]; im=weights[w]
             raw=RWC._load_water(rx,ry,rz,ids)
-            v0=RWC._load_water(vx,vy,vz,ids); f0=RWC._load_water(fx,fy,fz,ids)
+            v0=RWC._load_water(vx,vy,vz,ids); f0=_rw_load_water_force!(T,f_ro,ids)
             step=state[NL.DN_STEP]%UInt64
             j1,j2,j3=ids[1],ids[2],ids[3]
             if F64
@@ -352,7 +353,8 @@ function _rw_baoab_fused_step_kernel!(state,atoms,weights,status,solute_ids,solu
                 imj=Float64(solute_imass[idx])
                 h64=0.5*dt64
                 old64=RWC.SVector{3,Float64}(Float64(rx[j]),Float64(ry[j]),Float64(rz[j]))
-                f0T=RWC.SVector{3,T}(fx[j],fy[j],fz[j])
+                fxj,fyj,fzj=_rw_load_force!(T,f_ro,Int32(j),Val(false))
+                f0T=RWC.SVector{3,T}(fxj,fyj,fzj)
                 f0_64=RWC._sv64(f0T)
                 u1=T(Float64(vx[j])+(h64*imj)*f0_64[1])
                 u2=T(Float64(vy[j])+(h64*imj)*f0_64[2])
@@ -380,7 +382,8 @@ function _rw_baoab_fused_step_kernel!(state,atoms,weights,status,solute_ids,solu
                 imj=solute_imass[idx]
                 hT=dt*T(0.5); inv_dtT=T(inv_dt64)
                 oldT=RWC.SVector{3,T}(rx[j],ry[j],rz[j])
-                f0T=RWC.SVector{3,T}(fx[j],fy[j],fz[j])
+                fxj,fyj,fzj=_rw_load_force!(T,f_ro,Int32(j),Val(false))
+                f0T=RWC.SVector{3,T}(fxj,fyj,fzj)
                 ci=hT*imj
                 uT=RWC.SVector{3,T}(muladd(ci,f0T[1],vx[j]),muladd(ci,f0T[2],vy[j]),muladd(ci,f0T[3],vz[j]))
                 du_b2=TRACK ? RWC._dot3(uT,f0T) : zero(T)
@@ -459,7 +462,7 @@ function _dry_baoab_fused_step_kernel!(state,im_arr,scalar_im::T,r,v,f,unwrap,ge
                                        tb2::T,tp2::T,::Val{PER_MASS},::Val{UNWRAP},::Val{FIXED},
                                        ::Val{TRACK},::Val{PACK_POSQ},::Val{CHARGED}) where {T,PER_MASS,UNWRAP,FIXED,TRACK,PACK_POSQ,CHARGED}
     rx,ry,rz=r; vx,vy,vz=v
-    fx_c=CUDA.Const(f[1]); fy_c=CUDA.Const(f[2]); fz_c=CUDA.Const(f[3])
+    f_ro=_rw_force_ro(f)
     im_c=CUDA.Const(im_arr)
     gamma,noise,_,_,cT_arr,rrT_arr,dq,dU,tags,seed=lcfg_cc
     gamma_c=CUDA.Const(gamma); noise_c=CUDA.Const(noise); cT_c=CUDA.Const(cT_arr); rrT_c=CUDA.Const(rrT_arr)
@@ -477,7 +480,7 @@ function _dry_baoab_fused_step_kernel!(state,im_arr,scalar_im::T,r,v,f,unwrap,ge
             imj=PER_MASS ? im_c[j] : scalar_im
             ci=hT*imj
             rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
-            fx_j=fx_c[j]; fy_j=fy_c[j]; fz_j=fz_c[j]
+            fx_j,fy_j,fz_j=_rw_load_force!(T,f_ro,j,Val(false))
             ux=fma(ci,fx_j,vx[j]); uy=fma(ci,fy_j,vy[j]); uz=fma(ci,fz_j,vz[j])
             du_b2=TRACK ? fma(ux,fx_j,fma(uy,fy_j,uz*fz_j)) : zero(T)
             v1x=fma(ci,fx_j,ux); v1y=fma(ci,fy_j,uy); v1z=fma(ci,fz_j,uz)
@@ -525,7 +528,7 @@ end
 function _cc_general_kick_save_kernel!(g_atoms,g_refs,im_arr,scalar_im::T,r,v,f,dtT::T,dU,
                                        ::Val{SOL_F64},::Val{PER_MASS},::Val{TRACK}) where {T,SOL_F64,PER_MASS,TRACK}
     rx,ry,rz=r; vx,vy,vz=v
-    fx_c=CUDA.Const(f[1]); fy_c=CUDA.Const(f[2]); fz_c=CUDA.Const(f[3])
+    f_rw=_rw_force_rw(f)
     ref_x,ref_y,ref_z=g_refs
     idx=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
     idx>length(g_atoms)%Int32 && return nothing
@@ -533,7 +536,7 @@ function _cc_general_kick_save_kernel!(g_atoms,g_refs,im_arr,scalar_im::T,r,v,f,
         j=g_atoms[idx]
         ref_x[idx]=Float64(rx[j]); ref_y[idx]=Float64(ry[j]); ref_z[idx]=Float64(rz[j])
         imj=PER_MASS ? CUDA.Const(im_arr)[j] : scalar_im
-        fxj=fx_c[j]; fyj=fy_c[j]; fzj=fz_c[j]
+        fxj,fyj,fzj=_rw_load_force!(T,f_rw,j,Val(true))
         if SOL_F64
             im64=Float64(imj); h64=0.5*Float64(dtT)
             u1=T(Float64(vx[j])+(h64*im64)*Float64(fxj))

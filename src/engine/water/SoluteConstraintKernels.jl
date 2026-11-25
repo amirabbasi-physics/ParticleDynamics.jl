@@ -180,10 +180,10 @@ end
 @inline _cc_solute_im(im_arr,scalar_im::T,j::Int32,::Val{PER_MASS}) where {T,PER_MASS}=
     PER_MASS ? (@inbounds im_arr[j]) : scalar_im
 
-@inline function _cc_b2_kick(::Type{P},vx,vy,vz,fx,fy,fz,imj::T,dtT::T,h64::Float64,j::Int32,
+@inline function _cc_b2_kick(::Type{P},vx,vy,vz,f_rw,imj::T,dtT::T,h64::Float64,j::Int32,
                              ::Val{SOL_F64},::Val{TRACK}) where {P,T,SOL_F64,TRACK}
     @inbounds begin
-        fxj=fx[j]; fyj=fy[j]; fzj=fz[j]
+        fxj,fyj,fzj=_rw_load_force!(T,f_rw,j,Val(true))
         if SOL_F64
             im64=Float64(imj)
             u1=T(Float64(vx[j])+(h64*im64)*Float64(fxj))
@@ -291,7 +291,7 @@ function _cc_baoab_fused_step_kernel!(state,topo,dsqs,invm,status,free_ids,free_
     c_idx,h1,h2,h3,_,k_bonds=topo
     d1_sq,d2_sq,d3_sq,_=dsqs
     inv_mc,inv_mh1,inv_mh2,inv_mh3,_=invm
-    rx,ry,rz=r; vx,vy,vz=v; fx,fy,fz=f
+    rx,ry,rz=r; vx,vy,vz=v; fx=f[1]; fy=f[2]; fz=f[3]; f_rw=_rw_force_rw(f)
     tol,maxiter,dtT,dt64,inv_dt64,inv_dtP=ctrl
     gamma,noise,c64_arr,rr64_arr,cT_arr,rrT_arr,dq,dU,tags,seed=lcfg_cc
     P=F64 ? Float64 : T
@@ -327,7 +327,7 @@ function _cc_baoab_fused_step_kernel!(state,topo,dsqs,invm,status,free_ids,free_
             step=state[NL.DN_STEP]%UInt64
             rcT=CC.SVector{3,T}(rx[ic],ry[ic],rz[ic])
             oc=CC.SVector{3,P}(P(rcT[1]),P(rcT[2]),P(rcT[3]))
-            uc0,duc_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,imc,dtT,h64,ic,Val(SOL_F64),Val(TRACK))
+            uc0,duc_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,imc,dtT,h64,ic,Val(SOL_F64),Val(TRACK))
             z3P=CC.SVector{3,P}(zero(P),zero(P),zero(P))
             if k==Int32(1)
                 j1=h1[i]; w1=P(inv_mh1[i])
@@ -336,7 +336,7 @@ function _cc_baoab_fused_step_kernel!(state,topo,dsqs,invm,status,free_ids,free_
                 r1P=CC.SVector{3,P}(P(r1T[1]),P(r1T[2]),P(r1T[3]))
                 d1=CC._mic3_inv(oc-r1P,LP,invLP)
                 oh1=CC._mic3_inv(r1P-oc,LP,invLP)
-                u10,du1_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im1,dtT,h64,j1,Val(SOL_F64),Val(TRACK))
+                u10,du1_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,Val(SOL_F64),Val(TRACK))
                 uc,u1,ok_r=CC.rattle_star1(d1,uc0,u10,wc,w1)
                 if !ok_r
                     status[i]=Int32(2); _rw_latch!(state)
@@ -364,8 +364,8 @@ function _cc_baoab_fused_step_kernel!(state,topo,dsqs,invm,status,free_ids,free_
                 r2T=CC.SVector{3,T}(rx[j2],ry[j2],rz[j2]); r2P=CC.SVector{3,P}(P(r2T[1]),P(r2T[2]),P(r2T[3]))
                 d1=CC._mic3_inv(oc-r1P,LP,invLP); d2=CC._mic3_inv(oc-r2P,LP,invLP)
                 oh1=CC._mic3_inv(r1P-oc,LP,invLP); oh2=CC._mic3_inv(r2P-oc,LP,invLP)
-                u10,du1_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im1,dtT,h64,j1,Val(SOL_F64),Val(TRACK))
-                u20,du2_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im2,dtT,h64,j2,Val(SOL_F64),Val(TRACK))
+                u10,du1_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,Val(SOL_F64),Val(TRACK))
+                u20,du2_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im2,dtT,h64,j2,Val(SOL_F64),Val(TRACK))
                 uc,u1,u2,ok_r=CC.rattle_star2(d1,d2,uc0,u10,u20,wc,w1,w2)
                 if !ok_r
                     status[i]=Int32(2); _rw_latch!(state)
@@ -400,9 +400,9 @@ function _cc_baoab_fused_step_kernel!(state,topo,dsqs,invm,status,free_ids,free_
                 r3T=CC.SVector{3,T}(rx[j3],ry[j3],rz[j3]); r3P=CC.SVector{3,P}(P(r3T[1]),P(r3T[2]),P(r3T[3]))
                 d1=CC._mic3_inv(oc-r1P,LP,invLP); d2=CC._mic3_inv(oc-r2P,LP,invLP); d3=CC._mic3_inv(oc-r3P,LP,invLP)
                 oh1=CC._mic3_inv(r1P-oc,LP,invLP); oh2=CC._mic3_inv(r2P-oc,LP,invLP); oh3=CC._mic3_inv(r3P-oc,LP,invLP)
-                u10,du1_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im1,dtT,h64,j1,Val(SOL_F64),Val(TRACK))
-                u20,du2_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im2,dtT,h64,j2,Val(SOL_F64),Val(TRACK))
-                u30,du3_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im3,dtT,h64,j3,Val(SOL_F64),Val(TRACK))
+                u10,du1_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,Val(SOL_F64),Val(TRACK))
+                u20,du2_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im2,dtT,h64,j2,Val(SOL_F64),Val(TRACK))
+                u30,du3_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im3,dtT,h64,j3,Val(SOL_F64),Val(TRACK))
                 uc,u1,u2,u3,ok_r=CC.rattle_star3(d1,d2,d3,uc0,u10,u20,u30,wc,w1,w2,w3)
                 if !ok_r
                     status[i]=Int32(2); _rw_latch!(state)
@@ -440,7 +440,8 @@ function _cc_baoab_fused_step_kernel!(state,topo,dsqs,invm,status,free_ids,free_
                 j=free_ids[idx]
                 imj=free_imass[idx]
                 step=state[NL.DN_STEP]%UInt64
-                fT=CC.SVector{3,T}(fx[j],fy[j],fz[j])
+                fxj,fyj,fzj=_rw_load_force!(T,f_rw,j,Val(false))
+                fT=CC.SVector{3,T}(fxj,fyj,fzj)
                 r_oldT=CC.SVector{3,T}(rx[j],ry[j],rz[j])
                 if SOL_F64
                     im64=Float64(imj)
@@ -525,7 +526,7 @@ function _cc_baoab_fused_star4_kernel!(state,topo,dsqs,invm,status,im_arr,scalar
     c_idx,h1,h2,h3,h4,_=topo
     d1_sq,d2_sq,d3_sq,d4_sq=dsqs
     inv_mc,inv_mh1,inv_mh2,inv_mh3,inv_mh4=invm
-    rx,ry,rz=r; vx,vy,vz=v; fx,fy,fz=f
+    rx,ry,rz=r; vx,vy,vz=v; fx=f[1]; fy=f[2]; fz=f[3]; f_rw=_rw_force_rw(f)
     tol,maxiter,dtT,dt64,inv_dt64,inv_dtP=ctrl
     P=F64 ? Float64 : T
     h64=0.5*dt64
@@ -572,11 +573,11 @@ function _cc_baoab_fused_star4_kernel!(state,topo,dsqs,invm,status,im_arr,scalar
             d3=CC._mic3_inv(oc-r3P,LP,invLP); d4=CC._mic3_inv(oc-r4P,LP,invLP)
             oh1=CC._mic3_inv(r1P-oc,LP,invLP); oh2=CC._mic3_inv(r2P-oc,LP,invLP)
             oh3=CC._mic3_inv(r3P-oc,LP,invLP); oh4=CC._mic3_inv(r4P-oc,LP,invLP)
-            uc0,duc_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,imc,dtT,h64,ic,Val(SOL_F64),Val(TRACK))
-            u10,du1_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im1,dtT,h64,j1,Val(SOL_F64),Val(TRACK))
-            u20,du2_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im2,dtT,h64,j2,Val(SOL_F64),Val(TRACK))
-            u30,du3_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im3,dtT,h64,j3,Val(SOL_F64),Val(TRACK))
-            u40,du4_b2=_cc_b2_kick(P,vx,vy,vz,fx,fy,fz,im4,dtT,h64,j4,Val(SOL_F64),Val(TRACK))
+            uc0,duc_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,imc,dtT,h64,ic,Val(SOL_F64),Val(TRACK))
+            u10,du1_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,Val(SOL_F64),Val(TRACK))
+            u20,du2_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im2,dtT,h64,j2,Val(SOL_F64),Val(TRACK))
+            u30,du3_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im3,dtT,h64,j3,Val(SOL_F64),Val(TRACK))
+            u40,du4_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im4,dtT,h64,j4,Val(SOL_F64),Val(TRACK))
             uc,u1,u2,u3,u4,ok_r=CC.rattle_star4(d1,d2,d3,d4,uc0,u10,u20,u30,u40,wc,w1,w2,w3,w4)
             z3P=CC.SVector{3,P}(zero(P),zero(P),zero(P))
             if !ok_r
