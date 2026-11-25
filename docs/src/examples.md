@@ -57,6 +57,12 @@ than interpreting kinetic temperature as an inertial bath temperature.
 
 [Read the Brownian script](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/examples/3D_BD.jl).
 
+### Virials and GSD read-back in 2D
+
+For per-particle virial output in GSD frames and host read-back via
+[`read_gsd_frame!`](@ref), see
+[`2D_example_virial.jl`](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/examples/2D_example_virial.jl).
+
 ## Polymers
 
 Start with bonded chains in 2D, then move to a 3D melt:
@@ -66,8 +72,8 @@ julia --project examples/2D_polymer_bonded.jl
 julia --project examples/3D_polymer_melt.jl
 ```
 
-These examples show how to supply connectivity through `Topology` and combine
-bonded and nonbonded forces. Read the
+These examples show how to supply connectivity through [`Topology`](@ref) and
+combine bonded and nonbonded forces. Read the
 [bonded-interaction guide](manual/bonded_minimization_npt.md) before changing
 bond parameters or the timestep.
 
@@ -124,11 +130,13 @@ rescaling, use
 
 ## Machine-learned potentials
 
-The repository also contains separate MACE and Orb integrations with their own
-environments and model requirements:
+The repository includes MACE and Orb external-potential integrations with their
+own environments and model requirements:
 
 - [MACE examples and setup](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/examples/mace/README.md): silicon melt/quench and water structure.
 - [Orb examples and setup](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/examples/orb/README.md): benzene lattice energy and molecular dynamics.
 
 Follow those setup instructions before running the scripts; they require
-additional dependencies beyond the core package.
+additional dependencies beyond the core package. To build a native-Julia GPU
+MLIP or additive external field captured directly inside CUDA graphs, see the
+[`AbstractExternalPotential` guide](manual/forces.md#External-potentials-and-GPU-MLIPs).

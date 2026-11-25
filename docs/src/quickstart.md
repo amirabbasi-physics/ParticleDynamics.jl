@@ -6,8 +6,16 @@ The script uses reduced units with particle mass and diameter equal to one.
 
 ## Before you start
 
-These development docs describe version 0.7.0. Use a repository checkout so
-this guide and the installed API match:
+These documentation pages describe **v1.0.0**. Install `ParticleDynamics` in a
+Julia 1.11+ environment with a working NVIDIA GPU:
+
+```julia
+using Pkg
+Pkg.add("ParticleDynamics")
+```
+
+If you are running scripts from a repository checkout instead, instantiate the
+project environment first:
 
 ```sh
 git clone https://github.com/amirabbasi-physics/ParticleDynamics.jl.git
@@ -15,20 +23,17 @@ cd ParticleDynamics.jl
 julia --project -e 'using Pkg; Pkg.instantiate()'
 ```
 
-From that directory, check that Julia can use your NVIDIA GPU:
+Check that Julia can access your NVIDIA GPU:
 
 ```sh
 julia --project -e 'using CUDA; CUDA.functional() || error("A working CUDA installation is required")'
 ```
 
-For a registered release, use `Pkg.add("ParticleDynamics")` and documentation
-that matches that version.
-
 ## Run a small fluid
 
-Save the following as `first_simulation.jl` in the checkout and run
-`julia --project first_simulation.jl`. The first run includes compilation;
-later runs in the same Julia session are faster.
+Save the following as `first_simulation.jl` and run `julia --project first_simulation.jl`.
+The first run includes Julia and CUDA kernel compilation; later runs in the same
+Julia session are much faster.
 
 ```julia
 using ParticleDynamics
@@ -96,17 +101,17 @@ The script writes two files in your working directory:
 | `traj.gsd` | Particle configurations every 200 steps | Motion in the periodic box; open the trajectory with a GSD-compatible viewer |
 
 The warmup uses a smaller timestep, then production uses the integrator's
-configured timestep. `reset_observables!` starts fresh measurement intervals;
-`reset_step!` restarts step numbering. Writers keep the same output session
-across the stages, so the files also contain the warmup records.
+configured timestep. [`reset_observables!`](@ref) starts fresh measurement
+intervals; [`reset_step!`](@ref) restarts step numbering. Writers keep the same
+output session across the stages, so the files also contain the warmup records.
 
 This short run checks the workflow. Increase the equilibration and production
 lengths before drawing physical conclusions.
 
 ## NVE production after equilibration
 
-Pure NVE on the workflow API is expressed as `ConstantVolume(group)` with no
-thermostat. A common pattern is to equilibrate with a thermostat, then swap the
+Pure NVE on the workflow API is expressed as [`ConstantVolume`](@ref)`(group)` with
+no thermostat. A common pattern is to equilibrate with a thermostat, then swap the
 integrator and re-prepare before production:
 
 ```julia
@@ -136,7 +141,7 @@ run!(sim, Stage(:production, steps=20_000))
 ```
 
 `examples/3D_LJ_NVE.jl` is stricter than this pattern: it runs pure NVE from
-step 0 and sets the initial velocities explicitly on the `ParticleSystem`.
+step 0 and sets the initial velocities explicitly on the [`ParticleSystem`](@ref).
 
 ## Groups apply methods and observables
 
@@ -166,9 +171,9 @@ Integrator(
 
 Writers own file management and run on schedules:
 
-- `Every(n)`
-- `AtSteps([0, 100, 1_000])`
-- `Between(first, last; every=...)`
+- [`Every`](@ref)`(n)`
+- [`AtSteps`](@ref)`([0, 100, 1_000])`
+- [`Between`](@ref)`(first, last; every=...)`
 
 Choose a schedule for each writer; file opening, sampling and closing are handled
 by the simulation. See [trajectories and tables](manual/io.md).
@@ -176,18 +181,22 @@ by the simulation. See [trajectories and tables](manual/io.md).
 ## Try another system
 
 Explore [runnable examples](examples.md) for a 3D fluid, bonded polymers,
-active particles and two-temperature mixtures. The
-[workflow reference](manual/workflow.md) lists the available objects and arguments.
+active particles and two-temperature mixtures. Read the
+[workflow overview](manual/workflow.md) or browse the
+[API reference](reference/workflow_api.md) for full constructor arguments.
 
 ## Current limitations
 
 - CUDA is the only backend; a CUDA-capable NVIDIA GPU is required.
-- Bonded terms cover bonds, angles, dihedrals and impropers. CMAP terms and
-  general holonomic constraints beyond rigid three-site water are not
-  implemented.
-- Long-range electrostatics covers 3D orthorhombic periodic boxes with
-  tin-foil boundary conditions on a single GPU. Slab, triclinic and multi-GPU
-  electrostatics are not implemented.
-- Barostats are isotropic and 3D, see
-  [Bonded Terms, Minimization and NPT](manual/bonded_minimization_npt.md) for the
-  supported integrator combinations.
+- Bonded terms cover bonds, angles, dihedrals and impropers; holonomic constraints
+  cover rigid three-site water ([`RigidWaterConstraint`](@ref)) and solute/general
+  distance constraints ([`ConstraintClusterSpec`](@ref), [`HBondConstraints`](@ref)).
+  CMAP torsions are not implemented.
+- Long-range electrostatics and lattice dispersion cover 3D orthorhombic periodic
+  boxes with tin-foil boundary conditions on a single GPU. Slab, triclinic and
+  multi-GPU electrostatics are not implemented.
+- Barostats support 3D periodic systems with isotropic
+  [`StochasticCellRescaling`](@ref) and `:isotropic`, `:semiisotropic`, or `:z`
+  [`MonteCarloBarostat`](@ref) (atom or molecular scaling); see
+  [Bonds, minimization and pressure](manual/bonded_minimization_npt.md) for
+  details and supported integrator combinations.
