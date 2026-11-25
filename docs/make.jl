@@ -41,6 +41,13 @@ makedocs(
             "Constraints, Minimization & Barostats" => "reference/constraints_and_barostats.md",
             "I/O & Initial Configurations" => "reference/io_and_init.md",
         ],
+        "Developer Guide" => [
+            "Architecture" => "developer/architecture.md",
+            "Where to Touch" => "developer/where_to_touch.md",
+            "CUDA Hygiene" => "developer/cuda_hygiene.md",
+            "Testing & Benchmarking" => "developer/testing_and_benchmarking.md",
+            "2D Parity Roadmap" => "developer/2d_roadmap.md",
+        ],
     ],
 )
 
