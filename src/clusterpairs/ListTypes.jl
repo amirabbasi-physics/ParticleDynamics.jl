@@ -211,6 +211,7 @@ function setup!(L::ClusterPairList{T}, box::NTuple{3,<:Real}, rlist::Real, npmax
     L.perm = CUDA.zeros(Int32, nslot)
     L.xs = CuVector{T}(undef, nslot); L.ys = similar(L.xs); L.zs = similar(L.xs); L.qs = similar(L.xs)
     L.posq = CuVector{NTuple{4,T}}(undef, T === Float32 ? nslot : 1)
+    fill!(L.posq, (T(NaN), T(NaN), T(NaN), zero(T)))
     L.ts = CuVector{Int32}(undef, nslot); L.s6 = similar(L.xs); L.s12 = similar(L.xs)
     NC = CLUSTER * NSmax
     L.bcx = CuVector{T}(undef, NC); L.bcy = similar(L.bcx); L.bcz = similar(L.bcx)

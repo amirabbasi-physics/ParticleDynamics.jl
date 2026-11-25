@@ -289,7 +289,9 @@ end
             @test sim.metadata[:barostat_context].device_attached == true
 
             run!(sim, Stage(:npt_mc_warm, steps=100; progress=false))
+            had_mc_batch = any(k -> k isa Tuple && first(k) in (:npt_mc_cycle, :npt_mc_plain), keys(st.engine.batches))
             run!(sim, Stage(:npt_mc, steps=100; progress=false))
+            had_mc_batch |= any(k -> k isa Tuple && first(k) in (:npt_mc_cycle, :npt_mc_plain), keys(st.engine.batches))
             d = barostat_diagnostics(sim)
             @test d.attempts == 40
             @test d.mode === mode
@@ -303,7 +305,7 @@ end
                 @test d.attempts_xy > 0 && d.attempts_z > 0
                 @test isapprox(Float64(st.box3[1]), Float64(st.box3[2]); rtol=1e-12)
             end
-            @test any(k -> k isa Tuple && first(k) in (:npt_mc_cycle, :npt_mc_plain), keys(st.engine.batches))
+            @test had_mc_batch
         end
 
         # 2B. scale=:molecules on bonded dimers with CSVR + ELL

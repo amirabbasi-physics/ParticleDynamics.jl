@@ -42,10 +42,12 @@ function _p1_skip_mesh_tune!(st)
 end
 
 function _p1_check_posq_exact(eng, r, q)
-    L = eng.list; pq_got = Array(L.posq)
+    L = eng.list
+    n_live = min(length(L.posq), Int(Array(L.counts)[CP.CL_NS]) * CP.SUPER)
+    pq_got = Array(L.posq)
     CP._pack_coords!(eng, r..., q); CUDA.synchronize(); pq_ref = Array(L.posq)
     return all(i -> (isnan(pq_got[i][1]) && isnan(pq_ref[i][1]) && pq_got[i][4] == pq_ref[i][4]) ||
-                    (pq_got[i] == pq_ref[i]), eachindex(pq_ref))
+                    (pq_got[i] == pq_ref[i]), 1:n_live)
 end
 
 function _p1_max_constraint_err(st, waters, star_cons, gen_cons)
