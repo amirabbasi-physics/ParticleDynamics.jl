@@ -120,9 +120,10 @@ end
 @inline function _wrap_coord(x::T, L::T) where {T}
     h = T(0.5) * L
     (x >= -h && x < h) && return x
-    y = x + h
-    y -= floor(y / L) * L
-    return y - h
+    y = x - L * round(x / L)
+    y = ifelse(y >= h, y - L, y)
+    y = ifelse(y < -h, y + L, y)
+    return y
 end
 
 function _min_partials_kernel!(partials, fx, fy, fz, E, ux, uy, uz, mask, ::Val{D}, ::Val{WITHU}) where {D,WITHU}
@@ -341,16 +342,43 @@ function _min_evaluate!(st::SimulationState, ws::MinimizerWorkspace, spring::Boo
     end
     reduce || return true
     _min_reduce!(ws, st, false)
-    return _min_finite(ws)
+    ok = _min_finite(ws)
+    ok || invalidate_forces!(st)
+    return ok
 end
 
 function _min_finite(ws::MinimizerWorkspace)
-    ok = isfinite(ws.E) && isfinite(ws.fsq) && isfinite(ws.P) && isfinite(ws.usq)
+    ok = isfinite(ws.E) && isfinite(ws.fsq) && isfinite(ws.fmax2) &&
+         isfinite(ws.P) && isfinite(ws.usq) && isfinite(ws.umax2)
     ok || (ws.message = "nonfinite energy or force")
     return ok
 end
 
+function _min_overlap_cluster(st::SimulationState{T}) where {T<:AbstractFloat}
+    N = length(st.rx)
+    N <= 1 && return 0
+    rx = Array(st.rx); ry = Array(st.ry); rz = Array(st.rz::CuArray{T,1})
+    Lx, Ly, Lz = st.box3::Definitions.Box3{T}
+    seen = Dict{NTuple{3,T},Int}()
+    sizehint!(seen, N)
+    best = typemax(Int)
+    @inbounds for i in 1:N
+        wx = _wrap_coord(rx[i], Lx); wx = wx == zero(T) ? zero(T) : wx
+        wy = _wrap_coord(ry[i], Ly); wy = wy == zero(T) ? zero(T) : wy
+        wz = _wrap_coord(rz[i], Lz); wz = wz == zero(T) ? zero(T) : wz
+        key = (wx, wy, wz)
+        prev = get(seen, key, 0)
+        if prev != 0
+            best = min(best, prev)
+        else
+            seen[key] = i
+        end
+    end
+    return best == typemax(Int) ? 0 : best
+end
+
 function _min_overlap_index(st::SimulationState, ws::MinimizerWorkspace)
+    st.nonbonded_backend === :cluster && return _min_overlap_cluster(st)
     fill!(ws.flag, typemax(Int32))
     D = _is_3d(st) ? 3 : 2
     rz = D == 3 ? st.rz : st.rx
@@ -430,8 +458,6 @@ function minimize!(st::SimulationState{T};
     force_tolerance > 0 && isfinite(force_tolerance) || throw(ArgumentError("force_tolerance must be positive"))
     max_displacement > 0 && isfinite(max_displacement) || throw(ArgumentError("max_displacement must be positive"))
     velocities in (:zero, :preserve) || throw(ArgumentError("velocities must be :zero or :preserve"))
-    st.external_potential === nothing ||
-        throw(ArgumentError("minimize! does not support external potential providers"))
     t0 = time_ns()
     # Invalid forces may signal changes the engine cannot see (attachments): settle and
     # drop the stepping engine; the minimizer evaluates with evaluation-only engines.
@@ -445,7 +471,23 @@ function minimize!(st::SimulationState{T};
         _minimize!(st, ws, method, spring, Float64(force_tolerance), Float64(max_displacement),
                    Int(max_iterations), Int(max_evaluations), t0)
     end
-    velocities === :zero && (fill!(st.vx, zero(T)); fill!(st.vy, zero(T)); st.vz === nothing || fill!(st.vz, zero(T)))
+    if velocities === :zero
+        fill!(st.vx, zero(T))
+        fill!(st.vy, zero(T))
+        st.vz === nothing || fill!(st.vz, zero(T))
+        fill!(st.Ekin, zero(T))
+        if st.engine !== nothing && hasproperty(st.engine, :spec)
+            sp = st.engine.spec
+            if sp isa NHCSpec
+                fill!(sp.workspace.kinetic_total_per_bath, zero(T))
+                fill!(sp.workspace.kinetic_total_f64, 0.0)
+                sp.workspace.kinetic_initialized = false
+            elseif sp isa CSVRSpec
+                fill!(sp.workspace.kinetic_total_per_bath, zero(T))
+                sp.workspace.kinetic_initialized = false
+            end
+        end
+    end
     _collisions_snapshot!(st)   # contact flags are re-initialized from it at the next engine rebuild
     return result
 end
@@ -456,9 +498,18 @@ function _min_initial!(st, ws, spring)
         ws.message = "nonfinite coordinates"
         return false
     end
+    ext_replace = st.external_potential !== nothing && external_force_mode(st.external_potential) === :replace
+    has_pairs = !ext_replace && !(st.nb_kind == NB_KIND_NONE && st.pair_potential === nothing && st.electrostatics === nothing)
+    if has_pairs && st.nonbonded_backend === :cluster
+        i = _min_overlap_cluster(st)
+        if i != 0
+            ws.message = "particle $(i) exactly overlaps a neighbor"
+            return false
+        end
+    end
     _min_evaluate!(st, ws, spring) || return false
-    # Pair kernels skip r² = 0; bonded overlaps are caught by the bonded status.
-    (st.nb_kind == NB_KIND_NONE && st.electrostatics === nothing) && return true
+    # ELL pair kernels skip r² = 0; bonded overlaps are caught by the bonded status.
+    (has_pairs && st.nonbonded_backend !== :cluster) || return true
     i = _min_overlap_index(st, ws)
     if i != 0
         ws.message = "particle $(i) exactly overlaps a neighbor"
@@ -532,7 +583,8 @@ function _minimize!(st::SimulationState{T}, ws, m::FIRE, spring, ftol, maxdisp,
     a = m.alpha0
     npos = 0
     iters = 0; last = 0.0
-    U = ws.E; fmax = sqrt(ws.fmax2); umax = 0.0
+    U = ws.E; fsq_saved = ws.fsq; fmax2_saved = ws.fmax2
+    fmax = sqrt(max(ws.fmax2, 0.0)); umax = 0.0
     zero_u!() = (fill!(ws.ux, zero(T)); fill!(ws.uy, zero(T)); d3 && fill!(ws.uz, zero(T)))
 
     finish(conv, reason) = begin
@@ -558,7 +610,7 @@ function _minimize!(st::SimulationState{T}, ws, m::FIRE, spring, ftol, maxdisp,
         acc = fmax * invm
         bound = h * umax + 0.5 * h * h * acc
         if bound > maxdisp
-            h = acc > 0 ? (-umax + sqrt(umax * umax + 2 * acc * maxdisp)) / acc : maxdisp / umax
+            h = (2.0 * maxdisp) / (umax + sqrt(umax * umax + 2.0 * acc * maxdisp))
         end
         # 2. save, first kick, drift
         _min_save!(st, ws)
@@ -574,18 +626,21 @@ function _minimize!(st::SimulationState{T}, ws, m::FIRE, spring, ftol, maxdisp,
             ok = _min_finite(ws)
         end
         if !ok
-            # domain recovery: restore the finite state and its forces, stop, shrink
+            # domain recovery: restore the finite state and its forces, stop, shrink;
+            # keep energy_valid=false because st.Epot was overwritten by the failed trial.
             _min_restore!(st, ws)
             _copy3!(_forces(st), (ws.px, ws.py, ws.pz), d3)
             st.force_valid = true
+            st.energy_valid = false
             zero_u!(); umax = 0.0
             h *= m.f_dec; a = m.alpha0; npos = 0
-            ws.E = U
+            ws.E = U; ws.fsq = fsq_saved; ws.fmax2 = fmax2_saved
+            ws.P = 0.0; ws.usq = 0.0; ws.umax2 = 0.0
             continue
         end
         iters += 1
         last = h * sqrt(max(ws.umax2, 0.0))
-        U = ws.E; fmax = sqrt(ws.fmax2)
+        U = ws.E; fsq_saved = ws.fsq; fmax2_saved = ws.fmax2; fmax = sqrt(max(ws.fmax2, 0.0))
         if U < best
             best = U
             m.restore_best && (_copy3!((ws.bx, ws.by, ws.bz), _positions(st), d3);

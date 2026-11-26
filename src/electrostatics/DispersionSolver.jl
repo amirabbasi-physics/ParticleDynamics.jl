@@ -92,6 +92,9 @@ mutable struct DispersionSolver{T,ST,W<:MeshWorkspace}
     exj::CuArray{Int32,1}
     exs::CuArray{T,1}
     identity_order::CuArray{Int32,1}
+    const compact_fft::Bool
+    const smem_mesh::Bool
+    influence_cache::Any
 end
 
 solver_mesh(s::DispersionSolver) = s.ws.mesh
@@ -119,67 +122,136 @@ function compute_dispersion_influence!(G::CuArray{Float64}, Vc::CuArray{Float64,
         D2 = CuArray(window_deconvolution(spec.window, K2))
         D3 = CuArray(window_deconvolution(spec.window, K3))
         push!(keep, D1, D2, D3)
-        @cuda threads=threads blocks=blocks _influence_ewald_kernel!(G, Vc, D1, D2, D3, K1, K2, K3,
-                                                                    box, -1.0, spectral)
+        @cuda threads=threads blocks=blocks _influence_ewald_kernel!(
+            G, Vc, D1, D2, D3, Int32(K1), Int32(K2), Int32(K3), box, -1.0, spectral, Float64, Val(:full))
     else
         nmax = spec.alias_order
         U1 = CuArray(window_alias_table(spec.window, K1, nmax))
         U2 = CuArray(window_alias_table(spec.window, K2, nmax))
         U3 = CuArray(window_alias_table(spec.window, K3, nmax))
         push!(keep, U1, U2, U3)
-        @cuda threads=threads blocks=blocks _influence_alias_kernel!(G, Vc, U1, U2, U3, K1, K2, K3,
-                                                                    box, -1.0, spectral, nmax, false)
+        @cuda threads=threads blocks=blocks _influence_alias_kernel!(
+            G, Vc, U1, U2, U3, Int32(K1), Int32(K2), Int32(K3), box, -1.0, spectral,
+            Int32(nmax), Val(false), Float64, Val(:full))
     end
     CUDA.synchronize()
     return nothing
 end
 
-const _DISP_INFLUENCE_CACHE = WeakKeyDict{Any,Any}()
-
-function _dispersion_influence_tables(s::DispersionSolver)
-    get!(_DISP_INFLUENCE_CACHE, s) do
-        spec = s.spec; K1, K2, K3 = s.ws.mesh
-        keep = Any[]
-        spectral = if spec.split isa GaussianDispersionSplit
-            GaussianDispersionSpectral(spec.split.beta)
-        else
-            sp = spec.split::C2ProlateDispersionSplit
-            rq = CuArray(sp.rq); wd = CuArray(sp.w_dphi); push!(keep, rq, wd)
-            exact = ProlateDispersionSpectral(sp.beta_ref, cudaconvert(rq), cudaconvert(wd))
-            nal = spec.influence in (:spme, :c2_esp_deconvolution) ? 0 : spec.alias_order
-            kmax = 2pi * sqrt(sum(((s.ws.mesh[d] ÷ 2 + nal * s.ws.mesh[d]) / (0.9 * s.box[d]))^2 for d in 1:3))
-            du = 0.05; n = ceil(Int, sp.cutoff * kmax / du) + 3
-            gt = CUDA.zeros(Float64, n); dgt = CUDA.zeros(Float64, n); push!(keep, gt, dgt)
-            @cuda threads=128 blocks=cld(n, 128) _dispersion_table_kernel!(gt, dgt, exact, sp.cutoff, du)
+function _build_dispersion_influence_entry(s::DispersionSolver{T}, box_ref::NTuple{3,Float64},
+                                           shrink_margin::Float64) where {T}
+    spec = s.spec; K1, K2, K3 = s.ws.mesh
+    ewald = spec.influence in (:spme, :c2_esp_deconvolution)
+    c2fast = !ewald && _use_c2fast_alias(spec, T)
+    nmax = ewald ? 0 : (c2fast ? 2 : spec.alias_order)
+    keep = Any[]
+    kmax_table = Inf
+    spectral = if spec.split isa GaussianDispersionSplit
+        GaussianDispersionSpectral(spec.split.beta)
+    else
+        sp = spec.split::C2ProlateDispersionSplit
+        rq = CuArray(sp.rq); wd = CuArray(sp.w_dphi)
+        exact = ProlateDispersionSpectral(sp.beta_ref, cudaconvert(rq), cudaconvert(wd))
+        if T === Float32
+            du = 0.05
+            lmin = ntuple(d -> min(box_ref[d], max(2.0 * sp.cutoff, shrink_margin * box_ref[d])), 3)
+            kmax = _spectral_kmax_for_box(s.ws.mesh, nmax, lmin)
+            n = ceil(Int, sp.cutoff * kmax / du) + 4
+            gd = CuVector{NTuple{2,Float32}}(undef, n); push!(keep, gd)
+            @cuda threads=128 blocks=cld(n, 128) _dispersion_table_f32_kernel!(gd, exact, sp.cutoff, du)
             CUDA.synchronize()
-            TabulatedDispersionSpectral(sp.cutoff, du, cudaconvert(gt), cudaconvert(dgt), exact)
-        end
-        tables = if spec.influence in (:spme, :c2_esp_deconvolution)
-            (CuArray(window_deconvolution(spec.window, K1)),
-             CuArray(window_deconvolution(spec.window, K2)),
-             CuArray(window_deconvolution(spec.window, K3)))
+            CUDA.unsafe_free!(rq); CUDA.unsafe_free!(wd)
+            gpk0 = _phi6_hat_gauss_host(0.0, sp.beta_ref)[2] -
+                   sum(sp.w_dphi[q] * (sp.rq[q]^2) for q in eachindex(sp.rq)) / 3.0
+            kmax_table = (n - 2) * du / sp.cutoff
+            FastTabulatedDispersionSpectral32(Float32(sp.cutoff), Float32(1.0 / du),
+                                              Float32(sp.cutoff / du), Float32(gpk0), cudaconvert(gd))
         else
-            nmax = spec.alias_order
-            (CuArray(window_alias_table(spec.window, K1, nmax)),
-             CuArray(window_alias_table(spec.window, K2, nmax)),
-             CuArray(window_alias_table(spec.window, K3, nmax)))
+            # Float64: exact quadrature preserves full ~1e-15 accuracy across arbitrary NPT box changes.
+            push!(keep, rq, wd)
+            exact
         end
-        (spectral=spectral, tables=tables, keep=keep)
     end
+    tables = if ewald
+        (CuArray(T.(window_deconvolution(spec.window, K1))),
+         CuArray(T.(window_deconvolution(spec.window, K2))),
+         CuArray(T.(window_deconvolution(spec.window, K3))))
+    else
+        (CuArray(T.(window_alias_table(spec.window, K1, nmax))),
+         CuArray(T.(window_alias_table(spec.window, K2, nmax))),
+         CuArray(T.(window_alias_table(spec.window, K3, nmax))))
+    end
+    return (spectral=spectral, tables=tables, nmax=Int32(nmax), c2fast=c2fast, kmax_table=kmax_table, keep=keep)
 end
 
-function device_dispersion_influence!(s::DispersionSolver, geom; launch::Bool=true)
-    c = _dispersion_influence_tables(s); spec = s.spec; K1, K2, K3 = s.ws.mesh
-    nmodes = (K1 ÷ 2 + 1) * K2 * K3; threads = 128; blocks = cld(nmodes, threads)
+function _dispersion_influence_tables(s::DispersionSolver{T}) where {T}
+    c = s.influence_cache
+    if c === nothing
+        c = _build_dispersion_influence_entry(s, s.box, 0.45)
+        s.influence_cache = c
+    end
+    return c
+end
+
+"""Ensure the cached device dispersion spectral table covers `box`; rebuilds on host if an
+anisotropic NPT compression shrank any axis past the table domain. Returns `true` if rebuilt."""
+function ensure_dispersion_influence_table!(s::DispersionSolver, box::NTuple{3,<:Real})
+    c = _dispersion_influence_tables(s)
+    isinf(c.kmax_table) && return false
+    boxF = ntuple(d -> Float64(box[d]), 3)
+    kneed = _spectral_kmax_for_box(s.ws.mesh, Int(c.nmax), boxF)
+    1.02 * kneed <= c.kmax_table && return false
+    s.influence_cache = _build_dispersion_influence_entry(s, boxF, 0.70)
+    return true
+end
+
+"""
+    device_dispersion_influence!(solver, geom; launch=true, virial_mode=:full)
+
+Dispersion influence function (and optionally virial coefficients) of `solver`
+at the box in the device vector `geom`. `virial_mode` selects `:none` (G only),
+`:trace` (G + scalar virial trace in `Vc[1:3, :] = tr/3`), or `:full`.
+"""
+function device_dispersion_influence!(s::DispersionSolver, geom; launch::Bool=true, virial_mode::Symbol=:full)
+    virial_mode in (:none, :trace, :full) || throw(ArgumentError("virial_mode must be :none, :trace, or :full; got $(virial_mode)."))
+    c = _dispersion_influence_tables(s)
+    if launch && !isinf(c.kmax_table) && !_stream_is_capturing()
+        if geom isa Tuple
+            ensure_dispersion_influence_table!(s, geom) && (c = _dispersion_influence_tables(s))
+        else
+            b = Array(view(geom, 1:3))
+            ensure_dispersion_influence_table!(s, (Float64(b[1]), Float64(b[2]), Float64(b[3]))) && (c = _dispersion_influence_tables(s))
+        end
+    end
+    spec = s.spec; K1, K2, K3 = s.ws.mesh
+    nmodes = (K1 ÷ 2 + 1) * K2 * K3; threads = 256; blocks = cld(nmodes, threads)
     D1, D2, D3 = c.tables
+    R = eltype(s.ws.G)
+    K1i, K2i, K3i = Int32(K1), Int32(K2), Int32(K3)
     if spec.influence in (:spme, :c2_esp_deconvolution)
-        k = @cuda launch=false _influence_ewald_kernel!(s.ws.G, s.ws.Vc, D1, D2, D3, K1, K2, K3, geom, -1.0, c.spectral)
-        launch && k(s.ws.G, s.ws.Vc, D1, D2, D3, K1, K2, K3, geom, -1.0, c.spectral; threads, blocks)
+        if virial_mode === :none
+            _launch_influence_ewald!(s.ws.G, s.ws.Vc, D1, D2, D3, K1i, K2i, K3i, geom, -1.0, c.spectral, R, Val(:none), launch, threads, blocks)
+        elseif virial_mode === :trace
+            _launch_influence_ewald!(s.ws.G, s.ws.Vc, D1, D2, D3, K1i, K2i, K3i, geom, -1.0, c.spectral, R, Val(:trace), launch, threads, blocks)
+        else
+            _launch_influence_ewald!(s.ws.G, s.ws.Vc, D1, D2, D3, K1i, K2i, K3i, geom, -1.0, c.spectral, R, Val(:full), launch, threads, blocks)
+        end
+    elseif c.c2fast
+        if virial_mode === :none
+            _launch_influence_c2fast!(s.ws.G, s.ws.Vc, D1, D2, D3, K1i, K2i, K3i, geom, -1.0, c.spectral, Val(:none), launch, threads, blocks)
+        elseif virial_mode === :trace
+            _launch_influence_c2fast!(s.ws.G, s.ws.Vc, D1, D2, D3, K1i, K2i, K3i, geom, -1.0, c.spectral, Val(:trace), launch, threads, blocks)
+        else
+            _launch_influence_c2fast!(s.ws.G, s.ws.Vc, D1, D2, D3, K1i, K2i, K3i, geom, -1.0, c.spectral, Val(:full), launch, threads, blocks)
+        end
     else
-        k = @cuda launch=false _influence_alias_kernel!(s.ws.G, s.ws.Vc, D1, D2, D3, K1, K2, K3, geom, -1.0,
-                                                         c.spectral, spec.alias_order, false, eltype(s.ws.G))
-        launch && k(s.ws.G, s.ws.Vc, D1, D2, D3, K1, K2, K3, geom, -1.0, c.spectral, spec.alias_order,
-                    false, eltype(s.ws.G); threads, blocks)
+        if virial_mode === :none
+            _launch_influence_alias!(s.ws.G, s.ws.Vc, D1, D2, D3, K1i, K2i, K3i, geom, -1.0, c.spectral, c.nmax, Val(false), R, Val(:none), launch, threads, blocks)
+        elseif virial_mode === :trace
+            _launch_influence_alias!(s.ws.G, s.ws.Vc, D1, D2, D3, K1i, K2i, K3i, geom, -1.0, c.spectral, c.nmax, Val(false), R, Val(:trace), launch, threads, blocks)
+        else
+            _launch_influence_alias!(s.ws.G, s.ws.Vc, D1, D2, D3, K1i, K2i, K3i, geom, -1.0, c.spectral, c.nmax, Val(false), R, Val(:full), launch, threads, blocks)
+        end
     end
     return nothing
 end
@@ -187,14 +259,16 @@ end
 function DispersionSolver(spec::DispersionSpec, ::Type{T}, box::NTuple{3,<:Real},
                           s6_weights::AbstractVector{<:Real},
                           exceptions::Vector{Tuple{Int32,Int32,Float64}},
-                          slot_of::AbstractVector{<:Integer}) where {T<:AbstractFloat}
+                          slot_of::AbstractVector{<:Integer};
+                          compact_fft::Bool=true,
+                          smem_mesh::Bool=true) where {T<:AbstractFloat}
     boxF = ntuple(d -> Float64(box[d]), 3)
     2 * spec.real_cutoff < minimum(boxF) ||
         throw(ArgumentError("Dispersion real_cutoff=$(spec.real_cutoff) must be < half shortest box length $(minimum(boxF))."))
     window_resolved(spec.window, T) ||
         throw(ArgumentError("Dispersion prolate window is attenuated below $(T) Nyquist resolution; increase window shape or use Float64."))
     mesh = resolve_mesh(spec, boxF)
-    ws = MeshWorkspace(T, mesh, false)
+    ws = MeshWorkspace(T, mesh, false; compact_fft)
     N = length(s6_weights)
     slots = Tuple{Int32,Int32,Float64}[(Int32(slot_of[i]), Int32(slot_of[j]), sc) for (i, j, sc) in exceptions]
     exo, exj, exs = _exception_rows(T, N, slots)
@@ -203,7 +277,8 @@ function DispersionSolver(spec::DispersionSpec, ::Type{T}, box::NTuple{3,<:Real}
     solver = DispersionSolver{T,typeof(stencil),typeof(ws)}(
         spec, T(spec.real_cutoff^2), T(dispersion_self_coefficient(spec.split)), esh,
         dispersion_zero_mode_coefficient(spec.split), 0.0, 0.0, zero(T), 0.0, boxF,
-        stencil, ws, exceptions, exo, exj, exs, CuArray(Int32.(1:N)))
+        stencil, ws, exceptions, exo, exj, exs, CuArray(Int32.(1:N)),
+        compact_fft, smem_mesh, nothing)
     set_solver_dispersion_weights!(solver, s6_weights)
     refresh_geometry!(solver, boxF)
     return solver
@@ -238,6 +313,7 @@ function refresh_geometry!(s::DispersionSolver{T}, box::NTuple{3,<:Real}) where 
     copyto!(s.ws.Vc, T.(V64))
     CUDA.unsafe_free!(G64)
     CUDA.unsafe_free!(V64)
+    s.influence_cache = nothing
     _refresh_dispersion_zero_mode!(s)
     return s
 end
@@ -245,7 +321,7 @@ end
 function _add_or_store_global_virial_kernel!(Vg, acc, geom, zcoef_s6sq::Float64, add::Bool)
     i = threadIdx().x
     if i <= 6
-        L1, L2, L3 = map(Float64, Definitions.box_lengths(geom, Val(3)))
+        @inbounds L1, L2, L3 = map(Float64, Definitions.box_lengths(geom, Val(3)))
         ubg = -zcoef_s6sq / (L1 * L2 * L3)
         val = eltype(Vg)(acc[i + 1] + (i <= 3 ? ubg : 0.0))
         @inbounds Vg[i] = add ? Vg[i] + val : val
@@ -261,7 +337,8 @@ end
 
 # Dynamic k = 0 per-particle factor `-zcoef * s6total / V(geom)` when device barostat scales `geom`
 function mesh_transform!(s::DispersionSolver{T}, rx, ry, rz, s6, compute_energy::Bool, order;
-                         geom=nothing, part::Symbol=:all, perm=nothing, nsup=nothing) where {T}
+                         geom=nothing, part::Symbol=:all, perm=nothing, nsup=nothing,
+                         virial::Bool=compute_energy) where {T}
     ws = s.ws
     K1, K2, K3 = Int32.(ws.mesh)
     Lb = geom === nothing ? T.(s.box) : geom
@@ -270,7 +347,7 @@ function mesh_transform!(s::DispersionSolver{T}, rx, ry, rz, s6, compute_energy:
     part === :clear && (fill!(ws.grid, zero(T)); return nothing)
     part === :spread_only || fill!(ws.grid, zero(T))
     P = _stencil_order(s.stencil)
-    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing && _smem_mesh_dense(N, K1, K2, K3, P, _spread_tile_cap_int(T, P))
+    if s.smem_mesh && perm !== nothing && nsup !== nothing && _smem_mesh_dense(N, K1, K2, K3, P, _spread_tile_cap_int(T, P))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
             _launch_spread_supercluster!(ws.grid_flat, rx, ry, rz, s6, perm, nsup, Lb, K1, K2, K3, s.stencil, nsmax)
@@ -281,9 +358,9 @@ function mesh_transform!(s::DispersionSolver{T}, rx, ry, rz, s6, compute_energy:
     end
     (part === :spread || part === :spread_only) && return nothing
     @label transforms
-    if COMPACT_FFT[] && ws.compact_fft !== nothing
+    if s.compact_fft && ws.compact_fft !== nothing
         _compact_fft_solve_single!(ws.compact_fft, ws.grid_flat, ws.spec_flat,
-                                   ws.G, ws.Vc, ws.acc, compute_energy)
+                                   ws.G, ws.Vc, ws.acc, compute_energy; virial)
         return nothing
     end
     mul!(ws.spec, ws.plan_fwd, ws.grid)
@@ -297,66 +374,23 @@ function mesh_transform!(s::DispersionSolver{T}, rx, ry, rz, s6, compute_energy:
     return nothing
 end
 
-function _gather_disp_ad_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, s6, order, grid::CuDeviceVector{T},
-                                       box, K1::Int32, K2::Int32, K3::Int32, stencil::S,
-                                       zcoef_s6tot::Float64, ::Val{ENERGY}, ::Val{SET}=Val(false)) where {T,S,ENERGY,SET}
-    t, lane, i, s6i, phi, gx, gy, gz, Lx, Ly, Lz = _gather_ad_lines_sums(rx, ry, rz, s6, order, grid, box, K1, K2, K3, stencil)
-    gx = _sum16(gx); gy = _sum16(gy); gz = _sum16(gz)
-    ENERGY && (phi = _sum16(phi))
-    bg = ENERGY ? T(-zcoef_s6tot / (Float64(Lx) * Float64(Ly) * Float64(Lz))) : zero(T)
-    @inbounds if SET && lane == Int32(0) && t <= length(order)
-        fx[i] = -(s6i * gx * (T(K1) / Lx))
-        fy[i] = -(s6i * gy * (T(K2) / Ly))
-        fz[i] = -(s6i * gz * (T(K3) / Lz))
-        ENERGY && (Epot[i] = T(0.5) * s6i * phi + bg * s6i)
-    elseif !SET && lane == Int32(0) && t <= length(order) && s6i != zero(T)
-        fx[i] -= s6i * gx * (T(K1) / Lx)
-        fy[i] -= s6i * gy * (T(K2) / Ly)
-        fz[i] -= s6i * gz * (T(K3) / Lz)
-        ENERGY && (Epot[i] += T(0.5) * s6i * phi + bg * s6i)
-    end
-    return
-end
-
-function _gather_disp_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, s6,
-                                            perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
-                                            grid, box, K1::Int32, K2::Int32, K3::Int32, stencil::S,
-                                            zcoef_s6tot::Float64, ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}) where {S,CAP,ENERGY,SET}
-    T = eltype(rx)
-    i, s6i, phi, gx, gy, gz, Lx, Ly, Lz = _gather_ad_smem_sums(
-        rx, ry, rz, s6, perm, nsup, grid, box, K1, K2, K3, stencil, Val(CAP), Val(ENERGY))
-    bg = ENERGY ? T(-zcoef_s6tot / (Float64(Lx) * Float64(Ly) * Float64(Lz))) : zero(T)
-    @inbounds if SET && i != Int32(0)
-        fx[i] = -(s6i * gx * (T(K1) / Lx))
-        fy[i] = -(s6i * gy * (T(K2) / Ly))
-        fz[i] = -(s6i * gz * (T(K3) / Lz))
-        ENERGY && (Epot[i] = T(0.5) * s6i * phi + bg * s6i)
-    elseif !SET && i != Int32(0) && s6i != zero(T)
-        fx[i] -= s6i * gx * (T(K1) / Lx)
-        fy[i] -= s6i * gy * (T(K2) / Ly)
-        fz[i] -= s6i * gz * (T(K3) / Lz)
-        ENERGY && (Epot[i] += T(0.5) * s6i * phi + bg * s6i)
-    end
-    return
-end
-
 function mesh_gather!(s::DispersionSolver{T}, rx, ry, rz, s6, fx, fy, fz, Epot, Vglobal,
                       compute_energy::Bool, order; geom=nothing, set::Bool=false, add_virial::Bool=false,
                       perm=nothing, nsup=nothing) where {T}
     ws = s.ws
     K1, K2, K3 = Int32.(ws.mesh)
     Lb = geom === nothing ? T.(s.box) : geom
-    if GATHER_SMEM[] && perm !== nothing && nsup !== nothing && _stencil_order(s.stencil) <= 8 && _smem_mesh_dense(length(rx), K1, K2, K3, _stencil_order(s.stencil), _gather_tile_cap_int(T))
+    bg_v = -(s.zcoef * s.s6total)
+    if s.smem_mesh && perm !== nothing && nsup !== nothing && _stencil_order(s.stencil) <= 8 && _smem_mesh_dense(length(rx), K1, K2, K3, _stencil_order(s.stencil), _gather_tile_cap_int(T, _stencil_order(s.stencil)))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
-            @cuda threads=GATHER_SMEM_THREADS blocks=nsmax _gather_disp_ad_lines_smem_kernel!(
-                fx, fy, fz, Epot, rx, ry, rz, s6, perm, nsup, ws.grid_flat, Lb, K1, K2, K3, s.stencil,
-                s.zcoef * s.s6total, _gather_tile_cap(T), Val(compute_energy), Val(set))
+            _launch_gather_supercluster!(fx, fy, fz, Epot, rx, ry, rz, s6, perm, nsup, ws.grid_flat,
+                Lb, K1, K2, K3, s.stencil, bg_v, nsmax, Val(compute_energy), Val(set))
         end
     else
-        @cuda threads=128 blocks=cld(length(rx) * MESH_LANES, 128) _gather_disp_ad_lines_kernel!(
+        @cuda threads=128 blocks=cld(length(rx) * MESH_LANES, 128) _gather_ad_lines_kernel!(
             fx, fy, fz, Epot, rx, ry, rz, s6, order, ws.grid_flat, Lb, K1, K2, K3, s.stencil,
-            s.zcoef * s.s6total, Val(compute_energy), Val(set))
+            bg_v, Val(compute_energy), Val(set))
     end
     compute_energy && _update_dispersion_global_virial!(Vglobal, s, geom; add=add_virial)
     return nothing

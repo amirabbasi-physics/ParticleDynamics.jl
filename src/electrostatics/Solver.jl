@@ -14,7 +14,7 @@ Aliasing rules: the charge grid is overwritten by the backward transform with
 the potential; the spectrum is consumed (cuFFT C2R may overwrite its input),
 so ik field spectra are formed in `scratch` before the potential transform.
 """
-mutable struct MeshWorkspace{T,PF,PB}
+mutable struct MeshWorkspace{T}
     mesh::NTuple{3,Int}
     grid::CuArray{T,3}
     grid_flat::CuArray{T,1}
@@ -22,8 +22,8 @@ mutable struct MeshWorkspace{T,PF,PB}
     spec_flat::CuArray{Complex{T},1}
     G::CuArray{T,1}
     Vc::CuArray{T,2}
-    plan_fwd::PF
-    plan_bwd::PB
+    _plan_fwd::Any
+    _plan_bwd::Any
     acc::CuArray{Float64,1}
     field::Union{Nothing,NTuple{3,CuArray{T,3}}}
     field_flat::Union{Nothing,NTuple{3,CuArray{T,1}}}
@@ -32,7 +32,34 @@ mutable struct MeshWorkspace{T,PF,PB}
     compact_fft::Union{Nothing,CompactFFTPlan}
 end
 
-function MeshWorkspace(::Type{T}, mesh::NTuple{3,Int}, ik::Bool) where {T<:AbstractFloat}
+function Base.propertynames(::MeshWorkspace, private::Bool=false)
+    pub = (:mesh, :grid, :grid_flat, :spec, :spec_flat, :G, :Vc, :plan_fwd, :plan_bwd,
+           :acc, :field, :field_flat, :scratch, :scratch_flat, :compact_fft)
+    return private ? (pub..., :_plan_fwd, :_plan_bwd) : pub
+end
+
+function Base.getproperty(ws::MeshWorkspace, s::Symbol)
+    if s === :plan_fwd
+        p = getfield(ws, :_plan_fwd)
+        if p === nothing
+            p = CUDA.CUFFT.plan_rfft(getfield(ws, :grid))
+            setfield!(ws, :_plan_fwd, p)
+        end
+        return p
+    elseif s === :plan_bwd
+        p = getfield(ws, :_plan_bwd)
+        if p === nothing
+            p = CUDA.CUFFT.plan_brfft(getfield(ws, :spec), getfield(ws, :mesh)[1])
+            setfield!(ws, :_plan_bwd, p)
+        end
+        return p
+    end
+    return getfield(ws, s)
+end
+
+has_cufft_plans(ws::MeshWorkspace) = getfield(ws, :_plan_fwd) !== nothing && getfield(ws, :_plan_bwd) !== nothing
+
+function MeshWorkspace(::Type{T}, mesh::NTuple{3,Int}, ik::Bool; compact_fft::Bool=true) where {T<:AbstractFloat}
     K1, K2, K3 = mesh
     K1h = K1 ÷ 2 + 1
     nnodes = Int128(K1) * K2 * K3
@@ -46,8 +73,10 @@ function MeshWorkspace(::Type{T}, mesh::NTuple{3,Int}, ik::Bool) where {T<:Abstr
         throw(ArgumentError("Mesh $(mesh) needs ≈$(round(bytes / 2^20; digits=1)) MiB of device memory; only $(round(free / 2^20; digits=1)) MiB are free."))
     grid = CUDA.zeros(T, K1, K2, K3)
     spec = CUDA.zeros(Complex{T}, K1h, K2, K3)
-    plan_fwd = CUDA.CUFFT.plan_rfft(grid)
-    plan_bwd = CUDA.CUFFT.plan_brfft(spec, K1)
+    cfft = (!ik && compact_fft) ? maybe_compact_fft_plan(T, mesh) : nothing
+    # Skip eager cuFFT plan allocation when CompactFFT handles the mesh (saves tens of MiB VRAM).
+    plan_fwd = cfft === nothing ? CUDA.CUFFT.plan_rfft(grid) : nothing
+    plan_bwd = cfft === nothing ? CUDA.CUFFT.plan_brfft(spec, K1) : nothing
     G = CUDA.zeros(T, K1h * K2 * K3)
     Vc = CUDA.zeros(T, 6, K1h * K2 * K3)
     acc = CUDA.zeros(Float64, 7)
@@ -61,9 +90,8 @@ function MeshWorkspace(::Type{T}, mesh::NTuple{3,Int}, ik::Bool) where {T<:Abstr
         scratch = CUDA.zeros(Complex{T}, K1h, K2, K3)
         scratch_flat = reshape(scratch, :)
     end
-    compact_fft = ik ? nothing : maybe_compact_fft_plan(T, mesh)
-    return MeshWorkspace(mesh, grid, reshape(grid, :), spec, reshape(spec, :), G, Vc,
-                         plan_fwd, plan_bwd, acc, field, field_flat, scratch, scratch_flat, compact_fft)
+    return MeshWorkspace{T}(mesh, grid, reshape(grid, :), spec, reshape(spec, :), G, Vc,
+                            plan_fwd, plan_bwd, acc, field, field_flat, scratch, scratch_flat, cfft)
 end
 
 """
@@ -85,6 +113,7 @@ mutable struct ElectrostaticsSolver{T,KR,ST,W<:MeshWorkspace}
     qsq::Float64
     bg::T
     ubg::Float64
+    bg_buf::CuArray{Float64,1}       # device [bg_v, ubg_v] kept live across set_solver_charges!
     box::NTuple{3,Float64}
     kernel::KR
     stencil::ST
@@ -95,6 +124,10 @@ mutable struct ElectrostaticsSolver{T,KR,ST,W<:MeshWorkspace}
     exj::CuArray{Int32,1}
     exs::CuArray{T,1}
     identity_order::CuArray{Int32,1}
+    const compact_fft::Bool
+    const smem_mesh::Bool
+    influence_cache::Any
+    dual_ws::Any
 end
 
 solver_mesh(s::ElectrostaticsSolver) = s.ws.mesh
@@ -133,7 +166,9 @@ function ElectrostaticsSolver(spec::ElectrostaticsSpec, ::Type{T}, box::NTuple{3
                               charges::AbstractVector{<:Real},
                               exceptions::Vector{Tuple{Int32,Int32,Float64}},
                               slot_of::AbstractVector{<:Integer};
-                              lj_exceptions::Vector{Tuple{Int32,Int32,Float64}}=Tuple{Int32,Int32,Float64}[]) where {T<:AbstractFloat}
+                              lj_exceptions::Vector{Tuple{Int32,Int32,Float64}}=Tuple{Int32,Int32,Float64}[],
+                              compact_fft::Bool=true,
+                              smem_mesh::Bool=true) where {T<:AbstractFloat}
     boxF = ntuple(d -> Float64(box[d]), 3)
     2 * spec.real_cutoff < minimum(boxF) ||
         throw(ArgumentError("real_cutoff=$(spec.real_cutoff) must be smaller than half the shortest box length $(minimum(boxF)) (minimum-image real space)."))
@@ -143,7 +178,7 @@ function ElectrostaticsSolver(spec::ElectrostaticsSpec, ::Type{T}, box::NTuple{3
     mesh = resolve_mesh(spec, boxF)
     all(k -> k >= window_order(spec.window), mesh) ||
         throw(ArgumentError("Every mesh dimension must be at least the assignment order."))
-    ws = MeshWorkspace(T, mesh, spec.influence === :p3m_ik)
+    ws = MeshWorkspace(T, mesh, spec.influence === :p3m_ik; compact_fft)
     C = coulomb_constant(spec)
     N = length(charges)
     slots = Tuple{Int32,Int32,Float64}[(Int32(slot_of[i]), Int32(slot_of[j]), s) for (i, j, s) in exceptions]
@@ -153,9 +188,10 @@ function ElectrostaticsSolver(spec::ElectrostaticsSpec, ::Type{T}, box::NTuple{3
                                   typeof(stencil),typeof(ws)}(
         spec, T(C), T(spec.real_cutoff^2), T(self_coefficient(spec.split)),
         spec.real_space_modifier === :potential_shift ? T(cutoff_energy(spec.split, spec.real_cutoff)) : zero(T),
-        background_coefficient(spec.split), 0.0, 0.0, zero(T), 0.0, boxF,
+        background_coefficient(spec.split), 0.0, 0.0, zero(T), 0.0, CUDA.zeros(Float64, 2), boxF,
         device_pair_kernel(spec.split, T), stencil, ws,
-        exceptions, lj_exceptions, exo, exj, exs, CuArray(Int32.(1:N)))
+        exceptions, lj_exceptions, exo, exj, exs, CuArray(Int32.(1:N)),
+        compact_fft, smem_mesh, nothing, nothing)
     set_solver_charges!(solver, charges)
     refresh_geometry!(solver, boxF)
     return solver
@@ -187,9 +223,12 @@ end
 
 function _refresh_background!(s::ElectrostaticsSolver{T}) where {T}
     V = prod(s.box)
+    bg_v = _bg_v(s)
+    ubg_v = _ubg_v(s)
     s.bg = s.spec.net_charge === :background ?
-           T(_bg_v(s) / V) : zero(T)
+           T(bg_v / V) : zero(T)
     s.ubg = background_energy(s)
+    copyto!(s.bg_buf, Float64[bg_v, ubg_v])
     return s
 end
 
@@ -213,6 +252,7 @@ function refresh_geometry!(s::ElectrostaticsSolver{T}, box::NTuple{3,<:Real}) wh
     copyto!(s.ws.Vc, T.(V64))
     CUDA.unsafe_free!(G64)
     CUDA.unsafe_free!(V64)
+    s.influence_cache = nothing
     _refresh_background!(s)
     return s
 end
@@ -266,16 +306,12 @@ function compute_real_space!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, fx, fy, 
     return nothing
 end
 
-const _RESIDENT_THREADS = Ref(0)
-
 # Lanes per particle for the real-space kernel: enough threads to fill the
-# device (SM count × 2048 resident threads) without splitting rows of large
+# device (SM count × max resident threads/SM) without splitting rows of large
 # systems, which already saturate it with one thread per particle.
 function _threads_per_particle(N::Integer)
-    if _RESIDENT_THREADS[] == 0
-        _RESIDENT_THREADS[] = 2048 * CUDA.attribute(CUDA.device(), CUDA.DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
-    end
-    want = cld(_RESIDENT_THREADS[], max(N, 1))
+    nsm, _, _, max_thr_sm, _, _ = _device_caps()
+    want = cld(max_thr_sm * nsm, max(N, 1))
     tpp = 1
     while tpp < want && tpp < 32
         tpp *= 2
@@ -312,7 +348,8 @@ short-range kernels.
 # :fft (transform, solve, inverse transform); the device engine overlaps the transforms with the
 # pair force and the clear with the list check.
 function mesh_transform!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, compute_energy::Bool, order;
-                         geom=nothing, part::Symbol=:all, xq=nothing, perm=nothing, nsup=nothing) where {T}
+                         geom=nothing, part::Symbol=:all, xq=nothing, perm=nothing, nsup=nothing,
+                         virial::Bool=compute_energy) where {T}
     ws = s.ws
     K1, K2, K3 = Int32.(ws.mesh)
     # the box: a device geometry vector (engine runs, graphs stay valid when it changes)
@@ -323,7 +360,7 @@ function mesh_transform!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, compute_ener
     part === :clear && (fill!(ws.grid, zero(T)); return nothing)
     part === :spread_only || fill!(ws.grid, zero(T))
     P = _stencil_order(s.stencil)
-    if SPREAD_SMEM[] && perm !== nothing && nsup !== nothing && xq === nothing && _smem_mesh_dense(N, K1, K2, K3, P, _spread_tile_cap_int(T, P))
+    if s.smem_mesh && perm !== nothing && nsup !== nothing && xq === nothing && _smem_mesh_dense(N, K1, K2, K3, P, _spread_tile_cap_int(T, P))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
             _launch_spread_supercluster!(ws.grid_flat, rx, ry, rz, q, perm, nsup, Lb, K1, K2, K3, s.stencil, nsmax)
@@ -334,9 +371,9 @@ function mesh_transform!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, compute_ener
     end
     (part === :spread || part === :spread_only) && return nothing
     @label transforms
-    if !is_ik(s) && COMPACT_FFT[] && ws.compact_fft !== nothing
+    if !is_ik(s) && s.compact_fft && ws.compact_fft !== nothing
         _compact_fft_solve_single!(ws.compact_fft, ws.grid_flat, ws.spec_flat,
-                                   ws.G, ws.Vc, ws.acc, compute_energy)
+                                   ws.G, ws.Vc, ws.acc, compute_energy; virial)
         return nothing
     end
     mul!(ws.spec, ws.plan_fwd, ws.grid)
@@ -393,12 +430,11 @@ function mesh_gather!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, fx, fy, fz, Epo
         @cuda threads=pthreads blocks=pblocks _gather_ik_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order,
             ff[1], ff[2], ff[3], ws.grid_flat, Lb, K1, K2, K3, s.stencil, bg_v,
             Val(compute_energy))
-    elseif GATHER_SMEM[] && perm !== nothing && nsup !== nothing && _stencil_order(s.stencil) <= 8 && _smem_mesh_dense(length(rx), K1, K2, K3, _stencil_order(s.stencil), _gather_tile_cap_int(T))
+    elseif s.smem_mesh && perm !== nothing && nsup !== nothing && _stencil_order(s.stencil) <= 8 && _smem_mesh_dense(length(rx), K1, K2, K3, _stencil_order(s.stencil), _gather_tile_cap_int(T, _stencil_order(s.stencil)))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
-            @cuda threads=GATHER_SMEM_THREADS blocks=nsmax _gather_ad_lines_smem_kernel!(
-                fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, ws.grid_flat, Lb, K1, K2, K3,
-                s.stencil, bg_v, _gather_tile_cap(T), Val(compute_energy), Val(set))
+            _launch_gather_supercluster!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, ws.grid_flat,
+                Lb, K1, K2, K3, s.stencil, bg_v, nsmax, Val(compute_energy), Val(set))
         end
     else
         @cuda threads=128 blocks=cld(length(rx) * MESH_LANES, 128) _gather_ad_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz,
@@ -410,12 +446,16 @@ end
 
 # Global virial = mesh tensor plus the uniform-background term, whose
 # configurational virial at fixed α is U_bg(V) = ubg_v / V on the diagonal.
-function _store_global_virial_kernel!(Vg, acc, geom, ubg_v::Float64)
+@inline _read_ubg_v(v::Float64) = v
+@inline _read_ubg_v(buf::AbstractVector{Float64}) = @inbounds buf[2]
+
+function _store_global_virial_kernel!(Vg, acc, geom, ubg_src)
     i = threadIdx().x
     if i <= 6
         ubg = 0.0
+        ubg_v = _read_ubg_v(ubg_src)
         if i <= 3 && ubg_v != 0.0
-            L1, L2, L3 = map(Float64, Definitions.box_lengths(geom, Val(3)))
+            @inbounds L1, L2, L3 = map(Float64, Definitions.box_lengths(geom, Val(3)))
             ubg = ubg_v / (L1 * L2 * L3)
         end
         @inbounds Vg[i] = eltype(Vg)(acc[i + 1] + ubg)
@@ -423,14 +463,14 @@ function _store_global_virial_kernel!(Vg, acc, geom, ubg_v::Float64)
     return
 end
 
-function _store_global_virial!(Vglobal, acc, geom, ubg_v::Float64)
-    @cuda threads=6 blocks=1 _store_global_virial_kernel!(Vglobal, acc, geom, ubg_v)
+function _store_global_virial!(Vglobal, acc, geom, ubg_src)
+    @cuda threads=6 blocks=1 _store_global_virial_kernel!(Vglobal, acc, geom, ubg_src)
     return nothing
 end
 
 function _store_global_virial!(Vglobal, s::ElectrostaticsSolver, geom)
     Lb = geom === nothing ? s.box : geom
-    return _store_global_virial!(Vglobal, s.ws.acc, Lb, _ubg_v(s))
+    return _store_global_virial!(Vglobal, s.ws.acc, Lb, s.bg_buf)
 end
 
 """

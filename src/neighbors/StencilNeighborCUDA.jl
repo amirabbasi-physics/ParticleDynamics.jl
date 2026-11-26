@@ -34,8 +34,8 @@ function _kernel_neighbors_stencil2!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T
         x = rx[i1] + halfLx; x -= floor(x / Lx)*Lx
         y = ry[i1] + halfLy; y -= floor(y / Ly)*Ly
         inv_cs = one(T) / cell_size
-        cx = Int32(floor(x * inv_cs)); cx = cx >= nx ? (nx-1) : cx
-        cy = Int32(floor(y * inv_cs)); cy = cy >= ny ? (ny-1) : cy
+        cx = clamp(unsafe_trunc(Int32, floor(x * inv_cs)), Int32(0), nx - Int32(1))
+        cy = clamp(unsafe_trunc(Int32, floor(y * inv_cs)), Int32(0), ny - Int32(1))
         found = Int32(0)
         rl    = rlist[i1]
         rl2   = rlist2[i1]
@@ -91,9 +91,9 @@ function _kernel_neighbors_stencil3!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T
         y = ry[i1] + halfLy; y -= floor(y / Ly)*Ly
         z = rz[i1] + halfLz; z -= floor(z / Lz)*Lz
         inv_cs = one(T) / cell_size
-        cx = Int32(floor(x * inv_cs)); cx = cx >= nx ? (nx-1) : cx
-        cy = Int32(floor(y * inv_cs)); cy = cy >= ny ? (ny-1) : cy
-        cz = Int32(floor(z * inv_cs)); cz = cz >= nz ? (nz-1) : cz
+        cx = clamp(unsafe_trunc(Int32, floor(x * inv_cs)), Int32(0), nx - Int32(1))
+        cy = clamp(unsafe_trunc(Int32, floor(y * inv_cs)), Int32(0), ny - Int32(1))
+        cz = clamp(unsafe_trunc(Int32, floor(z * inv_cs)), Int32(0), nz - Int32(1))
         found = Int32(0)
         rl    = rlist[i1]
         rl2   = rlist2[i1]

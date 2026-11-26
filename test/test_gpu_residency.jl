@@ -42,9 +42,9 @@
 
         SimulationCore.step!(st, spec, dt; compute_energy=false)
 
-        @test spec.workspace.rf_x isa CuArray{T,1}
-        @test spec.workspace.rf_y isa CuArray{T,1}
-        @test spec.workspace.rf_z === nothing
+        @test !hasfield(typeof(spec.workspace), :rf_x)
+        @test !hasfield(typeof(spec.workspace), :rf_y)
+        @test !hasfield(typeof(spec.workspace), :rf_z)
         @test spec.workspace.ou_x isa CuArray{T,2}
         @test spec.workspace.ou_y isa CuArray{T,2}
         @test spec.workspace.ou_z === nothing

@@ -50,7 +50,16 @@ function set_nonbonded_backend!(st::SimulationState{T}, backend::Symbol;
                    target_interval=dense ? nbh.target_interval : 20, prune_buffer=0.5 * Float64(nbh.skin))
         end
         skin === nothing || (cfg = merge(cfg, (skin=Float64(skin),)))
-        pb = prune_buffer === nothing ? cfg.prune_buffer : Float64(prune_buffer)
+        rlj = _cluster_lj_table(st)[2]
+        rcoul = st.electrostatics === nothing ? 0.0 : Float64(st.electrostatics.spec.real_cutoff)
+        rdisp = st.dispersion === nothing ? 0.0 : Float64(st.dispersion.spec.real_cutoff)
+        rmax = max(rlj, rcoul, rdisp)
+        Lmin = minimum(Float64.(st.box3))
+        if rmax > 0.0 && Lmin > 2.0 * rmax && Lmin <= 2.0 * (rmax + cfg.skin)
+            clamped_skin = max(0.999 * (0.5 * Lmin - rmax), 0.0)
+            cfg = merge(cfg, (skin=clamped_skin, prune_buffer=min(cfg.prune_buffer, clamped_skin)))
+        end
+        pb = prune_buffer === nothing ? min(cfg.prune_buffer, cfg.skin) : Float64(prune_buffer)
         0 <= pb <= cfg.skin || throw(ArgumentError("prune_buffer must lie in [0, skin = $(cfg.skin)]."))
         if list_intervals !== nothing
             nl, np = list_intervals
@@ -118,7 +127,7 @@ function _cluster_lj_table(st::SimulationState{T}) where {T}
     else
         n = max(1, Int(maximum(st.typeid)))
         p = st.pair_lj
-        rcu = wca ? sqrt(1.2599211) * Float64(p.σ) : Float64(p.rcut)   # the engine's uniform WCA cutoff
+        rcu = wca ? Float64(sqrt(cbrt(T(2)))) * Float64(p.σ) : Float64(p.rcut)   # the engine's uniform WCA cutoff
         sig = fill(Float64(p.σ), n, n); eps = fill(Float64(p.ϵ), n, n); rc = fill(rcu, n, n)
     end
     rmax = maximum(Float64(rc[a, b]) for a in axes(rc, 1), b in axes(rc, 2) if eps[a, b] != 0; init=0.0)
@@ -132,7 +141,8 @@ end
 function _cluster_source(st::SimulationState)
     return (st.electrostatics, st.dispersion, st.nb_kind, st.pair_lj, st.sigma_pair, st.epsilon_pair, st.rcut_pair,
             st.cluster_config, st.vdw_modifier, st.bonds, st.exclude_bonded, st.typeid, st.sigma_particle, st.rcut_factor,
-            st.vdw_switch_distance, st.force_accumulation, ClusterPairs.LB_SHARED[], st.lj_exceptions)
+            st.vdw_switch_distance, st.force_accumulation,
+            st.lj_exceptions, st.rigid_water === nothing ? nothing : objectid(st.rigid_water))
 end
 
 _same_source(a, b) = length(a) == length(b) && all(x -> x[1] === x[2] || (isbits(x[1]) && x[1] == x[2]), zip(a, b))
@@ -193,14 +203,14 @@ function _cluster_engine!(st::SimulationState{T}) where {T}
             coulomb=s !== nothing, typ=st.typeid, lj_exceptions=lj_slots)
         lj_excluded = true
     end
+    nl, np = get(cfg, :intervals, (0, 0))
     st.cluster = ClusterPairs.ClusterPairEngine(T, length(st.rx), st.box3; lj=lj, coulomb=coulomb, selfc=selfc,
                                                 rmax=rmax, skin=cfg.skin, prune_buffer=cfg.prune_buffer,
                                                 exceptions=exceptions, lj_excluded=lj_excluded,
                                                 corrections=corrections, source=src,
                                                 dispersion=dispersion, dselfc=dselfc, ljsw=ljsw,
                                                 force_accumulation=st.force_accumulation)
-    nl, np = get(cfg, :intervals, (0, 0))
-    st.cluster.list.nstlist = Int32(nl); st.cluster.list.nstprune = Int32(np)
+    ClusterPairs.set_intervals!(st.cluster, nl, np)
     return st.cluster
 end
 

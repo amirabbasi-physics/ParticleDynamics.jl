@@ -85,21 +85,36 @@
         set_velocities_2d!(st, fill(0.1f0, N), fill(-0.05f0, N))
 
         st.typeid .= CuArray(Int32[1, 2, 1, 2])
+        mobile = Filters.selection(st, Filters.TypeIDs(1))
         frozen = Filters.selection(st, Filters.TypeIDs(2))
         Filters.freeze_particles!(st; filter=Filters.TypeIDs(2), mode=:hold, steps=2)
         vv = SimulationCore.velocityverlet(st; gamma=0f0, temperature=0f0, dt=dt)
         rx0 = Filters.gather(st.rx, frozen)
         ry0 = Filters.gather(st.ry, frozen)
+        mrx0 = Filters.gather(st.rx, mobile)
+        mry0 = Filters.gather(st.ry, mobile)
 
         for _ in 1:2
-            SimulationCore.step!(st, vv, dt; compute_energy=false)
+            SimulationCore.step!(st, vv, dt; compute_energy=true)
             rx_now = Filters.gather(st.rx, frozen)
             ry_now = Filters.gather(st.ry, frozen)
+            vx_now = Filters.gather(st.vx, frozen)
+            vy_now = Filters.gather(st.vy, frozen)
+            ek_now = Filters.gather(st.Ekin, frozen)
             @test all(isapprox.(rx_now, rx0; atol=1f-6))
             @test all(isapprox.(ry_now, ry0; atol=1f-6))
+            @test all(iszero, vx_now)
+            @test all(iszero, vy_now)
+            @test all(iszero, ek_now)
         end
+        @test any(abs.(Filters.gather(st.rx, mobile) .- mrx0) .> 1f-5)
+        @test any(abs.(Filters.gather(st.ry, mobile) .- mry0) .> 1f-5)
 
+        # After `steps=2`, freeze expires on the next step; newly imparted velocity moves the particles.
+        Filters.assign_scalar!(st.vx, frozen, 0.1f0)
+        Filters.assign_scalar!(st.vy, frozen, -0.05f0)
         SimulationCore.step!(st, vv, dt; compute_energy=false)
+        @test st.freeze_mode == SimulationCore.FREEZE_NONE
         rx_after = Filters.gather(st.rx, frozen)
         ry_after = Filters.gather(st.ry, frozen)
         @test any(abs.(rx_after .- rx0) .> 1f-5)

@@ -20,6 +20,9 @@ Container for a set of workflow force objects.
     forces::Vector{Force} = Force[]
 end
 
+ForceField(forces::AbstractVector{<:Force}) = ForceField(Force[forces...])
+ForceField(f1::Force, fs::Force...) = ForceField(Force[f1, fs...])
+
 Base.length(ff::ForceField) = length(ff.forces)
 Base.iterate(ff::ForceField, state::Int=1) =
     state > length(ff.forces) ? nothing : (ff.forces[state], state + 1)
@@ -30,15 +33,21 @@ function add!(ff::ForceField, force::Force)
 end
 
 """
-    CellList(; buffer=0.4, capacity=96, rebuild_interval=20)
+    CellList(; buffer=0.4, capacity=96, rebuild_interval=20, spatial_reorder=nothing, reorder_interval=500)
 
-Neighbor-list policy for workflow nonbonded forces.
+Neighbor-list policy for workflow nonbonded forces. Set `spatial_reorder=true`
+(or `:auto`) to enable Hilbert/cell spatial sorting on ELL runs that do not
+require fixed particle storage order.
 """
 @kwdef struct CellList
     buffer::Float64 = 0.4
     capacity::Int = 96
     rebuild_interval::Int = 20
+    spatial_reorder::Union{Nothing,Bool,Symbol} = nothing
+    reorder_interval::Int = 500
 end
+CellList(buffer::Real, capacity::Integer, rebuild_interval::Integer) =
+    CellList(Float64(buffer), Int(capacity), Int(rebuild_interval), nothing, 500)
 
 """
     ClusterPairList(; buffer=0.1, prune_buffer=nothing, force_accumulation=:float32)
@@ -56,12 +65,18 @@ summation is associative and the forces are bitwise reproducible across launches
     buffer::Float64 = 0.1
     prune_buffer::Union{Nothing,Float64} = nothing
     force_accumulation::Symbol = :float32
+    list_intervals::Union{Nothing,Tuple{Int,Int}} = nothing
 end
+ClusterPairList(buffer::Real, prune_buffer, force_accumulation::Symbol) =
+    ClusterPairList(Float64(buffer), prune_buffer === nothing ? nothing : Float64(prune_buffer), force_accumulation, nothing)
 
 """
     PairTable(; sigma, epsilon, cutoff, type_names)
 
-Per-type parameter table for workflow Lennard-Jones and WCA forces.
+Per-type parameter table for workflow Lennard-Jones and WCA forces. When supplied
+as per-type vectors, pairs are combined with Lorentz–Berthelot rules: arithmetic
+mean `0.5*(σ_i + σ_j)` for `sigma` (and `cutoff`) and geometric mean
+`sqrt(ε_i * ε_j)` for `epsilon`. Explicit `ntypes × ntypes` matrices are used verbatim.
 """
 struct PairTable
     sigma
@@ -78,12 +93,14 @@ end
 
 """
     LennardJones(; epsilon, sigma, cutoff, pairs=:all, mode=:standard, pair_table=nothing, neighborlist=nothing,
-                   vdw_modifier=:none, switch_distance=nothing)
+                   vdw_modifier=:none, switch_distance=nothing, scaled_pairs=(), exclude_bonded_pairs=true)
 
 Workflow Lennard-Jones force descriptor. `vdw_modifier` sets the convention at the cutoff:
 `:none` truncates, `:potential_shift` uses `u(r) − u(r_c)` (the GROMACS default; forces
 unchanged), `:force_switch` / `:potential_switch` smoothly switch the force or potential to zero
-between `switch_distance` (default `0.85·cutoff`) and `cutoff` (C², no force jump at the cutoff).
+between `switch_distance` (default `0.85·cutoff`, or `0.85·min(active cutoff)` for pair tables)
+and `cutoff` (C², no force jump at the cutoff). Set `exclude_bonded_pairs=false` to apply the
+nonbonded interaction to bonded pairs as well.
 """
 @kwdef struct LennardJones <: Force
     epsilon = nothing
@@ -96,12 +113,15 @@ between `switch_distance` (default `0.85·cutoff`) and `cutoff` (C², no force j
     vdw_modifier::Symbol = :none
     switch_distance = nothing
     scaled_pairs = ()
+    exclude_bonded_pairs::Bool = true
 end
 
 """
-    WCA(; epsilon, sigma, cutoff=nothing, pairs=:all, mode=:standard, pair_table=nothing, neighborlist=nothing)
+    WCA(; epsilon, sigma, cutoff=nothing, pairs=:all, mode=:standard, pair_table=nothing,
+          neighborlist=nothing, exclude_bonded_pairs=true)
 
-Workflow Weeks-Chandler-Andersen force descriptor.
+Workflow Weeks-Chandler-Andersen force descriptor. Set `exclude_bonded_pairs=false` for
+models such as Kremer–Grest (FENE + WCA) where WCA repulsion also acts on bonded pairs.
 """
 @kwdef struct WCA <: Force
     epsilon = nothing
@@ -111,10 +131,12 @@ Workflow Weeks-Chandler-Andersen force descriptor.
     mode = :standard
     pair_table = nothing
     neighborlist = nothing
+    exclude_bonded_pairs::Bool = true
 end
 
 """
-    SoftRepulsive(; epsilon, sigma, cutoff, params=nothing, pairs=:all, pair_table=nothing, neighborlist=nothing)
+    SoftRepulsive(; epsilon, sigma, cutoff, params=nothing, pairs=:all, pair_table=nothing,
+                    neighborlist=nothing, exclude_bonded_pairs=true)
 
 Workflow soft-repulsive force descriptor.
 """
@@ -126,6 +148,7 @@ Workflow soft-repulsive force descriptor.
     pairs = :all
     pair_table = nothing
     neighborlist = nothing
+    exclude_bonded_pairs::Bool = true
 end
 
 """
@@ -148,6 +171,17 @@ Workflow FENE bond force descriptor.
     k
     R0
     type = :default
+end
+
+"""
+    ExternalPotentialForce(potential::AbstractExternalPotential)
+    ExternalPotentialForce(; potential)
+
+Workflow force descriptor attaching any [`AbstractExternalPotential`](@ref)
+inside a [`ForceField`](@ref) or `Integrator(forces=[...])`.
+"""
+@kwdef struct ExternalPotentialForce{P<:SimulationCore.AbstractExternalPotential} <: Force
+    potential::P
 end
 
 struct CompiledForces
@@ -204,13 +238,22 @@ function _pair_table_dimension(x, ntypes::Int, label::AbstractString)
     end
 end
 
-function _matrix_from_pair_data(values, ntypes::Int, ::Type{T}, label::AbstractString) where {T<:AbstractFloat}
+function _matrix_from_pair_data(values, ntypes::Int, ::Type{T}, label::AbstractString;
+                                mixing::Symbol=:arithmetic) where {T<:AbstractFloat}
     shape = _pair_table_dimension(values, ntypes, label)
     if shape === :matrix
         return T.(Matrix(values))
     elseif shape === :vector
         vec = T.(collect(values))
-        return T.(0.5) .* (vec .+ permutedims(vec))
+        if mixing === :geometric
+            all(>=(zero(T)), vec) ||
+                throw(ArgumentError("PairTable $(label) vector entries must be nonnegative for geometric mixing."))
+            return sqrt.(vec .* permutedims(vec))
+        elseif mixing === :arithmetic
+            return T(0.5) .* (vec .+ permutedims(vec))
+        else
+            throw(ArgumentError("Unsupported PairTable mixing rule $(mixing)."))
+        end
     else
         return fill(T(values), ntypes, ntypes)
     end
@@ -222,9 +265,9 @@ function _pair_table_for_system(table::PairTable, types::Vector{Symbol}, ::Type{
     nsys == ntable ||
         throw(ArgumentError("PairTable defines $(ntable) types, but the ParticleSystem uses $(nsys)."))
 
-    sigma_src = _matrix_from_pair_data(table.sigma, ntable, T, "sigma")
-    epsilon_src = _matrix_from_pair_data(table.epsilon, ntable, T, "epsilon")
-    cutoff_src = _matrix_from_pair_data(table.cutoff, ntable, T, "cutoff")
+    sigma_src = _matrix_from_pair_data(table.sigma, ntable, T, "sigma"; mixing=:arithmetic)
+    epsilon_src = _matrix_from_pair_data(table.epsilon, ntable, T, "epsilon"; mixing=:geometric)
+    cutoff_src = _matrix_from_pair_data(table.cutoff, ntable, T, "cutoff"; mixing=:arithmetic)
 
     order = Vector{Int}(undef, nsys)
     for (idx, name) in pairs(types)
@@ -271,6 +314,11 @@ function _neighbor_kwargs(force)
         spec.force_accumulation in (:float32, :fixed64, :auto) ||
             throw(ArgumentError("ClusterPairList force_accumulation must be :float32, :fixed64 or :auto."))
         kwargs[:force_accumulation] = spec.force_accumulation
+        if spec.list_intervals !== nothing
+            nl, np = spec.list_intervals
+            nl >= 1 && 0 <= np <= nl ||
+                throw(ArgumentError("ClusterPairList list_intervals must satisfy (nstlist >= 1, 0 <= nstprune <= nstlist)."))
+        end
         # the cluster engine keeps its own list; no typed stencil list is built
         return kwargs, false
     end
@@ -282,11 +330,24 @@ function _neighbor_kwargs(force)
     spec.capacity > 0 || throw(ArgumentError("CellList capacity must be positive."))
     spec.buffer >= 0 || throw(ArgumentError("CellList buffer must be nonnegative."))
     spec.rebuild_interval > 0 || throw(ArgumentError("CellList rebuild_interval must be positive."))
+    spec.reorder_interval > 0 || throw(ArgumentError("CellList reorder_interval must be positive."))
+    (spec.spatial_reorder === nothing || spec.spatial_reorder isa Bool || spec.spatial_reorder === :auto) ||
+        throw(ArgumentError("CellList spatial_reorder must be nothing, Bool, or :auto; got $(repr(spec.spatial_reorder))."))
 
     kwargs[:skin] = Float64(spec.buffer)
     kwargs[:cap] = Int32(spec.capacity)
     kwargs[:neigh_interval] = Int(spec.rebuild_interval)
+    spec.spatial_reorder === nothing || (kwargs[:spatial_reorder] = spec.spatial_reorder)
+    spec.reorder_interval == 500 || (kwargs[:reorder_interval] = Int(spec.reorder_interval))
     return kwargs, true
+end
+
+function _apply_exclude_bonded!(st::SimulationState, exclude_bonded::Bool)
+    if st.exclude_bonded != exclude_bonded
+        st.exclude_bonded = exclude_bonded
+        st.cluster = nothing
+    end
+    return st
 end
 
 function _uniform_lj_kwargs(force, nonbonded::Symbol, ::Type{T}) where {T<:AbstractFloat}
@@ -306,14 +367,17 @@ function _uniform_lj_kwargs(force, nonbonded::Symbol, ::Type{T}) where {T<:Abstr
         T(force.cutoff)
     end
 
+    exclude_bonded = force.exclude_bonded_pairs
     kwargs = Dict{Symbol,Any}(
         :nonbonded => nonbonded,
         :epsilon => epsilon,
         :sigma => sigma,
         :cutoff => cutoff,
+        :exclude_bonded_pairs => exclude_bonded,
     )
     merge!(kwargs, _neighbor_kwargs(force)[1])
-    return kwargs, (st -> st), Dict{Symbol,Any}(:pair_style => :uniform)
+    post = st -> _apply_exclude_bonded!(st, exclude_bonded)
+    return kwargs, post, Dict{Symbol,Any}(:pair_style => :uniform)
 end
 
 function _pair_table_kwargs(system::ParticleSystem, force, nonbonded::Symbol, ::Type{T};
@@ -322,46 +386,41 @@ function _pair_table_kwargs(system::ParticleSystem, force, nonbonded::Symbol, ::
     table isa PairTable || throw(ArgumentError("Type-dependent $(typeof(force)) requires `pair_table=PairTable(...)`."))
     sigma_pair, epsilon_pair, cutoff_pair = _pair_table_for_system(table, system.types, T)
     effective_cutoff_pair = _effective_pair_cutoff(cutoff_pair, epsilon_pair)
-    # Neighbor radii also cover a longer real-space Coulomb cutoff, if any;
-    # the vdW kernel keeps applying `effective_cutoff_pair`.
-    list_cutoff_pair = max.(effective_cutoff_pair, T(list_floor))
-    kwargs, use_typed_neighbors = _neighbor_kwargs(force)
+    rc_max = maximum(effective_cutoff_pair)
+    active_sigma_max = maximum((sigma_pair[i] for i in eachindex(sigma_pair) if epsilon_pair[i] > zero(T)); init=zero(T))
+    # Neighbor radii must cover both the maximum active pair cutoff and any
+    # longer real-space Coulomb cutoff; the vdW kernel keeps applying `effective_cutoff_pair`.
+    list_rc = max(rc_max, T(list_floor))
+    kwargs, use_cell_list = _neighbor_kwargs(force)
+    exclude_bonded = force.exclude_bonded_pairs
     kwargs[:nonbonded] = nonbonded
     kwargs[:epsilon] = maximum(epsilon_pair)
-    kwargs[:sigma] = maximum(sigma_pair)
-    kwargs[:cutoff] = maximum(effective_cutoff_pair)
+    kwargs[:sigma] = active_sigma_max
+    kwargs[:cutoff] = rc_max
+    kwargs[:exclude_bonded_pairs] = exclude_bonded
+    if list_rc > zero(T)
+        kwargs[:neighbor_cutoff] = list_rc
+    end
 
-    if use_typed_neighbors
+    if use_cell_list
         kwargs[:use_neighborlist] = true
     end
 
     system_typeids = copy(system.typeids)
-    box_tuple = Tuple(system.box)
-    cap = get(kwargs, :cap, Int32(96))
-    skin = get(kwargs, :skin, 0.4)
 
     function _post_build(st)
-        copyto!(st.typeid, system_typeids)
+        if st.tag === nothing
+            copyto!(st.typeid, system_typeids)
+        else
+            tag_host = Array(st.tag)
+            length(tag_host) == length(system_typeids) ||
+                throw(ArgumentError("Prebuilt state length $(length(tag_host)) does not match ParticleSystem length $(length(system_typeids))."))
+            copyto!(st.typeid, system_typeids[tag_host])
+        end
         st.sigma_pair = CuArray(T.(sigma_pair))
         st.epsilon_pair = CuArray(T.(epsilon_pair))
         st.rcut_pair = CuArray(T.(effective_cutoff_pair))
-        if use_typed_neighbors
-            if length(box_tuple) == 2
-                st.nbh = NeighborLists.build_neighbors_stencil_by_types!(st.rx, st.ry;
-                                                                         box=st.box2,
-                                                                         typeid=st.typeid,
-                                                                         rcut_pair=list_cutoff_pair,
-                                                                         cap=cap,
-                                                                         skin=skin)
-            else
-                st.nbh = NeighborLists.build_neighbors_stencil_by_types!(st.rx, st.ry, st.rz;
-                                                                         box=st.box3,
-                                                                         typeid=st.typeid,
-                                                                         rcut_pair=list_cutoff_pair,
-                                                                         cap=cap,
-                                                                         skin=skin)
-            end
-        end
+        _apply_exclude_bonded!(st, exclude_bonded)
         return st
     end
 
@@ -384,7 +443,20 @@ function _compile_nonbonded(system::ParticleSystem, force::LennardJones, ::Type{
     (rsw === nothing || modifier in (:force_switch, :potential_switch)) ||
         throw(ArgumentError("LennardJones switch_distance only applies to vdw_modifier=:force_switch or :potential_switch."))
     kwargs[:vdw_modifier] = modifier
-    rsw === nothing || (kwargs[:vdw_switch_distance] = Float64(rsw))
+    resolved_rsw = nothing
+    if modifier in (:force_switch, :potential_switch)
+        rc_min = if haskey(meta, :cutoff_pair) && haskey(meta, :epsilon_pair)
+            rc_mat = meta[:cutoff_pair]
+            eps_mat = meta[:epsilon_pair]
+            minimum((Float64(rc_mat[i]) for i in eachindex(rc_mat) if eps_mat[i] > zero(T)); init=Float64(kwargs[:cutoff]))
+        else
+            Float64(kwargs[:cutoff])
+        end
+        resolved_rsw = rsw === nothing ? 0.85 * rc_min : Float64(rsw)
+        (isfinite(resolved_rsw) && 0.0 < resolved_rsw < rc_min) ||
+            throw(ArgumentError("LennardJones switch_distance=$(resolved_rsw) must satisfy 0 < switch_distance < minimum active cutoff ($(rc_min))."))
+        kwargs[:vdw_switch_distance] = resolved_rsw
+    end
     sp = force.scaled_pairs
     has_sp = !isempty(sp)
     modifier === :none && !has_sp && return kwargs, post, meta
@@ -392,7 +464,7 @@ function _compile_nonbonded(system::ParticleSystem, force::LennardJones, ::Type{
     shifted_post = st -> begin
         post(st)
         if modifier !== :none
-            want = rsw === nothing ? nothing : Float64(rsw)
+            want = resolved_rsw
             same = st.vdw_modifier === modifier && (want === nothing || st.vdw_switch_distance == want)
             same || SimulationCore.set_vdw_modifier!(st, modifier; switch_distance=want)
         end
@@ -423,15 +495,18 @@ function _compile_nonbonded(system::ParticleSystem, force::SoftRepulsive, ::Type
         throw(ArgumentError("SoftRepulsive params must be a Definitions.SoftRepulsiveParams or `nothing`."))
     end
 
+    exclude_bonded = force.exclude_bonded_pairs
     kwargs = Dict{Symbol,Any}(
         :nonbonded => :soft_repulsive,
         :epsilon => T(force.epsilon),
         :sigma => T(force.sigma),
         :cutoff => T(force.cutoff),
         :softrep_params => params,
+        :exclude_bonded_pairs => exclude_bonded,
     )
     merge!(kwargs, _neighbor_kwargs(force)[1])
-    return kwargs, (st -> st), Dict{Symbol,Any}(:pair_style => :uniform)
+    post = st -> _apply_exclude_bonded!(st, exclude_bonded)
+    return kwargs, post, Dict{Symbol,Any}(:pair_style => :uniform)
 end
 
 function _compile_bonded(system::ParticleSystem, force::HarmonicBondForce, ::Type{T}) where {T<:AbstractFloat}
@@ -476,6 +551,7 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
     bonded = Force[]
     electrostatic = Force[]
     dispersion = Force[]
+    external = Force[]
     for force in force_list
         if force isa Union{LennardJones,WCA,SoftRepulsive}
             push!(nonbonded, force)
@@ -485,6 +561,8 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
             push!(electrostatic, force)
         elseif force isa DispersionForce
             push!(dispersion, force)
+        elseif force isa ExternalPotentialForce
+            push!(external, force)
         else
             throw(ArgumentError("Unsupported workflow force type $(typeof(force))."))
         end
@@ -496,6 +574,8 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
         throw(ArgumentError("Only one long-range electrostatics force may be active per simulation."))
     length(dispersion) <= 1 ||
         throw(ArgumentError("Only one lattice-dispersion force may be active per simulation."))
+    length(external) <= 1 ||
+        throw(ArgumentError("Only one ExternalPotentialForce may be active per simulation."))
     isempty(dispersion) || (length(nonbonded) == 1 && only(nonbonded) isa LennardJones) ||
         throw(ArgumentError("$(nameof(typeof(only(dispersion)))) complements a LennardJones force; add exactly one."))
 
@@ -507,9 +587,15 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
     rc_coulomb = elec_spec === nothing ? 0.0 : elec_spec.real_cutoff
 
     if !isempty(nonbonded)
-        nb_kwargs, nb_post, nb_meta = _compile_nonbonded(system, only(nonbonded), T; list_floor=rc_coulomb)
+        nb_force = only(nonbonded)
+        nb_kwargs, nb_post, nb_meta = _compile_nonbonded(system, nb_force, T; list_floor=rc_coulomb)
         merge!(build_kwargs, nb_kwargs)
         push!(post_build_hooks, nb_post)
+        if nb_force.neighborlist isa ClusterPairList && nb_force.neighborlist.list_intervals !== nothing
+            cpl = nb_force.neighborlist
+            push!(post_build_hooks, st -> SimulationCore.set_nonbonded_backend!(st, :cluster;
+                skin=cpl.buffer, prune_buffer=cpl.prune_buffer, list_intervals=cpl.list_intervals))
+        end
         merge!(metadata, nb_meta)
     end
 
@@ -525,7 +611,7 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
                                                   :epsilon => zero(T), :sigma => one(T)))
             merge!(build_kwargs, _neighbor_kwargs(force)[1])
         else
-            build_kwargs[:neighbor_cutoff] = T(rc_coulomb)
+            build_kwargs[:neighbor_cutoff] = max(get(build_kwargs, :neighbor_cutoff, zero(T)), T(rc_coulomb))
         end
         exc = electrostatic_exceptions(system, force)
         q = copy(system.charges)
@@ -588,6 +674,12 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
         merge!(build_kwargs, bond_kwargs)
         merge!(metadata, bond_meta)
         bond_post === nothing || push!(post_build_hooks, bond_post)
+    end
+
+    if !isempty(external)
+        epot = only(external).potential
+        push!(post_build_hooks, st -> (st.external_potential === epot ? st : SimulationCore.attach_external_potential!(st, epot)))
+        metadata[:external_potential] = epot
     end
 
     function _post_build(st)

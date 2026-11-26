@@ -356,7 +356,21 @@ end
 function _normalize_charges(charges, types::Vector{Symbol}, typeids::Vector{Int32}, N::Int)
     charges === nothing && return nothing
     host = if charges isa AbstractDict
-        dict = Dict{Symbol,Float64}(Symbol(k) => Float64(v) for (k, v) in pairs(charges))
+        dict = Dict{Symbol,Float64}()
+        for (k, v) in pairs(charges)
+            key = if k isa Symbol
+                k
+            elseif k isa AbstractString
+                Symbol(k)
+            elseif k isa Integer
+                idx = Int(k)
+                1 <= idx <= length(types) || throw(ArgumentError("Charge key $(k) is out of bounds for $(length(types)) types."))
+                types[idx]
+            else
+                throw(ArgumentError("Charge dictionaries must be keyed by Symbol, String, or Integer type ids."))
+            end
+            dict[key] = Float64(v)
+        end
         used = unique(types[Int(id)] for id in typeids)
         missing = filter(sym -> !haskey(dict, sym), used)
         isempty(missing) || throw(ArgumentError("Charge dictionary is missing entries for particle types: $(join(string.(missing), ", "))."))
@@ -411,7 +425,7 @@ function ParticleSystem(data;
                         masses=nothing,
                         velocities=nothing,
                         charges=nothing,
-                        topology::Topology=Topology(),
+                        topology::Union{Nothing,Topology}=nothing,
                         metadata=Dict{Symbol,Any}())
     if data isa GSDFrameData
         return ParticleSystem_from_gsd(data;
@@ -448,7 +462,7 @@ function ParticleSystem(data;
                                            masses=masses,
                                            velocities=velocities,
                                            charges=charges,
-                                           topology=topology,
+                                           topology=topology === nothing ? Topology() : topology,
                                            metadata=merge(auto_metadata, _metadata_dict(metadata)))
 end
 
@@ -459,8 +473,9 @@ function ParticleSystem_from_gsd(frame::GSDFrameData;
                                  masses=nothing,
                                  velocities=nothing,
                                  charges=nothing,
-                                 topology::Topology=_topology_from_gsd(frame.topology),
+                                 topology::Union{Nothing,Topology}=nothing,
                                  metadata=Dict{Symbol,Any}())
+    topo = topology === nothing ? _topology_from_gsd(frame.topology) : topology
     D = frame.D
     T = eltype(frame.rx)
     positions = if D == 2
@@ -510,25 +525,39 @@ function ParticleSystem_from_gsd(frame::GSDFrameData;
                                            masses=masses_data,
                                            velocities=velocities_data,
                                            charges=charges_data,
-                                           topology=topology,
+                                           topology=topo,
                                            metadata=merge(auto_metadata, _metadata_dict(metadata)))
 end
 
 """
-    ParticleSystem.from_gsd(path; frame=-1)
+    ParticleSystem.from_gsd(path; frame=nothing, step=nothing)
 
-Load a workflow [`ParticleSystem`](@ref) from a GSD file. By default the last
-frame is used.
+Load a workflow [`ParticleSystem`](@ref) from a GSD file. `frame` is a strict
+1-based frame index (`-1` or `nothing` selects the last frame), while `step`
+looks up a frame by `configuration/step`.
 """
-function from_gsd(::Type{ParticleSystem}, path::AbstractString; frame::Integer=-1)
-    frame_data = frame == -1 ? read_gsd_frame!(path) : read_gsd_frame!(path; step=frame)
+function from_gsd(::Type{ParticleSystem}, path::AbstractString;
+                  frame::Union{Nothing,Integer}=nothing,
+                  step::Union{Nothing,Integer}=nothing)
+    if frame !== nothing && step !== nothing
+        throw(ArgumentError("Specify either `frame` or `step`, not both."))
+    end
+    frame_data = if step !== nothing
+        read_gsd_frame!(path; step=step)
+    elseif frame === nothing || frame == -1
+        read_gsd_frame!(path)
+    else
+        read_gsd_frame!(path; frame=frame)
+    end
     return ParticleSystem_from_gsd(frame_data; metadata=Dict(:source_path => path))
 end
 
 struct ParticleSystemFromGSDAccessor end
 
-(::ParticleSystemFromGSDAccessor)(path::AbstractString; frame::Integer=-1) =
-    from_gsd(ParticleSystem, path; frame=frame)
+(::ParticleSystemFromGSDAccessor)(path::AbstractString;
+                                  frame::Union{Nothing,Integer}=nothing,
+                                  step::Union{Nothing,Integer}=nothing) =
+    from_gsd(ParticleSystem, path; frame=frame, step=step)
 
 const _PARTICLE_SYSTEM_FROM_GSD = ParticleSystemFromGSDAccessor()
 

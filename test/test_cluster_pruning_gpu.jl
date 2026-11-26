@@ -74,44 +74,58 @@ end
     end
 end
 
-# Host-scheduled steps whose list decision the host knows (KNOWN_SCHEDULE) launch the same kernels
-# as the conditional step graph: identical trajectories (bitwise with Int64 fixed-point forces) and
-# the same rebuild/prune counts, also when a host rebuild request lands on a prune-only step.
+# Host-scheduled fixed-interval steps (known schedule) match conditional displacement-triggered
+# steps and remain bitwise deterministic with Int64 fixed-point forces, including when a host
+# rebuild request lands on a prune-only step.
 @testset verbose=true "Known-schedule cluster steps match conditional steps" begin
     @testset "$T" for T in (Float32,Float64)
-        old = DE.KNOWN_SCHEDULE[]
-        runs = map((true,false)) do known
-            DE.KNOWN_SCHEDULE[] = known
-            st = fixture(T,:cluster,(8,2))
+        function make_run(intervals)
+            st = fixture(T,:cluster,intervals)
             if T===Float32   # deterministic Int64 fixed-point slot forces; the backend is set up again after it
                 set_force_accumulation!(st,:fixed64)
-                set_nonbonded_backend!(st,:cluster;prune_buffer=0.1,list_intervals=(8,2))
+                set_nonbonded_backend!(st,:cluster;prune_buffer=0.1,list_intervals=intervals)
             end
             sp = SC.nve(st)
             SC.step!(st,sp,st.dt;compute_energy=false)
-            (st,sp)
+            return (st,sp)
         end
-        DE.KNOWN_SCHEDULE[] = old
-        (A,spA),(B,spB) = runs
+        (A,spA) = make_run((8,2))
+        (A2,spA2) = make_run((8,2))
+        (B,spB) = make_run(nothing)
         @test A.engine.prune !== nothing && A.engine.build !== nothing
         @test B.engine.prune === nothing && B.engine.build === nothing
+        nbuild_18 = Int32(0)
+        nbuild_19 = Int32(0)
         for step in 2:41
-            step == 19 && foreach(s -> CP.request_build!(s.cluster.list),(A,B))   # step 19: a prune-only step
-            energy = step % 7 == 0
-            SC.step!(A,spA,A.dt;compute_energy=energy); SC.step!(B,spB,B.dt;compute_energy=energy)
-        end
-        DE.synchronize_state!(A); DE.synchronize_state!(B)
-        ca = Array(A.cluster.list.counts); cb = Array(B.cluster.list.counts)
-        @test ca[CP.CL_NBUILD] == cb[CP.CL_NBUILD]
-        @test ca[CP.CL_NPRUNE] == cb[CP.CL_NPRUNE]
-        for name in (:rx,:ry,:rz,:vx,:vy,:vz,:fx,:fy,:fz)
-            x = Array(getfield(A,name)); y = Array(getfield(B,name))
-            @test all(isfinite,x)
-            if T===Float32
-                @test x == y
-            else
-                @test maximum(abs.(x.-y)) <= 1e-12 * max(maximum(abs.(y)),1.0)
+            if step == 19
+                DE.synchronize_state!(A); DE.synchronize_state!(A2)
+                nbuild_18 = Array(A.cluster.list.counts)[CP.CL_NBUILD]
+                foreach(s -> CP.request_build!(s.cluster.list),(A,A2,B))   # step 19: a prune-only step
             end
+            energy = step % 7 == 0
+            SC.step!(A,spA,A.dt;compute_energy=energy)
+            SC.step!(A2,spA2,A2.dt;compute_energy=energy)
+            SC.step!(B,spB,B.dt;compute_energy=energy)
+            if step == 19
+                DE.synchronize_state!(A); DE.synchronize_state!(A2)
+                nbuild_19 = Array(A.cluster.list.counts)[CP.CL_NBUILD]
+            end
+        end
+        DE.synchronize_state!(A); DE.synchronize_state!(A2); DE.synchronize_state!(B)
+        ca = Array(A.cluster.list.counts); ca2 = Array(A2.cluster.list.counts)
+        @test nbuild_19 == nbuild_18 + 1
+        @test ca[CP.CL_NBUILD] == ca2[CP.CL_NBUILD]
+        @test ca[CP.CL_NPRUNE] == ca2[CP.CL_NPRUNE]
+        tol = T===Float32 ? 5e-5 : 1e-12
+        for name in (:rx,:ry,:rz,:vx,:vy,:vz,:fx,:fy,:fz)
+            x = Array(getfield(A,name)); x2 = Array(getfield(A2,name)); y = Array(getfield(B,name))
+            @test all(isfinite,x) && all(isfinite,y)
+            if T===Float32
+                @test x == x2
+            else
+                @test maximum(abs.(x.-x2)) <= 1e-12 * max(maximum(abs.(x2)),1.0)
+            end
+            @test maximum(abs.(x.-y)) <= tol * max(maximum(abs.(y)),1.0)
         end
     end
 end

@@ -58,6 +58,17 @@ function step_many!(st::SimulationState{T},
     return nothing
 end
 
+_compat_nhc_spec(st::SimulationState{T}, nhc::NHCParams{T}) where {T<:AbstractFloat} =
+    NHCSpec{T}(nhc, _new_nhc_workspace(Backends.storage_backend(st), T,
+                                       nhc.chain_length,
+                                       length(nhc.target_temperature),
+                                       length(st.rx)))
+
+_compat_csvr_spec(st::SimulationState{T}, csvr_params::CSVRParams{T}) where {T<:AbstractFloat} =
+    CSVRSpec{T}(csvr_params, _new_csvr_workspace(Backends.storage_backend(st), T,
+                                                 length(csvr_params.target_temperature),
+                                                 length(st.rx)))
+
 step_many!(st::SimulationState{T}, vv::VVParams{T}, dt::Real, nsteps::Integer; compute_energy::Bool=false) where {T<:AbstractFloat} =
     step_many!(st, VVSpec(vv), dt, nsteps; compute_energy=compute_energy)
 step_many!(st::SimulationState{T}, bao::BAOABParams{T}, dt::Real, nsteps::Integer; compute_energy::Bool=false) where {T<:AbstractFloat} =
@@ -67,9 +78,9 @@ step_many!(st::SimulationState{T}, bp::BrownianParams{T}, dt::Real, nsteps::Inte
 step_many!(st::SimulationState{T}, em::EMParams{T}, dt::Real, nsteps::Integer; compute_energy::Bool=false) where {T<:AbstractFloat} =
     step_many!(st, EMSpec(em), dt, nsteps; compute_energy=compute_energy)
 step_many!(st::SimulationState{T}, nhc::NHCParams{T}, dt::Real, nsteps::Integer; compute_energy::Bool=false) where {T<:AbstractFloat} =
-    step_many!(st, NHCSpec(nhc), dt, nsteps; compute_energy=compute_energy)
+    step_many!(st, _compat_nhc_spec(st, nhc), dt, nsteps; compute_energy=compute_energy)
 step_many!(st::SimulationState{T}, csvr_params::CSVRParams{T}, dt::Real, nsteps::Integer; compute_energy::Bool=false) where {T<:AbstractFloat} =
-    step_many!(st, CSVRSpec(csvr_params), dt, nsteps; compute_energy=compute_energy)
+    step_many!(st, _compat_csvr_spec(st, csvr_params), dt, nsteps; compute_energy=compute_energy)
 
 """
     step!(st, vv, dt; compute_energy=true)
@@ -176,7 +187,7 @@ function step_graph!(st::SimulationState{T},
                      nhc::NHCParams{T},
                      dt::Real;
                      compute_energy::Bool=true) where {T<:AbstractFloat}
-    return step_graph!(st, NHCSpec(nhc), dt; compute_energy=compute_energy)
+    return step_graph!(st, _compat_nhc_spec(st, nhc), dt; compute_energy=compute_energy)
 end
 
 """
@@ -188,7 +199,7 @@ function step_graph!(st::SimulationState{T},
                      csvr_params::CSVRParams{T},
                      dt::Real;
                      compute_energy::Bool=true) where {T<:AbstractFloat}
-    return step_graph!(st, CSVRSpec(csvr_params), dt; compute_energy=compute_energy)
+    return step_graph!(st, _compat_csvr_spec(st, csvr_params), dt; compute_energy=compute_energy)
 end
 
 """
@@ -200,13 +211,7 @@ function step!(st::SimulationState{T},
                nhc::NHCParams{T},
                dt::Real;
                compute_energy::Bool=true) where {T<:AbstractFloat}
-    return step!(st,
-                 NHCSpec{T}(nhc, _new_nhc_workspace(Backends.storage_backend(st), T,
-                                                    nhc.chain_length,
-                                                    length(nhc.target_temperature),
-                                                    length(st.rx))),
-                 dt;
-                 compute_energy=compute_energy)
+    return step!(st, _compat_nhc_spec(st, nhc), dt; compute_energy=compute_energy)
 end
 
 """
@@ -218,11 +223,5 @@ function step!(st::SimulationState{T},
                csvr_params::CSVRParams{T},
                dt::Real;
                compute_energy::Bool=true) where {T<:AbstractFloat}
-    return step!(st,
-                 CSVRSpec{T}(csvr_params,
-                             _new_csvr_workspace(Backends.storage_backend(st), T,
-                                                 length(csvr_params.target_temperature),
-                                                 length(st.rx))),
-                 dt;
-                 compute_energy=compute_energy)
+    return step!(st, _compat_csvr_spec(st, csvr_params), dt; compute_energy=compute_energy)
 end

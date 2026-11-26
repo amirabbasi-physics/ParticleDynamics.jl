@@ -18,17 +18,21 @@ struct TypeSelection{T} <: AbstractSelectionSpec
 end
 
 TypeSelection(value::Symbol) = TypeSelection{Symbol}(value)
-TypeSelection(value::Integer) = TypeSelection{Int}(Int(value))
+function TypeSelection(value::Integer)
+    tid = Int(value)
+    tid >= 1 || throw(ArgumentError("TypeSelection type id must be positive; got $(tid)."))
+    return TypeSelection{Int}(tid)
+end
 
 """
     IndexSelection(indices)
 
-Select an explicit list of 1-based particle indices.
+Select an explicit list of 1-based particle indices (duplicates are removed, preserving order).
 """
 struct IndexSelection <: AbstractSelectionSpec
     indices::Vector{Int}
     function IndexSelection(indices::AbstractVector{<:Integer})
-        host = Int.(indices)
+        host = unique(Int.(indices))
         all(>(0), host) || throw(ArgumentError("IndexSelection indices must be positive."))
         new(host)
     end
@@ -86,7 +90,13 @@ function _selection_typeid(system::ParticleSystem, value::Symbol)
     return idx
 end
 
-_selection_typeid(::ParticleSystem, value::Integer) = Int(value)
+function _selection_typeid(system::ParticleSystem, value::Integer)
+    tid = Int(value)
+    ntypes = length(system.types)
+    1 <= tid <= ntypes ||
+        throw(ArgumentError("TypeSelection type id $(tid) is out of bounds for $(ntypes) particle types."))
+    return tid
+end
 
 function _selection_indices(system::ParticleSystem, ::AllSelection)
     return collect(1:_particle_count(system))

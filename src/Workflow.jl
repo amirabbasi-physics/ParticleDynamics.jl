@@ -1,6 +1,7 @@
 module Workflow
 
 using Base: @kwdef
+using ..DeviceEngine
 using ..Filters
 using ..SimulationCore: SimulationState, step!
 using ..Writers: read_gsd_log
@@ -9,17 +10,29 @@ include("workflow/System.jl")
 include("workflow/Selections.jl")
 include("workflow/Forces.jl")
 include("workflow/Bonded.jl")
-include("workflow/Electrostatics.jl")
+include("workflow/electrostatics/ElectrostaticsSpecs.jl")
+include("workflow/electrostatics/ElectrostaticsGSD.jl")
+include("workflow/electrostatics/ElectrostaticsTuning.jl")
 include("workflow/Dispersion.jl")
 include("workflow/Integrator.jl")
 include("workflow/Barostats.jl")
 include("workflow/Thermostats.jl")
-include("workflow/Observables.jl")
-include("workflow/Writers.jl")
+include("workflow/observables/ObservableProtocol.jl")
+include("workflow/observables/ThermodynamicObs.jl")
+include("workflow/observables/TransportObs.jl")
+include("workflow/observables/CollisionObs.jl")
+include("workflow/writers/WriterProtocol.jl")
+include("workflow/writers/TableWriter.jl")
+include("workflow/writers/GSDWriter.jl")
+include("workflow/writers/InMemoryWriter.jl")
 include("workflow/Schedules.jl")
 include("workflow/Stages.jl")
 include("workflow/SimulationFacade.jl")
 include("workflow/RunLoop.jl")
 include("workflow/Minimization.jl")
+
+export PressureObservable, BoxObservable,
+       ExternalPotentialForce,
+       Constraint, RigidWaterConstraint, ConstraintClusterSpec, HBondConstraints, FreezeGroup
 
 end # module Workflow

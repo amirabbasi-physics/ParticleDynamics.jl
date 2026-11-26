@@ -53,7 +53,10 @@ function _check_barostat_state(st::SimulationState, name; molecular::Bool=false)
     molecular || (st.rigid_water === nothing && st.constraint_clusters === nothing) ||
         throw(ArgumentError("$(name) does not support holonomic constraints (molecular pressure); use MonteCarloVolumeMove"))
     _is_3d(st) || throw(ArgumentError("$(name) is implemented for isotropic 3D cells only."))
-    st.external_potential === nothing || throw(ArgumentError("$(name) does not support external potentials."))
+    if st.external_potential !== nothing && name == "StochasticCellRescaling"
+        provides_virial(st.external_potential) ||
+            throw(ArgumentError("$(name) with an external potential requires provides_virial(pot) == true."))
+    end
     st.freeze_mode == FREEZE_NONE || throw(ArgumentError("$(name) requires all particles mobile (no freeze controls)."))
     # electrostatics: validated with cell changes on the device engine
     st.tag === nothing || st.last_reorder_step < 0 ||
@@ -125,10 +128,15 @@ function monte_carlo_volume_move!(st::SimulationState{T}, mc::MonteCarloVolumeMo
         save_trial_state!(mc.trial, st)
         _set_cell_scaled!(st, newbox)
         Ut = try
-            # Only the cell and coordinates changed (`moved`): the device engine that
-            # owns the state evaluates the trial in place.
-            evaluate_current_configuration!(st, true; freeze_spring=st.force_freeze_spring, moved=true)
-            CUDA.mapreduce(Float64, +, st.Epot)
+            pot = st.external_potential
+            if pot !== nothing && external_force_mode(pot) === :replace && _has_custom_external_energy(pot, st)
+                Float64(external_energy(pot, st))
+            else
+                # Only the cell and coordinates changed (`moved`): the device engine that
+                # owns the state evaluates the trial in place.
+                evaluate_current_configuration!(st, true; freeze_spring=st.force_freeze_spring, moved=true)
+                CUDA.mapreduce(Float64, +, st.Epot)
+            end
         catch err
             err isa DomainError || (restore_trial_state!(mc.trial, st); rethrow())
             NaN
@@ -327,7 +335,7 @@ function MonteCarloBarostatSpec(; pressure, temperature=nothing, kT=nothing,
                                 tune::Bool=true)
     pxy, pz = _parse_mc_pressure(pressure)
     temp = if kT !== nothing && temperature !== nothing
-        isapprox(Float64(kT), Float64(temperature); rtol=1e-12) ||
+        isapprox(Float64(kT), Float64(temperature); rtol=1e-6) ||
             throw(ArgumentError("kT=$(kT) and temperature=$(temperature) disagree"))
         Float64(kT)
     elseif kT !== nothing
@@ -364,6 +372,17 @@ function _check_mc_barostat_state(st::SimulationState, mc::MonteCarloBarostatSpe
         throw(ArgumentError("MonteCarloBarostatSpec requires spatial reordering to be off."))
     (mc.scale === :molecules || (st.rigid_water === nothing && st.constraint_clusters === nothing)) ||
         throw(ArgumentError("MonteCarloBarostatSpec with holonomic constraints requires scale=:molecules."))
+    has_bonded_mols = (st.bonds !== nothing || st.bonded !== nothing ||
+                       st.rigid_water !== nothing || st.constraint_clusters !== nothing)
+    if mc.scale === :molecules && has_bonded_mols
+        if st.mass_particle === nothing
+            st.mass > zero(st.mass) ||
+                throw(ArgumentError("MonteCarloBarostatSpec with scale=:molecules and bonded/constrained molecules requires positive particle masses (got mass=$(st.mass))."))
+        else
+            all(>(zero(eltype(st.mass_particle))), Array(st.mass_particle)) ||
+                throw(ArgumentError("MonteCarloBarostatSpec with scale=:molecules and bonded/constrained molecules requires positive particle masses (zero mass causes division by zero in molecular COM scaling)."))
+        end
+    end
     return nothing
 end
 

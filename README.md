@@ -21,8 +21,9 @@ semiisotropic / z Monte Carlo barostat and non-neutral stochastic cell rescaling
 
 ## Version
 
-The current version is **0.9.0**.
+The current version is **1.0.0**.
 For changes, see the [changelog](CHANGELOG.md),
+[architecture overview](ARCHITECTURE.md),
 [integrator manual](docs/src/manual/integrators.md), and
 [force manual](docs/src/manual/forces.md).
 
@@ -158,19 +159,33 @@ accuracy target. See the
 conventions, accuracy tables, cross-checks against GROMACS and LAMMPS, and
 parameter guidance.
 
-## Machine-learned potentials (MACE, Orb)
+## Machine-learned and custom potentials (MACE, Orb, GPU-native)
 
-The engine can route all force evaluation through an external provider — the
-seam that connects it to machine-learned interatomic potentials. A provider
-implements one method and attaches to a state:
+`ParticleDynamics` provides two first-class extension hooks:
+
+1. **External potentials (`AbstractExternalPotential`)** — route full-system
+   force evaluation (`:replace`, e.g., machine-learned interatomic potentials)
+   or additive bias/restraint/wall fields (`:additive`, composable with all
+   bonded, nonbonded, constraint, electrostatics, and barostat terms) through a
+   typed Julia interface. Providers may optionally supply analytic virials
+   (`provides_virial`, enabling NPT barostats and `PressureObservable`), energy
+   queries (`external_energy`, enabling `FIRE` / steepest-descent minimization
+   and `MonteCarloBarostat`), and CUDA-graph-capturable device kernels
+   (`is_device_capturable` + `enqueue_external_forces!`, zero host callbacks
+   per step):
 
 ```julia
 struct MyPotential <: AbstractExternalPotential end
 ParticleDynamics.external_forces!(pot::MyPotential, st, compute_energy) = ...
 
 attach_external_potential!(st, MyPotential())
-step!(st, nve(st; dt), dt)   # all integrators now use the provider
+step!(st, nve(st; dt), dt)   # all integrators, minimizers, and barostats now use the provider
 ```
+
+2. **Custom short-range pair potentials (`AbstractPairPotential`)** — define
+   zero-overhead, GPU-isbits 2D/3D pair models (with built-in `MorsePotential`
+   and `YukawaPotential`) that inline directly into the cooperative ELL warp
+   traversal with `spatial_reorder=true` support via `sorted_particle_arrays`.
 
 [`examples/mace/`](examples/mace) ships a working `MACEPotential` provider
 that drives **MACE foundation models** (MACE-MP-0 for materials, MACE-OFF
@@ -193,10 +208,6 @@ benzene-crystal head-to-head against experimental and CCSD(T) reference data —
 lattice energy, equilibrium volume, bond geometry, vibrational spectrum, and
 throughput — is in [`examples/orb/README.md`](examples/orb/README.md).
 
-Limitations: external potentials replace *all* internal force terms, require
-a bond-free state and `spatial_reorder=false`, and do not provide a virial
-(pressure observables are unsupported while attached).
-
 ## Examples
 
 Normal examples in [`examples/`](examples) use the high-level workflow API.
@@ -214,6 +225,22 @@ directly.
 julia --project scripts/examples_smoke.jl
 ```
 
+## Scientific validation tutorials
+
+[`tutorials/`](tutorials/README.md) ships **14 self-contained, literature-backed
+GPU tutorials** (`T01`–`T14`, documented under [`docs/src/tutorials/`](docs/src/tutorials/index.md))
+that progressively walk through the entire `v1.0.0` feature set — from Lennard-Jones
+EOS/transport, `BAOAB`/`CSVR`/`NHC` thermostat accuracy, and Jarzynski free-energy
+reconstruction through rigid water (`SPC/E` vs `TIP3P`), Yeh–Hummer $1/L$ diffusion,
+`DispersionESP` (`LJPME`) surface tension, `0–5 m` NaCl electrolytes, DNA Manning
+condensation, slit-nanopore confinement, 2D hexatic melting, AOUP MIPS & Weber et al.
+two-temperature demixing, Kremer–Grest entangled polymers with GSD checkpoint restarts,
+`4 fs` HMR Alanine Dipeptide Ramachandran landscapes with unit-system invariance, and
+semi-isotropic `LJPME` lipid bilayers + solvated $\alpha$-helix stability. Every tutorial
+supports a fast smoke mode (`TUTORIAL_FAST=1`) as well as full GPU production validation,
+and includes path-traced Fresnel studio snapshots and looping live-observable trajectory
+movies rendered via `tutorials/render_snapshots.py` and `tutorials/render_movies.py`.
+
 ## Documentation
 
 Hosted documentation:
@@ -228,8 +255,9 @@ julia --project=docs -e 'using Pkg; Pkg.instantiate(); include("docs/make.jl")'
 The docs are organized as:
 
 - a first simulation and a guided examples collection
-- practical guides to interactions, dynamics, measurements and output
-- the workflow API reference
+- practical guides to interactions, dynamics, measurements, barostats, constraints, and output
+- the consolidated API reference (with `checkdocs = :exports`)
+- developer guides (`ARCHITECTURE.md` and `docs/src/developer/`) covering module layering, CUDA kernel hygiene, testing, and the 2D cluster-engine roadmap
 
 ## Running tests
 
@@ -237,11 +265,14 @@ The docs are organized as:
 julia --project -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
 ```
 
-The GPU suite needs a CUDA device and takes about 30–45 minutes on an RTX 3090.
-Comparisons against historical reference data run only when that data is
-available (`PD_GOLDEN_ROOT`); otherwise they are reported as skipped and the run
-is partial validation. See [`test/README.md`](test/README.md) for the options,
-including `PD_REQUIRE_GOLDEN=1` for full validation.
+The CPU test suite runs in ~20 seconds without a GPU (`4,625` checks) and is
+enforced on every push via GitHub Actions alongside a hygiene gate and a strict
+`Documenter.jl` build. The full GPU suite runs on a CUDA device, including
+self-contained physics, unit-invariance (SI / nm / Å / reduced), NHC,
+polyelectrolyte, slab NPT, native-GPU MLIP/custom-pair, and 2D/3D GSD tests
+that require no external golden files. Optional historical golden comparisons
+run when `PD_GOLDEN_ROOT` is set; see [`test/README.md`](test/README.md) for
+options including `PD_REQUIRE_GOLDEN=1`.
 
 ## Current limitations
 

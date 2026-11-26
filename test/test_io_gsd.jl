@@ -1,4 +1,4 @@
-using GSDFiles
+import GSDFiles
 
 @testset "GSD IO" begin
     seed_all!(0xC0222)
@@ -81,9 +81,12 @@ using GSDFiles
         end
 
         frame_last = ParticleDynamics.read_gsd_frame!(path)
-        frame_first = ParticleDynamics.read_gsd_frame!(path; step=1)
+        frame_first = ParticleDynamics.read_gsd_frame!(path; frame=1)
+        frame_step7 = ParticleDynamics.read_gsd_frame!(path; step=7)
         @test frame_first.step == 7
+        @test frame_step7.step == 7
         @test frame_last.step == 8
+        @test_throws ArgumentError ParticleDynamics.read_gsd_frame!(path; step=1)
 
         r = GSDFiles.open_read(path)
         try

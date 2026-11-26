@@ -133,7 +133,7 @@ function host_reference(pos,L,bonds;pot,bond,exclude,rc=2.5)
 end
 
 @testset "bonded terms and exclusions on the device engine" begin
-@golden_testset :engine "All terms: device vs staged golden ($kind, $(D)D)" for kind in (:nve,:baoab,:baoa,:vv,:csvr,:nhc,:em,:heun), D in (2,3)
+@golden_testset :engine "All terms: device vs staged golden ($kind, $(D)D)" for kind in (:nve,:baoab,:baoa,:vv,:csvr,:em,:heun), D in (2,3)
     T=Float64; A,B=bonded_states(D,T;typed=true)
     sa=spec0(kind,A,T)
     @test DE.engine_supported(A,sa)
@@ -146,6 +146,86 @@ end
     @test A.engine isa DE.StateEngine
     @test issubset((:BondExclusionFeature,:BondFeature,:BondedTermsFeature),features(A))
     compare(A,ref;tol=1e-9)
+end
+
+# Phase 1A (5676a1c) replaced pre-1A truncated SY5 weights with exact 4th-order
+# Suzuki-Yoshida weights (`4*w1 + w3 = 1`, `4*w1^3 + w3^3 = 0`) and Float64 chain
+# propagation, so Oct-12/14 NHC staged goldens differ by O((dt/substeps)^3) ~ 1e-9.
+# Verify NHC + all bonded terms directly via exact first-principles invariants:
+# SY5 weight identities, sorted vs unsorted bit/id-order parity, :gromacs vs
+# high-substep :lammps ODE convergence, H_nhc conservation, and momentum conservation.
+@testset "All terms: NHC physics, exact SY5 & sorted/unsorted parity ($(D)D)" for D in (2,3)
+    T=Float64
+    w=[SC._nhc_gromacs_sy_weight(Float64,Int32(k)) for k in 1:5]
+    @test isapprox(sum(w),1.0;atol=1e-15)
+    @test isapprox(sum(x->x^3,w),0.0;atol=1e-15)
+
+    pos,L,N,bonds=molecules(D,T); vel=velocities(D,N,0.5,T)
+    mk_nhc_state(pot,sorted)=begin
+        st=SC.build_simulation(;N,box=ntuple(_->L,D),cutoff=T(2.5),skin=T(0.3),cap=Int32(96),neigh_interval=5,
+            epsilon=T(1),sigma=T(1),temperature=T(0),dt=T(0.001),precision=:f64,nonbonded=pot,
+            bonds=bonds,bonding=harmonic_bond(k=100.0,r0=1.0),exclude_bonded_pairs=true,
+            spatial_reorder=sorted)
+        SC.attach_bonded_terms!(st,typed_terms(D,T,N))
+        place!(st,D,pos,vel)
+    end
+
+    # 1. LJ + all legacy & typed bonded terms: sorted vs unsorted parity
+    A=mk_nhc_state(:lj,true); U=mk_nhc_state(:lj,false)
+    sa=spec0(:nhc,A,T); su=spec0(:nhc,U,T)
+    @test DE.engine_supported(A,sa) && DE.engine_supported(U,su)
+    for n in 1:100
+        ce=n%10==0
+        SC.step!(A,sa,A.dt;compute_energy=ce)
+        SC.step!(U,su,U.dt;compute_energy=ce)
+    end
+    @test A.engine isa DE.StateEngine && A.last_integrator==SC.INTEGRATOR_ID_NHC
+    @test issubset((:BondExclusionFeature,:BondFeature,:BondedTermsFeature),features(A))
+    for name in COMPARED
+        a=getfield(A,name); a===nothing && continue
+        @test relerr(ordered(A,a),ordered(U,getfield(U,name)))<=1e-10
+    end
+    @test isapprox(Array(sa.workspace.xi),Array(su.workspace.xi);rtol=1e-10,atol=1e-12)
+    @test isapprox(Array(sa.workspace.eta),Array(su.workspace.eta);rtol=1e-10,atol=1e-12)
+
+    # 2. Continuous WCA + all terms: :gromacs SY5 vs high-substep :lammps ODE parity
+    G=mk_nhc_state(:wca,true); Lm=mk_nhc_state(:wca,false)
+    sg=SC.nosehooverchain(G;temperature=T(1),tau=T(0.2),propagator=:gromacs)
+    sl=SC.nosehooverchain(Lm;temperature=T(1),tau=T(0.2),substeps=32,propagator=:lammps)
+    P0=[sum(Array(v)) for v in (G.vx,G.vy,G.vz)[1:D]]
+    H=Float64[]; K=Float64[]
+    for n in 1:100
+        ce=n%25==0
+        SC.step!(G,sg,G.dt;compute_energy=ce)
+        SC.step!(Lm,sl,Lm.dt;compute_energy=ce)
+        if ce
+            o=SC.collect_step_observables(G,sg); push!(H,o.extended_hamiltonian); push!(K,o.Ekin_total)
+        end
+    end
+    for name in (:rx,:ry,:vx,:vy,:fx,:fy,:Epot)
+        @test relerr(ordered(G,getfield(G,name)),ordered(Lm,getfield(Lm,name)))<=1e-7
+    end
+    if D==3
+        for name in (:rz,:vz,:fz)
+            @test relerr(ordered(G,getfield(G,name)),ordered(Lm,getfield(Lm,name)))<=1e-7
+        end
+    end
+    og=SC.collect_step_observables(G,sg); ol=SC.collect_step_observables(Lm,sl)
+    @test isapprox(og.extended_hamiltonian,ol.extended_hamiltonian;rtol=1e-7)
+    @test isapprox(Array(sg.workspace.xi),Array(sl.workspace.xi);rtol=1e-5,atol=1e-7)
+    @test isapprox(Array(sg.workspace.eta),Array(sl.workspace.eta);rtol=1e-5,atol=1e-7)
+
+    # 3. Extended Hamiltonian H_nhc and exact discrete NHC momentum law P(t) = P0 * exp(-eta[1])
+    for n in 101:500
+        SC.step!(G,sg,G.dt;compute_energy=n%50==0)
+        if n%50==0
+            o=SC.collect_step_observables(G,sg); push!(H,o.extended_hamiltonian); push!(K,o.Ekin_total)
+        end
+    end
+    @test maximum(abs.(H.-H[1]))<=5e-4*mean(K)
+    eta1=Float64(Array(sg.workspace.eta)[1,1])
+    P=[sum(Array(v)) for v in (G.vx,G.vy,G.vz)[1:D]]
+    @test maximum(abs.(P.-P0.*exp(-eta1)))<=1e-9*N
 end
 
 @golden_testset :engine "Terms and pair models: device vs staged golden (NVE, $(D)D, $label)" for D in (2,3), (key,label,kw) in (

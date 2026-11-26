@@ -270,34 +270,6 @@ function _max_displacement2!(scratch::CuArray{T,1}, coords::Tuple, refs::Tuple,
     return CUDA.@allowscalar scratch[1]
 end
 
-# Fuse the displacement map into CUDA's reduction. The previous implementation
-# materialized N squared distances with a separate kernel before reducing them.
-# Keep the same minimum-image arithmetic and host-visible maximum: force-time
-# coverage and adaptive rebuild decisions are unchanged. Retained as a
-# diagnostic/reference implementation for the preallocated reduction above.
-function _max_displacement2(rx, ry, rref_x, rref_y, box::NTuple{2,T}) where {T}
-    Lx, Ly = box
-    halfLx = T(0.5)*Lx; halfLy = T(0.5)*Ly
-    displacement2 = function (x, y, x0, y0)
-        dx = mic_fast(x - x0, halfLx, Lx)
-        dy = mic_fast(y - y0, halfLy, Ly)
-        muladd(dx, dx, dy*dy)
-    end
-    return mapreduce(displacement2, max, rx, ry, rref_x, rref_y; init=zero(T))
-end
-
-function _max_displacement2(rx, ry, rz, rref_x, rref_y, rref_z, box::NTuple{3,T}) where {T}
-    Lx, Ly, Lz = box
-    halfLx = T(0.5)*Lx; halfLy = T(0.5)*Ly; halfLz = T(0.5)*Lz
-    displacement2 = function (x, y, z, x0, y0, z0)
-        dx = mic_fast(x - x0, halfLx, Lx)
-        dy = mic_fast(y - y0, halfLy, Ly)
-        dz = mic_fast(z - z0, halfLz, Lz)
-        muladd(dx, dx, muladd(dy, dy, dz*dz))
-    end
-    return mapreduce(displacement2, max, rx, ry, rz, rref_x, rref_y, rref_z; init=zero(T))
-end
-
 """
     update_needed!(nbh, rx, ry[, rz]; skin, Lx, Ly[, Lz], step)
 

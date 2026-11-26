@@ -89,4 +89,55 @@ end
     @test_throws ArgumentError DE.Run((CUDA.zeros(Float32,4),CUDA.zeros(Float32,4)),(CUDA.zeros(Float32,4),CUDA.zeros(Float32,4)),
         (12f0,12f0);cutoff=2.5,skin=0.3,cap=8,dt=0.001,build_lanes=8)
 end
+
+@testset "2D engine invariants without external goldens (LJ/WCA/soft/mixed-σ, conservation)" begin
+    for T in (Float32,Float64), pot in (:lj,:wca,:soft_repulsive)
+        N=144; a=pot===:soft_repulsive ? 0.9 : 1.12
+        pos,_=lattice(2,N,a,T); vel=velocities(2,N,0.4,T)
+        st=build(2,T,pot,N;a)
+        place!(st,2,pos,vel)
+        spec=SC.nve(st)
+        @test DE.engine_supported(st,spec)
+        for _ in 1:25; SC.step!(st,spec,st.dt;compute_energy=true); end
+        e=st.engine
+        @test e isa DE.StateEngine && e.settings.build_lanes==1 && e.settings.fused==false
+        @test st.step==25 && all(isfinite,Array(st.rx)) && all(isfinite,Array(st.ry))
+        ids=CuArray(Int32.(1:N))
+        kind=pot===:lj ? 1 : pot===:wca ? 2 : 3
+        ref=PairReferenceGPU.reference_forces((st.rx,st.ry),st.box2,ids;kind,epsilon=1.0,sigma=1.0,cutoff=2.5)
+        @test norm(permutedims(hcat(st.fx,st.fy))-ref.F)/max(norm(ref.F),1)<=(T===Float32 ? 2e-5 : 1e-11)
+    end
+    # Mixed-σ 2D engine parity against PairReferenceGPU + continuous WCA NVE conservation
+    for T in (Float32,Float64)
+        N=144; pos,_=lattice(2,N,1.12,T); vel=velocities(2,N,0.4,T)
+        σp=T[1+0.18*sin(1.7i) for i in 1:N]
+        st=SC.build_simulation(;N,box=(T(20),T(20)),cutoff=T(2.5),skin=T(0.3),cap=Int32(120),neigh_interval=5,
+            epsilon=T(1),sigma=T(1),temperature=T(0),dt=T(0.002),mass=T(1),nonbonded=:lj,
+            precision=T===Float64 ? :f64 : :f32,neighbor_cutoff=T(2.5*maximum(σp)))
+        st.sigma_particle=CuArray(σp); st.rcut_factor=T(2.5)
+        place!(st,2,pos,vel)
+        spec=SC.nve(st)
+        for _ in 1:20; SC.step!(st,spec,st.dt;compute_energy=true); end
+        ids=CuArray(Int32.(1:N))
+        ref=PairReferenceGPU.reference_forces((st.rx,st.ry),st.box2,ids;kind=1,style=2,epsilon=1.0,
+            sigma_particle=st.sigma_particle,factor=2.5)
+        @test norm(permutedims(hcat(st.fx,st.fy))-ref.F)/max(norm(ref.F),1)<=(T===Float32 ? 2e-5 : 1e-11)
+    end
+    st=build(2,Float64,:wca,144;a=1.12)
+    pos,_=lattice(2,144,1.12,Float64); vel=velocities(2,144,0.5,Float64)
+    place!(st,2,pos,vel)
+    spec=SC.nve(st)
+    P0=[sum(Array(st.vx)),sum(Array(st.vy))]
+    E=Float64[]; K=Float64[]
+    for n in 1:400
+        SC.step!(st,spec,st.dt;compute_energy=n%50==0)
+        if n%50==0
+            o=SC.collect_step_observables(st,spec); push!(E,o.Etot); push!(K,o.Ekin_total)
+        end
+    end
+    @test maximum(abs.(E.-E[1]))<=5e-4*(sum(K)/length(K))
+    @test maximum(abs.([sum(Array(st.vx)),sum(Array(st.vy))].-P0))<=1e-9*144
+    @test_throws ArgumentError DE.Run((CUDA.zeros(Float32,4),CUDA.zeros(Float32,4)),(CUDA.zeros(Float32,4),CUDA.zeros(Float32,4)),
+        (12f0,12f0);cutoff=2.5,skin=0.3,cap=8,dt=0.001,build_lanes=8)
+end
 end

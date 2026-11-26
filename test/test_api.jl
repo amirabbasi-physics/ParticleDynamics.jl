@@ -13,7 +13,6 @@
             :Filters,
             :BondedForces,
             :ParticleGroups,
-            :Thermostats,
         )
         simulation_symbols = (
             :SimulationState,
@@ -42,8 +41,6 @@
             :CSVRSpec,
         )
         writer_symbols = (
-            :CSVWriter,
-            :XYZWriter,
             :write_xyz!,
             :write_observables_csv!,
             :gsd_open,
@@ -63,18 +60,6 @@
             :gather,
             :sum_values,
         )
-        thermostat_symbols = (
-            :AbstractThermostat,
-            :ThermostatState,
-            :NoseHooverChainThermostat,
-            :CSVRThermostat,
-            :n_baths,
-            :target_temperature,
-            :response_time,
-            :set_target_temperature!,
-            :set_response_time!,
-            :cumulative_energy_exchange,
-        )
         collision_symbols = (
             :enable_collision_counting!,
             :disable_collision_counting!,
@@ -89,12 +74,33 @@
             integrator_symbols...,
             writer_symbols...,
             group_symbols...,
-            thermostat_symbols...,
             collision_symbols...,
         )
             @test Base.isexported(ParticleDynamics, sym)
             @test isdefined(ParticleDynamics, sym)
         end
+
+        for sym in (
+            :Initialize,
+            :Thermostats,
+            :AbstractThermostat,
+            :ThermostatState,
+            :NoseHooverChainThermostat,
+            :CSVRThermostat,
+            :n_baths,
+            :target_temperature,
+            :response_time,
+            :set_target_temperature!,
+            :set_response_time!,
+            :cumulative_energy_exchange,
+            :CSVWriter,
+            :XYZWriter,
+        )
+            @test !Base.isexported(ParticleDynamics, sym)
+            @test !isdefined(ParticleDynamics, sym)
+        end
+        @test !isdefined(ParticleDynamics.Definitions, :clamp_cap)
+        @test !isdefined(ParticleDynamics.Definitions, :LJMixParams)
 
         for sym in (
             :zero_forces!,
@@ -328,5 +334,31 @@
         @test_throws ArgumentError Filters.set_noise_scale!(csvr_spec, 1.0f0)
         @test_throws ArgumentError Filters.set_corr_time!(csvr_spec, 0.1f0)
         @test_throws ArgumentError SimulationCore.csvr(st; temperature=1.0f0, tau=0.0f0)
+    end
+
+    @testset "CSV and XYZ helper writers" begin
+        mktempdir() do dir
+            csv_path = joinpath(dir, "obs.csv")
+            Epot = CuArray(Float32[1.5f0, 2.5f0])
+            Ekin = CuArray(Float32[0.25f0, 0.75f0])
+            dq = CuArray(Float32[-0.5f0, 0.25f0])
+            write_observables_csv!(csv_path, 7; Epot=Epot, Ekin=Ekin, dq=dq)
+            lines = readlines(csv_path)
+            @test length(lines) == 2
+            @test lines[1] == "step,Epot,Ekin,Qtot"
+            parts = split(lines[2], ",")
+            @test parse(Int, parts[1]) == 7
+            @test parse(Float64, parts[2]) ≈ 4.0 rtol=1e-6
+            @test parse(Float64, parts[3]) ≈ 1.0 rtol=1e-6
+            @test parse(Float64, parts[4]) ≈ -0.25 rtol=1e-6
+
+            xyz_path = joinpath(dir, "frame.xyz")
+            write_xyz!(xyz_path; rx=CuArray(Float32[1.0f0, 2.0f0]), ry=CuArray(Float32[3.0f0, 4.0f0]), atomsym="Ar")
+            xyz_lines = readlines(xyz_path)
+            @test length(xyz_lines) == 4
+            @test strip(xyz_lines[1]) == "2"
+            @test startswith(xyz_lines[3], "Ar ")
+            @test startswith(xyz_lines[4], "Ar ")
+        end
     end
 end

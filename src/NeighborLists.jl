@@ -30,7 +30,8 @@ include("neighbors/DenseNeighborCUDA.jl")
 include("neighbors/StencilNeighborCUDA.jl")
 include("neighbors/NeighborAllocation.jl")
 include("neighbors/NeighborUpdateCUDA.jl")
-include("neighbors/DeviceNeighborCUDA.jl")
+include("neighbors/DeviceNeighborTypes.jl")
+include("neighbors/DeviceNeighborKernels.jl")
 include("neighbors/DeviceConditionalGraph.jl")
 
 end # module NeighborLists

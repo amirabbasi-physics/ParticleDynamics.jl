@@ -20,6 +20,136 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Code hygiene checks
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          def strip_julia_comments_and_docstrings(text: str) -> str:
+              out = []
+              i = 0
+              n = len(text)
+              while i < n:
+                  ch = text[i]
+                  if ch == "#" and i + 1 < n and text[i + 1] == "=":
+                      depth = 1
+                      i += 2
+                      while i < n and depth > 0:
+                          if text[i] == "#" and i + 1 < n and text[i + 1] == "=":
+                              depth += 1
+                              i += 2
+                          elif text[i] == "=" and i + 1 < n and text[i + 1] == "#":
+                              depth -= 1
+                              i += 2
+                          else:
+                              if text[i] == "\n":
+                                  out.append("\n")
+                              i += 1
+                      continue
+                  if ch == "#":
+                      while i < n and text[i] != "\n":
+                          i += 1
+                      continue
+                  if text[i:i + 3] == '"""':
+                      i += 3
+                      while i < n:
+                          if text[i] == "\\" and i + 1 < n:
+                              if text[i + 1] == "\n":
+                                  out.append("\n")
+                              i += 2
+                          elif text[i:i + 3] == '"""':
+                              i += 3
+                              break
+                          else:
+                              if text[i] == "\n":
+                                  out.append("\n")
+                              i += 1
+                      continue
+                  if ch == '"':
+                      out.append('"')
+                      i += 1
+                      while i < n:
+                          if text[i] == "\\" and i + 1 < n:
+                              if text[i + 1] == "\n":
+                                  out.append("\n")
+                              i += 2
+                          elif text[i] == '"':
+                              out.append('"')
+                              i += 1
+                              break
+                          else:
+                              if text[i] == "\n":
+                                  out.append("\n")
+                              i += 1
+                      continue
+                  if ch == "'" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] in "_)]}'!")):
+                      if i + 2 < n and text[i + 1] != "\\" and text[i + 2] == "'":
+                          out.append("''")
+                          i += 3
+                          continue
+                      if i + 1 < n and text[i + 1] == "\\":
+                          j = i + 2
+                          while j < n and text[j] != "'" and text[j] != "\n":
+                              j += 1
+                          if j < n and text[j] == "'":
+                              out.append("''")
+                              i = j + 1
+                              continue
+                  out.append(ch)
+                  i += 1
+              return "".join(out)
+
+          errors = []
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+
+          # 1. No tracked Manifest.toml anywhere in the repo
+          for rel in tracked:
+              if os.path.basename(rel) == "Manifest.toml":
+                  errors.append(f"Tracked Manifest.toml is forbidden: {rel}")
+
+          # 2. No personal cluster storage paths in tracked text files
+          forbidden_storage = "/net/" + "storage"
+          for rel in tracked:
+              p = Path(rel)
+              if not p.is_file():
+                  continue
+              raw = p.read_bytes()
+              if b"\x00" in raw:
+                  continue
+              text = raw.decode("utf-8", errors="ignore")
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  if forbidden_storage in line:
+                      errors.append(f"Hardcoded cluster path ({forbidden_storage}) at {rel}:{lineno}")
+
+          # 3. src/**/*.jl: max 700 lines, zero non-comment CUDA.@atomic or @noinline
+          atomic_re = re.compile(r"CUDA\.@atomic\b")
+          noinline_re = re.compile(r"@noinline\b")
+          for p in sorted(Path("src").rglob("*.jl")):
+              text = p.read_text(encoding="utf-8")
+              nlines = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+              if nlines > 700:
+                  errors.append(f"Source file exceeds 700 lines ({nlines} L): {p}")
+              cleaned = strip_julia_comments_and_docstrings(text)
+              for lineno, line in enumerate(cleaned.splitlines(), 1):
+                  if atomic_re.search(line):
+                      errors.append(f"Forbidden non-comment CUDA.@atomic at {p}:{lineno}")
+                  if noinline_re.search(line):
+                      errors.append(f"Forbidden non-comment @noinline at {p}:{lineno}")
+
+          if errors:
+              print("Code hygiene check FAILED:", file=sys.stderr)
+              for e in errors:
+                  print(f"  - {e}", file=sys.stderr)
+              sys.exit(1)
+
+          print("Code hygiene check PASSED.")
+          PY
+
       - name: Setup Julia
         uses: julia-actions/setup-julia@v2
         with:
@@ -37,8 +167,15 @@ jobs:
       - name: Run host tests (GPU tests skip without CUDA)
         run: julia --project -e 'using Pkg; Pkg.test()'
 
-      - name: Build and deploy docs
+      - name: Build docs (enforce checkdocs = :exports)
         if: matrix.julia-version == '1.12'
-        run: julia --project=docs -e 'using Pkg; Pkg.instantiate(); include("docs/make.jl")'
+        run: |
+          julia --project=docs -e 'using Pkg; Pkg.instantiate()'
+          julia --project=docs -e '
+            src = read("docs/make.jl", String)
+            occursin(r"checkdocs\s*=\s*:exports\b", src) ||
+              error("docs/make.jl must enforce checkdocs = :exports")
+          '
+          julia --project=docs docs/make.jl
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

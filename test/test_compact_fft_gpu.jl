@@ -26,6 +26,8 @@ const NL = ParticleDynamics.NeighborLists
                 Gq = CuArray(T.(rand(rng, K1h * K2 * K3) .+ 0.1))
                 Vcq = CuArray(T.(randn(rng, 6, K1h * K2 * K3)))
                 ws = ES.MeshWorkspace(T, mesh, false)
+                @test ws.compact_fft !== nothing
+                @test !ES.has_cufft_plans(ws)  # skips eager cuFFT allocation when CompactFFT handles mesh
                 copyto!(ws.grid, grid0); copyto!(ws.G, Gq); copyto!(ws.Vc, Vcq)
                 nmodes = Int32(length(ws.G))
                 mth, mbl = ES._launch1d(nmodes, 256)
@@ -57,6 +59,8 @@ const NL = ParticleDynamics.NeighborLists
 
                 # Dual-mesh batched 2-field (ENERGY=true)
                 dw = ES.DualMeshWorkspace(T, mesh)
+                @test dw.compact_fft !== nothing
+                @test !ES.has_cufft_plans(dw)
                 grid2 = CuArray(T.(randn(rng, K1, K2, K3, 2)))
                 Gd = CuArray(T.(rand(rng, K1h * K2 * K3) .+ 0.1))
                 Vcd = CuArray(T.(randn(rng, 6, K1h * K2 * K3)))
@@ -81,15 +85,17 @@ const NL = ParticleDynamics.NeighborLists
         GC.gc(); CUDA.reclaim()
     end
 
-    @testset "Compact FFT fallback rules, COMPACT_FFT switch & cold CUDA graph capture" begin
-        @test ES.maybe_compact_fft_plan(Float32, (72, 72, 72)) === nothing
+    @testset "Compact FFT fallback rules, compact_fft kwarg & cold CUDA graph capture" begin
+        @test ES.maybe_compact_fft_plan(Float32, (144, 144, 144)) === nothing
         @test ES.maybe_compact_fft_plan(Float32, (22, 22, 22)) === nothing
         @test ES.maybe_compact_fft_plan(Float32, (3, 32, 32)) === nothing
         ws_ik = ES.MeshWorkspace(Float32, (32, 32, 32), true)
         @test ws_ik.compact_fft === nothing
+        @test ES.has_cufft_plans(ws_ik)
 
         # Cold CUDA graph capture on 63^3 (opt-in > 48 KiB SMEM on SM 80+) without prior warmup
         ws63 = ES.MeshWorkspace(Float32, (63, 63, 63), false)
+        @test !ES.has_cufft_plans(ws63)
         fill!(ws63.G, 1.0f0); fill!(ws63.grid, 0.25f0)
         g = NL.capture_graph() do
             ES._compact_fft_solve_single!(ws63.compact_fft, ws63.grid_flat, ws63.spec_flat,
@@ -101,34 +107,28 @@ const NL = ParticleDynamics.NeighborLists
         CUDA.synchronize()
         @test all(isfinite, Array(ws63.grid))
 
-        # COMPACT_FFT runtime toggle parity on solver
-        old_flag = ES.COMPACT_FFT[]
-        try
-            rng = MersenneTwister(2026)
-            L = (4.0, 4.0, 4.0); N = 128
-            rx = CuArray(Float32.(rand(rng, N) .* 4.0 .- 2.0))
-            ry = CuArray(Float32.(rand(rng, N) .* 4.0 .- 2.0))
-            rz = CuArray(Float32.(rand(rng, N) .* 4.0 .- 2.0))
-            q = randn(rng, N); q .-= sum(q) / N; qd = CuArray(Float32.(q))
-            spec = electrostatics_spec(ESP(coulomb_prefactor=138.935458, real_cutoff=0.9, tolerance=5e-4,
-                                           continuity=:c2, mesh=(35, 35, 35)), Float32)
-            s = ES.ElectrostaticsSolver(spec, Float32, L, q, Tuple{Int32,Int32,Float64}[], Int32.(1:N))
-            ord = CuArray(Int32.(1:N))
-            ES.COMPACT_FFT[] = true
-            ES.mesh_transform!(s, rx, ry, rz, qd, true, ord)
-            CUDA.synchronize()
-            g_comp = Array(s.ws.grid); a_comp = Array(s.ws.acc)
+        # Explicit compact_fft=true vs compact_fft=false solver constructor parity
+        rng = MersenneTwister(2026)
+        L = (4.0, 4.0, 4.0); N = 128
+        rx = CuArray(Float32.(rand(rng, N) .* 4.0 .- 2.0))
+        ry = CuArray(Float32.(rand(rng, N) .* 4.0 .- 2.0))
+        rz = CuArray(Float32.(rand(rng, N) .* 4.0 .- 2.0))
+        q = randn(rng, N); q .-= sum(q) / N; qd = CuArray(Float32.(q))
+        spec = electrostatics_spec(ESP(coulomb_prefactor=138.935458, real_cutoff=0.9, tolerance=5e-4,
+                                       continuity=:c2, mesh=(35, 35, 35)), Float32)
+        s_comp = ES.ElectrostaticsSolver(spec, Float32, L, q, Tuple{Int32,Int32,Float64}[], Int32.(1:N); compact_fft=true)
+        s_cufft = ES.ElectrostaticsSolver(spec, Float32, L, q, Tuple{Int32,Int32,Float64}[], Int32.(1:N); compact_fft=false)
+        @test s_comp.compact_fft && s_comp.ws.compact_fft !== nothing && !ES.has_cufft_plans(s_comp.ws)
+        @test !s_cufft.compact_fft && s_cufft.ws.compact_fft === nothing && ES.has_cufft_plans(s_cufft.ws)
+        ord = CuArray(Int32.(1:N))
+        ES.mesh_transform!(s_comp, rx, ry, rz, qd, true, ord)
+        ES.mesh_transform!(s_cufft, rx, ry, rz, qd, true, ord)
+        CUDA.synchronize()
+        g_comp = Array(s_comp.ws.grid); a_comp = Array(s_comp.ws.acc)
+        g_cufft = Array(s_cufft.ws.grid); a_cufft = Array(s_cufft.ws.acc)
 
-            ES.COMPACT_FFT[] = false
-            ES.mesh_transform!(s, rx, ry, rz, qd, true, ord)
-            CUDA.synchronize()
-            g_cufft = Array(s.ws.grid); a_cufft = Array(s.ws.acc)
-
-            @test norm(Float64.(g_comp .- g_cufft)) / norm(Float64.(g_cufft)) < 1e-6
-            @test norm(a_comp .- a_cufft) / max(norm(a_cufft), 1e-30) < 1e-6
-        finally
-            ES.COMPACT_FFT[] = old_flag
-        end
+        @test norm(Float64.(g_comp .- g_cufft)) / norm(Float64.(g_cufft)) < 1e-6
+        @test norm(a_comp .- a_cufft) / max(norm(a_cufft), 1e-30) < 1e-6
         GC.gc(); CUDA.reclaim()
     end
 

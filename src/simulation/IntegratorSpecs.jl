@@ -52,19 +52,22 @@ struct BAOABParams{T<:AbstractFloat}
     noise_scale::CuArray{T,1}
     corr_time::Union{Nothing,CuArray{T,1}}
     ou::Union{Nothing,Definitions.OUSpectrum{T}}
+    track_thermo::Bool
 end
 BAOABParams(gamma::CuArray{T,1}, mass::T, noise_scale::CuArray{T,1};
             dt::T=one(T),
             corr_time::Union{Nothing,CuArray{T,1}}=nothing,
-            ou::Union{Nothing,Definitions.OUSpectrum{T}}=nothing) where {T<:AbstractFloat} = begin
+            ou::Union{Nothing,Definitions.OUSpectrum{T}}=nothing,
+            track_thermo::Bool=true) where {T<:AbstractFloat} = begin
     @assert corr_time === nothing || length(corr_time) == length(gamma)
-    BAOABParams{T}(gamma, mass, dt, noise_scale, corr_time, ou)
+    BAOABParams{T}(gamma, mass, dt, noise_scale, corr_time, ou, track_thermo)
 end
 BAOABParams{T}(gamma::CuArray{T,1}, mass::T, noise_scale::CuArray{T,1};
                dt::T=one(T),
                corr_time::Union{Nothing,CuArray{T,1}}=nothing,
-               ou::Union{Nothing,Definitions.OUSpectrum{T}}=nothing) where {T<:AbstractFloat} =
-    BAOABParams(gamma, mass, noise_scale; dt=dt, corr_time=corr_time, ou=ou)
+               ou::Union{Nothing,Definitions.OUSpectrum{T}}=nothing,
+               track_thermo::Bool=true) where {T<:AbstractFloat} =
+    BAOABParams(gamma, mass, noise_scale; dt=dt, corr_time=corr_time, ou=ou, track_thermo=track_thermo)
 
 """
     BrownianParams(gamma, noise_scale[, corr_time[, dt[, ou]]])
@@ -226,13 +229,25 @@ mutable struct NHCParams{T<:AbstractFloat}
     chain_length::Int
     chain_masses::Matrix{T}
     propagator::UInt8
+    auto_chain_masses::Bool
 end
+
+NHCParams{T}(mass::T,
+             target_temperature::Vector{T},
+             tau::Vector{T},
+             substeps::Int,
+             chain_length::Int,
+             chain_masses::Matrix{T},
+             propagator::UInt8) where {T<:AbstractFloat} =
+    NHCParams{T}(mass, target_temperature, tau, substeps, chain_length, chain_masses, propagator, false)
 
 """
     NHCWorkspace{T}
 
 Integrator-local Nose-Hoover Chain state (`xi`, `eta`) and reusable scratch
-buffers for chain-force evaluation.
+buffers for chain-force evaluation. Internal chain propagation and bath
+accounting run in `Float64` (`*_f64` buffers, aliased to the `T` fields when
+`T === Float64`) and sync to the `T`-precision arrays each stage.
 """
 mutable struct NHCWorkspace{T<:AbstractFloat}
     xi::CuArray{T,2}
@@ -249,9 +264,22 @@ mutable struct NHCWorkspace{T<:AbstractFloat}
     thermostat_kinetic_per_bath::CuArray{T,1}
     thermostat_potential_per_bath::CuArray{T,1}
     last_velocity_scale_per_bath::CuArray{T,1}
+    xi_f64::CuArray{Float64,2}
+    eta_f64::CuArray{Float64,2}
+    chain_force_f64::CuArray{Float64,2}
+    chain_masses_f64::CuArray{Float64,2}
+    target_temperature_f64::CuArray{Float64,1}
+    dof_per_bath_f64::CuArray{Float64,1}
+    kinetic_total_f64::CuArray{Float64,1}
+    kinetic_stage_start_f64::CuArray{Float64,1}
+    cumulative_energy_exchange_f64::CuArray{Float64,1}
+    thermostat_kinetic_f64::CuArray{Float64,1}
+    thermostat_potential_f64::CuArray{Float64,1}
+    last_velocity_scale_f64::CuArray{Float64,1}
     chain_masses_signature::UInt64
     dof_dirty::Bool
     kinetic_initialized::Bool
+    param_version::UInt64
 end
 
 """
@@ -299,7 +327,16 @@ mutable struct CSVRWorkspace{T<:AbstractFloat}
     last_velocity_scale_per_bath::CuArray{T,1}
     dof_dirty::Bool
     kinetic_initialized::Bool
+    param_version::UInt64
 end
+
+CSVRWorkspace{T}(target_temperature::CuArray{T,1}, tau::CuArray{T,1}, particle_bath_id::CuArray{Int32,1},
+                 bath_counts::CuArray{Int32,1}, dof_per_bath::CuArray{T,1}, kinetic_total_per_bath::CuArray{T,1},
+                 cumulative_energy_exchange_per_bath::CuArray{T,1}, last_velocity_scale_per_bath::CuArray{T,1},
+                 dof_dirty::Bool, kinetic_initialized::Bool) where {T<:AbstractFloat} =
+    CSVRWorkspace{T}(target_temperature, tau, particle_bath_id, bath_counts, dof_per_bath,
+                     kinetic_total_per_bath, cumulative_energy_exchange_per_bath,
+                     last_velocity_scale_per_bath, dof_dirty, kinetic_initialized, UInt64(0))
 
 """
     CSVRSpec{T}

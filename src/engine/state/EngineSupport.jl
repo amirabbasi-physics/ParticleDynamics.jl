@@ -1,0 +1,381 @@
+# Included in ParticleDynamics.DeviceEngine. Configuration support predicates,
+# pair-model selection, neighbor-list skin/mode policy, and state accessors.
+
+"""Per-case settings measured for Argon at
+N = 1e4/1e5/1e6 and number density 0.05/0.3/0.8 (LJ, rc = 2.5σ). Classes in
+between are provisional: the rule is validated only at the measured points."""
+const ENGINE_SETTINGS = Dict(
+    # (size class, density class) => (builder lanes, force lanes, skin, fused, cell_sub)
+    (1,1)=>(8,8,1.00,true,1), (1,2)=>(8,8,0.70,true,1), (1,3)=>(8,8,0.35,true,1), (1,4)=>(16,8,0.35,true,2),
+    (2,1)=>(1,2,0.55,true,1), (2,2)=>(1,4,0.35,false,1),(2,3)=>(8,2,0.35,true,1), (2,4)=>(8,2,0.35,true,1),
+    (3,1)=>(1,1,0.55,true,1), (3,2)=>(1,2,0.45,true,1), (3,3)=>(8,2,0.45,false,1),(3,4)=>(8,2,0.45,false,1))
+
+# Classes use expected neighbors per atom, ρ·4π/3·rc³, so the LJ (rc = 2.5)
+# measurements carry over to other cutoffs: the measured densities 0.05/0.3/0.8
+# give 3.3/19.6/52.4 neighbors; class borders at density 0.15/0.55 give 9.8/36.0.
+# Class 4 (≥ 72 neighbors, the geometric mean of Argon 10k's 55 and molten NaCl 10.6k's 101):
+# long rows, where 16 builder lanes and cells of half the list radius (fewer candidates per
+# row) shorten the rebuild. Rows are bitwise identical across builder lanes;
+# cell_sub changes the visit order (forces at summation noise). Measured at N ≈ 1e4 only:
+# larger sizes keep the class-3 settings.
+# Skin scales with rc/2.5 (provisional for non-LJ potentials until timed).
+
+function engine_settings(N::Integer,density::Real;cutoff::Real=2.5,dims::Integer=3)
+    # 2D: area density, disc of radius rc (provisional: classes measured in 3D)
+    neighbors=dims==3 ? density*4pi/3*cutoff^3 : density*pi*cutoff^2
+    size_class=N<=30_000 ? 1 : N<=300_000 ? 2 : 3
+    density_class=neighbors<9.8 ? 1 : neighbors<36.0 ? 2 : neighbors<72.0 ? 3 : 4
+    b,f,s,u,c=ENGINE_SETTINGS[(size_class,density_class)]
+    dims==2 && (b=1; u=false; c=1) # cooperative builder, fusion and finer cells are 3D-only
+    return (;build_lanes=b,force_lanes=f,skin=s*cutoff/2.5,fused=u,cell_sub=c)
+end
+
+# Charged states on the dense list (15 Oct 2026): charges, a mesh solver without Coulomb
+# exceptions or bonded exclusions (excluded pairs need reciprocal-space subtraction on the
+# cluster backend), 3D.
+_ell_charged_ok(st)=st.electrostatics!==nothing && st.charge!==nothing && st.rz!==nothing &&
+    length(st.electrostatics.exj)==0 && isempty(st.electrostatics.lj_exceptions) && isempty(st.lj_exceptions) &&
+    !(st.bonds!==nothing && st.exclude_bonded)
+
+# Temporarily hide an `:additive` external potential while querying cluster-backend
+# helpers (`SC._cluster_supported` / `SC._cluster_engine!`) that predate `:additive` mode.
+function _with_additive_hidden(f,st::SC.SimulationState)
+    pot=st.external_potential
+    (pot===nothing || SC.external_force_mode(pot)!==:additive) && return f()
+    st.external_potential=nothing
+    try
+        return f()
+    finally
+        st.external_potential=pot
+    end
+end
+
+"""Device pair model, its coefficient arrays and the neighbor-list cutoff
+(largest pair cutoff) for the state's nonbonded description."""
+function pair_model(st::SC.SimulationState{T}) where {T}
+    if st.external_potential!==nothing && SC.external_force_mode(st.external_potential)===:replace
+        pot=st.external_potential
+        if SC.needs_neighbor_list(pot)
+            rc=hasproperty(st.nbh,:cutoff) ? Float64(st.nbh.cutoff) : Float64(st.pair_lj.rcut)
+            return NoPairs(),(),rc
+        elseif st.coll_enabled
+            _,_,rc=_lj_pair_model(st)
+            return NoPairs(),(),rc
+        else
+            rc_raw=hasproperty(st.nbh,:cutoff) ? Float64(st.nbh.cutoff) : Float64(st.pair_lj.rcut)
+            return NoPairs(),(),min(rc_raw,minimum(Float64.(_box(st)))/4)
+        end
+    end
+    m,data,rc=_lj_pair_model(st)
+    s=st.electrostatics
+    (s===nothing || st.nonbonded_backend===:cluster) && return m,data,rc
+    coul=ClusterPairs.coulomb_polynomial(s.spec.split,Float64(s.C);T=T,cutoff=s.spec.real_cutoff,eshift=Float64(s.eshift))
+    return ChargedPairs(m,coul,T(0.5*Float64(s.C)*Float64(s.selfc))),(data...,st.charge),max(rc,Float64(s.spec.real_cutoff))
+end
+
+function _lj_pair_model(st::SC.SimulationState{T}) where {T}
+    if st.pair_potential!==nothing
+        pot=st.pair_potential
+        return CustomPairModel(pot),SC.pair_data(pot,st),Float64(SC.pair_cutoff(pot))
+    end
+    lj=st.pair_lj
+    # No pair term: the list only serves features; keep its radius within a quarter of the box
+    # (ideal gases under a barostat shrink below the nominal cutoff).
+    st.nb_kind==SC.NB_KIND_NONE && return NoPairs(),(),
+        min(Float64(st.nbh isa NL.NeighborMatrix ? st.nbh.cutoff : lj.rcut),minimum(Float64.(_box(st)))/4)
+    if st.nb_kind==SC.NB_KIND_SOFTREP
+        sr=st.softrep
+        return UniformSoftRepulsive(sr.ϵ,sr.σ),(),Float64(sr.σ)
+    end
+    wca=st.nb_kind==SC.NB_KIND_WCA
+    mod=st.vdw_modifier
+    shift=SC._lj_shifted(st)   # potential-shift modifier (LJ only)
+    switched=!wca && mod in (:force_switch,:potential_switch)
+    rsw=T(st.vdw_switch_distance)
+    if st.sigma_pair!==nothing
+        if switched
+            mode=mod===:force_switch ? 1 : 2
+            return PairMatrixSwitchedLJ{T,mode}(rsw,rsw*rsw),(st.typeid,st.sigma_pair,st.epsilon_pair,st.rcut_pair),
+                Float64(maximum(st.rcut_pair))
+        end
+        return (wca ? PairMatrixWCA() : PairMatrixLJ{shift}()),(st.typeid,st.sigma_pair,st.epsilon_pair,st.rcut_pair),
+            Float64(maximum(st.rcut_pair))
+    elseif st.sigma_particle!==nothing
+        switched && throw(ArgumentError("vdw_modifier=:$(mod) does not support per-particle mixed sigma LJ on the :ell backend."))
+        return (wca ? MixedSigmaWCA{T}(lj.ϵ,st.rcut_factor) :
+                MixedSigmaLJ{T}(lj.ϵ,st.rcut_factor,shift ? lj_cutoff_energy(one(T),lj.ϵ,st.rcut_factor) : zero(T))),
+            (st.sigma_particle,),Float64(st.rcut_factor)*Float64(maximum(st.sigma_particle))
+    elseif wca
+        m=UniformWCA(lj.ϵ,lj.σ)
+        return m,(),max(Float64(lj.rcut),sqrt(Float64(m.rc2)))
+    elseif switched
+        return UniformSwitchedLJ(T,lj.ϵ,lj.σ,rsw,lj.rcut,mod),(),Float64(lj.rcut)
+    end
+    return UniformLJ{T}(lj.ϵ,lj.σ,lj.rcut^2,shift ? lj_cutoff_energy(lj.σ,lj.ϵ,lj.rcut) : zero(T)),(),Float64(lj.rcut)
+end
+
+"""Configurations the device engine runs: 2D/3D, every integrator family,
+on the dense ELL list with LJ or WCA (uniform, mixed σ or pair-matrix
+coefficients) or uniform soft repulsion; unwrapped coordinates,
+per-particle masses, freezing, collision counting, legacy
+harmonic/FENE bonds, typed bonded families and bonded exclusions, sorted or not;
+external force providers with a split graph per step (see
+`external_supported`); the cluster-pair backend with or without electrostatics (see `cluster_supported`); small boxes with all-pairs rows; states with typed
+stencil lists, whose per-type cutoffs the pair models apply on one list of the
+largest radius."""
+function engine_supported(st::SC.SimulationState,spec)
+    # lattice dispersion runs on the cluster-pair backend only
+    (st.dispersion===nothing || st.nonbonded_backend===:cluster) || return false
+    spec isa SC.NVESpec || langevin_supported(st,spec) || csvr_supported(st,spec) || nhc_supported(st,spec) ||
+        brownian_supported(st,spec) || return false
+    _pressure_control_reason(st,spec)===nothing || return false   # device pressure control
+    if st.external_potential!==nothing
+        mode=SC.external_force_mode(st.external_potential)
+        mode===:replace && return external_supported(st,spec)
+        mode===:additive || return false
+        (SC.is_device_capturable(st.external_potential) || st.tag===nothing) || return false
+    end
+    st.nonbonded_backend===:cluster && return cluster_supported(st,spec)
+    kind_ok=st.pair_potential!==nothing ||
+        st.nb_kind in (SC.NB_KIND_LJ,SC.NB_KIND_WCA,SC.NB_KIND_NONE) ||
+        (st.nb_kind==SC.NB_KIND_SOFTREP && st.softrep!==nothing && st.sigma_pair===nothing && st.sigma_particle===nothing)
+    pairs_ok=st.pair_potential!==nothing || st.sigma_pair===nothing || (st.epsilon_pair!==nothing && st.rcut_pair!==nothing)
+    return (st.rz!==nothing ? st.box3!==nothing : st.box2!==nothing) && kind_ok && pairs_ok &&
+        st.nonbonded_backend===:ell && st.nbh isa Union{NL.NeighborMatrix,NL.AllPairsNeighborMatrix,NL.StencilNeighborMatrix} &&
+        bonded_supported(st) &&
+        (st.electrostatics===nothing || _ell_charged_ok(st)) &&
+        _rigid_ok(st,spec) && st.cluster===nothing &&
+        _list_feasible(st)
+end
+
+"""Why the device engine does not take `st` with `spec` (`nothing`: it does). Every
+public step runs on the engine (no staged fallback), so these become errors."""
+function engine_unsupported_reason(st::SC.SimulationState,spec)
+    r=_integrator_reason(st,spec); r===nothing || return r
+    r=_pressure_control_reason(st,spec); r===nothing || return r
+    if st.external_potential!==nothing
+        mode=SC.external_force_mode(st.external_potential)
+        if mode===:replace
+            external_supported(st,spec) && return nothing
+            return "external force providers with external_force_mode=:replace need an unsorted :ell state without bonds, " *
+                "electrostatics or dispersion (rigid water / constraint clusters require is_device_capturable=true); " *
+                "collision counting with a provider needs the cell-list backend"
+        elseif mode!==:additive
+            return "external_force_mode must be :replace or :additive; got :$(mode)"
+        elseif !SC.is_device_capturable(st.external_potential) && st.tag!==nothing
+            return "host-synced additive external potentials require spatial_reorder=false"
+        end
+    end
+    (st.dispersion===nothing || st.nonbonded_backend===:cluster) ||
+        return "long-range dispersion runs on the cluster-pair backend (set_nonbonded_backend!(st, :cluster))"
+    if st.nonbonded_backend===:cluster
+        cluster_supported(st,spec) && return nothing
+        st.pair_potential===nothing || return "custom AbstractPairPotential runs on the :ell nonbonded backend"
+        try _with_additive_hidden(() -> SC._cluster_supported(st), st) catch err; return sprint(showerror,err) end
+        bonded_supported(st) || return _bonded_reason(st)
+        _rigid_ok(st,spec) || return _rigid_reason()
+        return "this cluster-pair configuration (charges without a solver?) is not supported"
+    end
+    (st.rz!==nothing ? st.box3!==nothing : st.box2!==nothing) || return "the state has no periodic box"
+    st.nb_kind==SC.NB_KIND_SOFTREP && (st.sigma_pair!==nothing || st.sigma_particle!==nothing) &&
+        return "soft repulsion supports uniform parameters only (no pair matrices or per-particle σ)"
+    st.sigma_pair===nothing || (st.epsilon_pair!==nothing && st.rcut_pair!==nothing) ||
+        return "pair-matrix coefficients need sigma_pair, epsilon_pair and rcut_pair"
+    (st.electrostatics===nothing || _ell_charged_ok(st)) ||
+        return (st.bonds!==nothing && st.exclude_bonded) ?
+            "long-range electrostatics with excluded bonds run on the cluster-pair backend (set_nonbonded_backend!(st, :cluster))" :
+            "long-range electrostatics with pair exceptions run on the cluster-pair backend (set_nonbonded_backend!(st, :cluster))"
+    isempty(st.lj_exceptions) ||
+        return "per-pair LJ exceptions run on the cluster-pair backend (set_nonbonded_backend!(st, :cluster))"
+    st.nbh isa Union{NL.NeighborMatrix,NL.AllPairsNeighborMatrix,NL.StencilNeighborMatrix} ||
+        return "unknown neighbor container $(typeof(st.nbh))"
+    bonded_supported(st) || return _bonded_reason(st)
+    _rigid_ok(st,spec) || return _rigid_reason()
+    _list_feasible(st) || return "the pair cutoff exceeds half the box (no periodic image is unique)"
+    return engine_supported(st,spec) ? nothing : "unsupported configuration"
+end
+_bonded_reason(st)="bonded terms: legacy harmonic or FENE bonds and typed BondedTerms are supported; got $(typeof(st.bonding))"
+function _integrator_reason(st,spec)
+    spec isa SC.NVESpec && return nothing
+    if spec isa LangevinSpec || spec isa BrownianFamily
+        p=spec.params
+        (p.corr_time===nothing || p.ou!==nothing) || return "coloured noise needs the OU workspace (set_ou_spectrum!)"
+        length(p.gamma)==length(st.rx)==length(p.noise_scale) || return "the integrator was built for another particle count"
+        spec isa LangevinSpec && p.mass!=st.mass && return "the integrator's mass differs from the state's"
+        _friction_ok(spec,p.gamma) || return spec isa SC.VVSpec ? "friction must be nonnegative for every particle" :
+            "friction must be positive for every particle"
+        return nothing
+    elseif spec isa SC.CSVRSpec
+        p=spec.params; B=length(p.target_temperature)
+        B<=CSVR_MAX_BATHS || return "at most $(CSVR_MAX_BATHS) CSVR baths"
+        csvr_supported(st,spec) && return nothing
+        return "CSVR needs positive targets and τ per bath and the state's mass"
+    elseif spec isa SC.NHCSpec
+        p=spec.params; B=length(p.target_temperature)
+        B<=CSVR_MAX_BATHS || return "at most $(CSVR_MAX_BATHS) Nosé–Hoover baths"
+        p.mass==st.mass || return "the integrator's mass differs from the state's"
+        try SC.validate_integrator_inputs!(spec,st,st.dt) catch err; return sprint(showerror,err) end
+        nhc_supported(st,spec) && return nothing
+        return "unsupported Nosé–Hoover propagator $(p.propagator)"
+    end
+    return "integrator $(nameof(typeof(spec))) is not available"
+end
+
+"""Why the device pressure control cannot run on `st` with `spec` (`nothing`: it can)."""
+_is_mc_barostat(pc) = pc !== nothing && pc.control isa SC.MonteCarloBarostatSpec
+
+function _pressure_control_reason(st,spec)
+    st.pressure_control===nothing && return nothing
+    if st.external_potential!==nothing
+        pot=st.external_potential
+        if _is_mc_barostat(st.pressure_control)
+            (SC.is_device_capturable(pot) || SC._has_custom_external_energy(pot,st)) ||
+                return "device Monte Carlo barostat with an external potential requires is_device_capturable(pot)=true or a specialized external_energy(pot, st) method"
+        else
+            (SC.is_device_capturable(pot) && SC.provides_virial(pot)) ||
+                return "device pressure control with an external potential requires is_device_capturable(pot)=true and provides_virial(pot)=true"
+        end
+    end
+    st.coll_enabled && return "device pressure control does not support collision counting"
+    st.freeze_mode==SC.FREEZE_NONE || return "device pressure control requires all particles mobile (no freeze controls)"
+    if _is_mc_barostat(st.pressure_control)
+        (st.rz!==nothing && st.box3!==nothing) || return "device Monte Carlo barostat requires a 3D periodic system"
+        return nothing
+    end
+    if st.nonbonded_backend!==:cluster   # ELL (device pressure control on the dense list): 3D pair potentials without topology
+        (st.rz!==nothing && st.box3!==nothing) || return "device pressure control on the dense list is 3D"
+        ext_rep = st.external_potential!==nothing && SC.external_force_mode(st.external_potential)===:replace
+        (st.bonds===nothing && st.bonded===nothing && (st.electrostatics===nothing || _ell_charged_ok(st)) &&
+         (ext_rep || (st.rigid_water===nothing && st.constraint_clusters===nothing))) ||
+            return "device pressure control with bonds, electrostatics or rigid water runs on the cluster-pair backend (set_nonbonded_backend!(st, :cluster))"
+        if (st.pair_potential!==nothing) ||
+           ((st.sigma_pair===nothing || (st.epsilon_pair!==nothing && st.rcut_pair!==nothing)) &&
+            !(st.nb_kind==SC.NB_KIND_SOFTREP && st.softrep===nothing))
+            first(_ell_list_mode(st)) &&
+                return "device pressure control needs a cell grid (the box is too small for the list radius)"
+        end
+    end
+    spec isa Union{SC.NVESpec,SC.CSVRSpec,SC.NHCSpec,SC.VVSpec,SC.BAOABSpec,SC.GSMSpec} ||
+        return "device pressure control supports NVE, CSVR, Nosé–Hoover and the Langevin (BAOAB/GSM/VV) integrators"
+    return nothing
+end
+
+"""cluster-pair states (`set_nonbonded_backend!(st, :cluster)`): 3D, LJ (uniform or
+pair table) or no vdW term, with or without an electrostatics solver; supports
+`:additive` external potentials (rejects `:replace` providers and custom ELL pair
+potentials). Euler–Heun runs two cluster evaluations per step."""
+function cluster_supported(st::SC.SimulationState,spec)
+    st.rz!==nothing && st.box3!==nothing || return false
+    st.pair_potential===nothing || return false
+    _pressure_control_reason(st,spec)===nothing || return false
+    ext_ok = st.external_potential===nothing || SC.external_force_mode(st.external_potential)===:additive
+    ext_ok || return false
+    (try _with_additive_hidden(() -> SC._cluster_supported(st), st); true catch; false end) || return false
+    return bonded_supported(st) && _rigid_ok(st,spec) &&
+        (st.electrostatics===nothing || st.charge!==nothing)
+end
+
+# Holonomic constraints (rigid water and constraint clusters) support NVE, CSVR, BAOAB (LangevinMiddle),
+# and NHC once `NHCData` carries `cdof`.
+_nhc_rigid_ok()=hasfield(NHCData,:cdof)
+_rigid_ok(st,spec)=(st.rigid_water===nothing && st.constraint_clusters===nothing) ||
+    spec isa Union{SC.NVESpec,SC.CSVRSpec,SC.BAOABSpec} ||
+    (_nhc_rigid_ok() && spec isa SC.NHCSpec)
+_rigid_reason()=_nhc_rigid_ok() ?
+    "holonomic constraints (rigid water / constraint clusters) run with NVE, CSVR, NHC or BAOAB" :
+    "holonomic constraints (rigid water / constraint clusters) run with NVE, CSVR or BAOAB"
+
+const LangevinSpec=Union{SC.BAOABSpec,SC.GSMSpec,SC.BAOASpec,SC.VVSpec}
+
+"""BAOAB/GSM with white noise (no OU/coloured noise), positive friction and
+the state's uniform mass. Per-particle γ and temperature are supported."""
+function langevin_supported(st::SC.SimulationState,spec)
+    spec isa LangevinSpec || return false
+    p=spec.params
+    return (p.corr_time===nothing || p.ou!==nothing) && length(p.gamma)==length(st.rx)==length(p.noise_scale) &&
+        p.mass==st.mass && _friction_ok(spec,p.gamma)
+end
+# Velocity Verlet (GJF) is well defined without friction (γ = 0: plain velocity Verlet);
+# BAOAB, BAOA and GSM need γ > 0 (their staged validation says so).
+_friction_ok(spec,gamma)=spec isa SC.VVSpec ? minimum(gamma)>=0 : minimum(gamma)>0
+
+"""CSVR with up to $(CSVR_MAX_BATHS) baths, positive targets and τ, the state's uniform mass."""
+function csvr_supported(st::SC.SimulationState,spec)
+    spec isa SC.CSVRSpec || return false
+    p=spec.params; B=length(p.target_temperature)
+    return 1<=B<=CSVR_MAX_BATHS && length(p.tau)==B && all(>(0),p.target_temperature) && all(>(0),p.tau) &&
+        p.mass==st.mass
+end
+
+"""NHC (any propagator, chain length and substeps) with up to $(CSVR_MAX_BATHS) baths and the
+state's uniform mass."""
+function nhc_supported(st::SC.SimulationState,spec)
+    spec isa SC.NHCSpec || return false
+    p=spec.params; B=length(p.target_temperature)
+    p.propagator in (SC.NHC_PROPAGATOR_LEGACY,SC.NHC_PROPAGATOR_GROMACS,SC.NHC_PROPAGATOR_LAMMPS) || return false
+    return 1<=B<=CSVR_MAX_BATHS && p.mass==st.mass && (try SC.validate_integrator_inputs!(spec,st,st.dt); true catch; false end)
+end
+
+const BrownianFamily=Union{SC.BrownianSpec,SC.EMSpec}
+
+"""Euler–Maruyama and Euler–Heun with white noise and positive friction;
+per-particle γ and temperature are supported."""
+function brownian_supported(st::SC.SimulationState,spec)
+    spec isa BrownianFamily || return false
+    p=spec.params
+    return (p.corr_time===nothing || p.ou!==nothing) && length(p.gamma)==length(st.rx)==length(p.noise_scale) &&
+        minimum(p.gamma)>0
+end
+
+# The dense cell list needs >= 3 cells per dimension: cell size rc+skin <= margin*L/3
+# (matching Run's CP.GEOMETRY_SHRINK allowance when device pressure control is attached).
+_cell_margin(st)=st.pressure_control===nothing ? 1.0 : Float64(CP.GEOMETRY_SHRINK)
+_max_skin(st)=0.999*(_cell_margin(st)*minimum(Float64.(_box(st)))/3-pair_model(st)[3])
+# All-pairs rows: the list radius must stay within half the box (one image per pair).
+_max_allpairs_skin(st)=0.999*(minimum(Float64.(_box(st)))/2-pair_model(st)[3])
+_list_feasible(st)=_max_skin(st)>0 || _max_allpairs_skin(st)>=0
+const ALLPAIRS_MAX_N=32_768
+"""Graph launches between automatic host boundaries in `step!` (device status check,
+capacity recovery). Above the 500 traced steps of a residency audit, which start at a
+boundary."""
+const BOUNDARY_LAUNCHES=1000
+"""Neighbor rows for a box: cells with the desired skin while at least 3 cells per
+side fit it; all pairs when the cell skin would be under a quarter of the policy skin
+(the list would be rebuilt almost every step) or no cell grid fits; else cells with
+the largest fitting skin. All-pairs rows cost O(N²) per rebuild, so they are used up
+to `ALLPAIRS_MAX_N` particles while a cell grid remains possible."""
+function _desired_skin(st::SC.SimulationState{T},policy_skin::Float64) where {T}
+    eskin=engine_config().skin
+    isnan(eskin) || return Float64(eskin)
+    # `build_simulation` / `CellList` default to `skin = 0.4` (reduced LJ units). Respect an
+    # explicit user-supplied wider skin on `st.nbh` (never shrinking it down to `policy_skin`)
+    # while preserving benchmark defaults and cell-grid/allpairs thresholds.
+    if hasproperty(st.nbh,:skin)
+        uskin=Float64(st.nbh.skin)
+        if isfinite(uskin) && uskin>policy_skin && st.nbh.skin!=T(0.4)
+            return uskin
+        end
+    end
+    return policy_skin
+end
+function _list_mode(st,skin,policy_skin=skin)
+    cells=_max_skin(st)
+    cells>=skin && return (false,skin)
+    pairs=_max_allpairs_skin(st)
+    if cells<=0 || (cells<0.25*policy_skin && length(st.rx)<=ALLPAIRS_MAX_N && pairs>=0)
+        return (true,max(min(skin,pairs),0.0))
+    end
+    return (false,cells)
+end
+function _ell_list_mode(st::SC.SimulationState)
+    N=length(st.rx); box=_box(st); D=length(box); density=N/prod(Float64.(box))
+    _,_,list_cutoff=pair_model(st)
+    s=engine_settings(N,density;cutoff=list_cutoff,dims=D)
+    skin=_desired_skin(st,s.skin)
+    return _list_mode(st,skin,s.skin)
+end
+_box(st)=st.rz===nothing ? st.box2 : st.box3
+_coords(st)=st.rz===nothing ? (st.rx,st.ry) : (st.rx,st.ry,st.rz)
+_velocities(st)=st.rz===nothing ? (st.vx,st.vy) : (st.vx,st.vy,st.vz)
+_forces(st)=st.rz===nothing ? (st.fx,st.fy) : (st.fx,st.fy,st.fz)
+_old_forces(st)=st.rz===nothing ? (st.f0x,st.f0y) : (st.f0x,st.f0y,st.f0z)

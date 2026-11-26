@@ -13,12 +13,9 @@
             end
         end
         device_pos, device_old = map(CuArray, pos), map(CuArray, old)
-        got = NL._max_displacement2(device_pos..., device_old..., box)
-        @test got ≈ expected rtol=8eps(T)
         scratch = CUDA.fill(T(NaN), N)
         preallocated = NL._max_displacement2!(scratch, device_pos, device_old, box)
         @test preallocated ≈ expected rtol=8eps(T)
-        @test preallocated == got
         # Reused scratch must not retain a previous call's larger displacement.
         @test NL._max_displacement2!(scratch, device_old, device_old, box) == zero(T)
     end

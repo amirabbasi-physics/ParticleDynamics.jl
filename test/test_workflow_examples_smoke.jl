@@ -10,34 +10,34 @@ function _workflow_smoke_groups_single()
     return all_particles, Groups(all_particles)
 end
 
-function _workflow_smoke_system_2d_two_type(; N=12, T=Float64, phi=0.28)
+function _workflow_smoke_system_2d_two_type(; N=12, T=Float64, phi=0.28, mass=1.0)
     cfg = hex_random_2d(N, 1.0, phi; T=T)
     typeids = Int32[isodd(i) ? 1 : 2 for i in 1:N]
     return ParticleSystem(
         cfg;
         types=[:C, :H],
         typeids=typeids,
-        masses=Dict(:C => 1.0, :H => 1.0),
+        masses=Dict(:C => mass, :H => mass),
     )
 end
 
-function _workflow_smoke_system_2d_single(; N=12, T=Float64)
+function _workflow_smoke_system_2d_single(; N=12, T=Float64, mass=1.0)
     cfg = hex_random_2d(N, 1.0, 0.28; T=T)
     return ParticleSystem(
         cfg;
         types=[:A],
         typeids=fill(Int32(1), N),
-        masses=Dict(:A => 1.0),
+        masses=Dict(:A => mass),
     )
 end
 
-function _workflow_smoke_system_3d_single(; N=16, T=Float64)
+function _workflow_smoke_system_3d_single(; N=16, T=Float64, mass=1.0)
     cfg = fcc_random_3d(N, 1.0, 0.10; T=T)
     return ParticleSystem(
         cfg;
         types=[:A],
         typeids=fill(Int32(1), N),
-        masses=Dict(:A => 1.0),
+        masses=Dict(:A => mass),
     )
 end
 
@@ -90,7 +90,7 @@ function _workflow_smoke_pair_table()
     )
 end
 
-function _workflow_polymer_system(; N=6, T=Float64)
+function _workflow_polymer_system(; N=6, T=Float64, mass=1.0)
     positions = [(T(0.9 * (i - 1)), zero(T)) for i in 1:N]
     topo = Topology(bonds=[(Int32(i), Int32(i + 1)) for i in 1:(N - 1)])
     return ParticleSystem(
@@ -98,7 +98,7 @@ function _workflow_polymer_system(; N=6, T=Float64)
         box=PeriodicBox((T(20), T(20))),
         types=[:A],
         typeids=fill(Int32(1), N),
-        masses=Dict(:A => 1.0),
+        masses=Dict(:A => mass),
         topology=topo,
     )
 end
@@ -136,7 +136,7 @@ end
     end
 
     @testset "3D WCA Brownian EulerMaruyama" begin
-        system = _workflow_smoke_system_3d_single(N=16, T=T)
+        system = _workflow_smoke_system_3d_single(N=16, T=T, mass=0.0)
         all_particles, groups = _workflow_smoke_groups_single()
         sim = Simulation(
             system;
@@ -156,7 +156,7 @@ end
     end
 
     @testset "Mixed Active OU and Brownian" begin
-        system = _workflow_smoke_system_2d_two_type(N=12, T=T)
+        system = _workflow_smoke_system_2d_two_type(N=12, T=T, mass=0.0)
         cold, hot, _, groups = _workflow_smoke_groups_two_type()
         sim = Simulation(
             system;
@@ -179,7 +179,7 @@ end
     end
 
     @testset "Thermal Active OU on Same Group" begin
-        system = _workflow_smoke_system_2d_single(N=12, T=T)
+        system = _workflow_smoke_system_2d_single(N=12, T=T, mass=0.0)
         all_particles, groups = _workflow_smoke_groups_single()
         sim = Simulation(
             system;
@@ -225,7 +225,7 @@ end
     end
 
     @testset "Pair-table two-size run" begin
-        system = _workflow_smoke_system_2d_two_type(N=12, T=T, phi=0.18)
+        system = _workflow_smoke_system_2d_two_type(N=12, T=T, phi=0.18, mass=0.0)
         _, _, all_particles, groups = _workflow_smoke_groups_two_type()
         sim = Simulation(
             system;
@@ -247,7 +247,7 @@ end
     @testset "Bonded polymer harmonic and FENE" begin
         all_particles, groups = _workflow_smoke_groups_single()
 
-        harmonic_system = _workflow_polymer_system(N=6, T=T)
+        harmonic_system = _workflow_polymer_system(N=6, T=T, mass=0.0)
         sim_harm = Simulation(
             harmonic_system;
             groups=groups,
@@ -266,7 +266,7 @@ end
         @test st_harm.bonds !== nothing
         @test st_harm.bonding isa ParticleDynamics.HarmonicBond{Float64}
 
-        fene_system = _workflow_polymer_system(N=6, T=T)
+        fene_system = _workflow_polymer_system(N=6, T=T, mass=0.0)
         sim_fene = Simulation(
             fene_system;
             groups=groups,

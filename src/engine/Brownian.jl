@@ -24,9 +24,11 @@ struct BrownianData{T,V<:CuArray{T,1},I}
 end
 
 @inline function _bd_wrap(x::T,L::T) where {T}
-    y=x+T(0.5)*L
-    y-=floor(y/L)*L
-    return y-T(0.5)*L
+    h=T(0.5)*L
+    y=x-L*round(x/L)
+    y=ifelse(y>=h,y-L,y)
+    y=ifelse(y< -h,y+L,y)
+    return y
 end
 
 @inline function _bd_noise(::Type{T},::Val{D},noise,tags,state,seed,i,fx,update::Bool) where {T,D}

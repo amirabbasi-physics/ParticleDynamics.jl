@@ -14,30 +14,32 @@ function _lj3_ell_noE_kernel!(
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx); if i > N; return; end
 
-    xi = rx[i]; yi = ry[i]; zi = rz[i]
-    accx = zero(T); accy = zero(T); accz = zero(T)
+    @inbounds begin
+        xi = rx[i]; yi = ry[i]; zi = rz[i]
+        accx = zero(T); accy = zero(T); accz = zero(T)
 
-    nlist = counts[i]
+        nlist = counts[i]
 
-    @inbounds for t in 0:Int(nlist-1)
-        j = neighbors_flat[_ell_index(i, t, N)]
-        dx = periodic_delta(xi, rx[j], halfLx, Lx)
-        dy = periodic_delta(yi, ry[j], halfLy, Ly)
-        dz = periodic_delta(zi, rz[j], halfLz, Lz)
-        r2 = muladd(dx, dx, muladd(dy, dy, dz*dz))
-        if (r2 > zero(T)) & (r2 < cutoff2)
-            invr2 = one(T) / r2
-            s2    = (σ*σ) * invr2
-            s6    = s2*s2*s2
-            s12   = s6*s6
-            f_over_r = T(24)*ϵ*(T(2)*s12 - s6)*invr2
-            accx += f_over_r * dx
-            accy += f_over_r * dy
-            accz += f_over_r * dz
+        for t in 0:Int(nlist-1)
+            j = neighbors_flat[_ell_index(i, t, N)]
+            dx = periodic_delta(xi, rx[j], halfLx, Lx)
+            dy = periodic_delta(yi, ry[j], halfLy, Ly)
+            dz = periodic_delta(zi, rz[j], halfLz, Lz)
+            r2 = muladd(dx, dx, muladd(dy, dy, dz*dz))
+            if (r2 > zero(T)) & (r2 < cutoff2)
+                invr2 = one(T) / r2
+                s2    = (σ*σ) * invr2
+                s6    = s2*s2*s2
+                s12   = s6*s6
+                f_over_r = T(24)*ϵ*(T(2)*s12 - s6)*invr2
+                accx += f_over_r * dx
+                accy += f_over_r * dy
+                accz += f_over_r * dz
+            end
         end
-    end
 
-    fx[i] = accx; fy[i] = accy; fz[i] = accz
+        fx[i] = accx; fy[i] = accy; fz[i] = accz
+    end
     return
 end
 
@@ -53,27 +55,29 @@ function _lj3_ell_kernel_virial!(
 ) where {T<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx); if i > N; return; end
-    xi = rx[i]; yi = ry[i]; zi = rz[i]
-    accx = zero(T); accy = zero(T); accz = zero(T); eacc = zero(T)
-    vxx = zero(T); vyy = zero(T); vzz = zero(T); vxy = zero(T); vxz = zero(T); vyz = zero(T)
-    nlist = counts[i]
-    @inbounds for t in 0:Int(nlist-1)
-        j = neighbors_flat[_ell_index(i, t, N)]
-        dx = periodic_delta(xi, rx[j], halfLx, Lx)
-        dy = periodic_delta(yi, ry[j], halfLy, Ly)
-        dz = periodic_delta(zi, rz[j], halfLz, Lz)
-        r2 = muladd(dx, dx, muladd(dy, dy, dz*dz))
-        if (r2 > zero(T)) & (r2 < cutoff2)
-            fxij, fyij, fzij, ep = lj_pair_3d(dx, dy, dz, r2, ϵ, σ)
-            accx += fxij; accy += fyij; accz += fzij
-            eacc += T(0.5) * (ep - eshift)
-            dvxx, dvyy, dvzz, dvxy, dvxz, dvyz = _half_virial3(dx, dy, dz, fxij, fyij, fzij)
-            vxx += dvxx; vyy += dvyy; vzz += dvzz
-            vxy += dvxy; vxz += dvxz; vyz += dvyz
+    @inbounds begin
+        xi = rx[i]; yi = ry[i]; zi = rz[i]
+        accx = zero(T); accy = zero(T); accz = zero(T); eacc = zero(T)
+        vxx = zero(T); vyy = zero(T); vzz = zero(T); vxy = zero(T); vxz = zero(T); vyz = zero(T)
+        nlist = counts[i]
+        for t in 0:Int(nlist-1)
+            j = neighbors_flat[_ell_index(i, t, N)]
+            dx = periodic_delta(xi, rx[j], halfLx, Lx)
+            dy = periodic_delta(yi, ry[j], halfLy, Ly)
+            dz = periodic_delta(zi, rz[j], halfLz, Lz)
+            r2 = muladd(dx, dx, muladd(dy, dy, dz*dz))
+            if (r2 > zero(T)) & (r2 < cutoff2)
+                fxij, fyij, fzij, ep = lj_pair_3d(dx, dy, dz, r2, ϵ, σ)
+                accx += fxij; accy += fyij; accz += fzij
+                eacc += T(0.5) * (ep - eshift)
+                dvxx, dvyy, dvzz, dvxy, dvxz, dvyz = _half_virial3(dx, dy, dz, fxij, fyij, fzij)
+                vxx += dvxx; vyy += dvyy; vzz += dvzz
+                vxy += dvxy; vxz += dvxz; vyz += dvyz
+            end
         end
+        fx[i] = accx; fy[i] = accy; fz[i] = accz; Epot[i] = eacc
+        V[i, 1] = vxx; V[i, 2] = vyy; V[i, 3] = vzz
+        V[i, 4] = vxy; V[i, 5] = vxz; V[i, 6] = vyz
     end
-    fx[i] = accx; fy[i] = accy; fz[i] = accz; Epot[i] = eacc
-    V[i, 1] = vxx; V[i, 2] = vyy; V[i, 3] = vzz
-    V[i, 4] = vxy; V[i, 5] = vxz; V[i, 6] = vyz
     return
 end

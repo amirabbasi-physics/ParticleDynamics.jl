@@ -64,16 +64,16 @@ NHCParams(mass::T,
                  chain_masses)
 
 @inline function _default_nhc_chain_masses(::Type{T},
-                                           dof::Int,
-                                           target_temperature::T,
-                                           tau::T,
+                                           dof::Real,
+                                           target_temperature::Real,
+                                           tau::Real,
                                            chain_length::Int) where {T<:AbstractFloat}
     @assert chain_length >= 1
-    base = target_temperature * tau * tau
+    base = Float64(target_temperature) * Float64(tau) * Float64(tau)
     masses = Vector{T}(undef, chain_length)
-    masses[1] = max(one(T), T(dof)) * base
+    masses[1] = T(max(1.0, Float64(dof)) * base)
     @inbounds for j in 2:chain_length
-        masses[j] = base
+        masses[j] = T(base)
     end
     return masses
 end
@@ -91,23 +91,65 @@ end
                                     chain_length::Int,
                                     nbaths::Int,
                                     nparticles::Int) where {T<:AbstractFloat}
-    return NHCWorkspace{T}(Backends.zeros_matrix(backend, T, chain_length, nbaths),
-                           Backends.zeros_matrix(backend, T, chain_length, nbaths),
-                           Backends.zeros_matrix(backend, T, chain_length, nbaths),
-                           Backends.zeros_matrix(backend, T, chain_length, nbaths),
-                           Backends.zeros_vector(backend, T, nbaths),
-                           Backends.fill_vector(backend, Int32(1), nparticles),
-                           Backends.zeros_vector(backend, Int32, nbaths),
-                           Backends.zeros_vector(backend, T, nbaths),
-                           Backends.zeros_vector(backend, T, nbaths),
-                           Backends.zeros_vector(backend, T, nbaths),
-                           Backends.zeros_vector(backend, T, nbaths),
-                           Backends.zeros_vector(backend, T, nbaths),
-                           Backends.zeros_vector(backend, T, nbaths),
-                           Backends.fill_vector(backend, one(T), nbaths),
+    xi = Backends.zeros_matrix(backend, T, chain_length, nbaths)
+    eta = Backends.zeros_matrix(backend, T, chain_length, nbaths)
+    chain_force = Backends.zeros_matrix(backend, T, chain_length, nbaths)
+    chain_masses = Backends.zeros_matrix(backend, T, chain_length, nbaths)
+    target_temperature = Backends.zeros_vector(backend, T, nbaths)
+    particle_bath_id = Backends.fill_vector(backend, Int32(1), nparticles)
+    bath_counts = Backends.zeros_vector(backend, Int32, nbaths)
+    dof_per_bath = Backends.zeros_vector(backend, T, nbaths)
+    kinetic_total_per_bath = Backends.zeros_vector(backend, T, nbaths)
+    kinetic_stage_start_per_bath = Backends.zeros_vector(backend, T, nbaths)
+    cumulative_energy_exchange_per_bath = Backends.zeros_vector(backend, T, nbaths)
+    thermostat_kinetic_per_bath = Backends.zeros_vector(backend, T, nbaths)
+    thermostat_potential_per_bath = Backends.zeros_vector(backend, T, nbaths)
+    last_velocity_scale_per_bath = Backends.fill_vector(backend, one(T), nbaths)
+
+    if T === Float64
+        xi_f64 = xi
+        eta_f64 = eta
+        chain_force_f64 = chain_force
+        chain_masses_f64 = chain_masses
+        target_temperature_f64 = target_temperature
+        dof_per_bath_f64 = dof_per_bath
+        kinetic_total_f64 = kinetic_total_per_bath
+        kinetic_stage_start_f64 = kinetic_stage_start_per_bath
+        cumulative_energy_exchange_f64 = cumulative_energy_exchange_per_bath
+        thermostat_kinetic_f64 = thermostat_kinetic_per_bath
+        thermostat_potential_f64 = thermostat_potential_per_bath
+        last_velocity_scale_f64 = last_velocity_scale_per_bath
+    else
+        xi_f64 = Backends.zeros_matrix(backend, Float64, chain_length, nbaths)
+        eta_f64 = Backends.zeros_matrix(backend, Float64, chain_length, nbaths)
+        chain_force_f64 = Backends.zeros_matrix(backend, Float64, chain_length, nbaths)
+        chain_masses_f64 = Backends.zeros_matrix(backend, Float64, chain_length, nbaths)
+        target_temperature_f64 = Backends.zeros_vector(backend, Float64, nbaths)
+        dof_per_bath_f64 = Backends.zeros_vector(backend, Float64, nbaths)
+        kinetic_total_f64 = Backends.zeros_vector(backend, Float64, nbaths)
+        kinetic_stage_start_f64 = Backends.zeros_vector(backend, Float64, nbaths)
+        cumulative_energy_exchange_f64 = Backends.zeros_vector(backend, Float64, nbaths)
+        thermostat_kinetic_f64 = Backends.zeros_vector(backend, Float64, nbaths)
+        thermostat_potential_f64 = Backends.zeros_vector(backend, Float64, nbaths)
+        last_velocity_scale_f64 = Backends.fill_vector(backend, 1.0, nbaths)
+    end
+
+    return NHCWorkspace{T}(xi, eta, chain_force, chain_masses, target_temperature,
+                           particle_bath_id, bath_counts, dof_per_bath,
+                           kinetic_total_per_bath, kinetic_stage_start_per_bath,
+                           cumulative_energy_exchange_per_bath,
+                           thermostat_kinetic_per_bath, thermostat_potential_per_bath,
+                           last_velocity_scale_per_bath,
+                           xi_f64, eta_f64, chain_force_f64, chain_masses_f64,
+                           target_temperature_f64, dof_per_bath_f64,
+                           kinetic_total_f64, kinetic_stage_start_f64,
+                           cumulative_energy_exchange_f64,
+                           thermostat_kinetic_f64, thermostat_potential_f64,
+                           last_velocity_scale_f64,
                            UInt64(0),
                            true,
-                           false)
+                           false,
+                           UInt64(0))
 end
 
 @inline function _new_csvr_workspace(backend::Backends.AbstractBackend,
@@ -123,7 +165,8 @@ end
                             Backends.zeros_vector(backend, T, nbaths),
                             Backends.fill_vector(backend, one(T), nbaths),
                             true,
-                            false)
+                            false,
+                            UInt64(0))
 end
 
 """
@@ -187,10 +230,16 @@ function nosehooverchain(st::SimulationState{T};
         τb > zero(T) || throw(ArgumentError("NHC tau for bath $(b) must be > 0."))
     end
 
-    dof_total = (_is_3d(st) ? 3 : 2) * length(st.rx)
+    D = _is_3d(st) ? 3 : 2
+    n_held = (st.freeze_mode == FREEZE_HOLD && st.freeze_mask !== nothing) ?
+        Int(CUDA.mapreduce(x -> Int32(x != UInt8(0)), +, st.freeze_mask::CuArray{UInt8,1})) : 0
+    n_constr = (st.rigid_water === nothing ? 0 : 3 * length(st.rigid_water.workspace.atoms)) +
+               (st.constraint_clusters === nothing ? 0 : st.constraint_clusters.workspace.n_constraints)
+    dof_total = max(0, D * (length(st.rx) - n_held) - n_constr)
     dof_guess = max(1, cld(dof_total, nbaths))
+    auto_masses = chain_masses === nothing
 
-    masses = if chain_masses === nothing
+    masses = if auto_masses
         out = Matrix{T}(undef, Int(chain_length), nbaths)
         @inbounds for b in 1:nbaths
             col = _default_nhc_chain_masses(T, dof_guess, temp_vec[b], tau_vec[b], Int(chain_length))
@@ -223,7 +272,8 @@ function nosehooverchain(st::SimulationState{T};
                           Int(substeps),
                           Int(chain_length),
                           masses,
-                          propagator_id)
+                          propagator_id,
+                          auto_masses)
     return NHCSpec{T}(params, _new_nhc_workspace(Backends.storage_backend(st), T, Int(chain_length), nbaths, length(st.rx)))
 end
 

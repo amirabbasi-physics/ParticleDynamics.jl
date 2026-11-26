@@ -129,7 +129,7 @@ end
             @test d.dF < tol
             @test d.dE < tol
             @test d.dW < tol
-            @test st.cluster.list.npairs == 1_000      # every 0.5-scaled pair goes to the pair list
+            @test st.cluster.list.npairs == 1_000
         end
     end
     # Coulomb only (no vdW term)

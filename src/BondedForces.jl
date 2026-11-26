@@ -21,9 +21,7 @@ export BondList, build_bondlist,
 # ------------------------------------------------------------------
 
 @inline function mic_fast(dx::T, halfL::T, L::T) where {T<:AbstractFloat}
-    dx -= (dx >  halfL) * L
-    dx += (dx < -halfL) * L
-    return dx
+    return abs(dx) > halfL ? dx - L * round(dx / L) : dx
 end
 
 # Bond rows are symmetric in the CSR list, so each physical bond is visited
@@ -47,6 +45,7 @@ include("bonded/HarmonicBondCUDA.jl")
 include("bonded/FENEBondCUDA.jl")
 include("bonded/BondedGeometry.jl")
 include("bonded/InteractionTables.jl")
-include("bonded/BondedKernels.jl")
+include("bonded/BondedTermsCore.jl")
+include("bonded/BondedGroupedKernels.jl")
 
 end # module BondedForces

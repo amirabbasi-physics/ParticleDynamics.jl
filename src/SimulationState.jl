@@ -211,6 +211,10 @@ mutable struct SimulationState{T<:AbstractFloat}
     lj_exceptions::Vector{Tuple{Int32,Int32,Float64}}
     # Optional general holonomic bond-length ConstraintClusters workspace (`attach_constraint_clusters!`).
     constraint_clusters::Any
+    # Optional user-defined short-range pair potential (`AbstractPairPotential`) on the `:ell` backend.
+    pair_potential::Any
+    # Saved `(nb_kind, pair_lj)` before `attach_pair_potential!` so `detach_pair_potential!` restores cleanly.
+    _pair_potential_prev::Any
 end
 
 """
@@ -248,6 +252,8 @@ function set_vdw_modifier!(st::SimulationState, modifier::Symbol; switch_distanc
     modifier === :none || st.nb_kind == NB_KIND_LJ ||
         throw(ArgumentError("vdw_modifier=:$(modifier) applies to Lennard-Jones (nonbonded=:lj) only"))
     rsw = if modifier in (:force_switch, :potential_switch)
+        st.sigma_particle === nothing ||
+            throw(ArgumentError("vdw_modifier=:$(modifier) does not support per-particle sigma_particle."))
         rc_min = if st.sigma_pair !== nothing
             rc_h = Float64.(Array(st.rcut_pair)); eps_h = Float64.(Array(st.epsilon_pair))
             minimum((rc_h[i] for i in eachindex(rc_h) if eps_h[i] > 0); init=Float64(st.pair_lj.rcut))

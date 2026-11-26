@@ -2,7 +2,7 @@
     freeze_particles!(st; filter=All(), mode=:hold, steps=nothing, k=0, include_energy=true)
 
 Freeze the selected particles for a fixed number of steps.
-- `mode=:hold` clamps positions while allowing velocities to update (Langevin).
+- `mode=:hold` clamps positions to their anchors and zeroes velocities on held particles.
 - `mode=:spring` adds a harmonic tether with stiffness `k` to the current positions.
 - `steps`: number of steps to keep the freeze active; `nothing` keeps it on until
   [`unfreeze_particles!`](@ref) is called.
@@ -33,6 +33,8 @@ function freeze_particles!(st::SimulationState{T}, idx::CuArray{Int32,1};
                            steps::Union{Nothing,Integer}=nothing,
                            k::Real=0,
                            include_energy::Bool=true) where {T<:AbstractFloat}
+    (st.rigid_water === nothing && st.constraint_clusters === nothing) ||
+        throw(ArgumentError("freeze_particles! does not support states with rigid water or constraint clusters."))
     if steps !== nothing
         steps < 0 && throw(ArgumentError("steps must be >= 0"))
     end

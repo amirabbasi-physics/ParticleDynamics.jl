@@ -15,9 +15,9 @@ include("geometry/PeriodicDisplacement.jl")
 include("gpu/RelaxedAtomics.jl")
 
 export IntX, Dim2, Dim3, Box2, Box3,
-       LJParams, wrap_pbc2!, wrap_pbc3!, clamp_cap,
+       LJParams, wrap_pbc2!, wrap_pbc3!,
        HarmonicBondParams, FENEParams,
-       SoftRepulsiveParams, LJMixParams, OUSpectrum,
+       SoftRepulsiveParams, OUSpectrum,
        BondPotential, HarmonicBond, FENEBond,
        StokesFrictionCoefficient, SphereMass, InertialTime, DiffusiveTime
 export harmonic_bond, fene_bond
@@ -62,19 +62,6 @@ struct LJParams{T}
     ϵ::T
     σ::T
     rcut::T
-end
-
-"""
-    LJMixParams{T}(ϵ, rcut_factor)
-
-Per-type Lennard-Jones size mixing with Lorentz combination
-`σᵢⱼ = (σᵢ + σⱼ)/2`. `rcut_factor` multiplies each `σᵢⱼ` when computing the
-per-pair cutoff. With `rcut_factor = 2^(1/6)` every contact behaves like a WCA
-pair.
-"""
-struct LJMixParams{T}
-    ϵ::T
-    rcut_factor::T
 end
 
 """
@@ -144,22 +131,14 @@ struct FENEBond{T<:AbstractFloat} <: BondPotential{T}
     params::FENEParams{T}
 end
 
-"""
-    clamp_cap(idx, cap) -> Int32
-
-Utility used while filling neighbor matrices: returns `idx` if the number of
-neighbors is within the user-provided `cap`, otherwise returns `0` to signal
-overflow. Ensures memory safety when caps are too small.
-"""
-@inline clamp_cap(idx::IntX, cap::IntX) = ifelse(idx <= cap, idx, IntX(0))
-
 # ---------------- PBC wrappers (SoA) ----------------
 
 @inline function _wrap(x::T, L::T)::T where {T<:AbstractFloat}
-    half = T(0.5)
-    y = x + L*half
-    y -= floor(y / L) * L
-    return y - L*half
+    h = T(0.5) * L
+    y = x - L * round(x / L)
+    y = ifelse(y >= h, y - L, y)
+    y = ifelse(y < -h, y + L, y)
+    return y
 end
 
 """
@@ -215,14 +194,20 @@ Convenience constructor that promotes the supplied spring constant and
 equilibrium distance to the simulation precision. The polymer demos use
 `harmonic_bond(k=300, r0=1.0)` for bead–spring chains.
 """
-harmonic_bond(; k::Real = 100.0, r0::Real = 1.0) = HarmonicBond(HarmonicBondParams(float(k), float(r0)))
+function harmonic_bond(; k::Real = 100.0, r0::Real = 1.0)
+    kf, r0f = promote(float(k), float(r0))
+    return HarmonicBond(HarmonicBondParams(kf, r0f))
+end
 """
     fene_bond(; k=300.0, r0=1.5)
 
 Convenience constructor for `FENEBond`. The 2D/3D FENE polymer examples draw
 directly from this helper with the default parameters.
 """
-fene_bond(;k::Real = 300.0, r0::Real = 1.5) = FENEBond(FENEParams(float(k), float(r0)))
+function fene_bond(; k::Real = 300.0, r0::Real = 1.5)
+    kf, r0f = promote(float(k), float(r0))
+    return FENEBond(FENEParams(kf, r0f))
+end
 
 # ---------------- Physical property calculations ----------------
 
@@ -258,15 +243,14 @@ function InertialTime(mass::Real, frictioncoefficient::Real)
 end
 
 """
-    DiffusiveTime(R, γ, d)
+    DiffusiveTime(R, γ, d; kT=1.0)
 
 Estimate the time required for a particle to diffuse its own diameter under
 isothermal conditions. Uses the relation `τ_D = 4 R² γ / (2 d kT)` with
-`kT = 1` in the reduced units adopted throughout the repository.
+`kT = 1.0` by default in reduced units.
 """
-function DiffusiveTime(radius::Real, frictioncoefficient::Real, dimension::Real)
-    temperature = 1.0
-    return 4*(radius^2 * frictioncoefficient) / (2 * dimension * temperature)
+function DiffusiveTime(radius::Real, frictioncoefficient::Real, dimension::Real; kT::Real=1.0)
+    return 4 * (radius^2 * frictioncoefficient) / (2 * dimension * kT)
 end
 
 """

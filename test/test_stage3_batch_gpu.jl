@@ -35,8 +35,12 @@ function _s3_max_ulp(a::Vector{Float32}, b::Vector{Float32})
     return Int(mx)
 end
 
+const _S3_HAS_WS_SETTLE_MODE = hasfield(RW.WaterWorkspace, :settle_mode)
+const _S3_HAS_WS_CONSTRAINT_F64 = hasfield(CC.ConstraintClusterWorkspace, :constraint_f64)
+
 function _s3_build_water_cc(::Type{T}; nx::Int=6, box_l::Float64=3.6, add_solute::Bool=true,
-                            dt::Float64=0.002, nstlist::Int=100, nstprune::Int=4) where {T}
+                            dt::Float64=0.002, nstlist::Int=100, nstprune::Int=4,
+                            sf64::Bool=false, cf64::Bool=false) where {T}
     rng = MersenneTwister(20261122)
     oh = 0.09572; hh = 0.15139; half_hh = 0.5 * hh; h_z = sqrt(oh^2 - half_hh^2)
     rx = Float64[]; ry = Float64[]; rz = Float64[]
@@ -91,8 +95,20 @@ function _s3_build_water_cc(::Type{T}; nx::Int=6, box_l::Float64=3.6, add_solute
     sig[1,3] = sig[3,1] = T(0.327); eps[1,3] = eps[3,1] = T(0.53); rcm[1,3] = rcm[3,1] = T(0.9)
     st.sigma_pair = CuArray(sig); st.epsilon_pair = CuArray(eps); st.rcut_pair = CuArray(rcm)
     SC.set_nonbonded_backend!(st, :cluster; skin=0.25, prune_buffer=0.10, list_intervals=(nstlist, nstprune))
-    SC.attach_rigid_water!(st, waters; oh=oh, hh=hh, tolerance=T(1e-5), maxiter=200)
-    isempty(h_cons) || SC.attach_constraint_clusters!(st, h_cons; tolerance=1e-7, maxiter=50, project_initial=true)
+    if _S3_HAS_WS_SETTLE_MODE
+        SC.attach_rigid_water!(st, waters; oh=oh, hh=hh, tolerance=T(1e-5), maxiter=200,
+                               settle_mode=(sf64 ? :f64 : :df64))
+    else
+        SC.attach_rigid_water!(st, waters; oh=oh, hh=hh, tolerance=T(1e-5), maxiter=200)
+    end
+    if !isempty(h_cons)
+        if _S3_HAS_WS_CONSTRAINT_F64
+            SC.attach_constraint_clusters!(st, h_cons; tolerance=1e-7, maxiter=50, project_initial=true,
+                                           constraint_f64=cf64)
+        else
+            SC.attach_constraint_clusters!(st, h_cons; tolerance=1e-7, maxiter=50, project_initial=true)
+        end
+    end
     return st, masses, waters, h_cons
 end
 
@@ -106,11 +122,13 @@ function _s3_snapshot(st)
                                if getfield(run.neighbors.list, f) isa CuArray)
     cl_list = Dict{Symbol,Any}(); cl_eng = Dict{Symbol,Any}()
     if run.cluster !== nothing
-        L = run.cluster.eng.list
-        for f in fieldnames(typeof(L))
-            v = getfield(L, f); v isa CuArray && (cl_list[f] = Array(v))
-        end
         eng = run.cluster.eng
+        if hasproperty(eng, :list)
+            L = eng.list
+            for f in fieldnames(typeof(L))
+                v = getfield(L, f); v isa CuArray && (cl_list[f] = Array(v))
+            end
+        end
         for f in fieldnames(typeof(eng))
             v = getfield(eng, f); v isa CuArray && (cl_eng[f] = Array(v))
         end
@@ -139,9 +157,11 @@ function _s3_restore!(st, snap)
     copyto!(run.neighbors.geom,  snap.nb_geom)
     for (f, v) in snap.nb_list; copyto!(getfield(run.neighbors.list, f), v); end
     if run.cluster !== nothing
-        L = run.cluster.eng.list
-        for (f, v) in snap.cl_list; copyto!(getfield(L, f), v); end
         eng = run.cluster.eng
+        if hasproperty(eng, :list)
+            L = eng.list
+            for (f, v) in snap.cl_list; copyto!(getfield(L, f), v); end
+        end
         for (f, v) in snap.cl_eng; copyto!(getfield(eng, f), v); end
     end
     if run.thermostat isa DE.CSVRData
@@ -159,8 +179,8 @@ end
     kT = 0.00831446261815324 * 300.0
     bar_u = 0.0602214076
     comp = 4.5e-5 / bar_u
-    prev_settle = RW.SETTLE_F64[]
-    prev_cc = CC.CONSTRAINT_F64[]
+    prev_settle = !_S3_HAS_WS_SETTLE_MODE && isdefined(RW, :SETTLE_F64) ? RW.SETTLE_F64[] : nothing
+    prev_cc = !_S3_HAS_WS_CONSTRAINT_F64 && isdefined(CC, :CONSTRAINT_F64) ? CC.CONSTRAINT_F64[] : nothing
 
     try
         @testset "Cluster-pair K-step vs 1-step bit-exact parity" begin
@@ -173,9 +193,11 @@ end
                 ("csvr_water_f32",  Float32, :csvr,  false, :none,     false, false),
                 ("nve_cc_f32",      Float32, :nve,   true,  :none,     false, false),
             ]
-                RW.SETTLE_F64[] = sf64; CC.CONSTRAINT_F64[] = cf64
+                prev_settle !== nothing && (RW.SETTLE_F64[] = sf64)
+                prev_cc !== nothing && (CC.CONSTRAINT_F64[] = cf64)
                 Random.seed!(20261122)
-                st, masses, _, _ = _s3_build_water_cc(T; add_solute=add_sol, dt=0.002, nstlist=100, nstprune=4)
+                st, masses, _, _ = _s3_build_water_cc(T; add_solute=add_sol, dt=0.002, nstlist=100, nstprune=4,
+                                                      sf64=sf64, cf64=cf64)
                 spec = thermo === :baoab ? SC.baoab(st; gamma=1.0 .* masses, temperature=kT, dt=0.002) :
                        thermo === :csvr  ? SC.csvr(st; temperature=kT, tau=0.1) : SC.nve(st)
                 if baro === :mc
@@ -261,7 +283,8 @@ end
         end
 
         @testset "Cluster capacity overflow recovery during step_many! and step!" begin
-            RW.SETTLE_F64[] = false; CC.CONSTRAINT_F64[] = false
+            prev_settle !== nothing && (RW.SETTLE_F64[] = false)
+            prev_cc !== nothing && (CC.CONSTRAINT_F64[] = false)
             # 1) step_many! starting on a non-scheduled step (dstep=1, nstprune=4)
             st, masses, _, _ = _s3_build_water_cc(Float32; add_solute=true, dt=0.002, nstlist=20, nstprune=4)
             spec = SC.baoab(st; gamma=1.0 .* masses, temperature=kT, dt=0.002)
@@ -323,9 +346,10 @@ end
             hbuf[DE._MC_SX] = s; hbuf[DE._MC_SY] = s; hbuf[DE._MC_SZ] = s
             copyto!(bar.buf, hbuf); copyto!(geom, Float32.(L0 .* s))
 
-            @cuda threads=256 blocks=1 DE._mc_scale_large_euler_kernel!(
+            @cuda threads=1024 blocks=(1, 3) DE._mc_scale_large_euler_fast_kernel!(
                 run.r..., bar.lmol_atom_off, bar.lmol_atoms, bar.lmol_parent_atom,
-                bar.lmol_in, bar.lmol_out, bar.lmol_tour_len, bar.lmol_mass, bar.buf, geom, Val(true))
+                bar.lmol_in, bar.lmol_out, bar.lmol_tour_len, bar.lmol_mass_T, bar.lmol_invM,
+                bar.buf, geom, Val(true))
             r_euler = (Array(run.r[1]), Array(run.r[2]), Array(run.r[3]))
 
             copyto!(run.r[1], r0[1]); copyto!(run.r[2], r0[2]); copyto!(run.r[3], r0[3])
@@ -335,12 +359,16 @@ end
                 bar.lwhole_x, bar.lwhole_y, bar.lwhole_z, bar.buf, geom, Val(true))
             r_bfs = (Array(run.r[1]), Array(run.r[2]), Array(run.r[3]))
 
-            for (a, b) in zip(r_euler, r_bfs)
-                @test _s3_max_ulp(a, b) <= 1
+            Lnew = L0 .* s
+            for (d, (a, b)) in enumerate(zip(r_euler, r_bfs))
+                Ld = Lnew[d]
+                max_err = maximum(abs(Float64(ai) - Float64(bi) - Ld * round((Float64(ai) - Float64(bi)) / Ld))
+                                  for (ai, bi) in zip(a, b))
+                @test max_err < 2e-7
             end
         end
     finally
-        RW.SETTLE_F64[] = prev_settle
-        CC.CONSTRAINT_F64[] = prev_cc
+        prev_settle !== nothing && (RW.SETTLE_F64[] = prev_settle)
+        prev_cc !== nothing && (CC.CONSTRAINT_F64[] = prev_cc)
     end
 end

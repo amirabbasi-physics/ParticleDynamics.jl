@@ -13,6 +13,7 @@ integration and host staging add ~2% at these sizes (78.2 ms per NVE step agains
 Run: python examples/orb/py_scaling_study.py
 """
 
+import os
 import time
 import warnings
 import numpy as np
@@ -21,9 +22,15 @@ import torch
 
 warnings.filterwarnings("ignore")
 
-WATER = ("/net/storage/abbaa90/.julia/dev/ParticleDynamics/examples/mace/"
-         "validation/water_init.npz")
-MACE_OFF = "/home/abbaa90/.cache/mace/MACE-OFF23_small.model"
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+WATER = os.environ.get(
+    "WATER_INIT_NPZ",
+    os.path.join(_REPO_ROOT, "examples", "mace", "validation", "water_init.npz"),
+)
+MACE_OFF = os.environ.get(
+    "MACE_OFF_MODEL",
+    os.path.expanduser("~/.cache/mace/MACE-OFF23_small.model"),
+)
 REPS = [1, 2, 3, 4, 5, 6, 7, 8]      # k -> 192 ... 98304 atoms
 NTIME = 3
 DT_FS = 0.5                           # for the ns/day figure

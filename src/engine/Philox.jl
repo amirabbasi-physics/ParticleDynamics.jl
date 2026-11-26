@@ -26,14 +26,19 @@ end
     return c0,c1,c2,c3
 end
 
-# Uniforms in the open interval (0,1): Float32 from 24 bits, Float64 from 53 bits.
-@inline _open01(::Type{Float32},u::UInt32)=(Float32(u>>8)+0.5f0)*Float32(2.0^-24)
+# Uniforms in the open interval (0,1): Float32 from 23 bits, Float64 from 52 bits
+# (every midpoint `(k + 0.5) * 2^-p` is exact and strictly in `(0, 1)`).
+@inline _open01(::Type{Float32},u::UInt32)=(Float32(u>>9)+0.5f0)*Float32(2.0^-23)
 @inline _open01(::Type{Float64},hi::UInt32,lo::UInt32)=
-    (Float64((UInt64(hi)<<21)⊻(UInt64(lo)>>11))+0.5)*2.0^-53
+    (Float64((UInt64(hi)<<20)|(UInt64(lo)>>12))+0.5)*2.0^-52
 
 @inline function _box_muller(u1::T,u2::T) where {T}
-    r=sqrt(-T(2)*log(u1)); s,c=sincospi(T(2)*u2)
+    r=Base.sqrt_llvm(-T(2)*log(u1)); s,c=sincospi(T(2)*u2)
     return r*c,r*s
+end
+
+@inline function _box_muller1(u1::T,u2::T) where {T}
+    return Base.sqrt_llvm(-T(2)*log(u1))*cospi(T(2)*u2)
 end
 
 @inline function _philox_words(seed::UInt64,step::UInt64,i::Integer,stream::UInt32)
@@ -56,8 +61,20 @@ end
 
 """`D` standard normals (D ≤ 4) of type `T`. Float64 uses streams 2s and 2s+1."""
 @inline function philox_normals(::Type{Float32},::Val{D},seed::UInt64,step::UInt64,i::Integer,stream::UInt32) where {D}
-    a,b,c,d=philox_normals4(Float32,seed,step,i,stream)
-    return D==1 ? (a,) : D==2 ? (a,b) : D==3 ? (a,b,c) : (a,b,c,d)
+    w0,w1,w2,w3=_philox_words(seed,step,i,stream)
+    if D==1
+        return (_box_muller1(_open01(Float32,w0),_open01(Float32,w1)),)
+    elseif D==2
+        return _box_muller(_open01(Float32,w0),_open01(Float32,w1))
+    elseif D==3
+        a,b=_box_muller(_open01(Float32,w0),_open01(Float32,w1))
+        c=_box_muller1(_open01(Float32,w2),_open01(Float32,w3))
+        return (a,b,c)
+    else
+        a,b=_box_muller(_open01(Float32,w0),_open01(Float32,w1))
+        c,d=_box_muller(_open01(Float32,w2),_open01(Float32,w3))
+        return (a,b,c,d)
+    end
 end
 @inline function philox_normals(::Type{Float64},::Val{D},seed::UInt64,step::UInt64,i::Integer,stream::UInt32) where {D}
     a,b=philox_normals2(Float64,seed,step,i,UInt32(2)*stream)

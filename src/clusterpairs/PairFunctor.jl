@@ -30,10 +30,6 @@ end
 
 # MONO: monomial coefficients evaluated by Horner (Float32, low degree);
 # otherwise Chebyshev coefficients evaluated by Clenshaw (Float64 accuracy).
-"""Enable fast pair-body optimizations (`X1` FTZ rsqrt, `X3` prefolded C/6/12,
-`X4` unified cutoff when rc_coul == rc_lj, `X7` even-odd Horner) in ClusterPairs."""
-const FAST_PAIR_BODY = Ref(true)
-
 @inline poly_eval(c::CoulombPolynomial{T,NE,NF,true}, p::NTuple, x::T) where {T,NE,NF} = horner(p, x)
 @inline poly_eval(c::CoulombPolynomial{T,NE,NF,false}, p::NTuple, x::T) where {T,NE,NF} = ES.clenshaw(p, x)
 @inline poly_eval(c::CoulombPolynomial{T,NE,NF,true}, p::NTuple, x::T, ::Val{true}) where {T,NE,NF} = horner_evenodd(p, x)
@@ -248,7 +244,7 @@ function dispersion_polynomial(split::ES.AbstractDispersionSplit; T::Type=Float3
     etol = energy_tol === nothing ? (T === Float64 ? 1e-11 : 1e-8) : Float64(energy_tol)
     rc2 = rc^2
     rsw = Float64(lb_switch_fraction) * rc
-    inv_dw = 1.0 / max(rc - rsw, 1e-12)
+    inv_dw = 1.0 / max(rc - rsw, 1e-12 * max(rc, floatmin(Float64)))
     s_of(x) = (x + 1.0) * rc2 / 2
     fe(x) = ES.dispersion_long_range_correction(split, s_of(x))[1]
     ff(x) = ES.dispersion_long_range_correction(split, s_of(x))[2]
@@ -307,16 +303,18 @@ end
 
 # LJ kinds: 0 none, 1 type table in shared memory, 2 separable (per-atom
 # √c6, √c12, one cutoff), 3 type table read through the read-only cache,
-# 4 per-particle mixed σ, 5 1D Lorentz–Berthelot type table in shared memory.
+# 4 per-particle mixed σ, 5 1D Lorentz–Berthelot type table in shared memory,
+# 6 uniform LJ across all active types.
 const LJ_NONE = 0
 const LJ_TABLE_SHARED = 1
 const LJ_SEPARABLE = 2
 const LJ_TABLE_GLOBAL = 3
 const LJ_MIXED = 4   # per-particle σ: σij = (σi + σj)/2, rc = factor·σij, one ε
 const LJ_LB_SHARED = 5
+const LJ_UNIFORM = 6
 const MAX_SHARED_TABLE = 256
+const MAX_SHARED_TABLE_ACT = 1024
 const MAX_LB_TYPES = 256
-const LB_SHARED = Ref(true)
 
 """
     pair_force(r2, rinv, qq, c6, c12, lrc2, esh, excluded, coul, Val(LJK), Val(LJEXCL), Val(COUL), Val(E)[, disp, Val(DISP), c6m, ljsw])
@@ -348,7 +346,7 @@ end
                             ve::Val{E}, disp::DispersionPolynomial{T}, vd::Val{DISP},
                             c6m::T, ljsw::LJClusterSwitch{T,VDWMOD}) where {T,LJK,LJEXCL,COUL,E,DISP,VDWMOD}
     return pair_force(r2, rinv, qq, c6, c12, lrc2, esh, excluded, coul, vlj, vljx, vc, ve,
-                      disp, vd, c6m, ljsw, Val(false), Val(false), Val(false), Val(false), Val(false))
+                      disp, vd, c6m, ljsw, Val(false), Val(false), Val(false), Val(false))
 end
 
 @inline function pair_force(r2::T, rinv::T, qq::T, c6::T, c12::T, lrc2::T, esh::T, excluded::Bool,
@@ -356,35 +354,38 @@ end
                             ::Val{E}, disp::DispersionPolynomial{T}, ::Val{DISP},
                             c6m::T, ljsw::LJClusterSwitch{T,VDWMOD},
                             ::Val{PREFOLD_C}, ::Val{PREFOLD_LJ6}, ::Val{PREFOLD_LJ12},
-                            ::Val{SAME_RC}, ::Val{FAST}) where {T,LJK,LJEXCL,COUL,E,DISP,VDWMOD,PREFOLD_C,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC,FAST}
+                            ::Val{SAME_RC}) where {T,LJK,LJEXCL,COUL,E,DISP,VDWMOD,PREFOLD_C,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC}
     f = zero(T)
     e = zero(T)
+    pos = r2 > zero(T)
     rinv2 = rinv * rinv
     # Share rinv3 = rinv * rinv2 across LJ (ir6 = rinv3²) and Coulomb (saves 1 FMUL when both active)
-    rinv3 = (COUL && FAST && LJK != LJ_NONE) ? (rinv * rinv2) : zero(T)
-    inr_c = (COUL && SAME_RC) ? (r2 < coul.rc2) : false
+    rinv3 = (COUL && LJK != LJ_NONE) ? (rinv * rinv2) : zero(T)
+    inr_c = (COUL && SAME_RC) ? (pos & (r2 < coul.rc2)) : false
     x_shared = zero(T)
     if LJK != LJ_NONE
         exl = LJEXCL & excluded
-        use = (SAME_RC ? inr_c : (r2 < lrc2)) & !exl
-        ir6 = (COUL && FAST) ? (rinv3 * rinv3) : (rinv2 * rinv2 * rinv2)
+        use = pos & (SAME_RC ? inr_c : (r2 < lrc2)) & !exl
+        ir6 = COUL ? (rinv3 * rinv3) : (rinv2 * rinv2 * rinv2)
         if DISP
-            inr6 = SAME_RC ? inr_c : (r2 < disp.rc2)
+            inr6 = SAME_RC ? (r2 < coul.rc2) : (r2 < disp.rc2)
+            inr6_pos = pos & inr6
             x6 = SAME_RC ? muladd(r2, coul.sx, -one(T)) : muladd(r2, disp.sx, -one(T))
             x_shared = x6
             if (c6m != zero(T)) | (c12 != zero(T)) | (c6 != zero(T))
-                pf6 = poly_eval(disp, disp.pf, x6, Val(FAST))
+                pf6 = poly_eval(disp, disp.pf, x6, Val(true))
                 ir8 = ir6 * rinv2
                 f12 = PREFOLD_LJ12 ? (c12 * ir6 * ir8) : (T(12) * c12 * ir6 * ir8)
                 f += ifelse(use, f12, zero(T))
-                f += ifelse(exl, ifelse(inr6, c6m * pf6, T(6) * c6m * ir8),
-                            ifelse(inr6, -c6m * (T(6) * ir8 - pf6), zero(T)))
+                f += ifelse(exl, ifelse(inr6, c6m * pf6, ifelse(pos, T(6) * c6m * ir8, zero(T))),
+                            ifelse(inr6_pos, -c6m * (T(6) * ir8 - pf6), zero(T)))
                 if E
-                    pe6 = poly_eval(disp, disp.pe, x6, Val(FAST))
+                    pe6 = poly_eval(disp, disp.pe, x6, Val(true))
                     e += ifelse(use, c12 * ir6 * ir6 - esh, zero(T))
-                    e += ifelse(exl, ifelse(inr6, c6m * pe6, c6m * ir6), ifelse(inr6, -c6m * (ir6 - pe6), zero(T)))
+                    e += ifelse(exl, ifelse(inr6, c6m * pe6, ifelse(pos, c6m * ir6, zero(T))),
+                                ifelse(inr6_pos, -c6m * (ir6 - pe6), zero(T)))
                 end
-                if LJK != LJ_SEPARABLE
+                if LJK != LJ_SEPARABLE && LJK != LJ_UNIFORM
                     dc6 = c6 - c6m
                     if dc6 != zero(T)
                         t = clamp((r2 * rinv - disp.rsw) * disp.inv_dw, zero(T), one(T))
@@ -394,8 +395,8 @@ end
                         dsw = T(-30) * t2 * om * om * disp.inv_dw
                         u0_dc = -dc6 * ir6
                         f0_dc = -T(6) * dc6 * ir8
-                        f += ifelse(use & inr6, sw * f0_dc - (dsw * rinv) * u0_dc, zero(T))
-                        E && (e += ifelse(use & inr6, sw * u0_dc, zero(T)))
+                        f += ifelse(use & inr6_pos, sw * f0_dc - (dsw * rinv) * u0_dc, zero(T))
+                        E && (e += ifelse(use & inr6_pos, sw * u0_dc, zero(T)))
                     end
                 end
             end
@@ -435,67 +436,73 @@ end
         end
     end
     if COUL
-        inr = SAME_RC ? inr_c : (r2 < coul.rc2)
+        inr = r2 < coul.rc2
+        inr_pos = pos & inr
         x = (DISP && SAME_RC && LJK != LJ_NONE) ? x_shared : muladd(r2, coul.sx, -one(T))
-        pf = poly_eval(coul, coul.pf, x, Val(FAST))
-        r3 = (FAST && LJK != LJ_NONE) ? rinv3 : (rinv * rinv2)
-        fx = FAST ?
-             ifelse(inr, ifelse(excluded, -pf, r3 - pf),
-                    ifelse(excluded & coul.has_mesh, -r3, zero(T))) :
-             ifelse(excluded, ifelse(inr, -pf, ifelse(coul.has_mesh, -r3, zero(T))),
-                    ifelse(inr, r3 - pf, zero(T)))
+        pf = poly_eval(coul, coul.pf, x, Val(true))
+        r3 = (LJK != LJ_NONE) ? rinv3 : (rinv * rinv2)
+        fx = ifelse(excluded, ifelse(inr, -pf, ifelse(coul.has_mesh & pos, -r3, zero(T))),
+                    ifelse(inr_pos, r3 - pf, zero(T)))
         cq = PREFOLD_C ? qq : (coul.C * qq)
         f = muladd(cq, fx, f)
         if E
-            pe = poly_eval(coul, coul.pe, x, Val(FAST))
-            ex = FAST ?
-                 ifelse(inr, ifelse(excluded, pe, rinv + pe - coul.eshift),
-                        ifelse(excluded & coul.has_mesh, -rinv, zero(T))) :
-                 ifelse(excluded, ifelse(inr, pe, ifelse(coul.has_mesh, -rinv, zero(T))),
-                        ifelse(inr, rinv + pe - coul.eshift, zero(T)))
+            pe = poly_eval(coul, coul.pe, x, Val(true))
+            ex = ifelse(excluded, ifelse(inr, pe, ifelse(coul.has_mesh & pos, -rinv, zero(T))),
+                        ifelse(inr_pos, rinv + pe - coul.eshift, zero(T)))
             e = muladd(cq, ex, e)
         end
     end
     return f, e
 end
 
-# Streamlined force-only pair functor for non-excluded (`!hasx`) pairs inside the
-# maximum cutoff: eliminates exclusion predicates, mesh-exclusion selects, and
-# energy/virial bookkeeping from the unrolled fast path while supporting every
-# LJ model, VDWMOD switch, lattice dispersion split, and Coulomb polynomial.
-@inline function pair_force_plain(r2::T, rinv::T, qi::T, qj::T, c6::T, c12::T, lrc2::T,
-                                  coul::CoulombPolynomial{T}, ::Val{LJK}, ::Val{COUL},
-                                  disp::DispersionPolynomial{T}, ::Val{DISP},
-                                  c6m::T, ljsw::LJClusterSwitch{T,VDWMOD},
-                                  ::Val{PREFOLD_C}, ::Val{PREFOLD_LJ6}, ::Val{PREFOLD_LJ12},
-                                  ::Val{SAME_RC}, ::Val{FAST}) where {T,LJK,COUL,DISP,VDWMOD,PREFOLD_C,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC,FAST}
+# LJ/dispersion-only force (and optional scalar energy) for non-excluded active LJ pairs,
+# sharing `rinv`, `rinv2`, and (when `SAME_RC && COUL`) `x_c` already computed for Coulomb.
+@inline function pair_force_lj_plain(r2::T, rinv::T, rinv2::T, x_c::T, c6::T, c12::T, lrc2::T, esh::T,
+                                     ::Val{LJK}, ::Val{COUL}, disp::DispersionPolynomial{T}, ::Val{DISP},
+                                     c6m::T, ljsw::LJClusterSwitch{T,VDWMOD},
+                                     ::Val{PREFOLD_LJ6}, ::Val{PREFOLD_LJ12},
+                                     ::Val{SAME_RC}, ::Val{E}) where {T,LJK,COUL,DISP,VDWMOD,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC,E}
+    r2 > zero(T) || return zero(T), zero(T)
     f = zero(T)
-    rinv2 = rinv * rinv
-    rinv3 = (COUL && FAST && LJK != LJ_NONE) ? (rinv * rinv2) : zero(T)
-    if LJK != LJ_NONE
-        ir6 = (COUL && FAST) ? (rinv3 * rinv3) : (rinv2 * rinv2 * rinv2)
-        if DISP
-            if (c6m != zero(T)) | (c12 != zero(T)) | (c6 != zero(T))
-                x6 = SAME_RC ? muladd(r2, coul.sx, -one(T)) : muladd(r2, disp.sx, -one(T))
-                pf6 = poly_eval(disp, disp.pf, x6, Val(FAST))
-                ir8 = ir6 * rinv2
+    en = zero(T)
+    if DISP
+        in_lj = (SAME_RC && COUL) ? true : (r2 < lrc2)
+        in_d = (SAME_RC && COUL) ? true : (r2 < disp.rc2)
+        if (in_lj | in_d) && ((c6m != zero(T)) | (c12 != zero(T)) | (c6 != zero(T)))
+            ir6 = rinv2 * rinv2 * rinv2
+            ir8 = ir6 * rinv2
+            x6 = (SAME_RC && COUL) ? x_c : muladd(r2, disp.sx, -one(T))
+            if in_lj
                 f12 = PREFOLD_LJ12 ? (c12 * ir6 * ir8) : (T(12) * c12 * ir6 * ir8)
-                f = SAME_RC ? muladd(f12, one(T), -c6m * muladd(T(6), ir8, -pf6)) :
-                    (ifelse(r2 < lrc2, f12, zero(T)) + ifelse(r2 < disp.rc2, -c6m * muladd(T(6), ir8, -pf6), zero(T)))
-                if LJK != LJ_SEPARABLE
-                    dc6 = c6 - c6m
-                    if dc6 != zero(T)
-                        t = clamp((r2 * rinv - disp.rsw) * disp.inv_dw, zero(T), one(T))
-                        t2 = t * t
-                        sw = one(T) + (t2 * t) * muladd(t, muladd(T(-6), t, T(15)), T(-10))
-                        om = one(T) - t
-                        dsw = T(-30) * t2 * om * om * disp.inv_dw
-                        fdc = sw * (-T(6) * dc6 * ir8) - (dsw * rinv) * (-dc6 * ir6)
-                        f += (SAME_RC ? fdc : ifelse((r2 < lrc2) & (r2 < disp.rc2), fdc, zero(T)))
-                    end
+                f += f12
+                E && (en += c12 * ir6 * ir6 - esh)
+            end
+            if in_d
+                pf6 = poly_eval(disp, disp.pf, x6, Val(!E))
+                f = muladd(-c6m, muladd(T(6), ir8, -pf6), f)
+                if E
+                    pe6 = poly_eval(disp, disp.pe, x6, Val(false))
+                    en += -c6m * (ir6 - pe6)
                 end
             end
-        elseif VDWMOD == 1
+            if LJK != LJ_SEPARABLE && LJK != LJ_UNIFORM && (in_lj & in_d)
+                dc6 = c6 - c6m
+                if dc6 != zero(T)
+                    t = clamp((r2 * rinv - disp.rsw) * disp.inv_dw, zero(T), one(T))
+                    t2 = t * t
+                    sw = one(T) + (t2 * t) * muladd(t, muladd(T(-6), t, T(15)), T(-10))
+                    om = one(T) - t
+                    dsw = T(-30) * t2 * om * om * disp.inv_dw
+                    u0_dc = -dc6 * ir6
+                    f0_dc = -T(6) * dc6 * ir8
+                    f += sw * f0_dc - (dsw * rinv) * u0_dc
+                    E && (en += sw * u0_dc)
+                end
+            end
+        end
+    elseif (SAME_RC && COUL) || (r2 < lrc2)
+        ir6 = rinv2 * rinv2 * rinv2
+        if VDWMOD == 1
             r = r2 * rinv
             xs = max(r - ljsw.rsw, zero(T))
             xs2 = xs * xs; xs3 = xs2 * xs
@@ -505,32 +512,32 @@ end
             df = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
                  (c12 * muladd(ljsw.B12, xs3, ljsw.A12 * xs2) - c6 * muladd(ljsw.B6, xs3, ljsw.A6 * xs2)) :
                  (c12 * T(12) * muladd(ljsw.B12, xs3, ljsw.A12 * xs2) - c6 * T(6) * muladd(ljsw.B6, xs3, ljsw.A6 * xs2))
-            flj = f0 - df * rinv
-            f = SAME_RC ? flj : ifelse(r2 < lrc2, flj, zero(T))
+            f = f0 - df * rinv
+            if E
+                xs4 = xs2 * xs2
+                u0 = c12 * (ir6 * ir6 - ljsw.C12) - c6 * (ir6 - ljsw.C6)
+                du = c12 * T(12) * muladd(ljsw.B12 / T(4), xs4, (ljsw.A12 / T(3)) * xs3) -
+                     c6 * T(6) * muladd(ljsw.B6 / T(4), xs4, (ljsw.A6 / T(3)) * xs3)
+                en = u0 + du
+            end
         elseif VDWMOD == 2
             t = clamp((r2 * rinv - ljsw.rsw) * ljsw.inv_d, zero(T), one(T))
             t2 = t * t
             sw = one(T) + (t2 * t) * muladd(t, muladd(T(-6), t, T(15)), T(-10))
             om = one(T) - t
             dsw = T(-30) * t2 * om * om * ljsw.inv_d
-            flj = sw * ((T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2) - (dsw * rinv) * ((c12 * ir6 - c6) * ir6)
-            f = SAME_RC ? flj : ifelse(r2 < lrc2, flj, zero(T))
+            f0 = (T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2
+            u0 = (c12 * ir6 - c6) * ir6
+            f = sw * f0 - (dsw * rinv) * u0
+            E && (en = sw * u0)
         else
-            flj = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
-                  (muladd(c12, ir6, -c6) * ir6 * rinv2) :
-                  ((T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2)
-            f = SAME_RC ? flj : ifelse(r2 < lrc2, flj, zero(T))
+            f = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
+                (muladd(c12, ir6, -c6) * ir6 * rinv2) :
+                ((T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2)
+            E && (en = (c12 * ir6 - c6) * ir6 - esh)
         end
     end
-    if COUL
-        x = muladd(r2, coul.sx, -one(T))
-        pf = poly_eval(coul, coul.pf, x, Val(FAST))
-        r3 = (FAST && LJK != LJ_NONE) ? rinv3 : (rinv * rinv2)
-        fx = SAME_RC ? (r3 - pf) : ifelse(r2 < coul.rc2, r3 - pf, zero(T))
-        cq = PREFOLD_C ? (qi * qj) : (coul.C * (qi * qj))
-        f = muladd(cq, fx, f)
-    end
-    return f
+    return f, en
 end
 
 """
@@ -580,6 +587,10 @@ function detect_lb_table(sigma::AbstractMatrix, epsilon::AbstractMatrix, rcut::A
         sig_d[a] = sa
         eps_d[a] = ea
     end
+    eps_max = maximum(eps_d; init=0.0)
+    sig_max = maximum(sig_d; init=0.0)
+    eps_atol = 1e-12 * eps_max
+    sig_atol = 1e-12 * sig_max
     rc_u = -1.0
     @inbounds for a in 1:n, b in 1:n
         eab = Float64(epsilon[a, b])
@@ -591,12 +602,12 @@ function detect_lb_table(sigma::AbstractMatrix, epsilon::AbstractMatrix, rcut::A
         else
             e_exp = sqrt(eps_d[a] * eps_d[b])
             s_exp = 0.5 * (sig_d[a] + sig_d[b])
-            isapprox(eab, e_exp; rtol=rtol, atol=1e-12) || return nothing
-            isapprox(sab, s_exp; rtol=rtol, atol=1e-12) || return nothing
+            isapprox(eab, e_exp; rtol=rtol, atol=eps_atol) || return nothing
+            isapprox(sab, s_exp; rtol=rtol, atol=sig_atol) || return nothing
             if rc_u < 0.0
                 rc_u = rab
             else
-                isapprox(rab, rc_u; rtol=rtol, atol=1e-12) || return nothing
+                isapprox(rab, rc_u; rtol=rtol, atol=1e-12 * rc_u) || return nothing
             end
         end
     end
@@ -613,10 +624,14 @@ function _detect_lb_from_table(table, n::Int; T::Type=Float32, rtol::Real=(T ===
     (n > 0 && n <= MAX_LB_TYPES && length(table) == n * n) || return nothing
     sig_d = Vector{Float64}(undef, n)
     eps_d = Vector{Float64}(undef, n)
+    c6_max = 0.0
+    c12_max = 0.0
     @inbounds for a in 1:n
         c6a, c12a, _, _ = table[(a - 1) * n + a]
         c6f = Float64(c6a); c12f = Float64(c12a)
         (isfinite(c6f) && isfinite(c12f) && c6f >= 0.0 && c12f >= 0.0) || return nothing
+        c6f > c6_max && (c6_max = c6f)
+        c12f > c12_max && (c12_max = c12f)
         if c6f == 0.0 && c12f == 0.0
             sig_d[a] = 0.0
             eps_d[a] = 0.0
@@ -627,6 +642,8 @@ function _detect_lb_from_table(table, n::Int; T::Type=Float32, rtol::Real=(T ===
             return nothing
         end
     end
+    c6_atol = 1e-12 * c6_max
+    c12_atol = 1e-12 * c12_max
     rc2_u = -1.0
     any_shift = false
     @inbounds for a in 1:n, b in 1:n
@@ -641,12 +658,12 @@ function _detect_lb_from_table(table, n::Int; T::Type=Float32, rtol::Real=(T ===
             e4 = 4.0 * sqrt(eps_d[a] * eps_d[b])
             c6_exp = e4 * s6
             c12_exp = c6_exp * s6
-            isapprox(c6f, c6_exp; rtol=rtol, atol=1e-12) || return nothing
-            isapprox(c12f, c12_exp; rtol=rtol, atol=1e-12) || return nothing
+            isapprox(c6f, c6_exp; rtol=rtol, atol=c6_atol) || return nothing
+            isapprox(c12f, c12_exp; rtol=rtol, atol=c12_atol) || return nothing
             if rc2_u < 0.0
                 rc2_u = rc2f
             else
-                isapprox(rc2f, rc2_u; rtol=rtol, atol=1e-12) || return nothing
+                isapprox(rc2f, rc2_u; rtol=rtol, atol=1e-12 * rc2_u) || return nothing
             end
             eshf != 0.0 && (any_shift = true)
         end
@@ -655,10 +672,12 @@ function _detect_lb_from_table(table, n::Int; T::Type=Float32, rtol::Real=(T ===
     if any_shift
         rc2_final > 0.0 || return nothing
         irc6_f = 1.0 / rc2_final^3
+        esh_max = max(c12_max * irc6_f * irc6_f, c6_max * irc6_f)
+        esh_atol = 1e-12 * esh_max
         @inbounds for a in 1:n, b in 1:n
             c6, c12, _, esh = table[(a - 1) * n + b]
             esh_exp = (Float64(c12) * irc6_f - Float64(c6)) * irc6_f
-            isapprox(Float64(esh), esh_exp; rtol=rtol, atol=1e-12) || return nothing
+            isapprox(Float64(esh), esh_exp; rtol=rtol, atol=esh_atol) || return nothing
         end
     end
     params = Vector{NTuple{2,T}}(undef, n)

@@ -195,24 +195,51 @@ end
     q = [isodd(i) ? 0.4 : -0.4 for i in 1:N]
     P = 8; c1 = ParticleDynamics.Workflow.c2_esp_window_shape(1e-5, P, Float64); mesh = (32, 32, 32)
     function run(dual::Bool, T)
-        old = ParticleDynamics.DeviceEngine.DUAL_MESH[]
-        ParticleDynamics.DeviceEngine.DUAL_MESH[] = dual
         try
             st = build_simulation(; N=N, box=L, nonbonded=:lj, epsilon=0.65, sigma=0.3166, cutoff=rc, skin=0.1,
                                   cap=Int32(256), precision=T === Float64 ? :f64 : :f32, spatial_reorder=false,
                                   use_neighborlist=false, charges=q)
             copyto!(st.rx, T.(R[1, :])); copyto!(st.ry, T.(R[2, :])); copyto!(st.rz, T.(R[3, :]))
-            attach_electrostatics!(st, ESP(coulomb_prefactor=138.935, real_cutoff=rc, tolerance=1e-5, continuity=:c2,
-                                           order=P, window_shape=c1, mesh=mesh))
-            attach_dispersion!(st, DispersionESP(real_cutoff=rc, tolerance=1e-5, order=P, window_shape=c1, mesh=mesh))
-            @test ES.dual_mesh_compatible(st.electrostatics, st.dispersion)
+            sp = electrostatics_spec(ESP(coulomb_prefactor=138.935, real_cutoff=rc, tolerance=1e-5, continuity=:c2,
+                                         order=P, window_shape=c1, mesh=mesh), T)
+            dsp = dispersion_spec(DispersionESP(real_cutoff=rc, tolerance=1e-5, order=P, window_shape=c1, mesh=mesh), T)
+            attach_electrostatics!(st, sp)
+            attach_dispersion!(st, dsp)
+            if dual
+                @test ES.dual_mesh_compatible(st.electrostatics, st.dispersion)
+            else
+                # Explicit mismatched `compact_fft=false` on dispersion forces separate-mesh execution in ClusterBackend
+                s6_host = Array(st.dispersion_s6)[Array(st.typeid)]
+                st.dispersion = ES.DispersionSolver(dsp, T, st.box3, s6_host,
+                    Tuple{Int32,Int32,Float64}[], collect(1:N); compact_fft=false)
+                @test !ES.dual_mesh_compatible(st.electrostatics, st.dispersion)
+            end
             SC.evaluate_forces_into_f!(st, true)
+            b = st.engine.run.cluster
+            @test dual ? (b.dual !== nothing) : (b.dual === nothing)
+            if dual
+                # Also directly verify fused dual_mesh_* vs separate mesh_* on the exact same solver pair
+                fx_d = CUDA.zeros(T, N); fy_d = CUDA.zeros(T, N); fz_d = CUDA.zeros(T, N); ep_d = CUDA.zeros(T, N); V_d = CUDA.zeros(T, 6)
+                fx_s = CUDA.zeros(T, N); fy_s = CUDA.zeros(T, N); fz_s = CUDA.zeros(T, N); ep_s = CUDA.zeros(T, N); V_s = CUDA.zeros(T, 6)
+                ES.dual_mesh_transform!(b.dual, b.solver, b.dsolver, st.rx, st.ry, st.rz, b.q, b.dw, true, b.order; perm=b.perm, nsup=b.nsup)
+                ES.dual_mesh_gather!(b.dual, b.solver, b.dsolver, st.rx, st.ry, st.rz, b.q, b.dw, fx_d, fy_d, fz_d, ep_d, V_d, true, b.order; set=true, perm=b.perm, nsup=b.nsup)
+                ES.mesh_transform!(b.solver, st.rx, st.ry, st.rz, b.q, true, b.order; perm=b.perm, nsup=b.nsup)
+                ES.mesh_gather!(b.solver, st.rx, st.ry, st.rz, b.q, fx_s, fy_s, fz_s, ep_s, V_s, true, b.order; set=true, perm=b.perm, nsup=b.nsup)
+                ES.mesh_transform!(b.dsolver, st.rx, st.ry, st.rz, b.dw, true, b.order; perm=b.perm, nsup=b.nsup)
+                ES.mesh_gather!(b.dsolver, st.rx, st.ry, st.rz, b.dw, fx_s, fy_s, fz_s, ep_s, V_s, true, b.order; set=false, add_virial=true, perm=b.perm, nsup=b.nsup)
+                CUDA.synchronize()
+                tol_dir = T === Float64 ? 1e-12 : 2e-6
+                Fd = Float64.(vcat(Array(fx_d)', Array(fy_d)', Array(fz_d)'))
+                Fs = Float64.(vcat(Array(fx_s)', Array(fy_s)', Array(fz_s)'))
+                @test relrms(Fd, Fs) < tol_dir
+                @test relrms(Float64.(Array(ep_d)), Float64.(Array(ep_s))) < tol_dir
+                @test norm(Float64.(Array(V_d)) .- Float64.(Array(V_s))) / max(norm(Float64.(Array(V_s))), 1.0) < 10tol_dir
+            end
             F = Float64.(vcat(Array(st.fx)', Array(st.fy)', Array(st.fz)'))
             E = Float64(SC.total_potential_energy(st))
             w = virial_tensor(st)
             return F, E, [w.xx, w.yy, w.zz, w.xy, w.xz, w.yz]
         finally
-            ParticleDynamics.DeviceEngine.DUAL_MESH[] = old
             GC.gc(); CUDA.reclaim()
         end
     end

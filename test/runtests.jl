@@ -21,7 +21,7 @@ include("test_periodic_displacement_math.jl")
 include("utils.jl")
 using .TestUtils
 
-@testset "ParticleDynamics.jl (GPU)" begin
+@testset "ParticleDynamics (GPU)" begin
     if !gpu_required()
         @testset "CUDA unavailable" begin
             @test_skip false
@@ -40,7 +40,6 @@ using .TestUtils
         include("test_workflow_examples_smoke.jl")
         include("test_build.jl")
         include("test_particle_groups.jl")
-        include("test_thermostats.jl")
         include("test_forces.jl")
         include("test_bonded_energy.jl")
         include("test_configuration_evaluation.jl")
@@ -122,7 +121,32 @@ using .TestUtils
         include("test_lattice_dispersion_gpu.jl")
         include("test_v080_features_gpu.jl")
         include("test_compact_fft_gpu.jl")
+        include("test_compact_fft_128_gpu.jl")
         include("test_stage3_batch_gpu.jl")
+        include("test_ell_baoab_fusion_gpu.jl")
+        include("test_fused_integ_gpu.jl")
+        include("test_fast_npt_gpu.jl")
+        include("test_w2_compact_fft_gpu.jl")
+        include("test_w2_recip_mesh_gpu.jl")
+        include("test_w2_npt_superbatch_gpu.jl")
+        include("test_w2_direct_pairs_gpu.jl")
+        include("test_w2_prune_build_gpu.jl")
+        include("test_w3_direct_pairs_gpu.jl")
+        include("test_w3_fast_prune_gpu.jl")
+        include("test_w3_kspace_gpu.jl")
+        include("test_w3_bonded_integ_gpu.jl")
+        include("test_p1a_nhc_thermo_gpu.jl")
+        include("test_p1a_pairs_es_baro_gpu.jl")
+        include("test_p1a_engine_core_gpu.jl")
+        include("test_p1a_workflow_io_gpu.jl")
+        include("test_p1de_custom_potentials_gpu.jl")
+        include("test_p1de_workflow_npt_gpu.jl")
+        include("test_p1de_solute_dry_fuse_gpu.jl")
+        include("test_p1de_cluster_perf_gpu.jl")
+        include("test_p1e2_direct_pairs_gpu.jl")
+        include("test_p1e2_scatter_prune_gpu.jl")
+        include("test_p1e2_general_constr_gpu.jl")
+        include("test_generalization_units_gpu.jl")
         include("test_regressions.jl")
     end
 end

@@ -9,7 +9,7 @@ on:
 jobs:
   gpu-tests:
     runs-on: [self-hosted, linux, x64, gpu]
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     steps:
       - name: Checkout
@@ -31,6 +31,29 @@ jobs:
 
       - name: Run full GPU test suite
         run: julia --project -e 'using Pkg; Pkg.test()'
+
+      - name: Run compute-sanitizer memcheck smoke gate
+        run: |
+          SANITIZER="$(command -v compute-sanitizer || true)"
+          if [ -z "$SANITIZER" ] && [ -x /usr/local/cuda/bin/compute-sanitizer ]; then
+            SANITIZER=/usr/local/cuda/bin/compute-sanitizer
+          fi
+          if [ -z "$SANITIZER" ]; then
+            echo "compute-sanitizer not found on runner; skipping memcheck smoke gate."
+            exit 0
+          fi
+          echo "Using compute-sanitizer: $SANITIZER"
+          run_memcheck() {
+            local label="$1"
+            shift
+            echo "==> compute-sanitizer memcheck: $label"
+            timeout -k 5 600 "$SANITIZER" --tool memcheck --error-exitcode=99 \
+              julia --project --startup-file=no "$@"
+          }
+          PD_P1DE_SAN_PART=ext run_memcheck "Phase 1DE external potentials" test/test_p1de_custom_potentials_gpu.jl
+          PD_P1DE_SUBSET=1 run_memcheck "Phase 1D workflow GPU barostats" test/test_p1de_workflow_npt_gpu.jl
+          run_memcheck "Phase 1E general constraints SMEM" test/test_p1e2_general_constr_gpu.jl
+          run_memcheck "Phase 1E direct pairs & Fixed64" test/test_p1e2_direct_pairs_gpu.jl
 
       - name: Run example smoke subset
         run: julia --project scripts/examples_smoke.jl
