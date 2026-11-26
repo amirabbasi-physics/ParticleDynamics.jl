@@ -1,13 +1,13 @@
 # Scientific Validation Tutorials
 
 The `ParticleDynamics.jl v1.0.0` tutorial curriculum consists of **14 progressive,
-self-contained GPU tutorials** (`tutorials/T01_*` through `tutorials/T14_*`).
-Each tutorial introduces a distinct part of the package API and quantitatively
-reproduces a classic result from the computational physics and chemistry
-literature with block-averaged error bars.
+self-contained GPU tutorials** (`tutorials/T01_*` through `tutorials/T14_*`),
+backed by **28 publication-grade figures**. Each tutorial introduces a distinct
+part of the package API and quantitatively reproduces a classic result from the
+computational physics and chemistry literature with block-averaged error bars.
 
-Every tutorial supports both a fast smoke mode (`TUTORIAL_FAST=1`, completing in
-under 60 seconds on a single GPU) and full production defaults:
+Every tutorial requires zero external datasets or cluster paths and supports both
+a fast GPU smoke mode (`TUTORIAL_FAST=1`) and full production defaults:
 
 ```bash
 TUTORIAL_FAST=1 julia --project tutorials/T01_lj_eos_transport/run.jl
@@ -16,19 +16,19 @@ TUTORIAL_FAST=1 julia --project tutorials/T01_lj_eos_transport/analyze.jl
 
 ## Curriculum Overview
 
-| # | Tutorial | Key Features Introduced | Reference Literature |
-|---|---|---|---|
-| **T01** | Equation of State & Transport of the Lennard-Jones Fluid | `Workflow`, `LennardJones`, `:ell` NVE, `VirialObservable`, `VACFObservable`, `MSDObservable` | Johnson et al. (1993); Meier et al. (2004) |
-| **T02** | Canonical Thermostat Accuracy (`BAOAB`, `CSVR`, `NHC`) | `BAOAB`, `BAOABFast`, `CSVR`, `NoseHooverChain`, `InMemoryWriter`, `BathExchangeObservable` | Leimkuhler & Matthews (2013); Bussi et al. (2007) |
-| **T03** | Nonequilibrium Work & Free Energy via Jarzynski Equality | Custom GPU `AbstractExternalPotential`, on-the-fly `dU`/`dq` work & heat | Jarzynski (1997); Hummer & Szabo (2001) |
-| **T04** | Rigid Water Benchmark: SPC/E vs TIP3P | `ClusterPairList` (`:fixed64`), `C²-ESP` + `CompactFFT`, `RigidWaterConstraint`, `StochasticCellRescaling` & `MonteCarloBarostat` | Berendsen et al. (1987); Vega & Abascal (2011) |
-| **T05** | Hydrodynamic Finite-Size Scaling of Self-Diffusion | Multi-box `step_many!`, `UnwrapFeature`, `GSDWriter` + `read_gsd_frame!`, `MSDObservable` | Yeh & Hummer (2004) |
-| **T06** | Liquid–Vapor Surface Tension with `DispersionESP` (`LJPME`) | Dual-mesh `DispersionESP`, `tune_dispersion`, `:force_switch`, anisotropic pressure tensor | Vega & de Miguel (2007); Isele-Holder et al. (2012) |
-| **T07** | Aqueous NaCl Electrolytes (0.5–5 M) | Multi-type `PairTable`, Lorentz–Berthelot mixing, `TypeSelection` per-species `MSDObservable` | Joung & Cheatham (2008, 2009) |
-| **T08** | DNA / Polyelectrolyte Manning Counterion Condensation | High-charge rod, monovalent/divalent counterions, `net_charge=:background`, `FreezeGroup`, `C²-ESP` | Manning (1969); Deserno, Holm & May (2000) |
-| **T09** | Confined Fluids in Slit Nanopores | Atomistic `FreezeGroup` walls, `:additive` `AbstractExternalPotential` (9–3 Steele wall), `FIRE` `minimize!`, anisotropic MSD | Snook & Henderson (1978); Magda et al. (1985) |
-| **T10** | 2D Melting & the Hexatic Phase Transition | 2D `Box2`, `hex_random_2d`, `SoftRepulsive`/`WCA`, 2D `VirialObservable`, `CollisionObservable`, $\psi_6$ & $g_6(r)$ | Bernard & Krauth (2011); Kapfer & Krauth (2015) |
-| **T11** | Active Matter (AOUP MIPS) & Two-Temperature Mixtures | `ActiveOrnsteinUhlenbeck` (`EulerHeun`, `OUSpectrum`), two-bath `Langevin`, `BathExchangeObservable` ($\dot{S}$) | Fodor et al. (2016); Grosberg & Joanny (2015) |
-| **T12** | Entangled Polymer Melts & GSD Checkpoint Restarts | `FENEBondForce` + `WCA`, `CosineSquaredAngleForce`, `GSDWriter` + `ParticleSystem.from_gsd` restart | Kremer & Grest (1990) |
-| **T13** | Alanine Dipeptide 4 fs HMR Ramachandran & Unit Invariance | Full bonded stack, 1–4 exceptions, `ConstraintClusters`, `FIRE`, `nm/kJ·mol⁻¹` vs `Å/kcal·mol⁻¹` | Hopkins et al. (2015); Prada-Gracia et al. (2009) |
-| **T14** | Anisotropic Bilayer, Solvated `DHFR` & MLIP Bridge | Semi-isotropic `MonteCarloBarostat` (`scale=:molecules`), `LJPME`, 10 ns `DHFR`, `MACE`/`Orb` hybrid bridge | Wennberg et al. (2013); Bartók et al. (2018) |
+| # | Tutorial | Key Features Introduced | Reference Literature | Headline Validation |
+|---|---|---|---|---|
+| **[T01](T01_lj_eos_transport.md)** | Equation of State & Transport of the Lennard-Jones Fluid | `Workflow`, `LennardJones`, `:ell` NVE, `VirialObservable`, `VACFObservable`, `MSDObservable` | Johnson et al. (1993); Meier et al. (2004) | MBWR EOS within `0.04–1.0%`; Einstein vs. Green–Kubo ``D^*`` parity `0.03%` |
+| **[T02](T02_thermostat_accuracy.md)** | Canonical Thermostat Accuracy (`BAOAB`, `CSVR`, `NHC`) | `BAOAB`, `BAOABFast`, `CSVR`, `NoseHooverChain`, `InMemoryWriter`, `BathExchangeObservable` | Leimkuhler & Matthews (2013); Bussi et al. (2007) | `13.6×` smaller `BAOAB` bias at ``\Delta t=0.02``; `CSVR` ``\langle K\rangle/K_{\text{can}}=1.0002`` |
+| **[T03](T03_jarzynski_free_energy.md)** | Nonequilibrium Work & Free Energy via Jarzynski Equality | GPU-capturable `AbstractExternalPotential`, `262k`-trajectory batching, `dU`/`dq` | Jarzynski (1997); Hummer & Szabo (2001) | ``\Delta F = -2.559\,k_B T`` recovered to `0.004–0.035 k_B T`; PMF `RMSE = 0.010 k_B T` |
+| **[T04](T04_rigid_water_spce_tip3p.md)** | Rigid Water Benchmark: SPC/E vs TIP3P | `ClusterPairList` (`:fixed64`), `C²-ESP` + `CompactFFT`, `SETTLE`, `StochasticCellRescaling` & `MonteCarloBarostat` | Berendsen et al. (1987); Vega & Abascal (2011) | SPC/E ``\rho=0.994``, ``\varepsilon_0=66\pm 3`` vs. TIP3P ``\rho=0.979``, ``\varepsilon_0=94\pm 7``; barostat parity `0.01%` |
+| **[T05](T05_yeh_hummer_diffusion.md)** | Hydrodynamic Finite-Size Scaling of Self-Diffusion | Multi-box `step_many!`, `UnwrapFeature`, `GSDWriter(write_unwrapped=true)` + `read_gsd_frame!`, `MSDObservable` | Yeh & Hummer (2004) | SPC/E ``D_0=2.78\pm 0.04`` (`+0.9%`), ``\eta=0.738`` (`+1.2%`), ``R^2=0.983``; GSD parity `1.35e-9 nm²` |
+| **[T06](T06_ljpme_surface_tension.md)** | Liquid–Vapor Surface Tension with `DispersionESP` (`LJPME`) | Dual-mesh `DispersionESP`, `tune_dispersion`, `:force_switch`, `:potential_switch`, slab `PressureObservable` | Vega & de Miguel (2007); Isele-Holder et al. (2012) | Cutoff-independent SPC/E ``\gamma=62.37\text{–}62.38\text{ mN/m}`` vs. `-12.1%` truncated bias |
+| **[T07](T07_nacl_electrolytes.md)** | Aqueous NaCl Electrolytes (0.5–5 m) | Multi-type `PairTable`, Lorentz–Berthelot mixing, `TypeSelection` per-species `MSDObservable` | Joung & Cheatham (2008, 2009) | `0–5 m` density within `0.80%` of exp.; `Na–O` `0.238 nm`, `Cl–O` `0.313 nm`, zero precipitation |
+| **[T08](T08_dna_manning_condensation.md)** | DNA / Polyelectrolyte Manning Counterion Condensation | High-charge rod, `FreezeGroup`, monovalent & divalent counterions, `net_charge=:background`, `C²-ESP` | Manning (1969); Deserno, Holm & May (2000) | ``z=+1`` ``P(R_M)=0.764`` vs. PB `0.762`; ``z=+2`` `+0.145` correlation over-condensation |
+| **[T09](T09_slit_nanopore_confinement.md)** | Confined Fluids in Slit Nanopores | Atomistic `FreezeGroup` walls, `:additive` `AbstractExternalPotential` (Steele 9–3), selective `FIRE`, anisotropic MSD | Snook & Henderson (1978); Magda et al. (1985) | Oscillatory ``\rho(z)`` & ``P_{zz}(H)`` (``\bar{\lambda}=0.92\,\sigma``); `-46%` corrugation drag |
+| **[T10](T10_2d_melting_hexatic.md)** | 2D Melting & the Hexatic Phase Transition | 2D `PeriodicBox`, `hex_sites_in_box_2d`, 2D `WCA` + custom GPU `r⁻¹²`, `CollisionObservable`, ``\psi_6`` & ``g_6(r)`` | Bernard & Krauth (2011); Kapfer & Krauth (2015) | `6σ` Mayer–Wood coexistence loop; liquid ``\to`` hexatic (``\eta_6 \le 1/4``) ``\to`` solid |
+| **[T11](T11_active_matter_twot.md)** | Active Matter (AOUP MIPS) & Two-Temperature Mixtures | `ActiveOrnsteinUhlenbeck` (`EulerHeun`, `OUSpectrum`), two-bath `Langevin`, `BathExchangeObservable`, GSD restart | Fodor et al. (2016); Weber, Weber & Frey (2016) | AOUP MIPS (`BC = 0.72`) + `5×10⁵×` EPR growth; Weber hot–cold hexatic demixing (`91σ`) |
+| **[T12](T12_kremer_grest_polymers.md)** | Entangled Polymer Melts & GSD Checkpoint Restarts | `FENEBondForce` + `WCA`, `CosineSquaredAngleForce`, `GSDWriter` + `ParticleSystem.from_gsd` restart | Kremer & Grest (1990); Auhl et al. (2003) | ``N=100`` Rouse ``\to`` reptation (``\tau_e=3{,}230\,\tau``, ``C_\infty=1.81``); bitwise `0.0` GSD restart |
+| **[T13](T13_alanine_dipeptide_hmr.md)** | Alanine Dipeptide 4 fs HMR Ramachandran & Unit Invariance | Full AMBER bonded stack, 1–4 `scaled_pairs`, `ConstraintClusters` + `apply_hmr`, `FIRE`, `nm/kJ` vs. `Å/kcal` | Hopkins et al. (2015); Prada-Gracia et al. (2009) | `4,535 ns/day` (`1.71×` HMR), ``\vert \Delta\Delta F\vert =0.045\text{ kcal/mol}``; F64 unit parity `≤ 5e-15` |
+| **[T14](T14_bilayer_protein_npt.md)** | Semi-Isotropic `LJPME` Bilayer & Solvated ``\alpha``-Helix Protein | `MonteCarloBarostat(:semiisotropic, scale=:molecules)`, `dispersion_from_gsd`, `4 fs` HMR `Ace–Ala₁₂–Nme` + GSD restart | Wennberg et al. (2013); Hopkins et al. (2015) | Trunc. LJ `+10.4%` (`25σ`) ``A_L`` bias vs. `LJPME`; `2,992 ns/day` helix stability (`dXH=2.4e-7 nm`) |

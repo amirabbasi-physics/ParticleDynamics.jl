@@ -225,6 +225,20 @@ directly.
 julia --project scripts/examples_smoke.jl
 ```
 
+## Scientific validation tutorials
+
+[`tutorials/`](tutorials/README.md) ships **14 self-contained, literature-backed
+GPU tutorials** (`T01`–`T14`, documented under [`docs/src/tutorials/`](docs/src/tutorials/index.md))
+that progressively walk through the entire `v1.0.0` feature set — from Lennard-Jones
+EOS/transport, `BAOAB`/`CSVR`/`NHC` thermostat accuracy, and Jarzynski free-energy
+reconstruction through rigid water (`SPC/E` vs `TIP3P`), Yeh–Hummer $1/L$ diffusion,
+`DispersionESP` (`LJPME`) surface tension, `0–5 m` NaCl electrolytes, DNA Manning
+condensation, slit-nanopore confinement, 2D hexatic melting, AOUP MIPS & Weber et al.
+two-temperature demixing, Kremer–Grest entangled polymers with GSD checkpoint restarts,
+`4 fs` HMR Alanine Dipeptide Ramachandran landscapes with unit-system invariance, and
+semi-isotropic `LJPME` lipid bilayers + solvated $\alpha$-helix stability. Every tutorial
+supports a fast smoke mode (`TUTORIAL_FAST=1`) as well as full GPU production validation.
+
 ## Documentation
 
 Hosted documentation:
