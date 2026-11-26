@@ -4,12 +4,26 @@
 
 When a dense simple liquid is confined between two parallel solid walls separated by only a few molecular diameters ``H``, packing constraints break translational symmetry along the wall normal (``z``). The fluid organizes into sharp oscillatory solvation layers, the normal pressure ``P_{zz}(H)`` oscillates between strong repulsion and net attraction with a period set by the molecular diameter ``\sigma``, and single-particle transport splits into unbounded (but confinement-hindered) lateral diffusion ``D_\parallel(H)`` versus strictly bounded transverse motion ``\langle \Delta z^2(t) \rangle``.
 
-This tutorial quantitatively reproduces the classic confined Lennard-Jones (LJ) slit-pore benchmarks of **Snook & Henderson (1978)**, **Snook & van Megen (1980)**, and **Magda, Tirrell & Davis (1985)**, while demonstrating four core `ParticleDynamics.jl v1.0.0` capabilities:
+This tutorial quantitatively reproduces the classic confined Lennard-Jones (LJ) slit-pore benchmarks of **Snook & Henderson (1978)**, **Snook & van Megen (1980)**, and **Magda, Tirrell & Davis (1985)**, while demonstrating four core `ParticleDynamics v1.0.0` capabilities:
 
 1. **Zero-sync GPU-capturable `:additive` `AbstractExternalPotential`** implementing the 9–3 Steele slit wall with `provides_virial = true`, composed additively with bulk `LennardJones` pair forces inside `DeviceEngine` CUDA graphs (**0 host callbacks per 100 steps**).
 2. **Explicit atomistic crystalline FCC(100) walls via `FreezeGroup(wall; mode=:hold)`** and multi-type `PairTable` (with ``\varepsilon_{\mathrm{WW}} = 0`` eliminating redundant frozen–frozen pair work and directly exposing fluid-on-wall mechanical forces).
 3. **Selective `FIRE` energy minimization** (`minimize!(sim; mobile=fluid_group, ...)`) relaxing dense confined packings prior to dynamics while leaving frozen wall atoms untouched bit-for-bit (``\max|\Delta\mathbf{r}_{\mathrm{wall}}| = 0``).
 4. **Two-stage `BAOAB` thermalization ``\to`` `CSVR` canonical production** on the mobile fluid group, preserving unperturbed molecular lateral diffusion ``D_\parallel(H)`` while automatically excluding `FREEZE_HOLD` wall atoms from thermostat degrees of freedom.
+
+## Trajectory Visualization
+
+```@raw html
+<figure class="pd-media-card">
+  <video autoplay loop muted playsinline controls preload="metadata">
+    <source src="../assets/tutorials/t09_movie.mp4" type="video/mp4">
+    <source src="../../assets/tutorials/t09_movie.mp4" type="video/mp4">
+  </video>
+  <figcaption><strong>Live Fresnel Studio Dashboard (T09):</strong> Dense Lennard-Jones fluid confined inside a frozen atomistic FCC(100) crystalline slit nanopore (H = 5.0 σ) alongside the oscillatory solvation density profile ρ*(z) (period 0.92 σ) and live mechanical wall normal pressure P_zz(t) (<code>tutorials/render_movies.py --targets T09</code>).</figcaption>
+</figure>
+```
+
+![Studio Fresnel snapshot of confined solvation layers in an FCC(100) slit nanopore](../assets/tutorials/t09_snapshot.png)
 
 ---
 
@@ -63,7 +77,7 @@ bounded by the uniform-slab value ``(H - \sigma)^2 / 6`` across narrow slits (wi
 
 ---
 
-## 2. `ParticleDynamics.jl v1.0.0` API Walkthrough
+## 2. `ParticleDynamics v1.0.0` API Walkthrough
 
 ### Zero-Sync `:additive` GPU-Capturable External Potential
 
@@ -193,7 +207,7 @@ Production parameters: ``T^* = 1.0``, ``\rho_b^* = 0.72``, ``L_x = L_y = 12.0\,\
 
 ### Benchmark Checks vs. Literature
 
-| Validation Metric | Measured (`ParticleDynamics.jl v1.0.0`) | Target / Literature Reference | Status |
+| Validation Metric | Measured (`ParticleDynamics v1.0.0`) | Target / Literature Reference | Status |
 |---|---|---|---|
 | CUDA-graph host callbacks / 100 steps (`Steele93SlitWall`) | `0` | `0` (zero-sync `:additive` capture) | PASS |
 | `FIRE` minimization convergence (13/13 systems) | `100%` | `100%` (`:force_tolerance`) | PASS |

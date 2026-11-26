@@ -4,12 +4,26 @@
 
 In a homogeneous bulk liquid, truncating the attractive ``-C_6 / r^6`` Lennard-Jones dispersion tail at a finite cutoff ``r_c`` can be repaired *a posteriori* with an isotropic analytic tail correction assuming ``g(r) = 1`` for ``r > r_c``. At a **liquid–vapor interface**, however, the local density drops sharply by two to three orders of magnitude across a few molecular diameters, breaking translational invariance along the surface normal (``z``). Isotropic tail corrections fail completely in slab geometries: truncating dispersion lowers the effective critical temperature ``T_c``, thins the liquid core, inflates the vapor pressure, broadens the interface, and systematically **underestimates the liquid–vapor surface tension ``\gamma``** by 10–60%—even at extended cutoffs (``r_c = 4.0\,\sigma`` for simple liquids or ``r_c = 1.20\text{ nm}`` for water).
 
-This tutorial quantitatively reproduces the landmark interfacial dispersion benchmarks of **Trokhymchuk & Alejandre (1999)**, **Vega & de Miguel (2007)**, **Isele-Holder, Mitchell & Ismail (2012)**, and **Wennberg et al. (2013)** across both a reduced-unit Lennard-Jones slab and an atomistic SPC/E rigid water slab, showcasing the `ParticleDynamics.jl v1.0.0` long-range dispersion and slab-interface stack:
+This tutorial quantitatively reproduces the landmark interfacial dispersion benchmarks of **Trokhymchuk & Alejandre (1999)**, **Vega & de Miguel (2007)**, **Isele-Holder, Mitchell & Ismail (2012)**, and **Wennberg et al. (2013)** across both a reduced-unit Lennard-Jones slab and an atomistic SPC/E rigid water slab, showcasing the `ParticleDynamics v1.0.0` long-range dispersion and slab-interface stack:
 
 1. **Standalone `DispersionESP` (`LJPME`) on uncharged Lennard-Jones fluids** — ``C^2``-continuous prolate lattice summation of the full periodic ``-C_6/r^6`` sum (including the mandatory ``k = 0`` mode in energy and diagonal virial), restoring cutoff-independent surface tension and coexistence densities across ``r_c = 2.5\,\sigma`` and ``3.5\,\sigma``.
 2. **Automatic co-gridded fused dual-mesh ``(q, \sqrt{c_6})`` `ESP(continuity=:c2)` + `DispersionESP`** — sharing one ``C^2`` prolate mesh, window, and compact FFT pipeline between electrostatics and dispersion on SPC/E rigid water (`717–773 ns/day` for `1,000` waters on an RTX A5000), delivering cutoff-independent ``\gamma = 62.4 \pm 1.0\text{ mN/m}`` down to ``r_c = 0.70\text{ nm}``.
 3. **Empirical force-accuracy tuning via `tune_dispersion`** — measuring the relative RMS force error against a tight reference on the GPU and selecting the coarsest mesh satisfying ``\varepsilon_F \le 10^{-4}``.
 4. **Lennard-Jones cutoff modifiers (`vdw_modifier = :none`, `:force_switch`, `:potential_switch`)**, non-cubic `1:1:3` slab geometry, **`PressureObservable`** (`:surface_tension`), **`ClusterPairList(force_accumulation=:fixed64)`**, **`RigidWaterConstraint` (`SETTLE`, `:df64`)**, **`BAOABFast`**, **`CSVR`**, and GPU-batched **`step_many!`**.
+
+## Trajectory Visualization
+
+```@raw html
+<figure class="pd-media-card">
+  <video autoplay loop muted playsinline controls preload="metadata">
+    <source src="../assets/tutorials/t06_movie.mp4" type="video/mp4">
+    <source src="../../assets/tutorials/t06_movie.mp4" type="video/mp4">
+  </video>
+  <figcaption><strong>Live Fresnel Studio Dashboard (T06):</strong> Dual-mesh LJPME (C²-ESP + DispersionESP) SPC/E liquid–vapor slab (1,000 H₂O, 3.2 × 3.2 × 9.6 nm³) showing Gibbs capillary waves alongside cumulative surface tension γ̄(t) vs. Vega &amp; de Miguel (2007) and the −12.1% truncated-LJ bias (<code>tutorials/render_movies.py --targets T06</code>).</figcaption>
+</figure>
+```
+
+![Studio Fresnel snapshot of the SPC/E liquid-vapor slab with dual-mesh LJPME](../assets/tutorials/t06_snapshot.png)
 
 ---
 
@@ -25,7 +39,7 @@ For a liquid slab centered in an orthorhombic periodic simulation cell ``(L_x, L
 
 where ``W_{\alpha\beta}`` is the full configurational virial tensor combining short-range pair virials, reciprocal-space electrostatic and dispersion virials, the mandatory ``k = 0`` dispersion virial (``-\frac{1}{2}\hat{\Phi}_6(0)(\sum_i \sqrt{c_{6,i}})^2 / V\,\delta_{\alpha\beta}``), and—for rigid water—the holonomic `SETTLE` constraint virial.
 
-In `ParticleDynamics.jl`, `PressureObservable` computes `:surface_tension` directly from `total_configurational_virial(st)` and the instantaneous kinetic tensor. In GROMACS units (``\text{nm}``, ``\text{kJ}\cdot\text{mol}^{-1}``, ``\text{u}``, ``\text{ps}``), surface tension converts cleanly to ``\text{mN}\cdot\text{m}^{-1}`` via:
+In `ParticleDynamics`, `PressureObservable` computes `:surface_tension` directly from `total_configurational_virial(st)` and the instantaneous kinetic tensor. In GROMACS units (``\text{nm}``, ``\text{kJ}\cdot\text{mol}^{-1}``, ``\text{u}``, ``\text{ps}``), surface tension converts cleanly to ``\text{mN}\cdot\text{m}^{-1}`` via:
 
 ```math
 1\;\frac{\text{kJ}}{\text{mol}\cdot\text{nm}^2} = \frac{10^{21}}{N_A}\;\text{N}\cdot\text{m}^{-1} = \frac{10^{24}}{N_A}\;\text{mN}\cdot\text{m}^{-1} = 1.6605390666\;\text{mN}\cdot\text{m}^{-1}.
@@ -55,7 +69,7 @@ and fitted to the symmetric hyperbolic-tangent coexistence profile to extract th
 
 ---
 
-## 2. `ParticleDynamics.jl v1.0.0` API Walkthrough
+## 2. `ParticleDynamics v1.0.0` API Walkthrough
 
 ### Empirical Tuning & Standalone `DispersionESP` (Part A — LJ Slab)
 
@@ -134,7 +148,7 @@ sim = Simulation(
 Between observable samples (`sample_every = 50` steps), GPU-batched `step_many!(st, spec, dt, 49; compute_energy=false)` runs inside captured CUDA graphs with zero host synchronization, followed by a single `step!(st, spec, dt; compute_energy=true)` step and `sample_observable(sim, press; fields=[:pressure, :pressure_tensor, :surface_tension, :box])`.
 
 > [!NOTE]
-> **Half-step CSVR shadow temperature in rigid water at ``\Delta t = 2\text{ fs}``:** `ParticleDynamics.jl`'s `CSVR` thermostats the leapfrog half-step kinetic energy ``K(t + \Delta t/2)`` (matching GROMACS's `v-rescale` leapfrog convention) so that the *configurational* temperature is exact at ``300.0\text{ K}`` rather than overheated by high-frequency water librations (``\tilde{\nu} \approx 650\text{ cm}^{-1}``). As established in Tutorial T02, the reported full-step velocity-Verlet kinetic temperature therefore sits cleanly at ``T_{\text{full}} = 297.8 \pm 0.1\text{ K}`` (``\approx T(1 - \omega_{\text{lib}}^2\Delta t^2/8)``) while reproducing the exact ``300\text{ K}`` bulk SPC/E liquid density (``\rho_l = 996.5 \pm 1.3\text{ kg/m}^3`` vs. ``997\text{ kg/m}^3``).
+> **Half-step CSVR shadow temperature in rigid water at ``\Delta t = 2\text{ fs}``:** `ParticleDynamics`'s `CSVR` thermostats the leapfrog half-step kinetic energy ``K(t + \Delta t/2)`` (matching GROMACS's `v-rescale` leapfrog convention) so that the *configurational* temperature is exact at ``300.0\text{ K}`` rather than overheated by high-frequency water librations (``\tilde{\nu} \approx 650\text{ cm}^{-1}``). As established in Tutorial T02, the reported full-step velocity-Verlet kinetic temperature therefore sits cleanly at ``T_{\text{full}} = 297.8 \pm 0.1\text{ K}`` (``\approx T(1 - \omega_{\text{lib}}^2\Delta t^2/8)``) while reproducing the exact ``300\text{ K}`` bulk SPC/E liquid density (``\rho_l = 996.5 \pm 1.3\text{ kg/m}^3`` vs. ``997\text{ kg/m}^3``).
 
 ---
 
@@ -186,7 +200,7 @@ Measured on an **NVIDIA RTX A5000** (`Float32`, `ClusterPairList(force_accumulat
 
 ### Validation & Tuning Audit
 
-| Validation Metric | Measured (`ParticleDynamics.jl v1.0.0`) | Target / Reference | Status |
+| Validation Metric | Measured (`ParticleDynamics v1.0.0`) | Target / Reference | Status |
 |---|---|---|---|
 | `tune_dispersion` force error (LJ `2.5` / `3.5 σ`) | ``6.06\times 10^{-5}`` / ``2.10\times 10^{-5}`` | ``\le 1.0\times 10^{-4}`` | PASS |
 | `tune_dispersion` force error (SPC/E `0.70` / `0.90 nm`) | ``3.76\times 10^{-5}`` / ``8.65\times 10^{-6}`` | ``\le 1.0\times 10^{-4}`` | PASS |

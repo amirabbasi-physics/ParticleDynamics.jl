@@ -23,7 +23,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-# Shared ParticleDynamics.jl v1.0.0 tutorial palette
+# Shared ParticleDynamics v1.0.0 tutorial palette
 NAVY = "#0F2942"
 TEAL = "#00897B"
 COBALT = "#1976D2"
@@ -458,7 +458,7 @@ def plot_yeh_hummer_scaling(data_dir: Path, out_path: Path) -> None:
     ax_eta.legend(loc="upper right", fontsize=7.5)
 
     fig.suptitle(
-        "Hydrodynamic Finite-Size Scaling of Rigid Water Self-Diffusion (ParticleDynamics.jl v1.0.0 GPU vs Yeh & Hummer 2004)",
+        "Hydrodynamic Finite-Size Scaling of Rigid Water Self-Diffusion (ParticleDynamics v1.0.0 GPU vs Yeh & Hummer 2004)",
         fontsize=12.0,
         fontweight="bold",
         color=NAVY,

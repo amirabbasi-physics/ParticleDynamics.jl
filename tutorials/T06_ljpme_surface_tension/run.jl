@@ -1,7 +1,7 @@
 # Tutorial T06: Why Long-Range Dispersion Matters — Liquid–Vapor Surface Tension
 #               with `DispersionESP` (`LJPME`)
 # ==============================================================================
-# Showcases the ParticleDynamics.jl v1.0.0 long-range dispersion & slab API:
+# Showcases the ParticleDynamics v1.0.0 long-range dispersion & slab API:
 #   - Standalone `DispersionESP` on uncharged Lennard-Jones (`1/r⁶` lattice sum)
 #   - Automatic co-gridded dual-mesh `(q, √c₆)` `ESP(continuity=:c2)` + `DispersionESP`
 #   - `tune_dispersion` empirical force-accuracy tuning on GPU

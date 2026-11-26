@@ -1,6 +1,6 @@
 # CUDA Engineering Hygiene & Invariants
 
-Every GPU kernel in `ParticleDynamics.jl` must satisfy the hard invariants below before merge. Violations directly degrade throughput, break CUDA-graph capture, or introduce subtle non-determinism and memory hazards.
+Every GPU kernel in `ParticleDynamics` must satisfy the hard invariants below before merge. Violations directly degrade throughput, break CUDA-graph capture, or introduce subtle non-determinism and memory hazards.
 
 ---
 

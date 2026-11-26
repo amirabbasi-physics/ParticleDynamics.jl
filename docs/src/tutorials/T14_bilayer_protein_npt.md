@@ -7,10 +7,24 @@ Modern biomolecular simulations combine anisotropic interfaces, long-range elect
 1. **Hydrated lipid bilayers under semiisotropic NPT** couple lateral membrane tension to the missing long-range ``-c_6/r^6`` Lennard-Jones dispersion tail across the aqueous–hydrocarbon interface. As demonstrated by **Wennberg, Murtola, Hess & Lindahl (2013)** and **Leonard et al. (2018)**, truncating Lennard-Jones dispersion at ``r_c = 0.90\text{ nm}`` lowers the interfacial attraction, **artificially expanding the lateral area per lipid ``A_L`` by ``\sim 5\text{–}15\%``**, thinning the phosphate-to-phosphate bilayer thickness ``D_{HH}``, and disordering the acyl-chain deuterium order parameter ``-S_{\text{CD}}(k)``. Restoring full periodic lattice dispersion with `DispersionESP` (`LJPME`) eliminates this truncation artifact while running seamlessly inside GPU-resident `:semiisotropic` molecular Monte Carlo barostat moves.
 2. **Solvated folded polypeptides at ``\Delta t = 4\text{ fs}`` via Hydrogen Mass Repartitioning (HMR)** double simulation throughput by shifting ``2.016\text{ u}`` from each bonded heavy atom onto its constrained covalent hydrogen (`m_H = 3.024 u`, conserving exact molecular mass, **Hopkins et al. 2015**). Sustaining native ``\alpha``-helical structure (`Ace–Ala₁₂–Nme` in explicit TIP3P water, **Best & Hummer 2009**) at ``4\text{ fs}`` requires simultaneous sub-``10^{-6}\text{ nm}`` accuracy from analytical `:df64` `SETTLE` on water and `ConstraintClusters` (`SHAKE`/`RATTLE`) on all `67` protein ``\text{X–H}`` bonds, coupled with GPU-resident `StochasticCellRescaling` (`DeviceCRescale`) and bitwise-exact `GSDWriter` checkpoint restarts.
 
-This capstone tutorial of Part 2 of `ParticleDynamics.jl v1.0.0` constructs **both** biomolecular systems 100% programmatically in GROMACS units (``\text{nm}``, ``\text{kJ}\cdot\text{mol}^{-1}``, ``\text{ps}``, ``\text{u}``, ``e``) with zero external coordinate or topology downloads, showcasing:
+This capstone tutorial of Part 2 of `ParticleDynamics v1.0.0` constructs **both** biomolecular systems 100% programmatically in GROMACS units (``\text{nm}``, ``\text{kJ}\cdot\text{mol}^{-1}``, ``\text{ps}``, ``\text{u}``, ``e``) with zero external coordinate or topology downloads, showcasing:
 
 - **Part A — Hydrated OPLS/Berger UA-DMPC Bilayer (`128` lipids + `3,328` rigid SPC/E waters = `15,872` atoms, ``323\text{ K}``, ``1\text{ bar}``):** `MonteCarloBarostat(; mode=:semiisotropic, scale=:molecules, tune=true)` coupled with `BAOABFast`, `:df64` `SETTLE`, `tune_dispersion`, automatic fused dual-mesh `(q, √c₆)` `C²-ESP` + `DispersionESP`, and a full midpoint `GSDWriter` ``\to`` `ParticleSystem.from_gsd` + `electrostatics_from_gsd` + `dispersion_from_gsd` + `restore_barostat!` restart audit.
 - **Part B — Solvated All-Atom AMBER ff99SB\* ``\alpha``-Helix (`Ace–Ala₁₂–Nme`, `132` protein atoms + `1,275` rigid TIP3P waters = `3,957` atoms, ``300\text{ K}``, ``1\text{ bar}``):** `minimize!(sim; method=FIRE(...))`, full bonded terms (`HarmonicBondForce`, `HarmonicAngleForce`, `PeriodicDihedralForce`, `HarmonicImproperForce`) + AMBER 1–4 `scaled_pairs`, `ConstraintClusters.extract_hbond_constraints` + `apply_hmr`, `ConstraintClusterSpec`, `StochasticCellRescaling` (`DeviceCRescale`), `2 fs` vs. `4 fs` HMR structural/thermodynamic parity across `4.0 ns` each, and a zero-drift midpoint GSD checkpoint restart.
+
+## Trajectory Visualization
+
+```@raw html
+<figure class="pd-media-card">
+  <video autoplay loop muted playsinline controls preload="metadata">
+    <source src="../assets/tutorials/t14_movie.mp4" type="video/mp4">
+    <source src="../../assets/tutorials/t14_movie.mp4" type="video/mp4">
+  </video>
+  <figcaption><strong>Live Fresnel Studio Dashboard (T14):</strong> Side-by-side hydrated UA-DMPC lipid bilayer under semiisotropic LJPME Monte Carlo NPT (15,872 atoms, left) and 4 fs HMR solvated Ace–Ala₁₂–Nme α-helix (3,957 atoms, right), plotting live area per lipid A_L(t) against the +10.4% truncated-LJ bias and backbone RMSD(t) (<code>tutorials/render_movies.py --targets T14</code>).</figcaption>
+</figure>
+```
+
+![Studio Fresnel snapshot of the hydrated UA-DMPC bilayer and solvated alpha-helix](../assets/tutorials/t14_snapshot.png)
 
 ---
 
@@ -44,7 +58,7 @@ Constraining all `67` protein ``\text{X–H}`` covalent bonds removes the fastes
 
 ---
 
-## 2. `ParticleDynamics.jl v1.0.0` API Walkthrough
+## 2. `ParticleDynamics v1.0.0` API Walkthrough
 
 ### Part A — `:semiisotropic` MC NPT, Dual-Mesh `DispersionESP`, and `dispersion_from_gsd` Restarts
 
@@ -107,7 +121,7 @@ restore_barostat!(sim_s2, baro_rec_gsd)
 ```
 
 > [!NOTE]
-> **Langevin `gamma` convention & `DispersionESP` cutoff modifier:** In `ParticleDynamics.jl`, `Langevin(; gamma, kT)` specifies the Stokes drag coefficient ``\gamma = m_i / \tau_i`` (in ``\text{u}\cdot\text{ps}^{-1}``), not the collision frequency ``1/\tau_i``. Heavy united-atom lipid beads (``14\text{–}31\text{ u}``) couple crisply at `gamma = 12.0` (``\tau \approx 1.2\text{–}2.6\text{ ps}``), whereas for `4 fs` HMR dynamics with un-repartitioned TIP3P water (`m_H = 1.008 u`), using `gamma = 1.0` keeps ``\gamma\Delta t / m_{\text{H}} = 0.004 \ll 1`` and avoids rotational `BAOAB`/`SETTLE` overheating while holding ``T = 300.7\text{ K}``. Likewise, pair `DispersionESP` with `vdw_modifier = :none` (the ``C^2`` prolate split already vanishes smoothly at ``r_c``) rather than `:potential_shift`.
+> **Langevin `gamma` convention & `DispersionESP` cutoff modifier:** In `ParticleDynamics`, `Langevin(; gamma, kT)` specifies the Stokes drag coefficient ``\gamma = m_i / \tau_i`` (in ``\text{u}\cdot\text{ps}^{-1}``), not the collision frequency ``1/\tau_i``. Heavy united-atom lipid beads (``14\text{–}31\text{ u}``) couple crisply at `gamma = 12.0` (``\tau \approx 1.2\text{–}2.6\text{ ps}``), whereas for `4 fs` HMR dynamics with un-repartitioned TIP3P water (`m_H = 1.008 u`), using `gamma = 1.0` keeps ``\gamma\Delta t / m_{\text{H}} = 0.004 \ll 1`` and avoids rotational `BAOAB`/`SETTLE` overheating while holding ``T = 300.7\text{ K}``. Likewise, pair `DispersionESP` with `vdw_modifier = :none` (the ``C^2`` prolate split already vanishes smoothly at ``r_c``) rather than `:potential_shift`.
 
 ### Part B — `extract_hbond_constraints`, `apply_hmr`, `ConstraintClusterSpec`, and `DeviceCRescale`
 
@@ -184,7 +198,7 @@ Measured on an **NVIDIA RTX A5000** (`Float32`, `ClusterPairList(force_accumulat
 
 ### Validation & GSD Checkpoint Restart Audit (`56 / 56` Checks PASS)
 
-| Validation Metric | Measured (`ParticleDynamics.jl v1.0.0`) | Criterion | Status |
+| Validation Metric | Measured (`ParticleDynamics v1.0.0`) | Criterion | Status |
 |---|---|---|---|
 | `tune_dispersion` force error (`rc = 0.90` / `1.10 nm`) | ``1.05\times 10^{-7}`` / ``1.04\times 10^{-7}`` | ``\le 1.0\times 10^{-4}`` | PASS |
 | Wennberg (2013) `0.90 nm` truncated ``A_L`` expansion | ``+10.41\%`` (``+0.0545 \pm 0.0022\text{ nm}^2``, ``25.0\sigma``) | ``\ge 4.0\%``, ``\ge 5\sigma`` | PASS |
@@ -219,7 +233,7 @@ python3 tutorials/T14_bilayer_protein_npt/plot.py
 
 ## 6. Extending Beyond Classical Force Fields: External Potentials & MLIPs
 
-All fourteen tutorials in this curriculum operate on native-Julia GPU classical force fields (nonbonded pair models, long-range `C²-ESP` electrostatics and `DispersionESP` lattice dispersion, typed bonded force fields, and holonomic constraints). Readers interested in coupling custom external fields or machine-learned interatomic potentials (MLIPs) into the same `ParticleDynamics.jl` workflow integrators, thermostats, barostats, and GSD I/O stack should consult the [`ExternalPotentialForce` protocol in the Interactions Manual](../manual/forces.md#External-potentials-and-GPU-MLIPs) as well as the standalone bridge examples in `examples/mace/` and `examples/orb/`.
+All fourteen tutorials in this curriculum operate on native-Julia GPU classical force fields (nonbonded pair models, long-range `C²-ESP` electrostatics and `DispersionESP` lattice dispersion, typed bonded force fields, and holonomic constraints). Readers interested in coupling custom external fields or machine-learned interatomic potentials (MLIPs) into the same `ParticleDynamics` workflow integrators, thermostats, barostats, and GSD I/O stack should consult the [`ExternalPotentialForce` protocol in the Interactions Manual](../manual/forces.md#External-potentials-and-GPU-MLIPs) as well as the standalone bridge examples in `examples/mace/` and `examples/orb/`.
 
 ---
 

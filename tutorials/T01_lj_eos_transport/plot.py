@@ -287,7 +287,7 @@ def plot_eos_figure(data_dir: Path, out_path: Path) -> None:
 
     max_u_err = max(abs(float(r["U_rel_err_pct"])) for r in full_rows)
     fig.suptitle(
-        f"Lennard-Jones Fluid Equation of State: ParticleDynamics.jl GPU NVE (N = {n_part}) vs Johnson et al. (1993) MBWR  "
+        f"Lennard-Jones Fluid Equation of State: ParticleDynamics GPU NVE (N = {n_part}) vs Johnson et al. (1993) MBWR  "
         f"[max |ΔU*| = {max_u_err:.2f}%]",
         fontsize=12.0,
         fontweight="bold",

@@ -4,7 +4,7 @@
 
 Equilibrium phase separation requires attractive interparticle forces or unfavorable enthalpic cross-interactions that lower free energy. Out of equilibrium, however, **persistent self-propulsion** or **differential thermal driving** alone breaks microscopic detailed balance and drives spontaneous macroscopic phase separation—producing dense, hexatically ordered clusters coexisting with dilute active or hot fluids even in purely repulsive or chemically identical binary mixtures.
 
-This tutorial reproduces two landmark nonequilibrium phase-separation benchmarks in 2D reduced units (``\sigma = 1``, ``\varepsilon = 1``, ``m = 1``) while showcasing the complete `ParticleDynamics.jl v1.0.0` active-matter, multi-bath thermodynamics, and checkpoint-restart stack:
+This tutorial reproduces two landmark nonequilibrium phase-separation benchmarks in 2D reduced units (``\sigma = 1``, ``\varepsilon = 1``, ``m = 1``) while showcasing the complete `ParticleDynamics v1.0.0` active-matter, multi-bath thermodynamics, and checkpoint-restart stack:
 
 1. **Part A — Active Ornstein–Uhlenbeck Particles (AOUPs) & Fodor et al. (2016):**
    - Overdamped active matter via **`ActiveOrnsteinUhlenbeck`** + **`EulerHeun()`** in a 2D **`PeriodicBox`**, multi-mode **`OUSpectrum(taus, scales)`**, thermal **`Brownian`** + AOUP superposition, **`MSDObservable`** free-particle analytical calibration, **`SoftRepulsive`** 2D neighbor-list dynamics across 5.3 decades of persistence time ``\tau \in [10^{-3}, 200]``, and **`GSDWriter`** trajectory archival.
@@ -12,6 +12,20 @@ This tutorial reproduces two landmark nonequilibrium phase-separation benchmarks
 2. **Part B — Two-Temperature Binary Mixtures & Weber, Weber & Frey (2016):**
    - Multi-group **`Group(:cold, TypeSelection(:C))`** + **`Group(:hot, TypeSelection(:H))`** coupled to distinct **`Langevin(cold; gamma, kT=T_C)`** and **`Langevin(hot; gamma, kT=T_H)`** baths under **`BAOAB(track_thermo=true)`**, per-group **`ThermodynamicObservable`** (`:cold`, `:hot`, `:all`), **`BathExchangeObservable`** (`:heat`, `:entropy_production_rate`), **`CollisionObservable`** (`:pair_rates`), and seamless **`GSDWriter` ``\to`` `ParticleSystem.from_gsd`** checkpoint-restart continuation.
    - Reproduces **Weber, Weber & Frey (2016)** (*Phys. Rev. Lett.* **116**, 058301; with complementary nonequilibrium thermodynamics from **Grosberg & Joanny 2015**, *Phys. Rev. E* **92**, 032118): spontaneous 2D hot–cold demixing into dense, hexatically ordered cold-particle domains coexisting with a lower-density disordered hot fluid above the critical temperature/diffusivity contrast ``T_H/T_C``, sustained by a steady inter-species heat flux ``\dot{Q}_C = -\dot{Q}_H > 0`` and strictly positive entropy production rate ``\dot{S} = \dot{Q}_C/T_C + \dot{Q}_H/T_H > 0``.
+
+## Trajectory Visualization
+
+```@raw html
+<figure class="pd-media-card">
+  <video autoplay loop muted playsinline controls preload="metadata">
+    <source src="../assets/tutorials/t11_movie.mp4" type="video/mp4">
+    <source src="../../assets/tutorials/t11_movie.mp4" type="video/mp4">
+  </video>
+  <figcaption><strong>Live Fresnel Studio Dashboard (T11):</strong> Split view of overdamped AOUP Motility-Induced Phase Separation (Fodor et al. 2016, left) and two-temperature hot–cold demixing (Weber, Weber &amp; Frey 2016, right) with live like-neighbor demixing fraction f_like(t) and local-density contrast φ_C vs. φ_H (<code>tutorials/render_movies.py --targets T11</code>).</figcaption>
+</figure>
+```
+
+![Studio Fresnel snapshot of AOUP MIPS clustering and Weber et al. two-temperature demixing](../assets/tutorials/t11_snapshot.png)
 
 ---
 
@@ -33,7 +47,7 @@ The 2D RMS self-propulsion speed is ``v_0 = \sqrt{2 D_a / \tau}``, the persisten
 
 and for a multi-mode `OUSpectrum` ``\{(\tau_k, D_{a,k})\}`` plus optional thermal white noise ``D_{\text{th}} = k_B T / \gamma``, the MSD is strictly additive: ``\langle \Delta r^2(t) \rangle = 4 D_{\text{th}} t + \sum_k 4 D_{a,k}[t - \tau_k(1 - e^{-t/\tau_k})]``.
 
-In `ParticleDynamics.jl`, `EulerHeun()` updates positions with ``\Delta \mathbf{r}_n = \mu \mathbf{F}(\mathbf{r}_m)\Delta t + \mu \boldsymbol{\eta}_n`` where each `OUSpectrum` mode evolves via the exact discrete OU recurrence ``\boldsymbol{\eta}_{n+1} = a \boldsymbol{\eta}_n + S\sqrt{1 - a^2}\,\mathbf{z}_n`` (``a = e^{-\Delta t/\tau}``). Matching the exact discrete-time long-time diffusivity ``D_a = \frac{S^2}{2\gamma^2 \Delta t}\frac{1+a}{1-a}`` yields the exact mapping:
+In `ParticleDynamics`, `EulerHeun()` updates positions with ``\Delta \mathbf{r}_n = \mu \mathbf{F}(\mathbf{r}_m)\Delta t + \mu \boldsymbol{\eta}_n`` where each `OUSpectrum` mode evolves via the exact discrete OU recurrence ``\boldsymbol{\eta}_{n+1} = a \boldsymbol{\eta}_n + S\sqrt{1 - a^2}\,\mathbf{z}_n`` (``a = e^{-\Delta t/\tau}``). Matching the exact discrete-time long-time diffusivity ``D_a = \frac{S^2}{2\gamma^2 \Delta t}\frac{1+a}{1-a}`` yields the exact mapping:
 
 ```math
 S = \text{noise\_scale} = \gamma \sqrt{2 D_a \Delta t \tanh\!\left(\frac{\Delta t}{2\tau}\right)} \;\xrightarrow{\Delta t \ll \tau}\; \gamma \Delta t \sqrt{\frac{D_a}{\tau}}, \qquad \text{and} \quad \xrightarrow{\tau \to 0}\; \sqrt{2 \gamma (\gamma D_a) \Delta t}.
@@ -70,7 +84,7 @@ Complementary two-temperature statistical mechanics (**Grosberg & Joanny 2015**,
 
 ---
 
-## 2. `ParticleDynamics.jl v1.0.0` API Walkthrough
+## 2. `ParticleDynamics v1.0.0` API Walkthrough
 
 ### Part A — `ActiveOrnsteinUhlenbeck`, `OUSpectrum` & `EulerHeun()`
 
@@ -199,7 +213,7 @@ Measured on an **NVIDIA RTX A5000** (`Float64`, `run.jl` total wall time `323.2 
 
 ### Quantitative Validation Audit (36 / 36 Checks PASS)
 
-| Validation Metric | Measured (`ParticleDynamics.jl v1.0.0`) | Literature / Target | Status |
+| Validation Metric | Measured (`ParticleDynamics v1.0.0`) | Literature / Target | Status |
 |---|---|---|---|
 | Free-particle AOUP MSD RMS rel. err. (1-mode / 2-mode `OUSpectrum` / thermal) | `1.85%` / `2.22%` / `1.48%` | ``\le 6.0\%`` (exact analytical) | PASS |
 | Fodor et al. (2016) near-equilibrium restoration (``\tau = 10^{-3}``): ``T_{\text{kin}}^{\text{act}}/T_a``, ``\dot{s}/\dot{s}_{\text{peak}}`` | ``0.9552 \pm 0.0002``, `6.9%` | ``[0.90, 1.02]``, ``< 25\%`` | PASS |

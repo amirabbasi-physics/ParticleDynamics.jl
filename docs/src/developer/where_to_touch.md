@@ -1,6 +1,6 @@
 # Where to Touch: Developer Modification Cookbook
 
-Practical, file-by-file modification recipes and minimal code skeletons for extending `ParticleDynamics.jl`. Items 1, 2, and 8 work purely through **open multiple dispatch** in user code without editing any file inside `src/`.
+Practical, file-by-file modification recipes and minimal code skeletons for extending `ParticleDynamics`. Items 1, 2, and 8 work purely through **open multiple dispatch** in user code without editing any file inside `src/`.
 
 ---
 

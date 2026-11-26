@@ -4,12 +4,26 @@
 
 Dense melts of linear polymers are the canonical testing ground for macromolecular dynamics because topological non-crossability transforms chain motion qualitatively once the degree of polymerization ``N`` exceeds the entanglement length ``N_e``. In the landmark **Kremer & Grest (1990)** bead–spring model, short melts (``N < N_e``) obey **Rouse dynamics**—monomer mean-square displacement grows as ``g_1(t) \sim t^{1/2}`` up to the Rouse time ``\tau_R \propto N^2`` before crossing directly into Fickian center-of-mass diffusion ``g_1(t) \sim g_3(t) \sim t^1``. Above ``N_e \approx 35``, uncrossable neighboring strands confine each chain inside an effective tube of diameter ``d_T``, causing ``g_1(t)`` to bend sharply downward at the entanglement time ``\tau_e`` toward the **Doi–Edwards / de Gennes reptation scaling** ``g_1(t) \sim t^{1/4}`` before rebounding past ``\tau_R``.
 
-This tutorial exercises the complete **polymer topology, bending stiffness, and multi-stage checkpoint/restart stack** of `ParticleDynamics.jl v1.0.0`:
+This tutorial exercises the complete **polymer topology, bending stiffness, and multi-stage checkpoint/restart stack** of `ParticleDynamics v1.0.0`:
 
 1. **Canonical Kremer–Grest melt via the high-level Workflow API:** `WCA(epsilon=1.0, sigma=1.0, exclude_bonded_pairs=false)` paired with `FENEBondForce(k=30.0, R0=1.5)` on `Topology(bonds=...)`, integrated with `BAOABFast()` + `Langevin(gamma=0.5, kT=1.0)` at the canonical timestep ``\Delta t = 0.005\,\tau``.
 2. **Auhl-style rapid melt equilibration (`Auhl et al. 2003`):** Correlated non-reversing chains sampled directly from the exact 1–3 WCA + bending Boltzmann distribution, rigid-chain center-of-mass Monte Carlo pre-packing, and a staged `SoftRepulsive` ``\to`` `WCA` push-off—avoiding the ``O(N^3)`` slow conformational relaxation trap for ``N = 100`` melts.
 3. **Semi-flexible chain extension via `CosineSquaredAngleForce`:** Adding `CosineSquaredAngleForce(k=k_bend, theta0=pi)` on `Topology(bonds=..., angles=...)` across ``k_{\text{bend}} \in \{0, 2, 4, 8\}`` at identical ``(\rho^* = 0.85, T^* = 1.0)``, quantitatively matching exact Freely Rotating Chain (FRC), Wormlike Chain (WLC), and zero-free-parameter 1–3 WCA Boltzmann theory while verifying strict melt isotropy (``S_2 < 0.04``).
 4. **Multi-stage `GSDWriter(..., write_unwrapped=true)` ``\to`` `ParticleSystem.from_gsd` checkpoint/restart continuation:** Splitting the ``30{,}000\,\tau`` (``6\times 10^6``-step) ``N = 100`` production run into two chained stages separated by an on-disk GSD checkpoint, documenting the exact unwrapped-coordinate restoration idiom, and auditing bitwise position/velocity/unwrapped continuity (`0.0`), GPU potential-energy parity (`5.99 × 10⁻⁹`), thermodynamic continuity (`< 0.5σ`), and zero-kink unwrapped trajectories across the restart boundary.
+
+## Trajectory Visualization
+
+```@raw html
+<figure class="pd-media-card">
+  <video autoplay loop muted playsinline controls preload="metadata">
+    <source src="../assets/tutorials/t12_movie.mp4" type="video/mp4">
+    <source src="../../assets/tutorials/t12_movie.mp4" type="video/mp4">
+  </video>
+  <figcaption><strong>Live Fresnel Studio Dashboard (T12):</strong> Entangled Kremer–Grest polymer melt (80 chains × N = 100 beads = 8,000 beads, ρ* = 0.85, FENE + WCA) with minimum-image bond cylinders alongside inner-monomer MSD g₁(t) and the Rouse-normalized reptation diagnostic g₁(t)/t¹ᐟ² crossing τ_e = 3,230 τ (<code>tutorials/render_movies.py --targets T12</code>).</figcaption>
+</figure>
+```
+
+![Studio Fresnel snapshot of the entangled Kremer-Grest polymer melt](../assets/tutorials/t12_snapshot.png)
 
 ---
 
@@ -65,7 +79,7 @@ At ``k_{\mathrm{bend}} = 0`` and ``l_b = 0.97\,\sigma``, this 1–3 steric integ
 
 ---
 
-## 2. `ParticleDynamics.jl v1.0.0` Polymer & Checkpoint API Walkthrough
+## 2. `ParticleDynamics v1.0.0` Polymer & Checkpoint API Walkthrough
 
 ### Canonical Kremer–Grest & Semi-Flexible Forces
 
@@ -173,7 +187,7 @@ run!(sim_s2, Stage(:ent_stage2, steps=3_000_000; progress=false))
   - The unentangled ``N = 20`` melt follows Rouse scaling (``\alpha_R = 0.559 \pm 0.001``) directly into Fickian diffusion (``\alpha_D = 0.876 \pm 0.008``, ``\alpha(g_3) = 1.026``), with center-of-mass diffusivity ``D_{\mathrm{CM}} = (3.30 \pm 0.02)\times 10^{-3}\,\sigma^2/\tau`` (``D_{\mathrm{CM}} N = 0.0661``, matching **Kremer & Grest 1990 Table II** ``D(20) = 3.25\times 10^{-3}, D N = 0.065`` to ``1.5\%``), while ``g_2(t)`` saturates cleanly at its equilibrium internal plateau (``4.58\,\sigma^2``).
   - The entangled ``N = 100`` melt (stitched continuously across Stage 1 + Stage 2 over ``30{,}000\,\tau``) bends unmistakably downward from Rouse scaling (``\alpha_R = 0.489 \pm 0.003``) into tube-confined sub-diffusion (``\alpha_{\mathrm{rep}} = 0.362 \pm 0.005 < 0.38`` over ``t \in [4{,}500, 10{,}500]\,\tau``, matching Kremer & Grest 1990 Fig. 12's ``N = 100`` crossover depth before the second Doi–Edwards crossover past ``\tau_R(100) \approx 11{,}000\,\tau``).
 - **Rouse-normalized crossover diagnostic ``g_1(t)/t^{1/2}`` & local exponent ``\alpha(t)`` (Panels b & c):** While ``N = 20`` rises steeply (``\propto t^{+1/2}``) above its Rouse shelf, ``N = 100`` exhibits a dramatic **26.4% downturn** below its Rouse plateau (``0.545 \to 0.401``). Intersecting the Rouse plateau ``A_R`` with the tube-Rouse ``t^{-1/4}`` asymptote yields the canonical entanglement onset **``\tau_e \approx 3{,}230\,\tau``** and **``g_1(\tau_e) \approx 30.8\,\sigma^2``** (``d_T \approx 5.6\,\sigma``, comparing directly with Kremer & Grest 1990 Table III: ``d_T^2 \approx 32\,\sigma^2``, ``\tau_e \approx 1{,}800\text{–}3{,}000\,\tau``). Panel (c) visualizes the complete local slope trajectory ``\alpha(t)``: ``N = 20`` stays above ``0.55`` and climbs to ``1``, whereas ``N = 100`` drops cleanly into the shaded reptation sub-diffusion band before turning upward past ``\tau_R(100)``.
-- **Zero-drift GSD checkpoint restart audit (Panel d):** Across the Stage 1 ``\to`` `ParticleSystem.from_gsd` ``\to`` Stage 2 boundary at ``t_{\mathrm{ckpt}} = 15{,}000\,\tau`` (`step = 3,000,000`), wrapped positions, velocities, unwrapped coordinates, periodic images, bond topology, and step counter match with **exact `0.0` error**, live GPU potential energy agrees to `$5.99 \times 10^{-9}$` per bead, Stage 1 vs. Stage 2 ensemble means agree to `$0.22\sigma$` (``T^*``) and `$0.50\sigma$` (``U^*/N``), and individual unwrapped bead coordinates glide smoothly through ``t = 15{,}000\,\tau`` with zero periodic-image discontinuity (`kink = 1.99σ`).
+- **Zero-drift GSD checkpoint restart audit (Panel d):** Across the Stage 1 ``\to`` `ParticleSystem.from_gsd` ``\to`` Stage 2 boundary at ``t_{\mathrm{ckpt}} = 15{,}000\,\tau`` (`step = 3,000,000`), wrapped positions, velocities, unwrapped coordinates, periodic images, bond topology, and step counter match with **exact `0.0` error**, live GPU potential energy agrees to ``5.99 \times 10^{-9}`` per bead, Stage 1 vs. Stage 2 ensemble means agree to ``0.22\,\sigma`` (``T^*``) and ``0.50\,\sigma`` (``U^*/N``), and individual unwrapped bead coordinates glide smoothly through ``t = 15{,}000\,\tau`` with zero periodic-image discontinuity (`kink = 1.99σ`).
 
 ---
 
@@ -196,7 +210,7 @@ Production parameters (`NVIDIA RTX A5000`, `Float32`, `BAOABFast()`, ``\rho^* = 
 
 ### Benchmark Checks vs. Literature & GSD Checkpoint Audit (`34/34 PASS`)
 
-| Validation Metric | Measured (`ParticleDynamics.jl v1.0.0`) | Target / Literature Reference | Status |
+| Validation Metric | Measured (`ParticleDynamics v1.0.0`) | Target / Literature Reference | Status |
 |---|---|---|---|
 | Mean FENE+WCA bond length ``\langle l_b\rangle`` (``N = 100``) | ``0.96467 \pm 0.00001\,\sigma`` | ``\approx 0.965\text{–}0.975\,\sigma`` (KG 1990: ``0.97\,\sigma``) | PASS |
 | Global max bond length ``\max l_b`` across all runs | ``1.191\,\sigma`` | ``< 1.35\,\sigma \ll R_0 = 1.5\,\sigma`` (zero crossings) | PASS |

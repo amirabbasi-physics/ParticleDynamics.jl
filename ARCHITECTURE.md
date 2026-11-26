@@ -1,6 +1,6 @@
-# ParticleDynamics.jl Architecture
+# ParticleDynamics Architecture
 
-Quick-start architectural map of `ParticleDynamics.jl` (`v1.0.0`) for contributors and coding agents. For deep subsystem internals, modification cookbooks, CUDA invariants, verification protocols, and the 2D feature parity roadmap, follow the guides in `docs/src/developer/`.
+Quick-start architectural map of `ParticleDynamics` (`v1.0.0`) for contributors and coding agents. For deep subsystem internals, modification cookbooks, CUDA invariants, verification protocols, and the 2D feature parity roadmap, follow the guides in `docs/src/developer/`.
 
 ## Design Principles
 

@@ -4,13 +4,27 @@
 
 Double-stranded B-DNA carries two elementary negative charges per ``0.34\,\text{nm}`` base pair (axial charge spacing ``b = 0.17\,\text{nm}``), yielding a dimensionless Manning charge-density parameter ``\xi = l_B / b = 0.71\,\text{nm} / 0.17\,\text{nm} \approx 4.2 \gg 1`` in room-temperature water. Whenever the effective line-charge parameter ``\xi_{\text{eff}} = z\xi`` exceeds unity, the logarithmic cylindrical Coulomb attraction overwhelms radial translational entropy and a macroscopic fraction ``f_{\text{Manning}} = 1 - 1/(z\xi)`` of counterions of valency ``z`` condenses onto the rod — a phenomenon predicted by **Manning (1969)** and rigorously analyzed via the exact cylindrical Poisson–Boltzmann (PB) cell model and molecular dynamics by **Deserno, Holm & May (2000)**. For monovalent counterions (``\text{Na}^+``, ``z=+1``), mean-field PB theory accurately predicts the full radial ion distribution; for divalent counterions (``\text{Mg}^{2+}``, ``z=+2``), strong lateral ion–ion electrostatic correlations (``\Xi \gg 1``) drive **correlation-induced over-condensation** well beyond mean-field PB near the rod surface.
 
-This tutorial quantitatively reproduces the landmark **Manning (1969)** and **Deserno, Holm & May (2000)** benchmarks across four polyelectrolyte cells while showcasing key `ParticleDynamics.jl v1.0.0` electrostatics and constraint capabilities:
+This tutorial quantitatively reproduces the landmark **Manning (1969)** and **Deserno, Holm & May (2000)** benchmarks across four polyelectrolyte cells while showcasing key `ParticleDynamics v1.0.0` electrostatics and constraint capabilities:
 
 1. **Immobile periodic DNA rod via `FreezeGroup(rod; mode=:hold)`**, pinning 160 charged monomers along the ``z``-axis with bitwise exactness (``\max|\Delta\mathbf{r}_{\text{rod}}| = 0``) while automatically excluding frozen DOFs from the mobile-ion thermostat and observables.
 2. **Multi-type `WCA` excluded volume via `PairTable` on `ClusterPairList(force_accumulation=:fixed64)`** (`Float32`), zeroing rod–rod steric work (``\varepsilon_{\text{Rod,Rod}} = 0``) while retaining deterministic 64-bit fixed-point pair-force summation.
 3. **`ESP(continuity=:c2)` + `CompactFFT`** long-range electrostatics (`P = 6`, `mesh = (24, 24, 32)`), audited directly against a `Float64` (``\varepsilon = 10^{-8}``) reference to ``3.30 \times 10^{-4}`` relative counterion force error at ``0.288\,\text{ms}`` per force call.
 4. **Explicit `net_charge=:background` uniform jellium control vs. strict electroneutrality (`net_charge=:error`)**, demonstrating both the non-neutral safety guard and exact analytical background-energy matching (``|\Delta U_{\text{bg}}| = 7 \times 10^{-8}``) under partial counterion neutralization.
 5. **`BAOAB` Langevin dynamics** with **`TableWriter`** (thermodynamic traces) and **`InMemoryWriter`** (zero-overhead radial and condensed axial correlation histograms across 8 statistical blocks).
+
+## Trajectory Visualization
+
+```@raw html
+<figure class="pd-media-card">
+  <video autoplay loop muted playsinline controls preload="metadata">
+    <source src="../assets/tutorials/t08_movie.mp4" type="video/mp4">
+    <source src="../../assets/tutorials/t08_movie.mp4" type="video/mp4">
+  </video>
+  <figcaption><strong>Live Fresnel Studio Dashboard (T08):</strong> Side-by-side B-DNA polyelectrolyte cells with monovalent Na⁺ (left, matching exact cylindrical Poisson–Boltzmann) vs. divalent Mg²⁺ (right, showing strong correlation-induced over-condensation) alongside live condensed fraction P(R_M, t) and radial P(r) curves (<code>tutorials/render_movies.py --targets T08</code>).</figcaption>
+</figure>
+```
+
+![Studio Fresnel snapshot of B-DNA Manning counterion condensation for Na+ vs Mg2+](../assets/tutorials/t08_snapshot.png)
 
 ---
 
@@ -73,7 +87,7 @@ The exact cylindrical Poisson–Boltzmann solution (Fuoss, Katchalsky & Lifson 1
 
 ---
 
-## 2. `ParticleDynamics.jl v1.0.0` API Walkthrough
+## 2. `ParticleDynamics v1.0.0` API Walkthrough
 
 ### Multi-Type WCA Excluded Volume (`PairTable`) + `ClusterPairList(:fixed64)`
 
@@ -180,7 +194,7 @@ Production parameters on NVIDIA V100 (`Float32`, `ClusterPairList(:fixed64)`, `C
 
 ### Validation Checks vs. Analytical Theory & Literature
 
-| Validation Metric | Measured (`ParticleDynamics.jl v1.0.0`) | Target / Literature Reference | Status |
+| Validation Metric | Measured (`ParticleDynamics v1.0.0`) | Target / Literature Reference | Status |
 |---|---|---|---|
 | `C²-ESP` mobile-ion rel. force error vs `Float64` (``10^{-8}``) | ``3.30 \times 10^{-4}`` (`0.288 ms`/call) | ``\le 5.0 \times 10^{-4}`` | PASS |
 | `CompactFFT` & `ClusterPairList(:fixed64)` active | `4 / 4` and `4 / 4` cells | `4 / 4` | PASS |

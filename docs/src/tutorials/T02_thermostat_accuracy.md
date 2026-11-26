@@ -1,9 +1,15 @@
 # Tutorial T02: Canonical Thermostat Accuracy — `BAOAB` Superconvergence & `CSVR` Effective Energy
 
-Canonical (``NVT``) thermostats are ubiquitous in molecular simulation, yet finite-timestep discretization errors can quietly corrupt configurational averages, virial pressures, and kinetic energy fluctuations long before an integrator becomes numerically unstable. In this tutorial we audit every canonical integrator and thermostat in `ParticleDynamics.jl v1.0.0` at `Float64` precision on a dense 3D anharmonic Lennard-Jones liquid, quantitatively reproducing two landmark statistical-mechanics results:
+Canonical (``NVT``) thermostats are ubiquitous in molecular simulation, yet finite-timestep discretization errors can quietly corrupt configurational averages, virial pressures, and kinetic energy fluctuations long before an integrator becomes numerically unstable. In this tutorial we audit every canonical integrator and thermostat in `ParticleDynamics v1.0.0` at `Float64` precision on a dense 3D anharmonic Lennard-Jones liquid, quantitatively reproducing two landmark statistical-mechanics results:
 
 1. **Leimkuhler & Matthews (2013)** (*Appl. Math. Res. Express* **2013**, 34–56; *J. Chem. Phys.* **138**, 174102) and **Grønbech-Jensen & Farago (2013)** (*Mol. Phys.* **111**, 983–991): separating **configurational sampling accuracy** from **kinetic-temperature discretization bias** across `BAOAB`, `BAOABFast`, `BAOA`, `VelocityVerlet` (GJF Langevin), half-step `CSVR`, and full-step `NoseHooverChain`, alongside exact `BAOAB` vs. `BAOABFast` trajectory parity, on-the-fly `dU`/`dq` first-law tracking, and high-friction velocity-damping fidelity.
 2. **Bussi, Donadio & Parrinello (2007)** (*J. Chem. Phys.* **126**, 014101): verifying the exact canonical kinetic energy distribution (both mean ``\langle K \rangle = \frac{d}{2} k_B T`` and variance ``\sigma_K^2 = \frac{d}{2}(k_B T)^2`` with ``d = \texttt{kinetic\_dof} = 3N``) and long-time conservation of the **effective energy** ``\tilde{H}(t) = E_{\text{kin}}(t) + E_{\text{pot}}(t) + Q_{\text{sys}\to\text{bath}}(t)`` and Nosé–Hoover chain extended Hamiltonian ``H_{\text{NHC}}(t)`` (both `:gromacs` 4th-order SY5 and `:lammps` MTTK propagators) via `BathExchangeObservable`.
+
+## Trajectory Visualization
+
+![Studio Fresnel snapshot of the canonical Lennard-Jones liquid colored by atomic kinetic energy](../assets/tutorials/t02_snapshot.png)
+
+*Path-traced Fresnel studio snapshot (`tutorials/render_snapshots.py --targets T02`) of the dense 3D anharmonic Lennard-Jones liquid (``N = 512, \rho^* = 0.80, T^* = 1.00``) colored by instantaneous per-particle kinetic energy ``\frac{1}{2} m v_i^2`` across the canonical Maxwell–Boltzmann distribution.*
 
 ---
 
@@ -17,7 +23,7 @@ All runs simulate a dense 3D liquid of ``N = 512`` particles in reduced Lennard-
 
 ---
 
-## `ParticleDynamics.jl v1.0.0` API Walkthrough
+## `ParticleDynamics v1.0.0` API Walkthrough
 
 ### 1. Smooth Force-Switched LJ & All Six Canonical Propagators
 
@@ -102,12 +108,12 @@ In a dense anharmonic liquid, the Velocity Verlet discrete shadow Hamiltonian ti
 \langle T_{\text{kin}}^{\text{full}} \rangle = T^* \left(1 - \frac{\omega_E^2 \Delta t^2}{4}\right) \quad \Longleftrightarrow \quad \text{unbiased configurational } \rho(\mathbf{r}) \propto e^{-\beta U(\mathbf{r})}.
 ```
 
-The three panels of Figure 1 expose how each integrator in `ParticleDynamics.jl v1.0.0` handles this relation across a ``10\times`` timestep sweep (``\Delta t = 0.002 \to 0.020\,\tau_{\text{LJ}}``, 240 ``\tau_{\text{LJ}}`` production per run, 8-block SEMs):
+The three panels of Figure 1 expose how each integrator in `ParticleDynamics v1.0.0` handles this relation across a ``10\times`` timestep sweep (``\Delta t = 0.002 \to 0.020\,\tau_{\text{LJ}}``, 240 ``\tau_{\text{LJ}}`` production per run, 8-block SEMs):
 
 - **`BAOAB` and `BAOABFast` (Leimkuhler–Matthews splitting ``B_{\Delta t/2} A_{\Delta t/2} O_{\Delta t} A_{\Delta t/2} B_{\Delta t/2}``):** Configurational potential energy ``\langle U/N \rangle`` and configurational virial ``\langle W/(3V) \rangle`` remain statistically unbiased all the way to ``\Delta t = 0.020`` (``|\Delta \langle U/N \rangle| = 0.0018 \pm 0.0037\,\varepsilon``, **``13.6\times`` smaller** than full-step NHC). Their full-step kinetic temperature tracks the exact shadow curve ``1 - \omega_E^2 \Delta t^2 / 4`` (`0.9720 ± 0.0033` vs. prediction `0.9717` at ``\Delta t = 0.020``).
 - **`BAOA` (``B_{\Delta t} A_{\Delta t/2} O_{\Delta t} A_{\Delta t/2}``):** Because ``B_{\Delta t} = B_{\Delta t/2} B_{\Delta t/2}``, `BAOA` is the half-kick leapfrog conjugate of `BAOAB` (``B_{\Delta t/2} \circ \mathrm{BAOAB} \circ B_{\Delta t/2}^{-1}``). It therefore generates the **same unbiased configurational ensemble** (``\Delta \langle U/N \rangle = -0.0019 \pm 0.0030\,\varepsilon`` at ``\Delta t = 0.020``) while sampling velocities immediately after the exact Ornstein–Uhlenbeck `O` step, yielding **zero kinetic temperature bias** (``\langle T_{\text{kin}} \rangle = 1.0014 \pm 0.0017`` at ``\Delta t = 0.020``).
 - **`VelocityVerlet` with `Langevin` (Grønbech-Jensen/Farago GJF):** Also belongs to the harmonic-exact configurational family at moderate friction (``\Delta \langle U/N \rangle = -0.0024 \pm 0.0040\,\varepsilon`` at ``\Delta t = 0.020``), with the same full-step ``T_{\text{kin}}`` shadow curve. However, as shown in the high-friction audit below, `BAOAB` retains exact exponential damping ``c = e^{-\gamma \Delta t / m} > 0`` for all ``\gamma \Delta t > 0``, whereas GJF's rational Padé factor ``a = (1 - \gamma\Delta t/2m)/(1 + \gamma\Delta t/2m)`` flips sign for ``\gamma \Delta t / m > 2``.
-- **Half-step `CSVR` vs. full-step `NoseHooverChain`:** `ParticleDynamics.jl v1.0.0` applies `CSVR` to the **half-step leapfrog velocity** ``v(t + \Delta t/2)`` (matching GROMACS v-rescale), eliminating harmonic configurational bias (``\Delta \langle U/N \rangle = -0.0022 \pm 0.0036\,\varepsilon`` at ``\Delta t = 0.020``). Conversely, `NoseHooverChain` thermostats the **full-step** kinetic energy to ``T_{\text{kin}} = 1.000``, forcing configurational overheating ``T_{\text{conf}} \approx T^* / (1 - \omega_E^2 \Delta t^2 / 4)`` that produces a clear ``\mathcal{O}(\Delta t^2)`` bias of ``+0.0247 \pm 0.0036\,\varepsilon`` in ``\langle U/N \rangle`` (``+6.8\sigma``) and ``+0.0925 \pm 0.0187`` (``+8.4\%``) in ``\langle W/(3V) \rangle`` at ``\Delta t = 0.020``.
+- **Half-step `CSVR` vs. full-step `NoseHooverChain`:** `ParticleDynamics v1.0.0` applies `CSVR` to the **half-step leapfrog velocity** ``v(t + \Delta t/2)`` (matching GROMACS v-rescale), eliminating harmonic configurational bias (``\Delta \langle U/N \rangle = -0.0022 \pm 0.0036\,\varepsilon`` at ``\Delta t = 0.020``). Conversely, `NoseHooverChain` thermostats the **full-step** kinetic energy to ``T_{\text{kin}} = 1.000``, forcing configurational overheating ``T_{\text{conf}} \approx T^* / (1 - \omega_E^2 \Delta t^2 / 4)`` that produces a clear ``\mathcal{O}(\Delta t^2)`` bias of ``+0.0247 \pm 0.0036\,\varepsilon`` in ``\langle U/N \rangle`` (``+6.8\sigma``) and ``+0.0925 \pm 0.0187`` (``+8.4\%``) in ``\langle W/(3V) \rangle`` at ``\Delta t = 0.020``.
 
 #### Table 1 — Timestep Accuracy on the Dense 3D Force-Switched LJ Liquid (``N = 512``, ``\rho^* = 0.80``, ``T^* = 1.00``, `Float64`)
 

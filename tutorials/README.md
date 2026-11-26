@@ -1,7 +1,7 @@
-# ParticleDynamics.jl v1.0.0 — Scientific Validation Tutorials
+# ParticleDynamics v1.0.0 — Scientific Validation Tutorials
 
 This directory hosts **14 progressive, self-contained, literature-backed scientific
-tutorials** (`T01` through `T14`) covering the full `ParticleDynamics.jl v1.0.0`
+tutorials** (`T01` through `T14`) covering the full `ParticleDynamics v1.0.0`
 feature set — from reduced-unit Lennard-Jones fluids and canonical thermostats to
 rigid water, hydrodynamic diffusion scaling, `LJPME` surface tension, concentrated
 electrolytes, DNA counterion condensation, confined nanopores, 2D melting, active
@@ -47,5 +47,30 @@ julia --project tutorials/T01_lj_eos_transport/run.jl
 julia --project tutorials/T01_lj_eos_transport/analyze.jl
 ```
 
+## Fresnel Studio Snapshots & Movies
+
+This directory also ships a reusable path-traced visualization pipeline built on
+`fresnel` (matching the soft `fresnel.light.lightbox()` studio aesthetic of
+`examples/kg_fresnel_movie.py`):
+
+- `fresnel_environment.yml` — `conda-forge` environment (`fresnel`, `gsd`,
+  `matplotlib`, `numpy`, `pillow`, `ffmpeg`).
+- `_fresnel_studio.py` — shared studio lighting, `#f7f9fc` backdrop, rough
+  sphere & minimum-image bond materials, deep-navy periodic box frame, live
+  validation overlay cards, and fast-start H.264 `FFmpegWriter`.
+- `render_snapshots.py` — generates all 14 high-resolution studio hero snapshots
+  (`docs/src/assets/tutorials/t01_snapshot.png` – `t14_snapshot.png`).
+- `render_movies.py` — generates the 10 flagship 1280×720 24 fps H.264 dashboard
+  movies (`t04`, `t06`, `t07`, `t08`, `t09`, `t10`, `t11`, `t12`, `t13`, `t14`).
+
+```bash
+conda env create -f tutorials/fresnel_environment.yml
+conda activate pd-fresnel
+
+python tutorials/render_snapshots.py --media-dir /path/to/gsd --p2-root /path/to/out --out-dir docs/src/assets/tutorials --targets all
+python tutorials/render_movies.py    --media-dir /path/to/gsd --p2-root /path/to/out --out-dir docs/src/assets/tutorials --targets all
+```
+
 See the narrative documentation pages under `docs/src/tutorials/` for physics
-background, API walkthroughs, figures, and quantitative comparison tables.
+background, API walkthroughs, embedded trajectory snapshots and movies, figures,
+and quantitative comparison tables.

@@ -16,7 +16,7 @@ import numpy as np
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 
-# Palette matching ParticleDynamics.jl v1.0.0 documentation guidelines
+# Palette matching ParticleDynamics v1.0.0 documentation guidelines
 NAVY = "#0F2942"
 TEAL = "#00897B"
 COBALT = "#1976D2"

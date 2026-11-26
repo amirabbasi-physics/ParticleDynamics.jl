@@ -1,10 +1,24 @@
 # Tutorial T13: Biomolecular Force Fields & 4 fs HMR — Alanine Dipeptide Ramachandran Free Energy Landscape
 
-This tutorial validates the complete **all-atom biomolecular `Workflow` stack** of `ParticleDynamics.jl v1.0.0` on **solvated L-Alanine Dipeptide (`Ace–Ala–Nme`, 22 atoms, AMBER `ff99SB-ILDN`) in explicit TIP3P water** (`559` water molecules, `1,699` total atoms, ``L \approx 2.60\text{ nm}``), built 100% programmatically with zero external file downloads, against the landmark literature of **Hopkins, Le Grand, Walker & Roitberg (2015)**, **Hornak et al. (2006)**, **Prada-Gracia et al. (2009)**, and **Vymětal & Vondrášek (2010)**:
+This tutorial validates the complete **all-atom biomolecular `Workflow` stack** of `ParticleDynamics v1.0.0` on **solvated L-Alanine Dipeptide (`Ace–Ala–Nme`, 22 atoms, AMBER `ff99SB-ILDN`) in explicit TIP3P water** (`559` water molecules, `1,699` total atoms, ``L \approx 2.60\text{ nm}``), built 100% programmatically with zero external file downloads, against the landmark literature of **Hopkins, Le Grand, Walker & Roitberg (2015)**, **Hornak et al. (2006)**, **Prada-Gracia et al. (2009)**, and **Vymětal & Vondrášek (2010)**:
 
 1. **`2 fs` Standard vs. `4 fs` Hydrogen Mass Repartitioning (HMR) Stability, Constraints & GPU Speedup:** Side-by-side explicit-solvent MD at ``T = 300\text{ K}`` comparing standard hydrogen masses (``m_{\text{H}} = 1.008\text{ u}``, ``\Delta t = 2\text{ fs}``, auto-detected [`HBondConstraints`](@ref)) against HMR (``m_{\text{H}} = 3.024\text{ u}`` via `ConstraintClusters.apply_hmr`, ``\Delta t = 4\text{ fs}``, [`ConstraintClusterSpec`](@ref)), both paired with warp-cooperative `:df64` [`RigidWaterConstraint`](@ref) (`SETTLE`/`RATTLE`), [`StochasticCellRescaling`](@ref) NPT equilibration, and [`BAOABFast`](@ref) NVT production — achieving **`4,535 ns/day` peak (`4,153 ns/day` effective)** on an RTX 3090 (**`1.71×` peak / `1.69×` end-to-end speedup** under exact displacement-triggered lists), **`max|Δr_OH| ≤ 1.6×10⁻⁷ nm`**, **`max|Δr_XH| ≤ 1.2×10⁻⁷ nm`**, zero NaNs across `7.5 × 10⁶` production steps, and tight `100 ps` microcanonical NVE energy conservation (`|dE/dt| = 0.017 kJ·mol⁻¹·ns⁻¹·DOF⁻¹`).
 2. **Solvated Ramachandran ``(\phi, \psi)`` Free-Energy Landscape ``F(\phi, \psi) = -k_B T \ln P(\phi, \psi)``:** `10.0 ns` of explicit-solvent sampling *each* (`20.0 ns` total, `79–83` spontaneous ``\beta \leftrightarrow \alpha_R`` transitions per trajectory) quantitatively reproduces the canonical solvated AMBER `ff99SB/TIP3P` conformational hierarchy (``P_{II} \approx 42\% > \alpha_R \approx 31\% > C_5 \approx 24\% \gg \alpha_L \lesssim 1\%``), trans-amide planarity (``|\omega_1|, |\omega_2| = 172.0^\circ \pm 6.0^\circ``), and proves thermodynamic equivalence between `4 fs` HMR and `2 fs` Standard to within **`0.045 kcal/mol` (`0.19 kJ/mol`)** for ``\Delta F(\alpha_R - P_{II})`` and **`0.015 kcal/mol` (`0.06 kJ/mol`)** for ``\Delta F(C_5 - P_{II})`` (well below the `0.30 kcal/mol` benchmark gate).
 3. **Exact Unit-System Invariance Audit (`GROMACS` vs. `AMBER/AKMA`):** Constructs the *exact* same solvated `Ace–Ala–Nme` + TIP3P system in **GROMACS/OpenMM units** (``\text{nm} / \text{kJ}\cdot\text{mol}^{-1} / \text{ps} / \text{u}``) and **AMBER/CHARMM AKMA units** (``\text{Å} / \text{kcal}\cdot\text{mol}^{-1} / \text{AKMA} / \text{u}``, ``1\text{ AKMA} = 48.8882129\text{ fs}``), proving single-point invariance across **every** bonded, 1–4 scaled, Lennard-Jones, `C²-ESP` electrostatic, virial, and atomic-force term to **`≤ 5.0 × 10⁻¹⁵`** in `Float64` (`≤ 5.9 × 10⁻⁶` in `Float32 :fixed64`), and matched `500`-step (`1.0 ps`) constrained NVE trajectory invariance to **`max|ΔU/U| = 1.3 × 10⁻¹⁰`**, **`max|ΔT| = 2.0 × 10⁻⁷ K`**, and **`max|Δφ|, max|Δψ| ≤ 1.2 × 10⁻⁸ deg`**.
+
+## Trajectory Visualization
+
+```@raw html
+<figure class="pd-media-card">
+  <video autoplay loop muted playsinline controls preload="metadata">
+    <source src="../assets/tutorials/t13_movie.mp4" type="video/mp4">
+    <source src="../../assets/tutorials/t13_movie.mp4" type="video/mp4">
+  </video>
+  <figcaption><strong>Live Fresnel Studio Dashboard (T13):</strong> Solvated AMBER ff99SB-ILDN L-Alanine Dipeptide at 4 fs HMR (4,535 ns/day peak) with explicit TIP3P hydration shell, tracking live β/PII ↔ αR conformational transitions directly on the 2D Ramachandran free-energy surface F(φ, ψ) and backbone torsion ψ(t) (<code>tutorials/render_movies.py --targets T13</code>).</figcaption>
+</figure>
+```
+
+![Studio Fresnel snapshot of solvated Alanine Dipeptide in extended beta/PII and alpha-R basins](../assets/tutorials/t13_snapshot.png)
 
 ## What You Will Learn
 
@@ -57,7 +71,7 @@ Because the canonical configurational Boltzmann distribution ``P(\mathbf{r}) \pr
 
 ### Unit-System Invariance (`nm / kJ·mol⁻¹ / ps` vs. `Å / kcal·mol⁻¹ / AKMA`)
 
-`ParticleDynamics.jl` integrates Newton's equations ``\ddot{\mathbf{r}} = \mathbf{F}/m`` directly in whatever self-consistent unit system ``(L, E, M)`` the user supplies, with **zero hidden unit conversion constants**. Given a scaling ``(s_L, s_E, s_M)`` from GROMACS units (``\text{nm}, \text{kJ}\cdot\text{mol}^{-1}, \text{u}, \text{ps}``) to AMBER/CHARMM **AKMA** units (``\text{Å}, \text{kcal}\cdot\text{mol}^{-1}, \text{u}``):
+`ParticleDynamics` integrates Newton's equations ``\ddot{\mathbf{r}} = \mathbf{F}/m`` directly in whatever self-consistent unit system ``(L, E, M)`` the user supplies, with **zero hidden unit conversion constants**. Given a scaling ``(s_L, s_E, s_M)`` from GROMACS units (``\text{nm}, \text{kJ}\cdot\text{mol}^{-1}, \text{u}, \text{ps}``) to AMBER/CHARMM **AKMA** units (``\text{Å}, \text{kcal}\cdot\text{mol}^{-1}, \text{u}``):
 
 ```math
 s_L = 10, \qquad s_E = \frac{1}{4.184}, \qquad s_M = 1 \quad\Longrightarrow\quad s_t = s_L\sqrt{\frac{s_M}{s_E}} = 10\sqrt{4.184} = 20.45482834\text{ AKMA}\cdot\text{ps}^{-1},
@@ -209,7 +223,7 @@ Evaluated on the identical equilibrated `1,699`-atom solvated `Ace–Ala–Nme` 
 | **All ``3N`` atomic forces (RMS / Max)** | ``583.006\text{ kJ}\cdot\text{mol}^{-1}\cdot\text{nm}^{-1}`` | ``13.934\text{ kcal}\cdot\text{mol}^{-1}\cdot\text{Å}^{-1}`` | **``1.79\times 10^{-15}`` / ``5.00\times 10^{-15}``** | **``1.67\times 10^{-6}`` / ``5.93\times 10^{-6}``** |
 | **`500`-step NVE traj. (`1.0 ps`, `Float64`)** | `SETTLE` + `ConstraintClusters` | Matched `dt = 0.040910 AKMA` | ``\max\vert \Delta U/U\vert  = 1.30\times 10^{-10}``, ``\max\vert \Delta T\vert  = 2.00\times 10^{-7}\text{ K}`` | ``\max\vert \Delta\phi\vert  = 1.23\times 10^{-8\circ}``, ``\max\vert \Delta\psi\vert  = 8.39\times 10^{-9\circ}`` |
 
-Every single force-field component and constrained dynamical observable agrees to machine epsilon in `Float64` (`≤ 5.0×10⁻¹⁵` single-point, `≤ 1.3×10⁻¹⁰` over `500` NVE steps) and to `< 6×10⁻⁶` in `Float32 :fixed64`, confirming strict unit-system independence across the entire `ParticleDynamics.jl` GPU biomolecular engine.
+Every single force-field component and constrained dynamical observable agrees to machine epsilon in `Float64` (`≤ 5.0×10⁻¹⁵` single-point, `≤ 1.3×10⁻¹⁰` over `500` NVE steps) and to `< 6×10⁻⁶` in `Float32 :fixed64`, confirming strict unit-system independence across the entire `ParticleDynamics` GPU biomolecular engine.
 
 ---
 

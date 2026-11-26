@@ -1,4 +1,4 @@
-# Shared pure-stdlib utilities for ParticleDynamics.jl scientific validation tutorials.
+# Shared pure-stdlib utilities for ParticleDynamics scientific validation tutorials.
 # Zero external dependencies beyond Julia stdlib (`Statistics`, `Printf`, `DelimitedFiles`).
 
 using Statistics

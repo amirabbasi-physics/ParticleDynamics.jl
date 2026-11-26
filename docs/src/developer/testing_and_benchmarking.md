@@ -1,6 +1,6 @@
 # Testing, Verification & Benchmarking
 
-This guide documents the test suite architecture, first-principles physics verification protocols, chunked `compute-sanitizer` workflows, and reproducible GPU benchmarking practices for `ParticleDynamics.jl`.
+This guide documents the test suite architecture, first-principles physics verification protocols, chunked `compute-sanitizer` workflows, and reproducible GPU benchmarking practices for `ParticleDynamics`.
 
 ---
 

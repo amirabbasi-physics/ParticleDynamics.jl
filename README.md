@@ -237,7 +237,9 @@ condensation, slit-nanopore confinement, 2D hexatic melting, AOUP MIPS & Weber e
 two-temperature demixing, Kremer–Grest entangled polymers with GSD checkpoint restarts,
 `4 fs` HMR Alanine Dipeptide Ramachandran landscapes with unit-system invariance, and
 semi-isotropic `LJPME` lipid bilayers + solvated $\alpha$-helix stability. Every tutorial
-supports a fast smoke mode (`TUTORIAL_FAST=1`) as well as full GPU production validation.
+supports a fast smoke mode (`TUTORIAL_FAST=1`) as well as full GPU production validation,
+and includes path-traced Fresnel studio snapshots and looping live-observable trajectory
+movies rendered via `tutorials/render_snapshots.py` and `tutorials/render_movies.py`.
 
 ## Documentation
 

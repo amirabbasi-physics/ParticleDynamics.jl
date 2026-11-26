@@ -25,7 +25,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-# Cohesive ParticleDynamics.jl v1.0.0 documentation palette
+# Cohesive ParticleDynamics v1.0.0 documentation palette
 NAVY = "#0F2942"
 TEAL = "#00897B"
 COBALT = "#1976D2"

@@ -1,7 +1,7 @@
 # Tutorial T14: Anisotropic Bilayer Membranes (`:semiisotropic` NPT + `LJPME`) &
 #               Solvated Protein Stability (`4 fs` HMR + GSD Restarts)
 # ==============================================================================
-# Final capstone tutorial of Part 2 of ParticleDynamics.jl v1.0.0.
+# Final capstone tutorial of Part 2 of ParticleDynamics v1.0.0.
 # 100% self-contained in GROMACS units (nm / kJ·mol⁻¹ / ps / u / e), Float32
 # with deterministic `:fixed64` cluster force accumulation and zero external
 # files or downloads.
@@ -862,7 +862,7 @@ function run_part_a!(outdir::String, fast::Bool)
         typeids=built.typeids, masses=built.masses, charges=built.charges, topology=built.topo,
     )
     forces_eq = make_bilayer_forces(0.90, skin, built.exc4; use_ljpme=true, esp_tol=esp_tol)
-    # Note: in ParticleDynamics.jl, Langevin `gamma` is the Stokes drag m_i / tau_i (units u/ps).
+    # Note: in ParticleDynamics, Langevin `gamma` is the Stokes drag m_i / tau_i (units u/ps).
     # Using gamma = 12.0 u/ps gives tau ~ 1.2 ps for CH2/O (~14-16 u) and 0.5 ps for rigid water COM!
     gamma_bilayer_eq   = 20.0
     gamma_bilayer_prod = 12.0

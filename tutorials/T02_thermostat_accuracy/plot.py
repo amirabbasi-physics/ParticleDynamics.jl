@@ -19,7 +19,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-# Palette mandated by ParticleDynamics.jl v1.0.0 tutorial style guide
+# Palette mandated by ParticleDynamics v1.0.0 tutorial style guide
 NAVY = "#0F2942"
 TEAL = "#00897B"
 COBALT = "#1976D2"

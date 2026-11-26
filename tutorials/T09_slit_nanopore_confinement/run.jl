@@ -10,7 +10,7 @@
 #   - Snook & van Megen (1980), J. Chem. Phys. 72, 2907–2913
 #   - Magda, Tirrell & Davis (1985), J. Chem. Phys. 83, 1888–1901
 #
-# Showcases ParticleDynamics.jl v1.0.0 APIs:
+# Showcases ParticleDynamics v1.0.0 APIs:
 #   1. Zero-sync GPU-capturable `:additive` AbstractExternalPotential
 #      (9–3 Steele slit-pore wall with provides_virial=true, 0 host callbacks/step)
 #   2. Explicit atomistic crystalline FCC(100) walls via FreezeGroup(mode=:hold)

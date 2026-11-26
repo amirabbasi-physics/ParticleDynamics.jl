@@ -1,6 +1,6 @@
 # Tutorial T01: Equation of State & Transport of the Lennard-Jones Fluid
 # ======================================================================
-# Showcases the ParticleDynamics.jl v1.0.0 high-level Workflow API:
+# Showcases the ParticleDynamics v1.0.0 high-level Workflow API:
 #   - `ParticleSystem`, `LennardJones` (`vdw_modifier=:none` vs `:potential_shift`)
 #   - `:ell` fused `VelocityVerlet()` NVE + `CSVR()` equilibration + `step_many!`
 #   - `ThermodynamicObservable`, `VirialObservable`, `PressureObservable`

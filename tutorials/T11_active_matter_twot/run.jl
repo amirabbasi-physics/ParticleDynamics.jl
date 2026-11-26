@@ -1,7 +1,7 @@
 # Tutorial T11: Active Matter & Nonequilibrium Phase Separation:
 #               AOUPs & Two-Temperature Binary Mixtures
 # ==============================================================================
-# Showcases the ParticleDynamics.jl v1.0.0 active-matter & multi-bath stack:
+# Showcases the ParticleDynamics v1.0.0 active-matter & multi-bath stack:
 #   Part A — Active Ornstein–Uhlenbeck Particles (AOUPs):
 #     - `ActiveOrnsteinUhlenbeck` with `EulerHeun()` in 2D `PeriodicBox`
 #     - Multi-mode `OUSpectrum(taus, scales)` & thermal `Brownian` + AOUP coupling

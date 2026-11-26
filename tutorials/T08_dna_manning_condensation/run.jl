@@ -11,7 +11,7 @@
 #      ("Fraction of Condensed Counterions around a Charged Rod: Comparison of
 #       Poisson-Boltzmann Theory and Computer Simulations")
 #
-# Showcases ParticleDynamics.jl v1.0.0 APIs:
+# Showcases ParticleDynamics v1.0.0 APIs:
 #   - High-charge periodic DNA-like rod along z pinned with `FreezeGroup(:hold)`
 #   - `WCA` excluded volume via multi-type `PairTable` (zero rod-rod WCA work)
 #   - `ClusterPairList(force_accumulation=:fixed64)` in Float32 (bitwise-

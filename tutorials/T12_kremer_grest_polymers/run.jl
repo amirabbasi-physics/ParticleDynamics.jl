@@ -1,7 +1,7 @@
 #!/usr/bin/env julia
 # Tutorial T12: Entangled Polymer Melts — Rouse-to-Reptation Crossover & Checkpoint Restarts
 # ==============================================================================
-# Showcases the ParticleDynamics.jl v1.0.0 Polymer & Restart Workflow API:
+# Showcases the ParticleDynamics v1.0.0 Polymer & Restart Workflow API:
 #   - Canonical Kremer-Grest melt via Workflow API:
 #       `WCA(epsilon=1.0, sigma=1.0, exclude_bonded_pairs=false)` +
 #       `FENEBondForce(k=30.0, R0=1.5)` + `BAOABFast()` / `Langevin(gamma=0.5, kT=1.0)`

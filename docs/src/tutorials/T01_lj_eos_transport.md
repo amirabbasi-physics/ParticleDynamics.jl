@@ -1,9 +1,15 @@
 # Tutorial T01: Equation of State & Transport of the Lennard-Jones Fluid
 
-This tutorial validates the `ParticleDynamics.jl v1.0.0` high-level `Workflow` API and fused `:ell` microcanonical (`VelocityVerlet()` NVE) GPU engine against two classic benchmarks of liquid-state statistical mechanics:
+This tutorial validates the `ParticleDynamics v1.0.0` high-level `Workflow` API and fused `:ell` microcanonical (`VelocityVerlet()` NVE) GPU engine against two classic benchmarks of liquid-state statistical mechanics:
 
 1. **Thermodynamics (Equation of State):** Exact reproduction of the 33-parameter Modified Benedict–Webb–Rubin (MBWR) equation of state of **Johnson, Zollweg & Gubbins (1993)** across dense liquid states using `vdw_modifier=:none` with analytical long-range dispersion tail corrections, contrasted directly against truncated-and-shifted interactions (`vdw_modifier=:potential_shift`).
 2. **Transport (Self-Diffusion):** Independent determination of the self-diffusion coefficient ``D^*`` in microcanonical NVE production via **both** the Einstein mean-squared displacement slope (`MSDObservable`) and the Green–Kubo velocity autocorrelation integral (`VACFObservable`), proving Einstein/Green–Kubo equivalence (`< 5%`) and reproducing **Meier, Laesecke & Kabelac (2004)** after accounting for the **Yeh & Hummer (2004)** periodic hydrodynamic finite-size shift.
+
+## Trajectory Visualization
+
+![Studio Fresnel snapshot of the dense 3D Lennard-Jones liquid and its first coordination shell](../assets/tutorials/t01_snapshot.png)
+
+*Path-traced Fresnel studio snapshot (`tutorials/render_snapshots.py --targets T01`) of the dense 3D Lennard-Jones liquid (``\rho^* = 0.80, T^* = 0.90``) highlighting a central tagged atom and its first coordination shell inside the periodic simulation cell.*
 
 ## What You Will Learn
 

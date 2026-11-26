@@ -1,7 +1,7 @@
 # Tutorial T04: Rigid Water Benchmark — SPC/E vs TIP3P Bulk Structure,
 #               Thermodynamics & Dielectric Constant
 # ======================================================================
-# Showcases the ParticleDynamics.jl v1.0.0 high-level biomolecular/aqueous
+# Showcases the ParticleDynamics v1.0.0 high-level biomolecular/aqueous
 # Workflow stack in GROMACS units (nm / kJ·mol⁻¹ / u / ps / e), Float32
 # with deterministic fixed-point force accumulation:
 #   - `ClusterPairList(force_accumulation=:fixed64)` + `PairTable`

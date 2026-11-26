@@ -1,11 +1,25 @@
 # Tutorial T04: Rigid Water Benchmark — SPC/E vs TIP3P Bulk Structure, Thermodynamics & Dielectric Constant
 
-This tutorial validates the `ParticleDynamics.jl v1.0.0` high-level biomolecular and aqueous `Workflow` stack in **GROMACS units** (``\text{nm} / \text{kJ}\cdot\text{mol}^{-1} / \text{u} / \text{ps} / e``) in `Float32` with deterministic fixed-point force accumulation (`force_accumulation=:fixed64`) against the landmark rigid-water benchmarks of **Berendsen, Grigera & Straatsma (1987)**, **Jorgensen et al. (1983)**, and **Vega & Abascal (2011)**:
+This tutorial validates the `ParticleDynamics v1.0.0` high-level biomolecular and aqueous `Workflow` stack in **GROMACS units** (``\text{nm} / \text{kJ}\cdot\text{mol}^{-1} / \text{u} / \text{ps} / e``) in `Float32` with deterministic fixed-point force accumulation (`force_accumulation=:fixed64`) against the landmark rigid-water benchmarks of **Berendsen, Grigera & Straatsma (1987)**, **Jorgensen et al. (1983)**, and **Vega & Abascal (2011)**:
 
 1. **Thermodynamics & GPU Barostat Parity:** Isobaric–isothermal (`NPT`, ``T = 298.15\text{ K}``, ``P = 1\text{ bar}``, ``\Delta t = 2\text{ fs}``) comparison of **SPC/E** and **TIP3P** bulk density ``\rho``, configurational energy ``U_{\text{pot}}/N_{\text{mol}}``, and enthalpy of vaporization ``\Delta H_{\text{vap}}`` across **both** GPU-resident barostats — [`StochasticCellRescaling`](@ref) (`DeviceCRescale`) and [`MonteCarloBarostat`](@ref) (`DeviceMonteCarloBarostat`, `scale=:molecules`) — demonstrating **`< 0.02%` density parity** and **`< 0.06%` energy parity** once the Lennard-Jones cutoff is made continuous via `vdw_modifier=:potential_shift`.
 2. **Volume Fluctuations (Isothermal Compressibility):** Accurate reproduction of water's isothermal compressibility ``\kappa_T = \langle \Delta V^2 \rangle / (k_B T \langle V \rangle)`` from NPT volume fluctuations across both barostats, capturing SPC/E's near-experimental stiffness (``\approx 46\times 10^{-6}\text{ bar}^{-1}``) versus TIP3P's softer, over-compressible liquid (``\approx 57\times 10^{-6}\text{ bar}^{-1}``).
 3. **Static Dielectric Constant & Kirkwood ``g_K``:** Total box dipole moment fluctuations under tin-foil Ewald boundaries over `1.28 ns`, reproducing the classic **Vega & Abascal (2011)** inversion where TIP3P strongly overestimates the dielectric constant (``\varepsilon_0 \approx 94``) while SPC/E sits slightly below experiment (``\varepsilon_0 \approx 66\text{–}71`` vs experimental ``78.4``).
 4. **Tetrahedral Structure & Exact Rigid Geometry:** Oxygen–oxygen radial distribution function ``g_{\text{OO}}(r)`` contrasting SPC/E's sharp first hydration shell and distinct tetrahedral second peak at ``r_2 \approx 0.45\text{ nm}`` against TIP3P's notoriously washed-out second shell, alongside exact GPU `SETTLE`/`RATTLE` (`settle_mode=:df64`) rigid bond preservation (``\max|\Delta r_{\text{OH}}|, \max|\Delta r_{\text{HH}}| < 3 \times 10^{-7}\text{ nm}``, zero NaNs across ``1.76\times 10^6`` production steps).
+
+## Trajectory Visualization
+
+```@raw html
+<figure class="pd-media-card">
+  <video autoplay loop muted playsinline controls preload="metadata">
+    <source src="../assets/tutorials/t04_movie.mp4" type="video/mp4">
+    <source src="../../assets/tutorials/t04_movie.mp4" type="video/mp4">
+  </video>
+  <figcaption><strong>Live Fresnel Studio Dashboard (T04):</strong> Rigid SPC/E liquid water (512 H₂O, 298.15 K, 1 bar NPT) rendered with tetrahedral hydrogen-bond cylinders alongside the production density ρ(t) and kinetic temperature T(t) convergence (<code>tutorials/render_movies.py --targets T04</code>).</figcaption>
+</figure>
+```
+
+![Studio Fresnel snapshot of the rigid SPC/E water hydrogen-bond network](../assets/tutorials/t04_snapshot.png)
 
 ## What You Will Learn
 

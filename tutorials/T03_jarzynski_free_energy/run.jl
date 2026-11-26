@@ -1,7 +1,7 @@
 #!/usr/bin/env julia
 # Tutorial T03: Nonequilibrium Work & Free Energy Reconstruction via the Jarzynski Equality
 #
-# Showcases ParticleDynamics.jl v1.0.0:
+# Showcases ParticleDynamics v1.0.0:
 # - Custom native-Julia GPU-capturable AbstractExternalPotential
 #   (`external_force_mode = :replace`, `is_device_capturable = true`,
 #   `needs_neighbor_list = false`, `enqueue_external_forces!`, `external_energy`,

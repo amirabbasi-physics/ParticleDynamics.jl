@@ -4,7 +4,7 @@
 
 Concentrated aqueous electrolytes are a stringent test of both nonbonded force-field balance and multi-species GPU molecular dynamics. Older biomolecular monovalent ion parameters routinely suffered from catastrophic **artificial salt crystallization** at ``3\text{–}5\,\text{M}``—well below the experimental NaCl solubility limit (``6.15\,\text{m}`` at ``298.15\,\text{K}``). **Joung & Cheatham (2008, 2009)** resolved this by jointly optimizing water-model-specific alkali-halide Lennard-Jones parameters against hydration free energies, crystal lattice energies, and lattice constants, recovering accurate hydration shells, realistic solution densities across ``0\text{–}5\,\text{m}``, and stable homogeneous brines without spurious precipitation.
 
-This tutorial reproduces the **Joung & Cheatham (2008, 2009)** aqueous NaCl concentration sweep in SPC/E water across four molalities (``0\,\text{m}``, ``1.0\,\text{m}``, ``3.0\,\text{m}``, and ``5.0\,\text{m}`` at ``298.15\,\text{K}`` and ``1\,\text{bar}``) while showcasing six core `ParticleDynamics.jl v1.0.0` capabilities on the GPU:
+This tutorial reproduces the **Joung & Cheatham (2008, 2009)** aqueous NaCl concentration sweep in SPC/E water across four molalities (``0\,\text{m}``, ``1.0\,\text{m}``, ``3.0\,\text{m}``, and ``5.0\,\text{m}`` at ``298.15\,\text{K}`` and ``1\,\text{bar}``) while showcasing six core `ParticleDynamics v1.0.0` capabilities on the GPU:
 
 1. **Multi-type [`PairTable`](@ref) with automatic Lorentz–Berthelot mixing and active LJ type compaction:** Declaring 4 atom types (`:OW`, `:HW`, `:Na`, `:Cl`) with per-type ``(\sigma, \varepsilon)`` vectors automatically forms exact arithmetic/geometric pair matrices and compacts zero-LJ hydrogens (`:HW`, ``\varepsilon_{\mathrm{HW}} = 0``) out of the GPU pair kernel (`4 types -> 3 active LJ types`).
 2. **Bitwise-reproducible [`ClusterPairList`](@ref) (`force_accumulation=:fixed64`):** 8×8 tile Newton-3 traversal in `Float32` with 64-bit fixed-point associative slot force accumulation (`2⁻³⁰` resolution).
@@ -12,6 +12,20 @@ This tutorial reproduces the **Joung & Cheatham (2008, 2009)** aqueous NaCl conc
 4. **Double-float [`RigidWaterConstraint`](@ref) (`settle_mode=:df64`):** Exact analytic `SETTLE` / `RATTLE` rigid SPC/E water geometry at ``\Delta t = 2\,\text{fs}`` (`max|Δr| <= 1.5e-7 nm` in `Float32`).
 5. **GPU-resident [`StochasticCellRescaling`](@ref) (`DeviceCRescale`):** Zero-sync NPT density equilibration with exact molecular virials and rigid water COM volume scaling (`> 8,600 steps/s`, `~1,500 ns/day` on a single RTX A5000).
 6. **Per-species [`TypeSelection`](@ref) [`MSDObservable`](@ref) + [`GSDWriter`](@ref) (`write_unwrapped=true`):** Simultaneous on-the-fly GPU self-diffusion for `OW`, `Na+`, and `Cl-` cross-checked against unwrapped GSD trajectories for multi-origin diffusion, partial RDFs, Nernst–Einstein conductivity ``\sigma_{\mathrm{NE}}``, and collective Einstein–Helfand conductivity ``\sigma_{\mathrm{EH}}``.
+
+## Trajectory Visualization
+
+```@raw html
+<figure class="pd-media-card">
+  <video autoplay loop muted playsinline controls preload="metadata">
+    <source src="../assets/tutorials/t07_movie.mp4" type="video/mp4">
+    <source src="../../assets/tutorials/t07_movie.mp4" type="video/mp4">
+  </video>
+  <figcaption><strong>Live Fresnel Studio Dashboard (T07):</strong> Concentrated 5 m aqueous Joung–Cheatham NaCl brine (3,180 atoms, amber Na⁺, emerald Cl⁻, highlighted first hydration shells) with live ion–oxygen RDFs g(r) and per-species ionic MSDs confirming D(Cl⁻) &gt; D(Na⁺) and zero salt precipitation (<code>tutorials/render_movies.py --targets T07</code>).</figcaption>
+</figure>
+```
+
+![Studio Fresnel snapshot of 5 m aqueous NaCl brine with hydration shells](../assets/tutorials/t07_snapshot.png)
 
 ---
 
@@ -75,7 +89,7 @@ with all `:HW` Lennard-Jones interactions identically zero. Nonbonded short-rang
 
 ---
 
-## 2. `ParticleDynamics.jl v1.0.0` Workflow API Walkthrough
+## 2. `ParticleDynamics v1.0.0` Workflow API Walkthrough
 
 ### Multi-Type `PairTable`, `ClusterPairList(:fixed64)`, and `ESP(continuity=:c2)`
 

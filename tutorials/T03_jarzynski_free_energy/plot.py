@@ -17,7 +17,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 
-# Shared ParticleDynamics.jl v1.0.0 tutorial palette
+# Shared ParticleDynamics v1.0.0 tutorial palette
 NAVY = "#0F2942"
 TEAL = "#00897B"
 COBALT = "#1976D2"

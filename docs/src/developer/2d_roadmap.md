@@ -1,6 +1,6 @@
 # 2D Systems: Current Support & Feature Parity Roadmap
 
-`ParticleDynamics.jl` has first-class GPU support for 2D periodic systems across soft matter, active matter, polymers, and custom potentials. Because several high-density biomolecular subsystems (`ClusterPairs`, 3D `Electrostatics`, holonomic constraints, and NPT barostats) were engineered for 3D first, this page records **exact 2D capabilities in `v1.0.0`** alongside the **tracked 2D feature parity roadmap** and concrete codebase touchpoints so nothing is lost.
+`ParticleDynamics` has first-class GPU support for 2D periodic systems across soft matter, active matter, polymers, and custom potentials. Because several high-density biomolecular subsystems (`ClusterPairs`, 3D `Electrostatics`, holonomic constraints, and NPT barostats) were engineered for 3D first, this page records **exact 2D capabilities in `v1.0.0`** alongside the **tracked 2D feature parity roadmap** and concrete codebase touchpoints so nothing is lost.
 
 ---
 

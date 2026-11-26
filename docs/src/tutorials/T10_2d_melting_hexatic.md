@@ -7,12 +7,26 @@ Unlike three-dimensional solids—which melt in a single first-order transition 
 1. **Continuous Solid ``\to`` Hexatic Transition (KTHNY dislocation unbinding):** Bound dislocation pairs unbind into free dislocations, converting quasi-long-range positional order (``g_{\mathbf{G}}(r) \sim r^{-\eta_G}`` with ``\eta_G \le 1/3``) into exponentially decaying translational correlations while preserving slow six-fold bond-orientational order.
 2. **First-Order Hexatic ``\to`` Liquid Transition (Mayer–Wood coexistence loop):** Across a narrow coexistence window, the 2D equation of state ``P^*(\rho^*)`` exhibits a non-monotonic **Mayer–Wood pressure loop** (``\partial P^*/\partial \rho^* < 0`` in a finite periodic box due to liquid–hexatic interfacial tension) before relaxing to the isotropic liquid (``g_6(r) \sim e^{-r/\xi_6}``, ``|\Psi_6| \ll 0.1``).
 
-This tutorial exercises the complete **2D GPU simulation stack** of `ParticleDynamics.jl v1.0.0`:
+This tutorial exercises the complete **2D GPU simulation stack** of `ParticleDynamics v1.0.0`:
 
 1. **Zero-strain 2D periodic geometry (`PeriodicBox((Lx, Ly))` / `Box2`)** and both 2D initializers: `InitGenerators.hex_sites_in_box_2d` (exact commensurate ``64 \times 64`` triangular lattice with aspect ratio ``L_x : L_y = 2 : \sqrt{3}``) and `InitGenerators.hex_random_2d` (isotropic liquid initialization).
 2. **Built-in 2D `WCA` on `:ell` `CellList`** paired with a **custom GPU-isbits 2D `AbstractPairPotential` (`InversePower12Potential`)** implementing Kapfer & Krauth's (2015) shifted ``r^{-12}`` soft-disk potential (`pair_cutoff` + `@inline pair_eval`, attached via `attach_pair_potential!`, verified to ``4 \times 10^{-15}`` force parity against a direct ``O(N^2)`` host reference).
 3. **Full 2D canonical & diagnostic workflow:** `BAOABFast()` local canonical Langevin sampling (preventing latent-heat gradients across coexisting domains), `CSVR()` + `VelocityVerlet()` cross-check in `Float64`, exact 2D `VirialObservable` vs. `PressureObservable` parity (``P_{2\mathrm{D}} = (2K + W)/(2A)``), and `CollisionObservable` tracking repulsive contact-entry rates across the melting window.
 4. **End-to-end 2D `GSDWriter` ``\to`` `read_gsd_frame!` trajectory round-trip**, analyzed with exact ``O(N)`` periodic **2D Voronoi tessellation** (verifying Euler's identity ``\langle z \rangle \equiv 6.000000`` on every frame) for ``\psi_6(\mathbf{r}_j)``, ``g_6(r)``, Bragg positional order ``g_{\mathbf{G}}(r)``, topological defect fraction ``f_{\mathrm{def}}``, and real-space phase-angle maps.
+
+## Trajectory Visualization
+
+```@raw html
+<figure class="pd-media-card">
+  <video autoplay loop muted playsinline controls preload="metadata">
+    <source src="../assets/tutorials/t10_movie.mp4" type="video/mp4">
+    <source src="../../assets/tutorials/t10_movie.mp4" type="video/mp4">
+  </video>
+  <figcaption><strong>Live Fresnel Studio Dashboard (T10):</strong> 2D WCA melting coexistence (N = 4,096 disks colored by local six-fold bond-orientational angle arg(ψ₆)) paired with the Mayer–Wood pressure coexistence loop P*(ρ*) and global hexatic order |Ψ₆(t)| (<code>tutorials/render_movies.py --targets T10</code>).</figcaption>
+</figure>
+```
+
+![Studio Fresnel snapshot of 2D melting across liquid, coexistence, hexatic, and solid phases](../assets/tutorials/t10_snapshot.png)
 
 ---
 
@@ -63,7 +77,7 @@ With ``n_x = n_y = 64`` (``N = 4{,}096``, aspect ratio ``L_x / L_y = 2/\sqrt{3} 
 
 ---
 
-## 2. `ParticleDynamics.jl v1.0.0` 2D API Walkthrough
+## 2. `ParticleDynamics v1.0.0` 2D API Walkthrough
 
 ### Commensurate 2D Crystal Construction & Full Workflow Stack
 
@@ -207,7 +221,7 @@ Production parameters: ``N = 4{,}096`` (``64 \times 64`` zero-strain commensurat
 
 ### Benchmark Checks vs. Literature & API Parity
 
-| Validation Metric | Measured (`ParticleDynamics.jl v1.0.0`) | Target / Literature Reference | Status |
+| Validation Metric | Measured (`ParticleDynamics v1.0.0`) | Target / Literature Reference | Status |
 |---|---|---|---|
 | 2D Clausius virial identity ``\max\lvert P_{\mathrm{obs}} - (2K+W)/(2A)\rvert`` | ``1.09 \times 10^{-6}`` | ``\le 10^{-4}`` (exact 2D virial) | PASS |
 | Canonical temperature accuracy ``\max\lvert T^* - 1.0\rvert`` | ``0.0036`` | ``\le 0.015`` (`BAOABFast`, ``\Delta t = 0.004``) | PASS |

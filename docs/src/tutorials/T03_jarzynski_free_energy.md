@@ -1,9 +1,15 @@
 # Tutorial T03: Nonequilibrium Work & Free Energy Reconstruction via the Jarzynski Equality
 
-This tutorial demonstrates how to implement a **custom, native-Julia, CUDA-graph-capturable** `AbstractExternalPotential` in `ParticleDynamics.jl v1.0.0`, combine it with `BAOAB` Langevin dynamics and on-the-fly work/heat tracking (`ExternalPotentialForce`, `BathExchangeObservable`), and exploit massive GPU ensemble parallelization to quantitatively reproduce two landmarks of nonequilibrium statistical mechanics:
+This tutorial demonstrates how to implement a **custom, native-Julia, CUDA-graph-capturable** `AbstractExternalPotential` in `ParticleDynamics v1.0.0`, combine it with `BAOAB` Langevin dynamics and on-the-fly work/heat tracking (`ExternalPotentialForce`, `BathExchangeObservable`), and exploit massive GPU ensemble parallelization to quantitatively reproduce two landmarks of nonequilibrium statistical mechanics:
 
 1. **Jarzynski (1997)** — *Nonequilibrium Equality for Free Energy Differences*, *Phys. Rev. Lett.* **78**, 2690–2693: extracting an equilibrium Helmholtz free energy difference ``\Delta F`` to ``< 0.05\,k_B T`` from irreversible finite-time pulling across an asymmetric double-well barrier, even when the mean work ``\langle W \rangle`` reverses sign and the 2nd-order cumulant approximation breaks down due to non-Gaussian barrier-crossing tails.
 2. **Hummer & Szabo (2001)** — *Free Energy Reconstruction from Nonequilibrium Single-Molecule Pulling Experiments*, *Proc. Natl. Acad. Sci. USA* **98**, 3658–3661: reconstructing the full underlying equilibrium potential of mean force ``G_0(x)`` across both wells and the entire barrier peak to ``< 0.15\,k_B T`` directly from irreversible pulling trajectories.
+
+## Trajectory Visualization
+
+![Studio Fresnel snapshot of GPU-parallel optical-trap pulling across the asymmetric double-well landscape](../assets/tutorials/t03_snapshot.png)
+
+*Path-traced Fresnel studio snapshot (`tutorials/render_snapshots.py --targets T03`) illustrating the asymmetric double-well potential ``U_0(x)`` and parallel ensembles of colloidal particles pulled across the ``2.85\,k_B T`` barrier by the translating harmonic optical trap ``u_{\text{trap}}(x, \lambda(t))``.*
 
 ---
 
@@ -37,7 +43,7 @@ Each trajectory starts in canonical equilibrium at ``\lambda = \lambda_0`` and e
 \delta W_n = \frac{1}{2}\left[\frac{\partial V}{\partial \lambda}(x_{n-1}, \lambda_{n-1}) + \frac{\partial V}{\partial \lambda}(x_n, \lambda_n)\right](\lambda_n - \lambda_{n-1}) = -k_{\text{trap}}\left(\frac{x_{n-1} + x_n}{2} - \frac{\lambda_{n-1} + \lambda_n}{2}\right)(\lambda_n - \lambda_{n-1}).
 ```
 
-With `BAOAB(track_thermo=true)`, `ParticleDynamics.jl` simultaneously accumulates the per-particle heat rate `st.dq[i]` absorbed from the thermal bath during each Ornstein–Uhlenbeck `O`-step, so ``Q_{\text{sys},i} = \text{st.dq}[i]\,\Delta t`` (and the workflow `BathExchangeObservable` reports the heat dissipated into the bath, ``Q_{\text{bath}} = -\sum_i Q_{\text{sys},i}``). Every individual trajectory and the ensemble average obey the **1st Law of Stochastic Thermodynamics**:
+With `BAOAB(track_thermo=true)`, `ParticleDynamics` simultaneously accumulates the per-particle heat rate `st.dq[i]` absorbed from the thermal bath during each Ornstein–Uhlenbeck `O`-step, so ``Q_{\text{sys},i} = \text{st.dq}[i]\,\Delta t`` (and the workflow `BathExchangeObservable` reports the heat dissipated into the bath, ``Q_{\text{bath}} = -\sum_i Q_{\text{sys},i}``). Every individual trajectory and the ensemble average obey the **1st Law of Stochastic Thermodynamics**:
 
 ```math
 \Delta E_i = E_i(\tau) - E_i(0) = W_i + Q_{\text{sys},i}, \qquad \langle \Delta E \rangle = \langle W \rangle - \langle Q_{\text{bath}} \rangle.
@@ -69,7 +75,7 @@ Notice that the normalization factor ``\langle e^{-\beta W(t_m)} \rangle = e^{-\
 
 ---
 
-## 2. `ParticleDynamics.jl v1.0.0` API Walkthrough
+## 2. `ParticleDynamics v1.0.0` API Walkthrough
 
 ### Massive Single-Simulation Ensemble Parallelization
 

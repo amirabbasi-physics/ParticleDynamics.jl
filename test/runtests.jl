@@ -21,7 +21,7 @@ include("test_periodic_displacement_math.jl")
 include("utils.jl")
 using .TestUtils
 
-@testset "ParticleDynamics.jl (GPU)" begin
+@testset "ParticleDynamics (GPU)" begin
     if !gpu_required()
         @testset "CUDA unavailable" begin
             @test_skip false

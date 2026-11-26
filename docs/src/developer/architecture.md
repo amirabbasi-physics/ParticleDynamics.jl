@@ -1,6 +1,6 @@
 # System Architecture
 
-This guide documents the internal architecture of `ParticleDynamics.jl` (`v1.0.0`): the strictly acyclic module graph, the 6-layer `DeviceEngine` CUDA-graph runtime, the `ClusterPairs` direct-space tile engine, the `Electrostatics` mesh/FFT subsystem, and the exact feature-composition truth table enforced at runtime.
+This guide documents the internal architecture of `ParticleDynamics` (`v1.0.0`): the strictly acyclic module graph, the 6-layer `DeviceEngine` CUDA-graph runtime, the `ClusterPairs` direct-space tile engine, the `Electrostatics` mesh/FFT subsystem, and the exact feature-composition truth table enforced at runtime.
 
 ---
 
@@ -101,7 +101,7 @@ flowchart TD
 
 ## 2. Six-Layer `DeviceEngine` Architecture
 
-`DeviceEngine` (`src/DeviceEngine.jl`) is the single execution runtime for every `step!`, `step_graph!`, `step_many!`, and configuration evaluation in `ParticleDynamics.jl` (there is no staged fallback engine). Its internal files form a strict 6-layer acyclic include hierarchy:
+`DeviceEngine` (`src/DeviceEngine.jl`) is the single execution runtime for every `step!`, `step_graph!`, `step_many!`, and configuration evaluation in `ParticleDynamics` (there is no staged fallback engine). Its internal files form a strict 6-layer acyclic include hierarchy:
 
 ```mermaid
 flowchart TD

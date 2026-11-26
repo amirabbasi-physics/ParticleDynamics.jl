@@ -26,7 +26,7 @@ from matplotlib.cm import ScalarMappable
 from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 import numpy as np
 
-# Cohesive palette shared across the ParticleDynamics.jl v1.0.0 tutorial curriculum
+# Cohesive palette shared across the ParticleDynamics v1.0.0 tutorial curriculum
 NAVY = "#0F2942"
 TEAL = "#00897B"
 COBALT = "#1976D2"
