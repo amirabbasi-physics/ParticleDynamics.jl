@@ -17,7 +17,6 @@ This tutorial quantitatively reproduces the classic confined Lennard-Jones (LJ) 
 <figure class="pd-media-card">
   <video autoplay loop muted playsinline controls preload="metadata">
     <source src="../assets/tutorials/t09_movie.mp4" type="video/mp4">
-    <source src="../../assets/tutorials/t09_movie.mp4" type="video/mp4">
   </video>
   <figcaption><strong>Live Fresnel Studio Dashboard (T09):</strong> Dense Lennard-Jones fluid confined inside a frozen atomistic FCC(100) crystalline slit nanopore (H = 5.0 σ) alongside the oscillatory solvation density profile ρ*(z) (period 0.92 σ) and live mechanical wall normal pressure P_zz(t) (<code>tutorials/render_movies.py --targets T09</code>).</figcaption>
 </figure>
@@ -138,7 +137,7 @@ forces = Force[
 
 Because wall–wall forces are identically zero while fluid–wall forces remain active, summing `forces[:, 3]` over the top and bottom frozen wall groups directly returns the mechanical normal pressure ``P_{zz}^{\text{atomistic}} = (F_{z,\text{top}} - F_{z,\text{bot}}) / (2A)``.
 
-### Selective `FIRE` Minimization & Two-Stage `BAOAB` ``\to`` `CSVR` Workflow
+### Selective `FIRE` Minimization & Two-Stage `BAOAB` → `CSVR` Workflow
 
 Each slit simulation runs three clean stages on the same `Simulation` object:
 

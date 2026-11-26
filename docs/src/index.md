@@ -1,101 +1,195 @@
-# ParticleDynamics
-
 ```@raw html
-<div class="pd-hero">
-<p class="pd-eyebrow">MOLECULAR DYNAMICS · SOFT MATTER · ACTIVE PARTICLES · GPU MLIPS</p>
-<p class="pd-headline">Small particles.<br>Rich dynamics.</p>
-<p class="pd-intro">Explore fluids, polymers, charged biomolecules, active matter, and
-machine-learned potentials with GPU-resident particle simulations in Julia. Define the
-physics, choose what to measure, and follow your system from its initial configuration to
-a trajectory you can analyse.</p>
-</div>
-<div class="pd-paths">
+---
+layout: home
+
+hero:
+  name: "ParticleDynamics"
+  text: "GPU-Native Molecular Dynamics in Pure Julia"
+  tagline: "Fast, accurate, CUDA-graph-batched simulations — from simple fluids and active matter to lipid bilayers with LJPME, 4 fs HMR proteins, and GPU machine-learned potentials."
+  image:
+    src: /logo.png
+    alt: ParticleDynamics logo
+  actions:
+    - theme: brand
+      text: Get Started →
+      link: /quickstart
+    - theme: alt
+      text: 14 Validation Tutorials
+      link: /tutorials/
+    - theme: alt
+      text: API Reference
+      link: /reference/workflow_api
+
+features:
+  - icon: ⚡
+    title: CUDA-Graph GPU Runtime
+    details: Device-resident execution with automatic K-step graph batching, deterministic :fixed64 force accumulation, and 0 B PTX register spills across hot kernels.
+    link: /developer/architecture
+  - icon: 🧲
+    title: Dual-Mesh C²-ESP & LJPME
+    details: Smooth prolate Ewald electrostatics and 1/r⁶ lattice dispersion sharing one CompactFFT mesh — eliminating truncated-LJ artifacts on membranes and interfaces.
+    link: /manual/electrostatics
+  - icon: 🧬
+    title: Biomolecular Force Fields & 4 fs HMR
+    details: Full typed bonded stack, 1–4 scaling, closed-form :df64 SETTLE water, analytical X–Hₙ ConstraintClusters, and GPU-resident isotropic & semiisotropic NPT barostats.
+    link: /manual/bonded_minimization_npt
+  - icon: 🤖
+    title: Native GPU MLIPs & Custom Potentials
+    details: CUDA-graph-capturable AbstractExternalPotential (MACE, Orb, additive fields) and GPU-isbits AbstractPairPotential extensions via pure Julia multiple dispatch.
+    link: /manual/forces
+  - icon: 🌊
+    title: Soft Matter, Active & 2D/3D Physics
+    details: First-class 2D and 3D periodic systems covering Kremer–Grest polymers, AOUP active matter, two-temperature mixtures, confined nanopores, and polyelectrolytes.
+    link: /tutorials/T11_active_matter_twot
+  - icon: 🔬
+    title: 14 Literature-Validated Tutorials
+    details: Self-contained GPU validation suite reproducing classic benchmarks with block-averaged error bars, 28 figures, 14 studio Fresnel snapshots, and 10 live dashboard movies.
+    link: /tutorials/
+---
 ```
 
-- **[Run your first simulation →](quickstart.md)**
-  Build a small fluid and save its temperature, energy and trajectory.
-- **[Explore the examples →](examples.md)**
-  Start from a working script for molecular, Brownian, polymer or active dynamics.
-- **[Browse the API reference →](reference/workflow_api.md)**
-  Look up the full exported workflow, `SimulationCore`, potential, electrostatics and I/O APIs.
-
 ```@raw html
+<div class="pd-home-shell vp-doc">
+
+  <div class="pd-section-header" style="margin-top: 1.4rem;">
+    <div>
+      <div class="pd-section-eyebrow">Verified v1.0.0 Performance &amp; Accuracy · NVIDIA RTX 3090</div>
+      <h2>Engine Benchmarks</h2>
+    </div>
+    <a class="pd-home-link" href="./developer/testing_and_benchmarking">Verification &amp; Benchmarks →</a>
+  </div>
+
+  <div class="pd-stats-grid">
+    <div class="pd-stat-card">
+      <div class="pd-stat-value">1.1–1.5×</div>
+      <div class="pd-stat-label">Faster than OpenMM + cuPotential</div>
+      <div class="pd-stat-sub">15/15 clean sweep across 24k–100k-atom biomolecular &amp; water NPT with LJPME (1.21× on 92k ApoA1).</div>
+    </div>
+    <div class="pd-stat-card is-teal">
+      <div class="pd-stat-value">1.4–2.1×</div>
+      <div class="pd-stat-label">Faster than GROMACS 2026.2 GPU</div>
+      <div class="pd-stat-sub">12/12 clean sweep on pure LJ fluids, 30k rigid SPC/E water, and 5 M NaCl aqueous electrolytes.</div>
+    </div>
+    <div class="pd-stat-card">
+      <div class="pd-stat-value">#1 (6 / 6)</div>
+      <div class="pd-stat-label">Single-Frame Force Accuracy</div>
+      <div class="pd-stat-sub">Lower RMS force error vs. exact 128³ Float64 Ewald reference than both OpenMM and GROMACS on every system.</div>
+    </div>
+    <div class="pd-stat-card is-teal">
+      <div class="pd-stat-value">4,535 ns/d</div>
+      <div class="pd-stat-label">4 fs HMR Explicit-Solvent MD</div>
+      <div class="pd-stat-sub">Analytical :df64 SETTLE + X–Hₙ ConstraintClusters with sub-3×10⁻⁷ nm constraint accuracy &amp; bitwise GSD restarts.</div>
+    </div>
+  </div>
+
+  <div class="pd-section-header">
+    <div>
+      <div class="pd-section-eyebrow">Path-Traced GPU Trajectories · Live Validation Dashboards</div>
+      <h2>Fresnel Studio Showcase</h2>
+    </div>
+    <a class="pd-home-link" href="./tutorials/">Explore all 14 tutorials &amp; 10 movies →</a>
+  </div>
+
+  <div class="pd-gallery">
+    <div class="pd-gallery-item">
+      <video autoplay loop muted playsinline controls preload="metadata">
+        <source src="./assets/tutorials/t14_movie.mp4" type="video/mp4">
+      </video>
+      <div class="pd-gallery-meta">
+        <a href="./tutorials/T14_bilayer_protein_npt">T14: Lipid Bilayer LJPME &amp; 4 fs α-Helix</a>
+        <span class="pd-badge-movie">Movie</span><br>
+        Semiisotropic LJPME DMPC bilayer (15,872 atoms, 844 ns/day) and 4 fs HMR Ace–Ala₁₂–Nme with live area-per-lipid &amp; RMSD.
+      </div>
+    </div>
+    <div class="pd-gallery-item">
+      <video autoplay loop muted playsinline controls preload="metadata">
+        <source src="./assets/tutorials/t13_movie.mp4" type="video/mp4">
+      </video>
+      <div class="pd-gallery-meta">
+        <a href="./tutorials/T13_alanine_dipeptide_hmr">T13: Alanine Dipeptide 4 fs HMR</a>
+        <span class="pd-badge-movie">Movie</span><br>
+        Live β/PII ↔ αR conformational transitions tracked directly on the 2D Ramachandran free-energy surface F(φ, ψ).
+      </div>
+    </div>
+    <div class="pd-gallery-item">
+      <video autoplay loop muted playsinline controls preload="metadata">
+        <source src="./assets/tutorials/t11_movie.mp4" type="video/mp4">
+      </video>
+      <div class="pd-gallery-meta">
+        <a href="./tutorials/T11_active_matter_twot">T11: Active AOUP MIPS &amp; Weber Two-T</a>
+        <span class="pd-badge-movie">Movie</span><br>
+        Split active motility-induced phase separation and hot–cold two-temperature hexatic demixing with live order parameters.
+      </div>
+    </div>
+    <div class="pd-gallery-item">
+      <video autoplay loop muted playsinline controls preload="metadata">
+        <source src="./assets/tutorials/t12_movie.mp4" type="video/mp4">
+      </video>
+      <div class="pd-gallery-meta">
+        <a href="./tutorials/T12_kremer_grest_polymers">T12: Entangled Kremer–Grest Melts</a>
+        <span class="pd-badge-movie">Movie</span><br>
+        8,000-bead entangled polymer melt (N = 100) displaying the Rouse → reptation downturn g₁(t)/t¹ᐟ² and bitwise GSD restarts.
+      </div>
+    </div>
+  </div>
+
+  <div class="pd-section-header">
+    <div>
+      <div class="pd-section-eyebrow">Declarative Workflow API · Pure Julia 1.11+ &amp; CUDA</div>
+      <h2>Install &amp; Run in Minutes</h2>
+    </div>
+    <a class="pd-home-link" href="./quickstart">Full Quickstart Guide →</a>
+  </div>
+
 </div>
 ```
 
-## What will you simulate?
+```@raw html
+<div class="pd-home-shell vp-doc" style="margin-top: -2.4rem;">
+```
 
-| A system to explore | A place to start |
-|:--|:--|
-| **Fluids** — conservative, thermostatted or overdamped dynamics | [Lennard-Jones and Brownian examples](examples.md#Fluids) |
-| **Polymers** — bonded chains, melts and relaxation | [Polymer examples](examples.md#Polymers) |
-| **Charged & biomolecular systems** — PME/PPPM/ESP Coulomb, `1/r⁶` lattice dispersion, rigid water and X–Hₙ constraints | [Electrostatics](manual/electrostatics.md) and [constraints & NPT](manual/bonded_minimization_npt.md) |
-| **Constant-pressure ensembles** — GPU-resident isotropic, semi-isotropic and z-axis barostats | [Constant-pressure NPT](manual/bonded_minimization_npt.md#Constant-pressure-NPT) |
-| **Custom & ML potentials** — GPU-capturable `AbstractExternalPotential` and custom `AbstractPairPotential` | [Interactions & custom potentials](manual/forces.md#External-potentials-and-GPU-MLIPs) |
-| **Active matter & driven mixtures** — Ornstein–Uhlenbeck forcing and multi-temperature baths | [Active-particle](examples.md#Active-particles) and [driven-mixture](examples.md#Driven-mixtures) examples |
-
-## Install and begin
-
-Simulations run on a **CUDA-capable NVIDIA GPU**. Use Julia 1.11 or later with a
-working CUDA installation, then install the package:
+Install `ParticleDynamics` from the Julia General registry (requires a CUDA-capable NVIDIA GPU and Julia 1.11+):
 
 ```julia
 using Pkg
 Pkg.add("ParticleDynamics")
 ```
 
-These documentation pages describe **v1.0.0**.
-The [first simulation](quickstart.md) walks through the setup and a complete run.
-All physical quantities use a consistent set of units chosen by you.
-
-## From a model to a measurement
-
-A [`ParticleSystem`](@ref) holds your initial configuration. Forces describe its
-interactions; an [`Integrator`](@ref) sets the dynamics, constraints, barostat and
-timestep. Add observables and writers, assemble a [`Simulation`](@ref), and run
-named [`Stage`](@ref)s for equilibration and production.
+Assemble a system, forces, integrator, observables, and writers declaratively — `run!` owns the CUDA-graph-batched timestep loop:
 
 ```julia
-# With your system, integrator and writers defined:
-sim = Simulation(system; integrator=integrator, writers=writers)
-run!(sim, Stage(:equilibrate, steps=1_000))
+using ParticleDynamics
+
+sim = Simulation(
+    system;
+    groups = Groups(all_atoms),
+    integrator = Integrator(
+        dt = 0.002,
+        scheme = BAOABFast(),
+        forces = [lj, esp],
+        methods = [Langevin(all_atoms; gamma = 1.0, kT = 2.479)],
+        constraints = [RigidWaterConstraint(waters; settle_mode = :df64)],
+        barostat = StochasticCellRescaling(pressure = 0.06022, kT = 2.479),
+    ),
+    observables = [thermo, press],
+    writers = [TableWriter("thermo.csv"; every = 200), GSDWriter("traj.gsd"; every = 1_000)],
+)
+
+run!(sim, Stage(:equilibrate, steps = 50_000))
 reset_observables!(sim)
-run!(sim, Stage(:production, steps=10_000))
+run!(sim, Stage(:production, steps = 500_000))
 ```
 
-Learn how the pieces fit together in the [workflow overview](manual/workflow.md), or
-jump directly to [choosing interactions](manual/forces.md),
-[controlling temperature](manual/thermostats.md), and
-[recording measurements](manual/observables.md).
+## What Will You Simulate?
 
-## Supported systems
+| Domain | Key Capabilities | Where to Start |
+|:--|:--|:--|
+| **Lipid Membranes & Biomolecules** | Dual-mesh `C²-ESP` + `DispersionESP` (`LJPME`), semiisotropic NPT, `4 fs` HMR, `:df64` `SETTLE` & `ConstraintClusters` | [T14: Bilayer & α-Helix](tutorials/T14_bilayer_protein_npt.md) · [T13: Alanine Dipeptide](tutorials/T13_alanine_dipeptide_hmr.md) |
+| **Aqueous Solutions & Interfaces** | `SPC/E`, `TIP3P`, concentrated `0–5 m` NaCl electrolytes, Yeh–Hummer `1/L` scaling, slab surface tension | [T04: Rigid Water](tutorials/T04_rigid_water_spce_tip3p.md) · [T06: LJPME Slab](tutorials/T06_ljpme_surface_tension.md) · [T07: NaCl](tutorials/T07_nacl_electrolytes.md) |
+| **Polymers, Polyelectrolytes & Pores** | `FENE` + `WCA`, semi-flexible angles, bitwise GSD restarts, DNA Manning condensation, `FreezeGroup` FCC walls | [T12: Entangled Melts](tutorials/T12_kremer_grest_polymers.md) · [T08: DNA](tutorials/T08_dna_manning_condensation.md) · [T09: Nanopores](tutorials/T09_slit_nanopore_confinement.md) |
+| **2D Melting, Active & Nonequilibrium** | 2D `PeriodicBox`, `ActiveOrnsteinUhlenbeck`, two-temperature mixtures, Jarzynski work & PMF, `BAOAB`/`CSVR`/`NHC` | [T10: 2D Hexatic](tutorials/T10_2d_melting_hexatic.md) · [T11: AOUP & Two-T](tutorials/T11_active_matter_twot.md) · [T03: Jarzynski](tutorials/T03_jarzynski_free_energy.md) |
+| **Machine-Learned & Custom Potentials** | CUDA-graph-capturable `AbstractExternalPotential`, MACE & Orb integrations, GPU-isbits `AbstractPairPotential` | [Interactions & GPU MLIPs](manual/forces.md) · [Where to Touch](developer/where_to_touch.md) |
 
-ParticleDynamics supports 2D and 3D periodic systems on a single NVIDIA GPU:
-
-- **Nonbonded interactions**: Lennard-Jones (with `:none`, `:potential_shift`,
-  `:force_switch`, and `:potential_switch` cutoff modifiers), WCA, soft repulsion,
-  built-in [`MorsePotential`](@ref) and [`YukawaPotential`](@ref), user-defined GPU
-  [`AbstractPairPotential`](@ref) models, and both `:ell` ([`CellList`](@ref)) and
-  Newton-3 8×8 `:cluster` ([`ClusterPairList`](@ref)) pair engines.
-- **External potentials and GPU MLIPs**: [`ExternalPotentialForce`](@ref) and the
-  [`AbstractExternalPotential`](@ref) protocol support both `:replace` (e.g. native-Julia
-  GPU MLIPs captured directly inside CUDA graphs) and `:additive` external fields.
-- **Long-range interactions**: 3D orthorhombic periodic Coulomb solvers ([`PME`](@ref),
-  [`PPPM`](@ref), C⁰/C² [`ESP`](@ref)) and `1/r⁶` lattice dispersion
-  ([`DispersionESP`](@ref), [`DispersionPME`](@ref)) with automatic shared-memory
-  `CompactFFT` on smooth `≤ 64³` meshes and fused dual-mesh `(q, √c6)` evaluation.
-- **Bonded terms & holonomic constraints**: typed harmonic/FENE bonds, angles,
-  dihedrals, and impropers; closed-form SETTLE/RATTLE rigid three-site water
-  ([`RigidWaterConstraint`](@ref)); analytical solute X–Hₙ [`ConstraintClusters`](@ref)
-  ([`ConstraintClusterSpec`](@ref), [`HBondConstraints`](@ref)) supporting 4 fs HMR;
-  and particle freezing/tethering ([`FreezeGroup`](@ref)).
-- **Dynamics, minimization & NPT**: NVE, [`CSVR`](@ref), [`NoseHooverChain`](@ref),
-  Langevin ([`BAOAB`](@ref), [`BAOABFast`](@ref), [`VelocityVerlet`](@ref),
-  [`BAOA`](@ref), [`GSM`](@ref)), Brownian ([`EulerMaruyama`](@ref),
-  [`EulerHeun`](@ref)), [`ActiveOrnsteinUhlenbeck`](@ref), [`FIRE`](@ref) and
-  [`SteepestDescent`](@ref) minimization, and GPU-resident
-  [`StochasticCellRescaling`](@ref) and [`MonteCarloBarostat`](@ref)
-  (`:isotropic`, `:semiisotropic`, `:z`, atom or molecular scaling).
-
-Triclinic and slab electrostatics, CMAP torsions, and multi-GPU execution are not
-implemented.
+```@raw html
+</div>
+```

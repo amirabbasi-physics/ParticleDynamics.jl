@@ -161,7 +161,7 @@ Panel **(b)** contrasts three estimators against the exact Gauss–Legendre valu
 - **2nd-order cumulant ``\Delta F_{\text{cum2}}``:** tracks ``\Delta F_{\text{exact}}`` near equilibrium (``+0.012\,k_B T`` error at ``v = 0.025``), but systematically diverges as non-Gaussianity grows, reaching a bias of **``+0.444\,k_B T``** at ``v = 0.167``.
 - **Exact Jarzynski estimator ``\Delta F_{\text{JE}}``:** remains locked within **`< 0.035 k_B T`** of ``\Delta F_{\text{exact}}`` across **all four pulling speeds** (``12.7\times`` more accurate than the 2nd-order cumulant at the fastest speed!).
 
-#### Table 1 — Jarzynski Equality, 2nd Law, Cumulant Breakdown & 1st Law (``M = 65,536``, ``\Delta F_{\text{exact}} = -2.559248\,k_B T``)
+#### Table 1 — Jarzynski Equality, 2nd Law, Cumulant Breakdown & 1st Law (M = 65,536, ΔF_exact = −2.559248 k_B T)
 
 | Protocol | ``\tau`` | Velocity ``v`` | ``\langle W \rangle`` (``k_B T``) | ``W_{\text{diss}}`` (``k_B T``) | ``\sigma_W`` | Skew ``\gamma_1`` | ``\Delta F_{\text{cum2}}`` (err) | ``\Delta F_{\text{JE}} \pm \text{SE}_{\text{boot}}`` (err) | Kish ``N_{\text{eff}}`` | 1st Law ``\|\langle\Delta E - W - Q\rangle\|`` | Pull Time |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -182,7 +182,7 @@ Panel **(a)** demonstrates the Hummer–Szabo (2001) reconstruction of the full 
 
 Panel **(b)** maps the cumulative mean work ``\langle W(\lambda) \rangle`` and time-dependent Jarzynski free energy ``\Delta F_{\text{JE}}(\lambda)`` directly against ``\Delta F_{\text{exact}}(\lambda)`` along the trap center ``\lambda \in [-1.5, +1.5]``. Every pulling curve tracks ``\Delta F_{\text{exact}}(\lambda)`` reversibly in the initial left well (``\lambda < -0.3``), then peels sharply upward right across the shaded barrier-crossing zone (``\lambda \in [-0.25, +0.35]``) where delayed barrier escape produces irreversible dissipation—while ``\Delta F_{\text{JE}}(\lambda)`` collapses all irreversible trajectories right back onto the exact equilibrium curve!
 
-#### Table 2 — Hummer–Szabo (2001) Equilibrium PMF Accuracy vs. Analytical ``U_0(x)`` (``x \in [-1.35, 1.35]``)
+#### Table 2 — Hummer–Szabo (2001) Equilibrium PMF Accuracy vs. Analytical U₀(x) (x ∈ [−1.35, 1.35])
 
 | Protocol | ``W_{\text{diss}}`` (``k_B T``) | Max Error ``\max_x \|G_0 - U_0\|`` (``k_B T``) | Barrier Peak Error (``\|x\| \le 0.35``) (``k_B T``) | RMSE (``k_B T``) | Target (``< 0.15\,k_B T``) |
 |---|---:|---:|---:|---:|:---:|

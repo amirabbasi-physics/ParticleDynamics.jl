@@ -183,7 +183,7 @@ During multi-block production (``10\text{–}14`` independent microcanonical NVE
 
 ## Results & Literature Validation
 
-### Part A: Yeh & Hummer (2004) ``1/L`` Scaling, Finite-Size Collapse & Extracted Viscosity
+### Part A: Yeh & Hummer (2004) 1/L Scaling, Finite-Size Collapse & Extracted Viscosity
 
 ![Hydrodynamic finite-size scaling of rigid SPC/E and TIP3P water self-diffusion vs Yeh & Hummer (2004)](../assets/tutorials/t05_yeh_hummer_scaling.png)
 
@@ -194,7 +194,7 @@ Panel **(a)** demonstrates strict linear ``1/L`` scaling across ``L \in [1.97, 4
 
 Panel **(b)** shows that adding the Yeh–Hummer hydrodynamic correction ``\Delta D_{\text{YH}}(L) = \xi k_B T / (6\pi\eta L)`` eliminates the ``15.3\%`` (SPC/E) and ``17.2\%`` (TIP3P) drag at ``N = 256``, collapsing every box size cleanly onto the ``D_{\text{corr}}/D_0 = 1`` thermodynamic limit. Panel **(c)** compares the viscosities extracted purely from the ``1/L`` diffusion slope against Yeh & Hummer (2004) and experimental water.
 
-#### Table 1 — Yeh & Hummer (2004) WLS Extrapolation at ``T = 298\text{ K}``
+#### Table 1 — Yeh & Hummer (2004) WLS Extrapolation at T = 298 K
 
 | Water Model | ``D_0`` GPU (``10^{-5}\text{ cm}^2/\text{s}``) | ``D_0`` YH 2004 | ``\eta`` GPU (``\text{mPa}\cdot\text{s}``) | ``\eta`` YH 2004 | ``R^2_{\text{OLS}}`` | ``\chi^2_{\text{red}}`` | ``R_H`` (nm) | Exp. Water (298 K) |
 |---|---:|---:|---:|---:|---:|---:|---:|---|

@@ -1,0 +1,14 @@
+# Julia & DocumenterVitepress build artifacts
+Manifest.toml
+docs/Manifest.toml
+docs/build/
+docs/node_modules/
+docs/package-lock.json
+docs/src/.vitepress/cache/
+
+# Tutorial run outputs & local tooling
+tutorials/*/out/
+tutorials/*/out_*/
+__pycache__/
+*.pyc
+.DS_Store

@@ -19,7 +19,6 @@ This tutorial reproduces the **Joung & Cheatham (2008, 2009)** aqueous NaCl conc
 <figure class="pd-media-card">
   <video autoplay loop muted playsinline controls preload="metadata">
     <source src="../assets/tutorials/t07_movie.mp4" type="video/mp4">
-    <source src="../../assets/tutorials/t07_movie.mp4" type="video/mp4">
   </video>
   <figcaption><strong>Live Fresnel Studio Dashboard (T07):</strong> Concentrated 5 m aqueous Joung–Cheatham NaCl brine (3,180 atoms, amber Na⁺, emerald Cl⁻, highlighted first hydration shells) with live ion–oxygen RDFs g(r) and per-species ionic MSDs confirming D(Cl⁻) &gt; D(Na⁺) and zero salt precipitation (<code>tutorials/render_movies.py --targets T07</code>).</figcaption>
 </figure>
@@ -185,7 +184,7 @@ All production results below were executed on an NVIDIA RTX A5000 (`Float32`, `C
 
 ![Aqueous NaCl Hydration Shells, Ion Pairing, and NPT Solution Density](../assets/tutorials/t07_structure_density.png)
 
-#### Solution Density & NPT Thermodynamics (``1{,}000\,\text{H}_2\text{O}``, ``300\,\text{ps}`` NPT at ``298.15\,\text{K}, 1\,\text{bar}``)
+#### Solution Density & NPT Thermodynamics (1,000 H₂O, 300 ps NPT at 298.15 K, 1 bar)
 
 | State (``N_{\mathrm{NaCl}}/1000\,\text{H}_2\text{O}``) | Molality ``m`` (``\text{mol/kg}``) | Molarity ``c`` (``\text{M}``) | ``\langle L \rangle`` (``\text{nm}``) | ``\langle P \rangle`` (``\text{bar}``) | ``\rho_{\mathrm{GPU}}`` (``\text{g/cm}^3``) | ``\rho_{\mathrm{exp}}`` (``\text{g/cm}^3``) | ``\Delta\rho`` |
 |---|---:|---:|---:|---:|---:|---:|---:|

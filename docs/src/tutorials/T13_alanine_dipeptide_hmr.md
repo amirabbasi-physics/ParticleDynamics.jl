@@ -12,7 +12,6 @@ This tutorial validates the complete **all-atom biomolecular `Workflow` stack** 
 <figure class="pd-media-card">
   <video autoplay loop muted playsinline controls preload="metadata">
     <source src="../assets/tutorials/t13_movie.mp4" type="video/mp4">
-    <source src="../../assets/tutorials/t13_movie.mp4" type="video/mp4">
   </video>
   <figcaption><strong>Live Fresnel Studio Dashboard (T13):</strong> Solvated AMBER ff99SB-ILDN L-Alanine Dipeptide at 4 fs HMR (4,535 ns/day peak) with explicit TIP3P hydration shell, tracking live β/PII ↔ αR conformational transitions directly on the 2D Ramachandran free-energy surface F(φ, ψ) and backbone torsion ψ(t) (<code>tutorials/render_movies.py --targets T13</code>).</figcaption>
 </figure>

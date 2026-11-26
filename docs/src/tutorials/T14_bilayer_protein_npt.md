@@ -10,7 +10,7 @@ Modern biomolecular simulations combine anisotropic interfaces, long-range elect
 This capstone tutorial of Part 2 of `ParticleDynamics v1.0.0` constructs **both** biomolecular systems 100% programmatically in GROMACS units (``\text{nm}``, ``\text{kJ}\cdot\text{mol}^{-1}``, ``\text{ps}``, ``\text{u}``, ``e``) with zero external coordinate or topology downloads, showcasing:
 
 - **Part A — Hydrated OPLS/Berger UA-DMPC Bilayer (`128` lipids + `3,328` rigid SPC/E waters = `15,872` atoms, ``323\text{ K}``, ``1\text{ bar}``):** `MonteCarloBarostat(; mode=:semiisotropic, scale=:molecules, tune=true)` coupled with `BAOABFast`, `:df64` `SETTLE`, `tune_dispersion`, automatic fused dual-mesh `(q, √c₆)` `C²-ESP` + `DispersionESP`, and a full midpoint `GSDWriter` ``\to`` `ParticleSystem.from_gsd` + `electrostatics_from_gsd` + `dispersion_from_gsd` + `restore_barostat!` restart audit.
-- **Part B — Solvated All-Atom AMBER ff99SB\* ``\alpha``-Helix (`Ace–Ala₁₂–Nme`, `132` protein atoms + `1,275` rigid TIP3P waters = `3,957` atoms, ``300\text{ K}``, ``1\text{ bar}``):** `minimize!(sim; method=FIRE(...))`, full bonded terms (`HarmonicBondForce`, `HarmonicAngleForce`, `PeriodicDihedralForce`, `HarmonicImproperForce`) + AMBER 1–4 `scaled_pairs`, `ConstraintClusters.extract_hbond_constraints` + `apply_hmr`, `ConstraintClusterSpec`, `StochasticCellRescaling` (`DeviceCRescale`), `2 fs` vs. `4 fs` HMR structural/thermodynamic parity across `4.0 ns` each, and a zero-drift midpoint GSD checkpoint restart.
+- **Part B — Solvated All-Atom `AMBER ff99SB*` α-Helix (`Ace–Ala₁₂–Nme`, `132` protein atoms + `1,275` rigid TIP3P waters = `3,957` atoms, ``300\text{ K}``, ``1\text{ bar}``):** `minimize!(sim; method=FIRE(...))`, full bonded terms (`HarmonicBondForce`, `HarmonicAngleForce`, `PeriodicDihedralForce`, `HarmonicImproperForce`) + AMBER 1–4 `scaled_pairs`, `ConstraintClusters.extract_hbond_constraints` + `apply_hmr`, `ConstraintClusterSpec`, `StochasticCellRescaling` (`DeviceCRescale`), `2 fs` vs. `4 fs` HMR structural/thermodynamic parity across `4.0 ns` each, and a zero-drift midpoint GSD checkpoint restart.
 
 ## Trajectory Visualization
 
@@ -18,7 +18,6 @@ This capstone tutorial of Part 2 of `ParticleDynamics v1.0.0` constructs **both*
 <figure class="pd-media-card">
   <video autoplay loop muted playsinline controls preload="metadata">
     <source src="../assets/tutorials/t14_movie.mp4" type="video/mp4">
-    <source src="../../assets/tutorials/t14_movie.mp4" type="video/mp4">
   </video>
   <figcaption><strong>Live Fresnel Studio Dashboard (T14):</strong> Side-by-side hydrated UA-DMPC lipid bilayer under semiisotropic LJPME Monte Carlo NPT (15,872 atoms, left) and 4 fs HMR solvated Ace–Ala₁₂–Nme α-helix (3,957 atoms, right), plotting live area per lipid A_L(t) against the +10.4% truncated-LJ bias and backbone RMSD(t) (<code>tutorials/render_movies.py --targets T14</code>).</figcaption>
 </figure>
@@ -50,7 +49,7 @@ Under the **semiisotropic NPT ensemble** (``P_{xy} = P_z = 1\text{ bar} = 0.0602
 
 When Lennard-Jones dispersion is truncated and shifted at ``r_c = 0.90\text{ nm}`` (`vdw_modifier=:potential_shift`, matching GROMACS `Potential-shift-Verlet`), missing ``r > r_c`` attractive pairs between the dense hydrocarbon core (``\rho_{\text{CH}_2} \approx 35\text{ nm}^{-3}``) and aqueous interface reduce the restoring lateral tension, causing ``A_L`` to expand and ``D_{HH}`` and ``-S_{\text{CD}}`` to drop. Replacing truncated LJ with **`DispersionESP`** sums the full periodic ``-\sqrt{c_{6,ii} c_{6,jj}}/r^6`` lattice interaction (including the mandatory ``k = 0`` mode) on a ``C^2`` prolate mesh co-gridded with `ESP(continuity=:c2)`. For heterogeneous Lorentz–Berthelot pair tables (``\sigma_{\text{OW}} = 0.3166\text{ nm}`` vs. ``\sigma_{\text{CH}_2} = 0.392\text{ nm}``), the small residual ``-(c_{6,ij} - \sqrt{c_{6,ii}c_{6,jj}})/r^6`` (``\approx 3.5\%`` of mixed ``c_6``) is ``C^2``-switched smoothly to zero on ``[0.85\,r_c, r_c]`` (**Wennberg et al. 2015**), suppressing cutoff sensitivity by more than ``5\times`` compared to truncated LJ.
 
-### Part B — All-Atom AMBER ``\alpha``-Helix (`Ace–Ala₁₂–Nme`) & `4 fs` HMR
+### Part B — All-Atom AMBER α-Helix (`Ace–Ala₁₂–Nme`) & `4 fs` HMR
 
 We programmatically generate an ideal right-handed all-atom ``\alpha``-helix **``\text{Ace–Ala}_{12}\text{–Nme}``** (``\phi = -57^\circ, \psi = -47^\circ, \omega = 180^\circ``, `132` protein atoms, exact `0.0000 e` net charge) parameterized with exact AMBER ff99SB\* harmonic bonds, harmonic angles, multi-term backbone/sidechain Fourier torsions, planar peptide carbonyl and amide `HarmonicImproperForce` terms, and exact AMBER 1–4 nonbonded scaling `(i, j, 1/1.2, 0.5)` solvated in ``1{,}275`` rigid TIP3P waters (`3,957` total atoms in a cubic cell at ``300\text{ K}, 1\text{ bar}``).
 
@@ -120,8 +119,8 @@ prepare!(sim_s2)
 restore_barostat!(sim_s2, baro_rec_gsd)
 ```
 
-> [!NOTE]
-> **Langevin `gamma` convention & `DispersionESP` cutoff modifier:** In `ParticleDynamics`, `Langevin(; gamma, kT)` specifies the Stokes drag coefficient ``\gamma = m_i / \tau_i`` (in ``\text{u}\cdot\text{ps}^{-1}``), not the collision frequency ``1/\tau_i``. Heavy united-atom lipid beads (``14\text{–}31\text{ u}``) couple crisply at `gamma = 12.0` (``\tau \approx 1.2\text{–}2.6\text{ ps}``), whereas for `4 fs` HMR dynamics with un-repartitioned TIP3P water (`m_H = 1.008 u`), using `gamma = 1.0` keeps ``\gamma\Delta t / m_{\text{H}} = 0.004 \ll 1`` and avoids rotational `BAOAB`/`SETTLE` overheating while holding ``T = 300.7\text{ K}``. Likewise, pair `DispersionESP` with `vdw_modifier = :none` (the ``C^2`` prolate split already vanishes smoothly at ``r_c``) rather than `:potential_shift`.
+!!! note "Langevin gamma convention & DispersionESP cutoff modifier"
+    In `ParticleDynamics`, `Langevin(; gamma, kT)` specifies the Stokes drag coefficient ``\gamma = m_i / \tau_i`` (in ``\text{u}\cdot\text{ps}^{-1}``), not the collision frequency ``1/\tau_i``. Heavy united-atom lipid beads (``14\text{–}31\text{ u}``) couple crisply at `gamma = 12.0` (``\tau \approx 1.2\text{–}2.6\text{ ps}``), whereas for `4 fs` HMR dynamics with un-repartitioned TIP3P water (`m_H = 1.008 u`), using `gamma = 1.0` keeps ``\gamma\Delta t / m_{\text{H}} = 0.004 \ll 1`` and avoids rotational `BAOAB`/`SETTLE` overheating while holding ``T = 300.7\text{ K}``. Likewise, pair `DispersionESP` with `vdw_modifier = :none` (the ``C^2`` prolate split already vanishes smoothly at ``r_c``) rather than `:potential_shift`.
 
 ### Part B — `extract_hbond_constraints`, `apply_hmr`, `ConstraintClusterSpec`, and `DeviceCRescale`
 
@@ -164,7 +163,7 @@ At ``t = 2.0\text{ ns}`` (step `500,000`), `helix_4fs_hmr` flushes a GSD checkpo
 - **Bilayer thinning & transmembrane hydration structure (Panel c):** Every simulated bilayer remains a pristine, pore-free planar ``L_\alpha`` lamella (zero water in the hydrocarbon core, zero phosphate density at the midplane, flat bulk water plateaus at ``\rho_{\text{W}} \approx 33\text{ nm}^{-3}`` out to ``\pm 3.2\text{ nm}``). Under `DispersionESP (0.90 nm)`, the symmetric phosphate peaks sit at ``D_{HH} = 3.784 \pm 0.009\text{ nm}`` (choline peaks just outside at ``\pm 2.1\text{ nm}``) and hydrocarbon core density peaks near ``37\text{ nm}^{-3}``. Truncating LJ at ``0.90\text{ nm}`` thins the bilayer by **``-0.116 \pm 0.015\text{ nm}`` (`7.8σ`)** to ``D_{HH} = 3.668 \pm 0.012\text{ nm}`` and depresses core tail density by ``\approx 13\%``.
 - **Acyl-chain segmental order & exact semiisotropic breathing (Panel d & inset):** Full lattice dispersion preserves strong acyl-chain alignment along the membrane normal (``\langle -S_{\text{CD}} \rangle = 0.225 \pm 0.002`` at ``0.90\text{ nm}``, peaking at ``0.265`` near C4 and tapering cleanly toward C13), whereas `Truncated LJ (0.90 nm)` lowers ``-S_{\text{CD}}(k)`` uniformly across every carbon (``\langle -S_{\text{CD}} \rangle = 0.194 \pm 0.004``, a **`7.5σ`** drop). The inset confirms independent anisotropic box breathing (``\text{std}(L_x) = 0.0285\text{ nm}`` vs. ``\text{std}(L_z) = 0.0713\text{ nm}``) while maintaining exact lateral coupling (``\max|L_x - L_y| = 0.00\text{e}+00\text{ nm}``), balanced MC acceptance (``47\text{–}52\%``), zero intramolecular bond strain (``\max|\Delta r_{\text{bond}}| \le 0.0171\text{ nm}``), and sub-``5\times 10^{-7}\text{ nm}`` `SETTLE` precision.
 
-### Part B — Solvated ``\alpha``-Helix (`Ace–Ala₁₂–Nme` in TIP3P, `300 K`, `1 bar`, `4.0 ns` Each)
+### Part B — Solvated α-Helix (`Ace–Ala₁₂–Nme` in TIP3P, `300 K`, `1 bar`, `4.0 ns` Each)
 
 ![Part B: Solvated Ace-Ala12-Nme alpha-Helix in TIP3P Water — 2 fs vs. 4 fs HMR, Holonomic Constraints, and Zero-Drift GSD Restart](../assets/tutorials/t14_protein_hmr_restart.png)
 
@@ -178,7 +177,7 @@ At ``t = 2.0\text{ ns}`` (step `500,000`), `helix_4fs_hmr` flushes a GSD checkpo
 
 Measured on an **NVIDIA RTX A5000** (`Float32`, `ClusterPairList(force_accumulation=:fixed64)`, `CompactFFT`) with 8-block standard errors of the mean.
 
-### Part A — Hydrated UA-DMPC Bilayer (`128` lipids, `3,328` SPC/E waters, `15,872` atoms, ``323\text{ K}``, ``1\text{ bar}``, `1.20 ns` prod.)
+### Part A — Hydrated UA-DMPC Bilayer (`128` lipids, `3,328` SPC/E waters, `15,872` atoms, 323 K, 1 bar, `1.20 ns` prod.)
 
 | Configuration | ``r_c`` (nm) | Dual-Mesh | Mesh | ``A_L`` (``\text{nm}^2``) | ``D_{HH}`` (nm) | ``\langle -S_{\text{CD}} \rangle`` | ``T`` (K) | MC Acc. (``xy`` / ``z``) | ``\max\lvert\Delta r_{\text{OH}}\rvert`` (nm) | Throughput |
 |---|---:|---|---|---:|---:|---:|---:|---|---:|---:|
@@ -188,7 +187,7 @@ Measured on an **NVIDIA RTX A5000** (`Float32`, `ClusterPairList(force_accumulat
 | **Dual-mesh `DispersionESP`** | **1.10** | **`true`** | **``28\times 28\times 32``** | **``0.5135 \pm 0.0025``** | **``3.844 \pm 0.011``** | **``0.249 \pm 0.003``** | **``321.87 \pm 0.13``** | **49.2% / 47.2%** | **``4.29\times 10^{-7}``** | **733 ns/day** |
 | *Wennberg (2013) / Leonard (2018)* | *trunc vs. LJPME* | — | — | *``+5\text{–}15\%`` trunc. expansion* | *thins on trunc.* | *drops on trunc.* | *``323\text{ K}``* | — | — | — |
 
-### Part B — Solvated ``\alpha``-Helix `Ace–Ala₁₂–Nme` (`132` protein + `1,275` TIP3P waters, `3,957` atoms, ``300\text{ K}``, ``1\text{ bar}``, `4.0 ns` prod.)
+### Part B — Solvated α-Helix `Ace–Ala₁₂–Nme` (`132` protein + `1,275` TIP3P waters, `3,957` atoms, 300 K, 1 bar, `4.0 ns` prod.)
 
 | Configuration | ``\Delta t`` (fs) | HMR ``m_{\text{H}}`` (u) | Backbone RMSD (nm) | Native H-Bonds | Helical ``f_\alpha`` | ``\rho`` (``\text{g}\cdot\text{cm}^{-3}``) | ``T`` (K) | ``\max\lvert\Delta r_{\text{OH}}\rvert`` / ``\lvert\Delta r_{\text{XH}}\rvert`` (nm) | Throughput |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|

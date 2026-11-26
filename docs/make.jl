@@ -1,27 +1,31 @@
 using Documenter
+using DocumenterVitepress
 using ParticleDynamics
 
 DocMeta.setdocmeta!(ParticleDynamics, :DocTestSetup, :(using ParticleDynamics); recursive=true)
 
 makedocs(
     modules=[ParticleDynamics],
+    authors="Amir Abbasi",
     sitename="ParticleDynamics",
-    format=Documenter.HTML(prettyurls=get(ENV, "CI", nothing) == "true", edit_link=nothing,
-                           repolink="https://github.com/amirabbasi-physics/ParticleDynamics.jl",
-                           assets=["assets/site.css"], collapselevel=1,
-                           search_size_threshold_warn=1_000_000),
+    format=DocumenterVitepress.MarkdownVitepress(
+        repo="github.com/amirabbasi-physics/ParticleDynamics.jl",
+        devbranch="main",
+        devurl="dev",
+        description="GPU-native molecular dynamics in pure Julia — from fluids and active matter to lipid bilayers, 4 fs HMR proteins, and GPU MLIPs.",
+        sidebar_drawer=true,
+    ),
     checkdocs=:exports,
     doctest=false,
     remotes=nothing,
     pages=[
-        "Home" => "index.md",
-        "Start here" => [
+        "Start Here" => [
             "Your first simulation" => "quickstart.md",
             "Workflow overview" => "manual/workflow.md",
             "Examples" => "examples.md",
         ],
         "Tutorials" => [
-            "Overview" => "tutorials/index.md",
+            "Visual Gallery & Curriculum" => "tutorials/index.md",
             "T01: Lennard-Jones EOS & Transport" => "tutorials/T01_lj_eos_transport.md",
             "T02: Canonical Thermostat Accuracy" => "tutorials/T02_thermostat_accuracy.md",
             "T03: Jarzynski Free Energy & PMF" => "tutorials/T03_jarzynski_free_energy.md",
@@ -37,7 +41,7 @@ makedocs(
             "T13: Alanine Dipeptide 4 fs HMR" => "tutorials/T13_alanine_dipeptide_hmr.md",
             "T14: Bilayer LJPME & Solvated Helix" => "tutorials/T14_bilayer_protein_npt.md",
         ],
-        "Build your simulation" => [
+        "Manual" => [
             "Initial configurations" => "manual/initialization.md",
             "Interactions" => "manual/forces.md",
             "Dynamics" => "manual/integrators.md",
@@ -45,13 +49,11 @@ makedocs(
             "Particle groups" => "manual/groups_filters.md",
             "Electrostatics" => "manual/electrostatics.md",
             "Bonds, minimization & pressure" => "manual/bonded_minimization_npt.md",
-        ],
-        "Measure and save" => [
             "Observables" => "manual/observables.md",
             "Trajectories and tables" => "manual/io.md",
             "Continue a simulation" => "manual/restarts.md",
         ],
-        "API Reference" => [
+        "API" => [
             "Workflow API" => "reference/workflow_api.md",
             "SimulationCore & Low-Level API" => "reference/simulation_core.md",
             "Potentials, MLIPs & Bonded Terms" => "reference/potentials_and_mlip.md",
@@ -59,7 +61,7 @@ makedocs(
             "Constraints, Minimization & Barostats" => "reference/constraints_and_barostats.md",
             "I/O & Initial Configurations" => "reference/io_and_init.md",
         ],
-        "Developer Guide" => [
+        "Developer" => [
             "Architecture" => "developer/architecture.md",
             "Where to Touch" => "developer/where_to_touch.md",
             "CUDA Hygiene" => "developer/cuda_hygiene.md",
@@ -69,11 +71,12 @@ makedocs(
     ],
 )
 
-# Local documentation validation only builds. CI retains the existing
-# Documenter deployment policy (including its own branch/PR checks).
 if get(ENV, "CI", "false") == "true"
-    deploydocs(
+    DocumenterVitepress.deploydocs(;
         repo="github.com/amirabbasi-physics/ParticleDynamics.jl",
+        target="build",
+        branch="gh-pages",
         devbranch="main",
+        push_preview=true,
     )
 end

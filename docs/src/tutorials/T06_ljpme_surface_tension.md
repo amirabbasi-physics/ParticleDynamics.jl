@@ -17,7 +17,6 @@ This tutorial quantitatively reproduces the landmark interfacial dispersion benc
 <figure class="pd-media-card">
   <video autoplay loop muted playsinline controls preload="metadata">
     <source src="../assets/tutorials/t06_movie.mp4" type="video/mp4">
-    <source src="../../assets/tutorials/t06_movie.mp4" type="video/mp4">
   </video>
   <figcaption><strong>Live Fresnel Studio Dashboard (T06):</strong> Dual-mesh LJPME (C²-ESP + DispersionESP) SPC/E liquid–vapor slab (1,000 H₂O, 3.2 × 3.2 × 9.6 nm³) showing Gibbs capillary waves alongside cumulative surface tension γ̄(t) vs. Vega &amp; de Miguel (2007) and the −12.1% truncated-LJ bias (<code>tutorials/render_movies.py --targets T06</code>).</figcaption>
 </figure>
@@ -147,14 +146,14 @@ sim = Simulation(
 
 Between observable samples (`sample_every = 50` steps), GPU-batched `step_many!(st, spec, dt, 49; compute_energy=false)` runs inside captured CUDA graphs with zero host synchronization, followed by a single `step!(st, spec, dt; compute_energy=true)` step and `sample_observable(sim, press; fields=[:pressure, :pressure_tensor, :surface_tension, :box])`.
 
-> [!NOTE]
-> **Half-step CSVR shadow temperature in rigid water at ``\Delta t = 2\text{ fs}``:** `ParticleDynamics`'s `CSVR` thermostats the leapfrog half-step kinetic energy ``K(t + \Delta t/2)`` (matching GROMACS's `v-rescale` leapfrog convention) so that the *configurational* temperature is exact at ``300.0\text{ K}`` rather than overheated by high-frequency water librations (``\tilde{\nu} \approx 650\text{ cm}^{-1}``). As established in Tutorial T02, the reported full-step velocity-Verlet kinetic temperature therefore sits cleanly at ``T_{\text{full}} = 297.8 \pm 0.1\text{ K}`` (``\approx T(1 - \omega_{\text{lib}}^2\Delta t^2/8)``) while reproducing the exact ``300\text{ K}`` bulk SPC/E liquid density (``\rho_l = 996.5 \pm 1.3\text{ kg/m}^3`` vs. ``997\text{ kg/m}^3``).
+!!! note "Half-step CSVR shadow temperature in rigid water (Δt = 2 fs)"
+    `ParticleDynamics`'s `CSVR` thermostats the leapfrog half-step kinetic energy ``K(t + \Delta t/2)`` (matching GROMACS's `v-rescale` leapfrog convention) so that the *configurational* temperature is exact at ``300.0\text{ K}`` rather than overheated by high-frequency water librations (``\tilde{\nu} \approx 650\text{ cm}^{-1}``). As established in Tutorial T02, the reported full-step velocity-Verlet kinetic temperature therefore sits cleanly at ``T_{\text{full}} = 297.8 \pm 0.1\text{ K}`` (``\approx T(1 - \omega_{\text{lib}}^2\Delta t^2/8)``) while reproducing the exact ``300\text{ K}`` bulk SPC/E liquid density (``\rho_l = 996.5 \pm 1.3\text{ kg/m}^3`` vs. ``997\text{ kg/m}^3``).
 
 ---
 
 ## 3. Results & Visual Verification
 
-### Part A — Lennard-Jones Liquid–Vapor Slab (``T^* = 0.85``)
+### Part A — Lennard-Jones Liquid–Vapor Slab (T* = 0.85)
 
 ![Lennard-Jones slab surface tension, cumulative convergence, and coexistence density profiles with standalone DispersionESP](../assets/tutorials/t06_lj_slab_ljpme.png)
 
@@ -162,7 +161,7 @@ Between observable samples (`sample_every = 50` steps), GPU-batched `step_many!(
 - **Clean statistical convergence across ``800\,\tau_{\text{LJ}}`` (Panel b):** All six cumulative running means ``\bar{\gamma}^*(t)`` plateau cleanly over ``160{,}000`` production steps, with `LJPME` (``r_c = 2.5`` and ``3.5\,\sigma``) converging inside the full-LJ reference band while all four truncated/switched schemes converge to distinct, biased plateaus.
 - **Coexistence densities & vapor-phase structure (Panel c):** `DispersionESP` gives cutoff-independent coexistence densities (``\rho_l^* = 0.7742 \pm 0.0013`` at ``r_c = 2.5`` vs. ``0.7734 \pm 0.0011`` at ``r_c = 3.5``, ``\Delta = 0.0008``; ``\rho_v^* = 0.0089\text{–}0.0110``; interfacial width ``d = 2.14\text{ vs. }2.12\,\sigma``), matching full-LJ coexistence (``\rho_l^* = 0.776``, ``\rho_v^* = 0.010``). Truncated ``r_c = 2.5\,\sigma`` expands the liquid to ``\rho_l^* = 0.697`` (`:none`) / ``0.672`` (`:force_switch`), inflates vapor density ``3\text{–}4\times`` (``\rho_v^* = 0.029\text{–}0.039``, inset), and broadens the interface to ``2.79\text{–}3.02\,\sigma``.
 
-### Part B — SPC/E Rigid Water Liquid–Vapor Slab (``T = 300\text{ K}``, ``\Delta t = 2\text{ fs}``)
+### Part B — SPC/E Rigid Water Liquid–Vapor Slab (T = 300 K, Δt = 2 fs)
 
 ![SPC/E rigid water slab surface tension, cumulative convergence, and mass density profile with fused dual-mesh C2-ESP and DispersionESP](../assets/tutorials/t06_spce_water_ljpme.png)
 
@@ -176,7 +175,7 @@ Between observable samples (`sample_every = 50` steps), GPU-batched `step_many!(
 
 Measured on an **NVIDIA RTX A5000** (`Float32`, `ClusterPairList(force_accumulation=:fixed64)`), with 8-block standard errors of the mean.
 
-### Part A — Lennard-Jones Slab (``T^* = 0.85``, ``N = 1{,}400``, ``12 \times 12 \times 36\,\sigma^3``, ``\Delta t = 0.005\,\tau``, ``800\,\tau`` prod.)
+### Part A — Lennard-Jones Slab (T* = 0.85, N = 1,400, 12 × 12 × 36 σ³, Δt = 0.005 τ, 800 τ prod.)
 
 | Configuration | ``r_c / \sigma`` | Mesh | ``\gamma^*`` | ``T^*`` | ``\rho_l^*`` | ``\rho_v^*`` | ``d / \sigma`` | Throughput |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
@@ -188,7 +187,7 @@ Measured on an **NVIDIA RTX A5000** (`Float32`, `ClusterPairList(force_accumulat
 | **`DispersionESP` (`LJPME`)** | **3.50** | **``14\times 14\times 40``** | **``0.802 \pm 0.021``** | **``0.8489 \pm 0.0009``** | **``0.7734 \pm 0.0011``** | **``0.0110 \pm 0.0001``** | **2.12** | **15,163 steps/s** |
 | *Literature (full LJ, ``T^*=0.85``)* | *``\infty``* | — | *``0.78\text{–}0.84``* | *``0.850``* | *``0.776``* | *``0.010``* | *``\approx 2.1``* | — |
 
-### Part B — SPC/E Rigid Water Slab (``T = 300\text{ K}``, ``1{,}000\text{ H}_2\text{O}``, ``3.2 \times 3.2 \times 9.6\text{ nm}^3``, ``\Delta t = 2\text{ fs}``, ``1.2\text{ ns}`` prod.)
+### Part B — SPC/E Rigid Water Slab (T = 300 K, 1,000 H₂O, 3.2 × 3.2 × 9.6 nm³, Δt = 2 fs, 1.2 ns prod.)
 
 | Configuration | ``r_c`` (nm) | Dual-Mesh | Mesh | ``\gamma`` (mN/m) | ``\rho_l`` (kg/m³) | ``\max\lvert\Delta r_{\text{OH}}\rvert`` (nm) | Throughput |
 |---|---:|---|---|---:|---:|---:|---:|

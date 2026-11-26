@@ -18,7 +18,6 @@ This tutorial quantitatively reproduces the landmark **Manning (1969)** and **De
 <figure class="pd-media-card">
   <video autoplay loop muted playsinline controls preload="metadata">
     <source src="../assets/tutorials/t08_movie.mp4" type="video/mp4">
-    <source src="../../assets/tutorials/t08_movie.mp4" type="video/mp4">
   </video>
   <figcaption><strong>Live Fresnel Studio Dashboard (T08):</strong> Side-by-side B-DNA polyelectrolyte cells with monovalent Na⁺ (left, matching exact cylindrical Poisson–Boltzmann) vs. divalent Mg²⁺ (right, showing strong correlation-induced over-condensation) alongside live condensed fraction P(R_M, t) and radial P(r) curves (<code>tutorials/render_movies.py --targets T08</code>).</figcaption>
 </figure>

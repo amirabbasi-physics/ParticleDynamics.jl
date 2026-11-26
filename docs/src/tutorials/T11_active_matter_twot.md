@@ -19,7 +19,6 @@ This tutorial reproduces two landmark nonequilibrium phase-separation benchmarks
 <figure class="pd-media-card">
   <video autoplay loop muted playsinline controls preload="metadata">
     <source src="../assets/tutorials/t11_movie.mp4" type="video/mp4">
-    <source src="../../assets/tutorials/t11_movie.mp4" type="video/mp4">
   </video>
   <figcaption><strong>Live Fresnel Studio Dashboard (T11):</strong> Split view of overdamped AOUP Motility-Induced Phase Separation (Fodor et al. 2016, left) and two-temperature hot–cold demixing (Weber, Weber &amp; Frey 2016, right) with live like-neighbor demixing fraction f_like(t) and local-density contrast φ_C vs. φ_H (<code>tutorials/render_movies.py --targets T11</code>).</figcaption>
 </figure>
@@ -157,8 +156,8 @@ sys_restart = ParticleSystem.from_gsd("out/twot_stage1.gsd")
 # Build fresh Simulation(sys_restart; ...) and continue seamlessly into Stage 2!
 ```
 
-> [!NOTE]
-> **HOOMD GSD float32 coordinate schema:** `GSDWriter` stores `particles/position`, `particles/velocity`, and `configuration/box` in standard HOOMD IEEE-754 `Float32` precision, while preserving `typeid`, `types`, `masses`, and `configuration/step` identically. Across the Stage 1 ``\to`` `ParticleSystem.from_gsd` handoff at ``N = 2{,}000``, this gives ``\max|\Delta\mathbf{r}| = 1.28 \times 10^{-6}\,\sigma``, ``\max|\Delta\mathbf{v}| = 2.34 \times 10^{-7}``, `0` type-ID mismatches, and exact step continuity (`26,672`).
+!!! note "HOOMD GSD float32 coordinate schema"
+    `GSDWriter` stores `particles/position`, `particles/velocity`, and `configuration/box` in standard HOOMD IEEE-754 `Float32` precision, while preserving `typeid`, `types`, `masses`, and `configuration/step` identically. Across the Stage 1 ``\to`` `ParticleSystem.from_gsd` handoff at ``N = 2{,}000``, this gives ``\max|\Delta\mathbf{r}| = 1.28 \times 10^{-6}\,\sigma``, ``\max|\Delta\mathbf{v}| = 2.34 \times 10^{-7}``, `0` type-ID mismatches, and exact step continuity (`26,672`).
 
 ---
 
@@ -186,7 +185,7 @@ sys_restart = ParticleSystem.from_gsd("out/twot_stage1.gsd")
 
 Measured on an **NVIDIA RTX A5000** (`Float64`, `run.jl` total wall time `323.2 s`: Part A `83.5 s`, Part B `181.3 s`), with 8-block standard errors of the mean.
 
-### Part A — 2D AOUP Persistence Sweep (``N = 2{,}000``, ``\phi = 0.58``, ``D_a = 8.0``, ``\gamma = 1.0``, ``\varepsilon_{\text{SR}} = 100``, `EulerHeun`)
+### Part A — 2D AOUP Persistence Sweep (N = 2,000, φ = 0.58, D_a = 8.0, γ = 1.0, ε_SR = 100, `EulerHeun`)
 
 | ``\tau`` | ``\mathrm{Pe}`` | ``\Delta t`` | ``\sigma_\phi`` | ``\mathrm{BC}`` | ``[q_{10}, q_{90}]`` | ``\dot{s}_{\text{Fodor}}`` | ``\tau \dot{s}_{\text{Fodor}}`` (``k_B``) | ``T_{\text{kin}}^{\text{act}} / T_a`` | Regime |
 |---:|---:|---:|---:|---:|---|---:|---:|---:|---|
@@ -201,7 +200,7 @@ Measured on an **NVIDIA RTX A5000** (`Float64`, `run.jl` total wall time `323.2 
 | 120.0 | 43.8 | ``1.5\times 10^{-3}`` | ``0.1827 \pm 0.0012`` | ``0.621 \pm 0.001`` | ``[0.38, 0.86]`` | ``7.28 \pm 0.41`` | ``8.73 \times 10^{2}`` | ``0.2237 \pm 0.0029`` | Bimodal MIPS |
 | **200.0** | **56.6** | **``1.5\times 10^{-3}``** | **``0.2052 \pm 0.0004``** | **``0.722 \pm 0.003``** | **``[0.37, 0.88]``** | **``5.01 \pm 0.56``** | **``1.00 \times 10^{3}``** | **``0.1212 \pm 0.0030``** | **Deep MIPS** |
 
-### Part B — Two-Temperature Binary 2D LJ Mixture (``N = 2{,}000``, ``\phi = 0.45``, ``T_C = 0.15``, ``\gamma = 12.0``, ``r_c = 2.5\,\sigma``, `BAOAB`)
+### Part B — Two-Temperature Binary 2D LJ Mixture (N = 2,000, φ = 0.45, T_C = 0.15, γ = 12.0, r_c = 2.5 σ, `BAOAB`)
 
 | ``T_H / T_C`` | ``f_{\text{like}}`` | ``f_{\text{like},C}`` | ``\langle\phi_{\text{loc}}\rangle_C`` / ``\langle\phi_{\text{loc}}\rangle_H`` | ``\langle\lvert\psi_6\rvert\rangle_C`` / ``\langle\lvert\psi_6\rvert\rangle_H`` | ``T_{\text{kin},C}`` (``T_C=0.15``) | ``T_{\text{kin},H}`` (``T_H``) | ``\dot{Q}_C`` / ``-\dot{Q}_H`` | ``\dot{S}`` (`BathExchange`) | ``\Gamma_{CC} / \Gamma_{CH} / \Gamma_{HH}`` |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---|

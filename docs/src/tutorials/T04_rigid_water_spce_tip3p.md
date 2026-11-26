@@ -13,7 +13,6 @@ This tutorial validates the `ParticleDynamics v1.0.0` high-level biomolecular an
 <figure class="pd-media-card">
   <video autoplay loop muted playsinline controls preload="metadata">
     <source src="../assets/tutorials/t04_movie.mp4" type="video/mp4">
-    <source src="../../assets/tutorials/t04_movie.mp4" type="video/mp4">
   </video>
   <figcaption><strong>Live Fresnel Studio Dashboard (T04):</strong> Rigid SPC/E liquid water (512 H₂O, 298.15 K, 1 bar NPT) rendered with tetrahedral hydrogen-bond cylinders alongside the production density ρ(t) and kinetic temperature T(t) convergence (<code>tutorials/render_movies.py --targets T04</code>).</figcaption>
 </figure>
@@ -215,7 +214,7 @@ Across all four production runs (``N_{\text{mol}} = 1000``, ``T = 298.15\text{ K
 
 ---
 
-### Part B: Oxygen–Oxygen Structure ``g_{\text{OO}}(r)`` & Static Dielectric Constant ``\varepsilon_0``
+### Part B: Oxygen–Oxygen Structure g_OO(r) & Static Dielectric Constant ε₀
 
 ![Liquid Water Structure & Dielectric Response: SPC/E vs TIP3P](../assets/tutorials/t04_structure_dielectric.png)
 

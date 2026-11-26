@@ -17,7 +17,6 @@ This tutorial exercises the complete **polymer topology, bending stiffness, and 
 <figure class="pd-media-card">
   <video autoplay loop muted playsinline controls preload="metadata">
     <source src="../assets/tutorials/t12_movie.mp4" type="video/mp4">
-    <source src="../../assets/tutorials/t12_movie.mp4" type="video/mp4">
   </video>
   <figcaption><strong>Live Fresnel Studio Dashboard (T12):</strong> Entangled Kremer–Grest polymer melt (80 chains × N = 100 beads = 8,000 beads, ρ* = 0.85, FENE + WCA) with minimum-image bond cylinders alongside inner-monomer MSD g₁(t) and the Rouse-normalized reptation diagnostic g₁(t)/t¹ᐟ² crossing τ_e = 3,230 τ (<code>tutorials/render_movies.py --targets T12</code>).</figcaption>
 </figure>

@@ -30,7 +30,7 @@ on `#f7f9fc` with rough tactile spheres and minimum-image bond cylinders):
       <source src="../assets/tutorials/t14_movie.mp4" type="video/mp4">
     </video>
     <div class="pd-gallery-meta">
-      <strong>T14: Lipid Bilayer LJPME &amp; 4 fs α-Helix</strong>
+      <a href="./T14_bilayer_protein_npt">T14: Lipid Bilayer LJPME &amp; 4 fs α-Helix</a>
       <span class="pd-badge-movie">Movie</span><br>
       Semiisotropic LJPME bilayer (15,872 atoms) and 4 fs HMR Ace–Ala₁₂–Nme with live area-per-lipid &amp; backbone RMSD.
     </div>
@@ -40,7 +40,7 @@ on `#f7f9fc` with rough tactile spheres and minimum-image bond cylinders):
       <source src="../assets/tutorials/t13_movie.mp4" type="video/mp4">
     </video>
     <div class="pd-gallery-meta">
-      <strong>T13: Alanine Dipeptide 4 fs HMR</strong>
+      <a href="./T13_alanine_dipeptide_hmr">T13: Alanine Dipeptide 4 fs HMR</a>
       <span class="pd-badge-movie">Movie</span><br>
       Live β/PII ↔ αR conformational transitions tracked directly on the 2D Ramachandran free-energy landscape F(φ, ψ).
     </div>
@@ -50,7 +50,7 @@ on `#f7f9fc` with rough tactile spheres and minimum-image bond cylinders):
       <source src="../assets/tutorials/t11_movie.mp4" type="video/mp4">
     </video>
     <div class="pd-gallery-meta">
-      <strong>T11: Active AOUP MIPS &amp; Weber Two-T</strong>
+      <a href="./T11_active_matter_twot">T11: Active AOUP MIPS &amp; Weber Two-T</a>
       <span class="pd-badge-movie">Movie</span><br>
       Split active motility-induced phase separation and hot–cold two-temperature hexatic demixing with live order parameters.
     </div>
@@ -60,7 +60,7 @@ on `#f7f9fc` with rough tactile spheres and minimum-image bond cylinders):
       <source src="../assets/tutorials/t12_movie.mp4" type="video/mp4">
     </video>
     <div class="pd-gallery-meta">
-      <strong>T12: Entangled Kremer–Grest Melts</strong>
+      <a href="./T12_kremer_grest_polymers">T12: Entangled Kremer–Grest Melts</a>
       <span class="pd-badge-movie">Movie</span><br>
       8,000-bead entangled polymer melt (N = 100) showing live Rouse → reptation downturn g₁(t)/t¹ᐟ².
     </div>
@@ -68,7 +68,7 @@ on `#f7f9fc` with rough tactile spheres and minimum-image bond cylinders):
   <div class="pd-gallery-item">
     <img src="../assets/tutorials/t06_snapshot.png" alt="T06 SPC/E liquid-vapor slab with dual-mesh LJPME">
     <div class="pd-gallery-meta">
-      <strong>T06: LJPME Liquid–Vapor Slab</strong>
+      <a href="./T06_ljpme_surface_tension">T06: LJPME Liquid–Vapor Slab</a>
       <span class="pd-badge-movie">Movie</span><br>
       1,000 rigid SPC/E waters in a 3.2 × 3.2 × 9.6 nm³ box with Gibbs capillary interfaces highlighted.
     </div>
@@ -76,7 +76,7 @@ on `#f7f9fc` with rough tactile spheres and minimum-image bond cylinders):
   <div class="pd-gallery-item">
     <img src="../assets/tutorials/t10_snapshot.png" alt="T10 2D melting hexatic coexistence snapshot">
     <div class="pd-gallery-meta">
-      <strong>T10: 2D Melting &amp; Hexatic Phase</strong>
+      <a href="./T10_2d_melting_hexatic">T10: 2D Melting &amp; Hexatic Phase</a>
       <span class="pd-badge-movie">Movie</span><br>
       16,384-disk 2D phase progression colored by local orientational order arg(ψ₆) across liquid, coexistence, hexatic, and solid.
     </div>
@@ -84,7 +84,7 @@ on `#f7f9fc` with rough tactile spheres and minimum-image bond cylinders):
   <div class="pd-gallery-item">
     <img src="../assets/tutorials/t08_snapshot.png" alt="T08 DNA Manning counterion condensation snapshot">
     <div class="pd-gallery-meta">
-      <strong>T08: DNA Manning Condensation</strong>
+      <a href="./T08_dna_manning_condensation">T08: DNA Manning Condensation</a>
       <span class="pd-badge-movie">Movie</span><br>
       Side-by-side monovalent Na⁺ vs. divalent Mg²⁺ counterion sheaths condensing onto a frozen B-DNA rod.
     </div>
@@ -92,7 +92,7 @@ on `#f7f9fc` with rough tactile spheres and minimum-image bond cylinders):
   <div class="pd-gallery-item">
     <img src="../assets/tutorials/t09_snapshot.png" alt="T09 Slit nanopore confinement snapshot">
     <div class="pd-gallery-meta">
-      <strong>T09: Slit Nanopore Layering</strong>
+      <a href="./T09_slit_nanopore_confinement">T09: Slit Nanopore Layering</a>
       <span class="pd-badge-movie">Movie</span><br>
       Oscillatory solvation layers confined between frozen atomistic FCC(100) crystalline walls.
     </div>

@@ -20,7 +20,6 @@ This tutorial exercises the complete **2D GPU simulation stack** of `ParticleDyn
 <figure class="pd-media-card">
   <video autoplay loop muted playsinline controls preload="metadata">
     <source src="../assets/tutorials/t10_movie.mp4" type="video/mp4">
-    <source src="../../assets/tutorials/t10_movie.mp4" type="video/mp4">
   </video>
   <figcaption><strong>Live Fresnel Studio Dashboard (T10):</strong> 2D WCA melting coexistence (N = 4,096 disks colored by local six-fold bond-orientational angle arg(ψ₆)) paired with the Mayer–Wood pressure coexistence loop P*(ρ*) and global hexatic order |Ψ₆(t)| (<code>tutorials/render_movies.py --targets T10</code>).</figcaption>
 </figure>
@@ -56,7 +55,7 @@ a = \sqrt{\frac{2}{\sqrt{3}\,\rho^*}}, \qquad L_x = n_x a, \qquad L_y = n_y \fra
 
 With ``n_x = n_y = 64`` (``N = 4{,}096``, aspect ratio ``L_x / L_y = 2/\sqrt{3} \approx 1.1547``), the solid phase experiences **zero periodic shear strain**, preventing artificial crystal distortion or spurious shifting of the melting density.
 
-### Exact 2D Mechanical Pressure, Voronoi ``\psi_6``, ``g_6(r)``, and ``g_{\mathbf{G}}(r)``
+### Exact 2D Mechanical Pressure, Voronoi ψ₆, g₆(r), and g_G(r)
 
 1. **2D Clausius Virial Pressure:** For a 2D periodic area ``A = L_x L_y``,
    ```math
