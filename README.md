@@ -4,7 +4,7 @@
 
 # ParticleDynamics
 
-[![Documentation](https://img.shields.io/badge/docs-dev-blue.svg)](https://amirabbasi-physics.github.io/ParticleDynamics.jl/dev/)
+[![Documentation](https://img.shields.io/badge/docs-v1.0.0-blue.svg)](https://amirabbasi-physics.github.io/ParticleDynamics.jl/)
 [![CI](https://github.com/amirabbasi-physics/ParticleDynamics.jl/actions/workflows/ci-cpu.yml/badge.svg)](https://github.com/amirabbasi-physics/ParticleDynamics.jl/actions/workflows/ci-cpu.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -257,7 +257,7 @@ movies rendered via `tutorials/render_snapshots.py` and `tutorials/render_movies
 ## Documentation
 
 Hosted documentation:
-[ParticleDynamics documentation](https://amirabbasi-physics.github.io/ParticleDynamics.jl/dev/)
+[ParticleDynamics documentation](https://amirabbasi-physics.github.io/ParticleDynamics.jl/)
 
 Build docs locally:
 

@@ -17,9 +17,6 @@ const navTemp = {
 
 const nav = [
   ...navTemp.nav,
-  {
-    component: 'VersionPicker'
-  }
 ]
 
 export default defineConfig({
@@ -34,7 +31,6 @@ export default defineConfig({
     ['link', { rel: 'preconnect', href: 'https://fonts.googleapis.com' }],
     ['link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' }],
     ['link', { rel: 'stylesheet', href: 'https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap' }],
-    ['script', { src: 'REPLACE_ME_DOCUMENTER_VITEPRESS_VERSIONS_JS' }],
     ['script', { src: `${baseTemp.base}siteinfo.js` }],
     // REPLACE_ME_DOCUMENTER_VITEPRESS_NOINDEX
   ],

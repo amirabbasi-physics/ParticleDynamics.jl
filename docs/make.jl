@@ -4,14 +4,33 @@ using ParticleDynamics
 
 DocMeta.setdocmeta!(ParticleDynamics, :DocTestSetup, :(using ParticleDynamics); recursive=true)
 
+const DOCS_REPO = "github.com/amirabbasi-physics/ParticleDynamics.jl"
+const IS_CI = get(ENV, "CI", "false") == "true"
+const IS_PR = get(ENV, "GITHUB_EVENT_NAME", "") == "pull_request"
+
+# Single-version root deployment at https://amirabbasi-physics.github.io/ParticleDynamics.jl/
+# (no /dev subpath on main pushes or v* tags; PR previews still build under previews/PR<N>/).
+root_deploy_decision = if IS_CI && !IS_PR
+    Documenter.DeployDecision(;
+        all_ok=true,
+        branch="gh-pages",
+        is_preview=false,
+        repo=DOCS_REPO,
+        subfolder="",
+    )
+else
+    nothing
+end
+
 makedocs(
     modules=[ParticleDynamics],
     authors="Amir Abbasi",
     sitename="ParticleDynamics",
     format=DocumenterVitepress.MarkdownVitepress(
-        repo="github.com/amirabbasi-physics/ParticleDynamics.jl",
+        repo=DOCS_REPO,
         devbranch="main",
-        devurl="dev",
+        devurl="",
+        deploy_decision=root_deploy_decision,
         description="GPU-native molecular dynamics in pure Julia — from fluids and active matter to lipid bilayers, 4 fs HMR proteins, and GPU MLIPs.",
         sidebar_drawer=true,
     ),
@@ -71,12 +90,16 @@ makedocs(
     ],
 )
 
-if get(ENV, "CI", "false") == "true"
-    DocumenterVitepress.deploydocs(;
-        repo="github.com/amirabbasi-physics/ParticleDynamics.jl",
-        target="build",
+if IS_CI
+    site_dir = joinpath(@__DIR__, "build", "1")
+    isdir(site_dir) && touch(joinpath(site_dir, ".nojekyll"))
+    Documenter.deploydocs(;
+        repo=DOCS_REPO,
+        target="build/1",
         branch="gh-pages",
         devbranch="main",
+        devurl="",
+        versions=nothing,
         push_preview=true,
     )
 end
