@@ -1,0 +1,7 @@
+# Classify auxiliary documentation, tutorial plotting/rendering, and external
+# MLIP reference scripts so GitHub Linguist reflects the pure-Julia package.
+docs/** linguist-documentation
+tutorials/** linguist-documentation
+examples/**/*.py linguist-documentation
+examples/**/*.sh linguist-documentation
+examples/*.py linguist-documentation
