@@ -13,6 +13,19 @@ abstract type AbstractBondTopology end
 @inline _bslot(j, ::Nothing) = j
 @inline _bslot(j, slot_of) = @inbounds slot_of[j]
 
+# Fast GPU inverse square root (hardware SFU rsqrt.approx + Newton-Raphson -> full IEEE precision).
+@inline _rsqrt_approx_f32(x::Float32) = ccall("llvm.nvvm.rsqrt.approx.ftz.f", llvmcall, Cfloat, (Cfloat,), x)
+@inline function _gpu_rsqrt(x::Float32)
+    y = _rsqrt_approx_f32(x)
+    return y * fma(-0.5f0 * (x * y), y, 1.5f0)
+end
+@inline function _gpu_rsqrt(x::Float64)
+    y = CUDA.rsqrt(x)
+    y = y * fma(-0.5 * (x * y), y, 1.5)
+    y = y * fma(-0.5 * (x * y), y, 1.5)
+    return y
+end
+
 """
     BondList
 

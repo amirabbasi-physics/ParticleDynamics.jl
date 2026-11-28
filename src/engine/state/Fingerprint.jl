@@ -197,7 +197,12 @@ function _thermostat(st::SC.SimulationState{T},spec::LangevinSpec,dt::T) where {
         rrT=T===Float64 ? rr64 : CuArray(T.(rr64_h))
     end
     track = spec.params isa SC.BAOABParams ? spec.params.track_thermo : true
+    v1_buf = if sch != LANGEVIN_GJF && (st.rigid_water !== nothing || st.constraint_clusters !== nothing)
+        st.rz === nothing ? (similar(st.vx), similar(st.vy)) : (similar(st.vx), similar(st.vy), similar(st.vz))
+    else
+        nothing
+    end
     return LangevinData(sch,spec isa SC.VVSpec ? _old_forces(st) : nothing,
         spec.params.gamma,spec.params.noise_scale,st.dq,st.dU,st.Ekin,
-        st.tag,rand(UInt64),c64,rr64,cT,rrT,wc,track) # seed from the host RNG: `Random.seed!` makes runs reproducible
+        st.tag,rand(UInt64),c64,rr64,cT,rrT,wc,track,v1_buf) # seed from the host RNG: `Random.seed!` makes runs reproducible
 end

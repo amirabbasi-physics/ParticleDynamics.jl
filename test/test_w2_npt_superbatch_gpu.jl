@@ -423,8 +423,10 @@ end
 
                 tag = baro === :mc ? :npt_mc_cycle : :npt_cr_cycle
                 sb_keys = [k for k in keys(st.engine.batches) if k isa Tuple && k[1] === tag]
-                @test length(sb_keys) == 3
-                @test Set(k[3] for k in sb_keys) == Set([25, 50, 75])
+                # 75 steps with iv=25 and default max_super_batch_steps=50 => 50-step (pl=25) + 25-step (pl=75)
+                @test length(sb_keys) == 2
+                @test sum(k[2] for k in sb_keys) == 75
+                @test Set(k[4] for k in sb_keys) == Set([25, 75])
                 @test st.step == 100
                 @test box_sb == box_ref
                 @test baro_sb == baro_ref
@@ -489,13 +491,14 @@ end
                     @test dr25 < (T === Float32 ? 2e-5 : 1e-11)
                     @test isapprox(box25_sb[1], box25_ref[1]; rtol=(T === Float32 ? 1e-6 : 1e-12))
 
-                    # Continue 75 more steps (total 100 steps = all 4 phases pl ∈ {5, 10, 15, 0}!)
+                    # Continue 75 more steps (total 100 steps = 25@pl=5 + 50@pl=10 + 25@pl=0 with max_super_batch_steps=50!)
                     SC.step_many!(st, spec, T(0.002), 75; compute_energy=false)
                     DE.synchronize_state!(st)
                     tag = baro === :mc ? :npt_mc_cycle : :npt_cr_cycle
                     sb_keys = [k for k in keys(st.engine.batches) if k isa Tuple && k[1] === tag]
-                    @test length(sb_keys) == 4
-                    @test Set(k[3] for k in sb_keys) == Set([0, 5, 10, 15])
+                    @test length(sb_keys) == 3
+                    @test sum(k[2] for k in sb_keys) == 100
+                    @test Set(k[4] for k in sb_keys) == Set([0, 5, 10])
                     @test length(st.engine.batches) <= DE.engine_config().max_cached_batches
                     @test st.step == 125
                     if baro === :mc
@@ -551,9 +554,10 @@ end
             DE.synchronize_state!(st)
             r_bat = (Array(st.rx), Array(st.ry), Array(st.rz))
 
-            # Must use arbitrary-phase 20-step cycle (:list_cycle, 10, 20, 4, true) directly (1 batch, no fragmentation!)
-            @test length(st.engine.batches) == 1
-            @test haskey(st.engine.batches, (:list_cycle, 10, 20, 4, true))
+            # 60 steps at pl=10 with nl=20 and default max_batch_steps=40 => 40-step + 20-step cycle batches
+            @test length(st.engine.batches) == 2
+            @test haskey(st.engine.batches, (:list_cycle, 10, 40, 20, 4, true))
+            @test haskey(st.engine.batches, (:list_cycle, 10, 20, 20, 4, true))
             dr = max(maximum(abs.(r_ref[1] .- r_bat[1])),
                      maximum(abs.(r_ref[2] .- r_bat[2])),
                      maximum(abs.(r_ref[3] .- r_bat[3])))

@@ -25,6 +25,38 @@ end
 end
 @inline _weights_p4_tpa1(s, u::T) where {T} = window_weights(s, u)[2]
 
+# Fused single-floor grid cell + local offset for P = 5 ProlatePolyStencil (odd stencil centered on nearest node).
+@inline function _grid_cell_p5(::ProlatePolyStencil{5,T,D,3}, x::T, inv_L::T, K::Int32) where {T,D}
+    fr = x * inv_L
+    fr -= floor(fr)
+    u = fr * T(K)
+    u = isfinite(u) ? (u >= T(K) ? u - T(K) : u) : zero(T)
+    fl = floor(u + T(0.5))
+    k0 = unsafe_trunc(Int32, fl) - Int32(2)
+    return _wrap_node(k0, K), u - fl
+end
+@inline function _grid_cell_p5(s, x::T, inv_L::T, K::Int32) where {T}
+    u = _grid_coordinate_inv(x, inv_L, K)
+    return _wrap_node(_window_base(s, u), K), u
+end
+
+# P = 5 tpa1 weight evaluation from `_grid_cell_p5` local offset (mirror-pair Horner + even center node).
+@inline function _weights_p5_tpa1(s::ProlatePolyStencil{5,T,D,3}, tau::T) where {T,D}
+    p0, p4 = _node_poly_val_pair(s.c, tau, Val(1))
+    p1, p3 = _node_poly_val_pair(s.c, tau, Val(2))
+    p2 = _node_poly_val(s.c, tau, Val(3))
+    return (p0, p1, p2, p3, p4)
+end
+@inline _weights_p5_tpa1(s, u::T) where {T} = window_weights(s, u)[2]
+
+# Cyclic 5-tuple rotation by r in 0..4 (branchless 3-stage select, 0 B local spill).
+@inline function _rot5(t::NTuple{5,T}, r::Int32) where {T}
+    t = (r & Int32(1)) != Int32(0) ? (t[2], t[3], t[4], t[5], t[1]) : t
+    t = (r & Int32(2)) != Int32(0) ? (t[3], t[4], t[5], t[1], t[2]) : t
+    t = (r & Int32(4)) != Int32(0) ? (t[5], t[1], t[2], t[3], t[4]) : t
+    return t
+end
+
 # P = 4 tpa2 weight evaluation (2 threads/atom) from `_grid_cell_p4` local offset:
 # sub=0 evaluates outer mirror pair (0, 3), sub=1 evaluates inner mirror pair (1, 2)
 # in lockstep with zero divergence, needing only 4 shfl_xor_sync calls.
@@ -99,13 +131,13 @@ end
     return nothing
 end
 
-function _gen_spread_p4_tpa1(i32_quant::Bool)
+function _gen_spread_tpa1(P::Int, i32_quant::Bool)
     ex = Expr(:block, Expr(:meta, :inline))
-    for k3 in 1:4
+    for k3 in 1:P
         push!(ex.args, :(bz = base0 + zoff[$k3]), :(w3k = w3[$k3]))
-        for k2 in 1:4
+        for k2 in 1:P
             push!(ex.args, :(b23 = bz + yoff[$k2]), :(w23 = w2[$k2] * w3k))
-            for k1 in 1:4
+            for k1 in 1:P
                 qsym = Symbol(:q, k1)
                 v = i32_quant ? :(_f32_to_i32_rn($qsym * w23)) : :($qsym * w23)
                 push!(ex.args, :(Definitions.@red tile[b23 + xoff[$k1]] += $v))
@@ -119,12 +151,48 @@ end
 @generated _spread_p4_tpa1_tile_i32!(tile, base0::Int32,
                                      q1::Float32, q2::Float32, q3::Float32, q4::Float32,
                                      xoff::NTuple{4,Int32}, w2::NTuple{4,Float32}, yoff::NTuple{4,Int32},
-                                     w3::NTuple{4,Float32}, zoff::NTuple{4,Int32}) = _gen_spread_p4_tpa1(true)
+                                     w3::NTuple{4,Float32}, zoff::NTuple{4,Int32}) = _gen_spread_tpa1(4, true)
 
 @generated _spread_p4_tpa1_tile!(tile, base0::Int32,
                                  q1::T, q2::T, q3::T, q4::T,
                                  xoff::NTuple{4,Int32}, w2::NTuple{4,T}, yoff::NTuple{4,Int32},
-                                 w3::NTuple{4,T}, zoff::NTuple{4,Int32}) where {T} = _gen_spread_p4_tpa1(false)
+                                 w3::NTuple{4,T}, zoff::NTuple{4,Int32}) where {T} = _gen_spread_tpa1(4, false)
+
+@generated _spread_p5_tpa1_tile_i32!(tile, base0::Int32,
+                                     q1::Float32, q2::Float32, q3::Float32, q4::Float32, q5::Float32,
+                                     xoff::NTuple{5,Int32}, w2::NTuple{5,Float32}, yoff::NTuple{5,Int32},
+                                     w3::NTuple{5,Float32}, zoff::NTuple{5,Int32}) = _gen_spread_tpa1(5, true)
+
+@generated _spread_p5_tpa1_tile!(tile, base0::Int32,
+                                 q1::T, q2::T, q3::T, q4::T, q5::T,
+                                 xoff::NTuple{5,Int32}, w2::NTuple{5,T}, yoff::NTuple{5,Int32},
+                                 w3::NTuple{5,T}, zoff::NTuple{5,Int32}) where {T} = _gen_spread_tpa1(5, false)
+
+# Looped global fallback for tpa1 P = 5 spread (cold overflow / scale_ok=false path, 0 B spill).
+@inline function _spread_p5_tpa1_glob!(grid, b1::Int32, b2::Int32, b3::Int32,
+                                       K1::Int32, K2::Int32, K3::Int32, k1k2::Int32,
+                                       q1::T, q2::T, q3::T, q4::T, q5::T,
+                                       w2::NTuple{5,T}, w3::NTuple{5,T}) where {T}
+    x1 = _wrap_node(b1, K1) + Int32(1)
+    x2 = _wrap_node(b1 + Int32(1), K1) + Int32(1)
+    x3 = _wrap_node(b1 + Int32(2), K1) + Int32(1)
+    x4 = _wrap_node(b1 + Int32(3), K1) + Int32(1)
+    x5 = _wrap_node(b1 + Int32(4), K1) + Int32(1)
+    for k3 in Int32(0):Int32(4)
+        zk = k1k2 * _wrap_node(b3 + k3, K3)
+        w3k = _tsel(w3, k3)
+        for k2 in Int32(0):Int32(4)
+            yz = zk + K1 * _wrap_node(b2 + k2, K2)
+            w23 = _tsel(w2, k2) * w3k
+            Definitions.@red grid[yz + x1] += q1 * w23
+            Definitions.@red grid[yz + x2] += q2 * w23
+            Definitions.@red grid[yz + x3] += q3 * w23
+            Definitions.@red grid[yz + x4] += q4 * w23
+            Definitions.@red grid[yz + x5] += q5 * w23
+        end
+    end
+    return nothing
+end
 
 # Looped global fallback for tpa1 spread so cold overflow path never inflates hot SMEM register count.
 @inline function _spread_p4_tpa1_glob!(grid, xoff::NTuple{4,Int32}, yoff::NTuple{4,Int32}, zoff::NTuple{4,Int32},
@@ -210,50 +278,29 @@ end
     return nothing
 end
 
-# Specialized P = 4 single-mesh super-cluster SMEM spread (64 threads/block = 1 thread/atom, 2 warps/block).
-# Rotates 32-way across (x_rot in 0..3, y_rot in 0..3, z_rot in {0, 2}) for collision-free SMEM ATOMS.ADD,
-# and uses incremental 3D tile cursor + branchless NOWRAP flush.
-function _spread_p4_tpa1_supercluster_kernel!(grid, rx, ry, rz, q,
-                                              perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
-                                              box, K1::Int32, K2::Int32, K3::Int32,
-                                              stencil::S, ::Val{CAP}) where {S,CAP}
-    rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz); q = _const_ro(q)
-    perm = _const_ro(perm); nsup = _const_ro(nsup); box = _const_ro(box)
-    @inbounds ns = nsup[1]
-    S_id = blockIdx().x
-    S_id > ns && return
-
-    T = eltype(rx)
-    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
-    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
-
-    tid0 = threadIdx().x - Int32(1)
-    warp_id = tid0 >> Int32(5)
-    lane = tid0 & Int32(31)
-
+# Shared P ∈ {4, 5} single-mesh super-cluster SMEM spread body (64 threads/block = 1 thread/atom, 2 warps).
+# Uses native Int32 fixed-point SMEM `ATOMS.ADD` (`scale = 16777216.0f0 / qmax`, 0 B spill) for Float32,
+# lane-rotated coordinates to eliminate warp-synchronous SMEM atomic conflicts, and branchless NOWRAP flush.
+@inline function _spread_tpa1_body!(grid, xi::T, yi::T, zi::T, qi::T, active::Bool,
+                                    inv_Lx::T, inv_Ly::T, inv_Lz::T,
+                                    K1::Int32, K2::Int32, K3::Int32, stencil::S,
+                                    S_id::Int32, tid0::Int32, warp_id::Int32, lane::Int32,
+                                    bc, ::Val{P}, ::Val{CAP}) where {T,S,P,CAP}
     tile = CuStaticSharedArray(T === Float32 ? Int32 : T, CAP)
 
-    slot = (S_id - Int32(1)) * Int32(64) + tid0 + Int32(1)
-    @inbounds i = perm[slot]
-    xi = zero(T); yi = zero(T); zi = zero(T); qi = zero(T)
-    if i != Int32(0)
-        @inbounds begin
-            xi = rx[i]; yi = ry[i]; zi = rz[i]; qi = q[i]
-        end
-    end
-    active = (i != Int32(0)) & (qi != zero(T))
+    b1, t1 = active ? (P == 4 ? _grid_cell_p4(stencil, xi, inv_Lx, K1) : _grid_cell_p5(stencil, xi, inv_Lx, K1)) : (Int32(0), zero(T))
+    b2, t2 = active ? (P == 4 ? _grid_cell_p4(stencil, yi, inv_Ly, K2) : _grid_cell_p5(stencil, yi, inv_Ly, K2)) : (Int32(0), zero(T))
+    b3, t3 = active ? (P == 4 ? _grid_cell_p4(stencil, zi, inv_Lz, K3) : _grid_cell_p5(stencil, zi, inv_Lz, K3)) : (Int32(0), zero(T))
 
-    b1, t1 = active ? _grid_cell_p4(stencil, xi, inv_Lx, K1) : (Int32(0), zero(T))
-    b2, t2 = active ? _grid_cell_p4(stencil, yi, inv_Ly, K2) : (Int32(0), zero(T))
-    b3, t3 = active ? _grid_cell_p4(stencil, zi, inv_Lz, K3) : (Int32(0), zero(T))
-
-    ref1, ref2, ref3 = _smem_pick_ref(b1, b2, b3, active, lane, warp_id, Val(2))
+    ref1, ref2, ref3 = _smem_ref_or_pick(bc, b1, b2, b3, active, inv_Lx, inv_Ly, inv_Lz,
+                                         K1, K2, K3, stencil, S_id, lane, warp_id, Val(2))
     ref1 < Int32(0) && return
 
     qm = (T === Float32 && active) ? abs(Float32(qi)) : 0.0f0
     d1, d2, d3, dmin1, dmin2, dmin3, nx, ny, nz, nvox64, qmax, _ = _smem_tile_bbox(
-        b1, b2, b3, ref1, ref2, ref3, active, K1, K2, K3, Int32(4), lane, warp_id,
+        b1, b2, b3, ref1, ref2, ref3, active, K1, K2, K3, Int32(P), lane, warp_id,
         qm, 0.0f0, Val(2), Val(1), Val(T === Float32 ? 1 : 0))
+    nx <= Int32(0) && return
 
     scale_ok = T === Float32 ? ((qmax > 1.0f-20) & (qmax < 1.0f20)) : true
     use_smem = (nx <= K1) & (ny <= K2) & (nz <= K3) & (nvox64 <= Int64(CAP)) & scale_ok
@@ -263,15 +310,9 @@ function _spread_p4_tpa1_supercluster_kernel!(grid, rx, ry, rz, q,
         _smem_zero_tile!(tile, unsafe_trunc(Int32, nvox64), tid0, Val(SPREAD_P4_SINGLE_SMEM_THREADS), Val(true))
     end
 
-    w1 = _weights_p4_tpa1(stencil, t1)
-    w2 = _weights_p4_tpa1(stencil, t2)
-    w3 = _weights_p4_tpa1(stencil, t3)
-    x_rot = lane & Int32(3)
-    y_rot = (lane >> Int32(2)) & Int32(3)
-    z_rot = (lane >> Int32(3)) & Int32(2)
-    w1_r = _rot4(w1, x_rot)
-    w2_r = _rot4(w2, y_rot)
-    w3_r = _rot4(w3, z_rot)
+    w1 = P == 4 ? _weights_p4_tpa1(stencil, t1) : _weights_p5_tpa1(stencil, t1)
+    w2 = P == 4 ? _weights_p4_tpa1(stencil, t2) : _weights_p5_tpa1(stencil, t2)
+    w3 = P == 4 ? _weights_p4_tpa1(stencil, t3) : _weights_p5_tpa1(stencil, t3)
 
     if use_smem
         sync_threads()
@@ -279,16 +320,39 @@ function _spread_p4_tpa1_supercluster_kernel!(grid, rx, ry, rz, q,
         nxy = nx * ny
         if active
             base0 = (d1 - dmin1) + nx * ((d2 - dmin2) + ny * (d3 - dmin3)) + Int32(1)
-            xoff = _rot4((Int32(0), Int32(1), Int32(2), Int32(3)), x_rot)
-            yoff = _rot4((Int32(0), nx, nx + nx, Int32(3) * nx), y_rot)
-            zoff = _rot4((Int32(0), nxy, nxy + nxy, Int32(3) * nxy), z_rot)
-            if T === Float32
-                qs = qi * scale_q
-                _spread_p4_tpa1_tile_i32!(tile, base0, qs * w1_r[1], qs * w1_r[2], qs * w1_r[3], qs * w1_r[4],
+            if P == 4
+                x_rot = lane & Int32(3)
+                y_rot = (lane >> Int32(2)) & Int32(3)
+                z_rot = (lane >> Int32(3)) & Int32(2)
+                w1_r = _rot4(w1, x_rot); w2_r = _rot4(w2, y_rot); w3_r = _rot4(w3, z_rot)
+                xoff = _rot4((Int32(0), Int32(1), Int32(2), Int32(3)), x_rot)
+                yoff = _rot4((Int32(0), nx, nx + nx, Int32(3) * nx), y_rot)
+                zoff = _rot4((Int32(0), nxy, nxy + nxy, Int32(3) * nxy), z_rot)
+                if T === Float32
+                    qs = qi * scale_q
+                    _spread_p4_tpa1_tile_i32!(tile, base0, qs * w1_r[1], qs * w1_r[2], qs * w1_r[3], qs * w1_r[4],
+                                              xoff, w2_r, yoff, w3_r, zoff)
+                else
+                    _spread_p4_tpa1_tile!(tile, base0, qi * w1_r[1], qi * w1_r[2], qi * w1_r[3], qi * w1_r[4],
                                           xoff, w2_r, yoff, w3_r, zoff)
+                end
             else
-                _spread_p4_tpa1_tile!(tile, base0, qi * w1_r[1], qi * w1_r[2], qi * w1_r[3], qi * w1_r[4],
-                                      xoff, w2_r, yoff, w3_r, zoff)
+                q5 = (lane * Int32(13)) >> Int32(6)
+                x_rot = lane - Int32(5) * q5
+                y_rot = ifelse(q5 >= Int32(5), q5 - Int32(5), q5)
+                z_rot = (lane >> Int32(4)) << Int32(1)
+                w1_r = _rot5(w1, x_rot); w2_r = _rot5(w2, y_rot); w3_r = _rot5(w3, z_rot)
+                xoff = _rot5((Int32(0), Int32(1), Int32(2), Int32(3), Int32(4)), x_rot)
+                yoff = _rot5((Int32(0), nx, nx + nx, Int32(3) * nx, Int32(4) * nx), y_rot)
+                zoff = _rot5((Int32(0), nxy, nxy + nxy, Int32(3) * nxy, Int32(4) * nxy), z_rot)
+                if T === Float32
+                    qs = qi * scale_q
+                    _spread_p5_tpa1_tile_i32!(tile, base0, qs * w1_r[1], qs * w1_r[2], qs * w1_r[3], qs * w1_r[4], qs * w1_r[5],
+                                              xoff, w2_r, yoff, w3_r, zoff)
+                else
+                    _spread_p5_tpa1_tile!(tile, base0, qi * w1_r[1], qi * w1_r[2], qi * w1_r[3], qi * w1_r[4], qi * w1_r[5],
+                                          xoff, w2_r, yoff, w3_r, zoff)
+                end
             end
         end
         sync_threads()
@@ -298,13 +362,132 @@ function _spread_p4_tpa1_supercluster_kernel!(grid, rx, ry, rz, q,
     else
         if active
             k1k2 = K1 * K2
-            xoff = _rot4(_gather_offsets(Int32(1), b1, K1, Val(4)), x_rot)
-            yoff = _rot4(_gather_offsets(K1, b2, K2, Val(4)), y_rot)
-            zoff = _rot4(_gather_offsets(k1k2, b3, K3, Val(4)), z_rot)
-            _spread_p4_tpa1_glob!(grid, xoff, yoff, zoff,
-                                  qi * w1_r[1], qi * w1_r[2], qi * w1_r[3], qi * w1_r[4], w2_r, w3_r)
+            if P == 4
+                x_rot = lane & Int32(3); y_rot = (lane >> Int32(2)) & Int32(3); z_rot = (lane >> Int32(3)) & Int32(2)
+                w1_r = _rot4(w1, x_rot); w2_r = _rot4(w2, y_rot); w3_r = _rot4(w3, z_rot)
+                xoff = _rot4(_gather_offsets(Int32(1), b1, K1, Val(4)), x_rot)
+                yoff = _rot4(_gather_offsets(K1, b2, K2, Val(4)), y_rot)
+                zoff = _rot4(_gather_offsets(k1k2, b3, K3, Val(4)), z_rot)
+                _spread_p4_tpa1_glob!(grid, xoff, yoff, zoff,
+                                      qi * w1_r[1], qi * w1_r[2], qi * w1_r[3], qi * w1_r[4], w2_r, w3_r)
+            else
+                _spread_p5_tpa1_glob!(grid, b1, b2, b3, K1, K2, K3, k1k2,
+                                      qi * w1[1], qi * w1[2], qi * w1[3], qi * w1[4], qi * w1[5], w2, w3)
+            end
         end
     end
+    return nothing
+end
+
+@inline _spread_p4_tpa1_body!(grid, xi::T, yi::T, zi::T, qi::T, active::Bool,
+                              inv_Lx::T, inv_Ly::T, inv_Lz::T,
+                              K1::Int32, K2::Int32, K3::Int32, stencil::S,
+                              S_id::Int32, tid0::Int32, warp_id::Int32, lane::Int32,
+                              bc, ::Val{CAP}) where {T,S,CAP} =
+    _spread_tpa1_body!(grid, xi, yi, zi, qi, active, inv_Lx, inv_Ly, inv_Lz,
+                       K1, K2, K3, stencil, S_id, tid0, warp_id, lane, bc, Val(4), Val(CAP))
+
+# Shared tpa1 kernel entry helpers (atom-ordered, coalesced LDG.128 `posq`, and `posq` + `s6_slot`).
+@inline function _tpa1_atom_entry!(grid, rx, ry, rz, q, perm, nsup, box,
+                                   K1::Int32, K2::Int32, K3::Int32, stencil, ::Val{P}, ::Val{CAP}) where {P,CAP}
+    rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz); q = _const_ro(q)
+    perm = _const_ro(perm); nsup = _const_ro(nsup); box = _const_ro(box)
+    @inbounds ns = nsup[1]
+    S_id = blockIdx().x
+    S_id > ns && return nothing
+    T = eltype(rx)
+    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
+    tid0 = threadIdx().x - Int32(1)
+    warp_id = tid0 >> Int32(5); lane = tid0 & Int32(31)
+    slot = (S_id - Int32(1)) * Int32(64) + tid0 + Int32(1)
+    @inbounds i = perm[slot]
+    xi = zero(T); yi = zero(T); zi = zero(T); qi = zero(T)
+    if i != Int32(0)
+        @inbounds begin
+            xi = rx[i]; yi = ry[i]; zi = rz[i]; qi = q[i]
+        end
+    end
+    active = (i != Int32(0)) & (qi != zero(T))
+    _spread_tpa1_body!(grid, xi, yi, zi, qi, active, inv_Lx, inv_Ly, inv_Lz,
+                       K1, K2, K3, stencil, S_id, tid0, warp_id, lane, nothing, Val(P), Val(CAP))
+    return nothing
+end
+
+@inline function _tpa1_posq_entry!(grid, posq, nsup, box, K1::Int32, K2::Int32, K3::Int32,
+                                   stencil, bc, ::Val{P}, ::Val{CAP}) where {P,CAP}
+    nsup = _const_ro(nsup); box = _const_ro(box)
+    @inbounds ns = nsup[1]
+    S_id = blockIdx().x
+    S_id > ns && return nothing
+    tid0 = threadIdx().x - Int32(1)
+    warp_id = tid0 >> Int32(5); lane = tid0 & Int32(31)
+    slot = (S_id - Int32(1)) * Int32(64) + tid0 + Int32(1)
+    xi, yi, zi, qi = _ldg_posq(posq, slot)
+    T = typeof(xi)
+    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
+    active = isfinite(xi) & (qi != zero(T))
+    _spread_tpa1_body!(grid, xi, yi, zi, qi, active, inv_Lx, inv_Ly, inv_Lz,
+                       K1, K2, K3, stencil, S_id, tid0, warp_id, lane, bc, Val(P), Val(CAP))
+    return nothing
+end
+
+@inline function _tpa1_posq_s6_entry!(grid, posq, s6_slot, nsup, box, K1::Int32, K2::Int32, K3::Int32,
+                                      stencil, bc, ::Val{P}, ::Val{CAP}) where {P,CAP}
+    s6_slot = _const_ro(s6_slot); nsup = _const_ro(nsup); box = _const_ro(box)
+    @inbounds ns = nsup[1]
+    S_id = blockIdx().x
+    S_id > ns && return nothing
+    tid0 = threadIdx().x - Int32(1)
+    warp_id = tid0 >> Int32(5); lane = tid0 & Int32(31)
+    slot = (S_id - Int32(1)) * Int32(64) + tid0 + Int32(1)
+    xi, yi, zi, _ = _ldg_posq(posq, slot)
+    @inbounds wi = s6_slot[slot]
+    T = typeof(xi)
+    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
+    active = isfinite(xi) & (wi != zero(T))
+    _spread_tpa1_body!(grid, xi, yi, zi, wi, active, inv_Lx, inv_Ly, inv_Lz,
+                       K1, K2, K3, stencil, S_id, tid0, warp_id, lane, bc, Val(P), Val(CAP))
+    return nothing
+end
+
+# Specialized P = 4 single-mesh super-cluster Int32 SMEM spread kernels.
+function _spread_p4_tpa1_supercluster_kernel!(grid, rx, ry, rz, q, perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
+                                              box, K1::Int32, K2::Int32, K3::Int32, stencil::S, ::Val{CAP}) where {S,CAP}
+    _tpa1_atom_entry!(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, Val(4), Val(CAP))
+    return
+end
+
+function _spread_p4_tpa1_posq_supercluster_kernel!(grid, posq, nsup::CuDeviceVector{Int32}, box,
+                                                   K1::Int32, K2::Int32, K3::Int32, stencil::S, bc, ::Val{CAP}) where {S,CAP}
+    _tpa1_posq_entry!(grid, posq, nsup, box, K1, K2, K3, stencil, bc, Val(4), Val(CAP))
+    return
+end
+
+function _spread_p4_tpa1_posq_s6_supercluster_kernel!(grid, posq, s6_slot, nsup::CuDeviceVector{Int32}, box,
+                                                      K1::Int32, K2::Int32, K3::Int32, stencil::S, bc, ::Val{CAP}) where {S,CAP}
+    _tpa1_posq_s6_entry!(grid, posq, s6_slot, nsup, box, K1, K2, K3, stencil, bc, Val(4), Val(CAP))
+    return
+end
+
+# Specialized P = 5 single-mesh super-cluster Int32 SMEM spread kernels (atom-ordered & coalesced posq).
+function _spread_p5_supercluster_kernel!(grid, rx, ry, rz, q, perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
+                                         box, K1::Int32, K2::Int32, K3::Int32, stencil::S, ::Val{CAP}) where {S,CAP}
+    _tpa1_atom_entry!(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, Val(5), Val(CAP))
+    return
+end
+
+function _spread_p5_posq_supercluster_kernel!(grid, posq, nsup::CuDeviceVector{Int32}, box,
+                                              K1::Int32, K2::Int32, K3::Int32, stencil::S, bc, ::Val{CAP}) where {S,CAP}
+    _tpa1_posq_entry!(grid, posq, nsup, box, K1, K2, K3, stencil, bc, Val(5), Val(CAP))
+    return
+end
+
+function _spread_p5_posq_s6_supercluster_kernel!(grid, posq, s6_slot, nsup::CuDeviceVector{Int32}, box,
+                                                 K1::Int32, K2::Int32, K3::Int32, stencil::S, bc, ::Val{CAP}) where {S,CAP}
+    _tpa1_posq_s6_entry!(grid, posq, s6_slot, nsup, box, K1, K2, K3, stencil, bc, Val(5), Val(CAP))
     return
 end
 
@@ -399,30 +582,96 @@ function _spread_supercluster_kernel!(grid, rx, ry, rz, q,
 end
 
 function _launch_spread_p4_cap!(grid, rx, ry, rz, q, perm, nsup, box,
-                                K1::Int32, K2::Int32, K3::Int32, stencil, nsmax::Int, ::Val{CAP}) where {CAP}
-    k = @cuda launch=false _spread_p4_tpa1_supercluster_kernel!(
-        grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, Val(CAP))
-    _configure_mesh_smem!(k)
-    k(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, Val(CAP);
-      threads=SPREAD_P4_SINGLE_SMEM_THREADS, blocks=nsmax)
+                                K1::Int32, K2::Int32, K3::Int32, stencil, nsmax::Int, ::Val{CAP};
+                                posq=nothing, s6_slot=nothing, bc=nothing) where {CAP}
+    bc_use = (bc !== nothing && length(bc[1]) >= nsmax) ? bc : nothing
+    if posq !== nothing && s6_slot !== nothing
+        k = @cuda launch=false _spread_p4_tpa1_posq_s6_supercluster_kernel!(
+            grid, posq, s6_slot, nsup, box, K1, K2, K3, stencil, bc_use, Val(CAP))
+        _configure_mesh_smem!(k)
+        k(grid, posq, s6_slot, nsup, box, K1, K2, K3, stencil, bc_use, Val(CAP);
+          threads=SPREAD_P4_SINGLE_SMEM_THREADS, blocks=nsmax)
+    elseif posq !== nothing
+        k = @cuda launch=false _spread_p4_tpa1_posq_supercluster_kernel!(
+            grid, posq, nsup, box, K1, K2, K3, stencil, bc_use, Val(CAP))
+        _configure_mesh_smem!(k)
+        k(grid, posq, nsup, box, K1, K2, K3, stencil, bc_use, Val(CAP);
+          threads=SPREAD_P4_SINGLE_SMEM_THREADS, blocks=nsmax)
+    else
+        k = @cuda launch=false _spread_p4_tpa1_supercluster_kernel!(
+            grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, Val(CAP))
+        _configure_mesh_smem!(k)
+        k(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, Val(CAP);
+          threads=SPREAD_P4_SINGLE_SMEM_THREADS, blocks=nsmax)
+    end
+    return nothing
+end
+
+@inline function _p5_single_tile_tier(N::Integer, K1::Integer, K2::Integer, K3::Integer)
+    M = Float64(K1) * Float64(K2) * Float64(K3)
+    side = cbrt(64.0 * M / Float64(max(N, 1))) + 4.0
+    v = side * side * side
+    v <= 1060.0 && return 1
+    v <= 1350.0 && return 2
+    return 3
+end
+
+function _launch_spread_p5_cap!(grid, rx, ry, rz, q, perm, nsup, box,
+                                K1::Int32, K2::Int32, K3::Int32, stencil, nsmax::Int, ::Val{CAP};
+                                posq=nothing, s6_slot=nothing, bc=nothing) where {CAP}
+    bc_use = (bc !== nothing && length(bc[1]) >= nsmax) ? bc : nothing
+    if posq !== nothing && s6_slot !== nothing
+        k = @cuda launch=false _spread_p5_posq_s6_supercluster_kernel!(
+            grid, posq, s6_slot, nsup, box, K1, K2, K3, stencil, bc_use, Val(CAP))
+        _configure_mesh_smem!(k)
+        k(grid, posq, s6_slot, nsup, box, K1, K2, K3, stencil, bc_use, Val(CAP);
+          threads=SPREAD_P4_SINGLE_SMEM_THREADS, blocks=nsmax)
+    elseif posq !== nothing
+        k = @cuda launch=false _spread_p5_posq_supercluster_kernel!(
+            grid, posq, nsup, box, K1, K2, K3, stencil, bc_use, Val(CAP))
+        _configure_mesh_smem!(k)
+        k(grid, posq, nsup, box, K1, K2, K3, stencil, bc_use, Val(CAP);
+          threads=SPREAD_P4_SINGLE_SMEM_THREADS, blocks=nsmax)
+    else
+        k = @cuda launch=false _spread_p5_supercluster_kernel!(
+            grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, Val(CAP))
+        _configure_mesh_smem!(k)
+        k(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, Val(CAP);
+          threads=SPREAD_P4_SINGLE_SMEM_THREADS, blocks=nsmax)
+    end
     return nothing
 end
 
 function _launch_spread_supercluster!(grid, rx, ry, rz, q, perm, nsup, box,
-                                      K1::Int32, K2::Int32, K3::Int32, stencil, nsmax::Int)
+                                      K1::Int32, K2::Int32, K3::Int32, stencil, nsmax::Int;
+                                      posq=nothing, s6_slot=nothing, bc=nothing)
     T = eltype(rx)
-    if _stencil_order(stencil) == 4
+    P = _stencil_order(stencil)
+    if P == 4
         if T === Float32
             tier = _p4_single_tile_tier(length(rx), K1, K2, K3)
             if tier == 1
-                _launch_spread_p4_cap!(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, nsmax, Val(SPREAD_P4_SMALL_TILE_CAP_F32))
+                _launch_spread_p4_cap!(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, nsmax, Val(SPREAD_P4_SMALL_TILE_CAP_F32); posq, s6_slot, bc)
             elseif tier == 2
-                _launch_spread_p4_cap!(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, nsmax, Val(SPREAD_P4_TILE_CAP_F32))
+                _launch_spread_p4_cap!(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, nsmax, Val(SPREAD_P4_TILE_CAP_F32); posq, s6_slot, bc)
             else
-                _launch_spread_p4_cap!(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, nsmax, Val(SPREAD_P4_LARGE_TILE_CAP_F32))
+                _launch_spread_p4_cap!(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, nsmax, Val(SPREAD_P4_LARGE_TILE_CAP_F32); posq, s6_slot, bc)
             end
         else
-            _launch_spread_p4_cap!(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, nsmax, _spread_tile_cap(T, Val(4)))
+            _launch_spread_p4_cap!(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, nsmax, _spread_tile_cap(T, Val(4)); posq, s6_slot, bc)
+        end
+    elseif P == 5
+        if T === Float32
+            tier = _p5_single_tile_tier(length(rx), K1, K2, K3)
+            if tier == 1
+                _launch_spread_p5_cap!(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, nsmax, Val(SPREAD_P4_TILE_CAP_F32); posq, s6_slot, bc)
+            elseif tier == 2
+                _launch_spread_p5_cap!(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, nsmax, Val(SPREAD_P4_LARGE_TILE_CAP_F32); posq, s6_slot, bc)
+            else
+                _launch_spread_p5_cap!(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, nsmax, Val(SPREAD_TILE_CAP_F32); posq, s6_slot, bc)
+            end
+        else
+            _launch_spread_p5_cap!(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, nsmax, _spread_tile_cap(T); posq, s6_slot, bc)
         end
     else
         cap = _spread_tile_cap(T)

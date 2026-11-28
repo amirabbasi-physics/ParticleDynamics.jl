@@ -122,9 +122,18 @@ function _device_mc_barostat_fallback_core!(e, st; full_virial::Bool=true)
                     abs(sy - 1.0) <= min(0.005, max_ds_fb) &&
                     abs(sz - 1.0) <= min(0.005, max_ds_fb)
     if fast_buffered
-        cb = run.cluster; eng = cb.eng; r = run.r
+        cb = run.cluster; eng = cb.eng; r = run.r; L = eng.list
         CP._pack_coords!(eng, r..., cb.q)
         CP.enqueue_prune!(eng, r...; mark=false)
+        if CP.ensure_capacity!(L)
+            CP.enqueue_build!(eng, r...)
+            while CP.ensure_capacity!(L)
+                CP.enqueue_build!(eng, r...)
+            end
+            _validate_static_14!(cb)
+            CP._pack!(eng, r..., cb.q, cb.typ)
+            CP.enqueue_prune!(eng, r...; mark=false)
+        end
         CP.enqueue_pairs!(eng, true, Val(false))
         CP.enqueue_scatter!(eng, r..., cb.q, run.f..., run.energy, run.virial, true)
         if _has_mesh(cb)
@@ -215,17 +224,38 @@ function _device_mc_barostat_fallback_core!(e, st; full_virial::Bool=true)
             if fast_buffered
                 CP._pack_coords!(eng, run.r..., run.cluster.q)
                 CP.enqueue_prune!(eng, run.r...; mark=false)
+                while CP.ensure_capacity!(L)
+                    CP.enqueue_build!(eng, run.r...)
+                    while CP.ensure_capacity!(L)
+                        CP.enqueue_build!(eng, run.r...)
+                    end
+                    _validate_static_14!(run.cluster)
+                    CP._pack!(eng, run.r..., run.cluster.q, run.cluster.typ)
+                    CP.enqueue_prune!(eng, run.r...; mark=false)
+                end
+                if CP.engine_capacity_sig(eng) != old_sig
+                    e.stale_storage = true; e.stale = true
+                end
             elseif L.nstlist > 0
                 CP.enqueue_build!(eng, run.r...)
                 while CP.ensure_capacity!(L)
                     CP.enqueue_build!(eng, run.r...)
                 end
                 _validate_static_14!(run.cluster)
+                CP._pack!(eng, run.r..., run.cluster.q, run.cluster.typ)
+                CP.enqueue_prune!(eng, run.r...; mark=true)
+                while CP.ensure_capacity!(L)
+                    CP.enqueue_build!(eng, run.r...)
+                    while CP.ensure_capacity!(L)
+                        CP.enqueue_build!(eng, run.r...)
+                    end
+                    _validate_static_14!(run.cluster)
+                    CP._pack!(eng, run.r..., run.cluster.q, run.cluster.typ)
+                    CP.enqueue_prune!(eng, run.r...; mark=true)
+                end
                 if CP.engine_capacity_sig(eng) != old_sig
                     e.stale_storage = true; e.stale = true
                 end
-                CP._pack!(eng, run.r..., run.cluster.q, run.cluster.typ)
-                CP.enqueue_prune!(eng, run.r...; mark=true)
                 if _has_mesh(run.cluster)
                     copyto!(run.cluster.order, CP.mesh_order(eng))
                     _sync_mesh_perm!(run.cluster)

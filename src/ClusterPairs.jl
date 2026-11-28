@@ -51,11 +51,13 @@ include("clusterpairs/ListPrune.jl")
 # Layer 3: Pair force & energy kernels (F32-shift, general unified, energy/scalar)
 include("clusterpairs/PairKernelsF32Eval.jl")
 include("clusterpairs/PairKernelsF32.jl")
+include("clusterpairs/PairKernelsF32DualRC.jl")
 include("clusterpairs/PairKernelsGeneral.jl")
 include("clusterpairs/PairKernelsEnergy.jl")
 
 # Layer 4: Engine types, kernel launch heuristics & top-level orchestration
 include("clusterpairs/EngineTypes.jl")
+include("clusterpairs/PairKernelsF32MC.jl")
 include("clusterpairs/EngineLaunch.jl")
 include("clusterpairs/Engine.jl")
 

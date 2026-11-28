@@ -13,7 +13,7 @@ function compute_influence!(G::CuArray{Float64}, Vc::CuArray{Float64,2},
                             spec::ElectrostaticsSpec, mesh::NTuple{3,Int},
                             box::NTuple{3,Float64}, C::Float64)
     K1, K2, K3 = mesh
-    nmodes = (K1 ÷ 2 + 1) * K2 * K3
+    nmodes = _octant_modes(K1, K2, K3)
     threads = 128
     blocks = cld(nmodes, threads)
     keep = Any[]                       # device arrays referenced by the launched kernel
@@ -81,35 +81,35 @@ function ensure_influence_table!(s, box::NTuple{3,<:Real})
     return true
 end
 
-function _dispatch_device_influence!(s, geom, c, ::Val{VMODE}, launch::Bool) where {VMODE}
+function _dispatch_device_influence!(s, geom, c, ::Val{VMODE}, launch::Bool, G_out=s.ws.G) where {VMODE}
     spec = s.spec; K1, K2, K3 = s.ws.mesh
-    nmodes = (K1 ÷ 2 + 1) * K2 * K3; threads = 256; blocks = cld(nmodes, threads)
+    nmodes = _octant_modes(K1, K2, K3); threads = 256; blocks = cld(nmodes, threads)
     D1, D2, D3 = c.tables
-    R = eltype(s.ws.G)
+    R = eltype(G_out)
     K1i, K2i, K3i = Int32(K1), Int32(K2), Int32(K3)
     C64 = Float64(s.C)
     if spec.influence in (:spme, :esp_deconvolution, :c2_esp_deconvolution)
-        _launch_influence_ewald!(s.ws.G, s.ws.Vc, D1, D2, D3, K1i, K2i, K3i, geom, C64, c.spectral, R, Val(VMODE), launch, threads, blocks)
+        _launch_influence_ewald!(G_out, s.ws.Vc, D1, D2, D3, K1i, K2i, K3i, geom, C64, c.spectral, R, Val(VMODE), launch, threads, blocks)
     elseif spec.influence === :p3m_ik
-        _launch_influence_alias!(s.ws.G, s.ws.Vc, D1, D2, D3, K1i, K2i, K3i, geom, C64, c.spectral, c.nmax, Val(true), R, Val(VMODE), launch, threads, blocks)
+        _launch_influence_alias!(G_out, s.ws.Vc, D1, D2, D3, K1i, K2i, K3i, geom, C64, c.spectral, c.nmax, Val(true), R, Val(VMODE), launch, threads, blocks)
     elseif c.c2fast
-        _launch_influence_c2fast!(s.ws.G, s.ws.Vc, D1, D2, D3, K1i, K2i, K3i, geom, C64, c.spectral, Val(VMODE), launch, threads, blocks)
+        _launch_influence_c2fast!(G_out, s.ws.Vc, D1, D2, D3, K1i, K2i, K3i, geom, C64, c.spectral, Val(VMODE), launch, threads, blocks)
     else
-        _launch_influence_alias!(s.ws.G, s.ws.Vc, D1, D2, D3, K1i, K2i, K3i, geom, C64, c.spectral, c.nmax, Val(false), R, Val(VMODE), launch, threads, blocks)
+        _launch_influence_alias!(G_out, s.ws.Vc, D1, D2, D3, K1i, K2i, K3i, geom, C64, c.spectral, c.nmax, Val(false), R, Val(VMODE), launch, threads, blocks)
     end
     return nothing
 end
 
 """
-    device_influence!(solver, geom; launch=true, virial_mode=:full)
+    device_influence!(solver, geom; launch=true, virial_mode=:full, G_out=solver.ws.G)
 
 Influence function (and optionally virial coefficients) of `solver` at the box
-in the device vector `geom`, written into the solver's mesh workspace on the device.
+in the device vector `geom`, written into `G_out` (default: `solver.ws.G`) and `solver.ws.Vc`.
 `virial_mode` selects `:none` (G only, e.g. Monte Carlo barostat), `:trace`
 (G + scalar virial trace in `Vc[1:3, :] = tr/3`, e.g. isotropic C-rescale), or
 `:full` (6-component `Vc`). With `launch=false` only compiles the kernel.
 """
-function device_influence!(s, geom; launch::Bool=true, virial_mode::Symbol=:full)
+function device_influence!(s, geom; launch::Bool=true, virial_mode::Symbol=:full, G_out=s.ws.G)
     virial_mode in (:none, :trace, :full) || throw(ArgumentError("virial_mode must be :none, :trace, or :full; got $(virial_mode)."))
     c = _influence_tables(s)
     if launch && !isinf(c.kmax_table) && !_stream_is_capturing()
@@ -121,11 +121,11 @@ function device_influence!(s, geom; launch::Bool=true, virial_mode::Symbol=:full
         end
     end
     if virial_mode === :none
-        _dispatch_device_influence!(s, geom, c, Val(:none), launch)
+        _dispatch_device_influence!(s, geom, c, Val(:none), launch, G_out)
     elseif virial_mode === :trace
-        _dispatch_device_influence!(s, geom, c, Val(:trace), launch)
+        _dispatch_device_influence!(s, geom, c, Val(:trace), launch, G_out)
     else
-        _dispatch_device_influence!(s, geom, c, Val(:full), launch)
+        _dispatch_device_influence!(s, geom, c, Val(:full), launch, G_out)
     end
     return nothing
 end

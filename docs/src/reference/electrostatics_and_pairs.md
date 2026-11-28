@@ -16,6 +16,8 @@ ParticleDynamics.ESP
 ParticleDynamics.electrostatics_spec
 ParticleDynamics.electrostatics_from_gsd
 ParticleDynamics.tune_electrostatics
+ParticleDynamics.tune_pme_parameters
+ParticleDynamics.verlet_buffer_skin
 ```
 
 ## Workflow lattice dispersion descriptors and tuning
@@ -27,6 +29,18 @@ ParticleDynamics.DispersionPME
 ParticleDynamics.dispersion_spec
 ParticleDynamics.dispersion_from_gsd
 ParticleDynamics.tune_dispersion
+```
+
+## Reciprocal-space multiple time stepping (RESPA)
+
+Symplectic `BAOAB-RESPA` / `r-RESPA` evaluates the long-range reciprocal mesh
+(electrostatics and optional lattice dispersion) every `mts_mesh_interval`
+inner steps with exact outer impulse scaling and automated resonance checking.
+
+```@docs
+ParticleDynamics.RespaStabilityReport
+ParticleDynamics.check_respa_stability
+ParticleDynamics.respa_engine_config
 ```
 
 ## Low-level electrostatics and dispersion coupling

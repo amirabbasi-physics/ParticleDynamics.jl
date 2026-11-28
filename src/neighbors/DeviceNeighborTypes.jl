@@ -76,7 +76,7 @@ function DeviceNeighborWorkspace(::Type{T}, N::Integer, box::NTuple{D,T};
     1 <= interval <= 100 || throw(ArgumentError("Rebuild interval must be between 1 and 100"))
     0 < cap <= typemax(Int32) || throw(ArgumentError("Invalid ELL capacity"))
     isfinite(cutoff) && cutoff > 0 || throw(ArgumentError("Cutoff must be positive and finite"))
-    nb = _alloc_neighbor_matrix(T, Int(N), D, box, cutoff, skin, Int32(cap); allpairs, margin, sub=D == 3 ? sub : 1)
+    nb = _alloc_neighbor_matrix(T, Int(N), D, box, cutoff, skin, Int32(cap); allpairs, margin, sub=sub)
     state = CuArray(vcat(Int64[0,0,0,step,step,interval,0,0,0],zeros(Int64,12),Int64(diagnostics),Int64(0)))
     values, totals = _scan_workspace(length(nb.cell_counts))
     return DeviceNeighborWorkspace{T,D}(nb, box, CuArray{T}(collect(box)), state,

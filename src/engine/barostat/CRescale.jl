@@ -170,10 +170,19 @@ virial_trace_ok(run) = run.cluster !== nothing &&
     run.cluster.eng.corrections === nothing &&
     all(f -> f isa Union{UnwrapFeature,MassFeature,RigidWaterFeature}, run.features)
 
+"""Refresh reciprocal influence tables for C-rescale `:trace` mode (may run in parallel
+with direct-space pairs and mesh spreading after box scaling)."""
+function _enqueue_crescale_influence!(b, geom; launch::Bool=true)
+    b.solver === nothing || ES.device_influence!(b.solver, geom; launch, virial_mode=:trace)
+    (hasproperty(b, :dsolver) && b.dsolver !== nothing) && ES.device_dispersion_influence!(b.dsolver, geom; launch, virial_mode=:trace)
+    return nothing
+end
+
 """Enqueue one device C-rescale event (inside a capture or eagerly) after the drift and
 the position constraints of an event step; it reads the virial of the sampled step
-before. `launch=false` compiles only."""
-function enqueue_crescale!(run, b; launch::Bool=true)
+before. `launch=false` compiles only; `influence=false` defers reciprocal table refresh
+so a parallel graph branch can overlap it with direct-space pairs and mesh spread."""
+function enqueue_crescale!(run, b; launch::Bool=true, influence::Bool=true)
     bar = b.barostat; bar isa DeviceCRescale || return nothing
     ws = run.neighbors; geom = ws.geom; N = length(run.r[1]); state = ws.state
     kw(k, args, n; threads=256) = (launch ? k(args...; threads, blocks=cld(max(n, 1), threads)) : nothing)
@@ -214,8 +223,7 @@ function enqueue_crescale!(run, b; launch::Bool=true)
     cnts = b.eng === nothing ? nothing : CP.engine_counts(b.eng)
     k7 = @cuda launch=false NL._device_if_valid!(state, _baro_check_grid_kernel!, bar.buf, state, cnts)
     launch && k7(state, _baro_check_grid_kernel!, bar.buf, state, cnts; threads=1, blocks=1)
-    b.solver === nothing || ES.device_influence!(b.solver, geom; launch, virial_mode=:trace)
-    (hasproperty(b, :dsolver) && b.dsolver !== nothing) && ES.device_dispersion_influence!(b.dsolver, geom; launch, virial_mode=:trace)
+    influence && _enqueue_crescale_influence!(b, geom; launch)
     return nothing
 end
 

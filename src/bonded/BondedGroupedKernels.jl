@@ -14,6 +14,13 @@
 #   Each thread evaluates one interaction and reduces forces (and U/K, W/K)
 #   directly onto participant buffers using `Definitions.@red`.
 
+# Compile-time EV mode helpers:
+#   Val(false)   -> forces only
+#   Val(:energy) -> forces + scalar energy (no virial compute/zero/atomics)
+#   Val(true)    -> forces + energy + virial (backward-compatible default)
+@inline _bonded_do_e(::Val{EV}) where {EV} = (EV === true) || (EV === :energy)
+@inline _bonded_do_v(::Val{EV}) where {EV} = (EV === true)
+
 function _bonded_interaction_kernel!(kind, coeffs, atoms::NTuple{K,<:Any}, ptype,
                                      rx, ry, rz, box::Union{NTuple{D,T},AbstractVector{T}}, ::Val{D},
                                      lfx, lfy, lfz, lE, lW, status, fam::Int,
@@ -22,6 +29,8 @@ function _bonded_interaction_kernel!(kind, coeffs, atoms::NTuple{K,<:Any}, ptype
     t > length(ptype) && return
     rx_c = CUDA.Const(rx); ry_c = CUDA.Const(ry); rz_c = CUDA.Const(rz)
     ptype_c = CUDA.Const(ptype); slot_c = _const_arr(slot_of)
+    do_e = _bonded_do_e(Val(EV))
+    do_v = _bonded_do_v(Val(EV))
     @inbounds begin
         L = _bonded_box_lengths(box, Val(D))
         h = map(x -> T(0.5) * x, L)
@@ -29,12 +38,14 @@ function _bonded_interaction_kernel!(kind, coeffs, atoms::NTuple{K,<:Any}, ptype
         slots = _load_slots(atoms, t, slot_c)
         r = _load_coords(rx_c, ry_c, rz_c, slots, Val(D))
         pos = _chain_positions(r, L, h)
-        F, U, ok = _local_forces(kind, coeffs, p, pos)
+        F, U, ok = _local_forces(kind, coeffs, p, pos, Val(do_e))
         ok || CUDA.atomic_min!(pointer(status, fam), t % Int32)
         base = (t - 1) * K
         _store_local_forces!(lfx, lfy, lfz, base, F, Val(D))
-        if EV
+        if do_e
             lE[t] = U
+        end
+        if do_v
             _store_local_virial!(lW, t, _local_virial(pos, F))
         end
     end
@@ -46,6 +57,8 @@ function _bonded_gather_kernel!(fx, fy, fz, E, V, offsets, entries,
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     i > length(offsets) - 1 && return
     T = eltype(fx)
+    do_e = _bonded_do_e(Val(EV))
+    do_v = _bonded_do_v(Val(EV))
     @inbounds begin
         ax = zero(T); ay = zero(T); az = zero(T); e_acc = zero(T)
         w1 = zero(T); w2 = zero(T); w3 = zero(T); w4 = zero(T); w5 = zero(T); w6 = zero(T)
@@ -54,23 +67,27 @@ function _bonded_gather_kernel!(fx, fy, fz, E, V, offsets, entries,
             e = entries[idx]
             ax += lfx[e]; ay += lfy[e]
             D == 3 && (az += lfz[e])
-            if EV
+            if do_e
                 t = (e - Int32(1)) ÷ Int32(K) + Int32(1)
                 e_acc += lE[t]
-                w1 += lW[t, 1]; w2 += lW[t, 2]; w3 += lW[t, 3]
-                if D == 3
-                    w4 += lW[t, 4]; w5 += lW[t, 5]; w6 += lW[t, 6]
+                if do_v
+                    w1 += lW[t, 1]; w2 += lW[t, 2]; w3 += lW[t, 3]
+                    if D == 3
+                        w4 += lW[t, 4]; w5 += lW[t, 5]; w6 += lW[t, 6]
+                    end
                 end
             end
         end
         fx[i] += ax; fy[i] += ay
         D == 3 && (fz[i] += az)
-        if EV
+        if do_e
             invK = inv(T(K))
             E[i] += e_acc * invK
-            V[i, 1] += w1 * invK; V[i, 2] += w2 * invK; V[i, 3] += w3 * invK
-            if D == 3
-                V[i, 4] += w4 * invK; V[i, 5] += w5 * invK; V[i, 6] += w6 * invK
+            if do_v
+                V[i, 1] += w1 * invK; V[i, 2] += w2 * invK; V[i, 3] += w3 * invK
+                if D == 3
+                    V[i, 4] += w4 * invK; V[i, 5] += w5 * invK; V[i, 6] += w6 * invK
+                end
             end
         end
     end
@@ -152,6 +169,15 @@ end
     return nothing
 end
 
+@inline function _scatter_e_direct!(E, slots::NTuple{K}, u_share) where {K}
+    @inbounds Base.Cartesian.@nexprs 5 a -> begin
+        if a <= K
+            Definitions.@red E[Int(slots[a])] += u_share
+        end
+    end
+    return nothing
+end
+
 @inline function _scatter_ev_direct!(E, V, slots::NTuple{K}, u_share, W) where {K}
     @inbounds Base.Cartesian.@nexprs 5 a -> begin
         if a <= K
@@ -197,22 +223,28 @@ end
                                      rx, ry, rz, L::NTuple{D,T}, h::NTuple{D,T},
                                      fx, fy, fz, E, V, status, state, err_idx::Int, err_code::Int64,
                                      slot_of, t::Int, fam_idx::Int, ::Val{EV}) where {D,T,EV}
+    do_e = _bonded_do_e(Val(EV))
+    do_v = _bonded_do_v(Val(EV))
     @inbounds begin
         slots, p = _load_packed_slots_p(packed_atoms, ptype, t, slot_of, Val(2))
         r = _load_coords(rx, ry, rz, slots, Val(D))
         d12 = _mic_delta(r[2], r[1], L, h)
-        F, U, ok = _local_forces_vecs(kind, coeffs, p, d12)
+        F, U, ok = _local_forces_vecs(kind, coeffs, p, d12, Val(do_e))
         if !ok
             _record_bonded_error!(status, state, err_idx, err_code, fam_idx, t)
             return nothing
         end
         _scatter_forces_direct!(fx, fy, fz, slots, F)
-        if EV
+        if do_e
             lE !== nothing && (lE[t] = U)
             invK = inv(T(2))
-            pos = (zero(d12), d12)
-            W = map(w -> w * invK, _local_virial(pos, F))
-            _scatter_ev_direct!(E, V, slots, U * invK, W)
+            if do_v
+                pos = (zero(d12), d12)
+                W = map(w -> w * invK, _local_virial(pos, F))
+                _scatter_ev_direct!(E, V, slots, U * invK, W)
+            else
+                _scatter_e_direct!(E, slots, U * invK)
+            end
         end
     end
     return nothing
@@ -222,6 +254,8 @@ end
                                      rx, ry, rz, L::NTuple{D,T}, h::NTuple{D,T},
                                      fx, fy, fz, E, V, status, state, err_idx::Int, err_code::Int64,
                                      slot_of, t::Int, fam_idx::Int, ::Val{EV}) where {D,T,EV}
+    do_e = _bonded_do_e(Val(EV))
+    do_v = _bonded_do_v(Val(EV))
     @inbounds begin
         slots, p = _load_packed_slots_p(packed_atoms, ptype, t, slot_of, Val(3))
         r = _load_coords(rx, ry, rz, slots, Val(D))
@@ -233,12 +267,16 @@ end
             return nothing
         end
         _scatter_forces_direct!(fx, fy, fz, slots, F)
-        if EV
+        if do_e
             lE !== nothing && (lE[t] = U)
             invK = inv(T(3))
-            pos = (a, zero(a), b)
-            W = map(w -> w * invK, _local_virial(pos, F))
-            _scatter_ev_direct!(E, V, slots, U * invK, W)
+            if do_v
+                pos = (a, zero(a), b)
+                W = map(w -> w * invK, _local_virial(pos, F))
+                _scatter_ev_direct!(E, V, slots, U * invK, W)
+            else
+                _scatter_e_direct!(E, slots, U * invK)
+            end
         end
     end
     return nothing
@@ -248,6 +286,8 @@ end
                                      rx, ry, rz, L::NTuple{D,T}, h::NTuple{D,T},
                                      fx, fy, fz, E, V, status, state, err_idx::Int, err_code::Int64,
                                      slot_of, t::Int, fam_idx::Int, ::Val{EV}) where {D,T,EV}
+    do_e = _bonded_do_e(Val(EV))
+    do_v = _bonded_do_v(Val(EV))
     @inbounds begin
         slots, p = _load_packed_slots_p(packed_atoms, ptype, t, slot_of, Val(4))
         r = _load_coords(rx, ry, rz, slots, Val(D))
@@ -260,13 +300,17 @@ end
             return nothing
         end
         _scatter_forces_direct!(fx, fy, fz, slots, F)
-        if EV
+        if do_e
             lE !== nothing && (lE[t] = U)
             invK = inv(T(4))
-            p3 = b1 + b2
-            pos = (zero(b1), b1, p3, p3 + b3)
-            W = map(w -> w * invK, _local_virial(pos, F))
-            _scatter_ev_direct!(E, V, slots, U * invK, W)
+            if do_v
+                p3 = b1 + b2
+                pos = (zero(b1), b1, p3, p3 + b3)
+                W = map(w -> w * invK, _local_virial(pos, F))
+                _scatter_ev_direct!(E, V, slots, U * invK, W)
+            else
+                _scatter_e_direct!(E, slots, U * invK)
+            end
         end
     end
     return nothing
@@ -329,13 +373,14 @@ function _grouped_bonded_kernel!(fams::NTuple{NF,Any}, ends::NTuple{NF,Int},
     return nothing
 end
 
-function _bonded_direct_chunks(families::Tuple, threads::Int, ev_flag::Bool)
+function _bonded_direct_chunks(families::Tuple, threads::Int, ev_flag::Union{Bool,Symbol})
+    do_e = ev_flag === true || ev_flag === :energy
     active = Any[]
     for (idx, fam) in enumerate(families)
         n = length(fam.table)
         n == 0 && continue
         c_arg = (fam.kind isa FourierTorsionKind && fam.fast_ptype isa CuVector{UInt32}) ? fam.fast_coeffs[2] : fam.fast_coeffs
-        payload = (fam.kind, c_arg, fam.packed_atoms, fam.fast_ptype, ev_flag ? fam.lE : nothing, idx)
+        payload = (fam.kind, c_arg, fam.packed_atoms, fam.fast_ptype, do_e ? fam.lE : nothing, idx)
         push!(active, (payload, n, cld(n, threads)))
     end
     chunks = Any[]
@@ -364,9 +409,11 @@ end
 function _evaluate_families_direct!(terms::BondedTerms, rx, ry, rz, box::NTuple{D,T},
                                     fx, fy, fz, E, V, ev::Val{EV}) where {D,T,EV}
     threads = _BONDED_DIRECT_THREADS
-    E_arg = EV ? E : nothing
-    V_arg = EV ? V : nothing
-    for chunk in _bonded_direct_chunks(terms.families, threads, EV)
+    do_e = _bonded_do_e(ev)
+    do_v = _bonded_do_v(ev)
+    E_arg = do_e ? E : nothing
+    V_arg = do_v ? V : nothing
+    for chunk in _bonded_direct_chunks(terms.families, threads, do_e)
         if chunk[1]
             fams_t, ends_t, total_blocks = chunk[2], chunk[3], chunk[4]
             k = CUDA.@cuda launch=false _grouped_bonded_kernel!(fams_t, ends_t,

@@ -480,7 +480,6 @@ function run_concentration(;
     )
     prepare!(sim)
     run!(sim, Stage(:nvt_settle, steps=nvt_settle_steps; reset_step=0, progress=false))
-    zero_com_momentum!(sim)
     SimulationCore._engine_boundary!(st.engine, st)
     SimulationCore.sync_unwrapped!(st)
 
@@ -530,6 +529,11 @@ function run_concentration(;
 
     t_nvt = time()
     for w in 1:nvt_windows
+        # Re-zero total COM velocity at the start of every NVT window so residual Float32
+        # PME/SETTLE force drift does not accumulate across consecutive windows and bias
+        # lab-frame online MSDObservable relative to COM-subtracted offline GSD MSD.
+        # (Positions and unwrapped coordinates are untouched, keeping the GSD continuous.)
+        zero_com_momentum!(sim)
         empty!(msd_writer)
         run!(sim, Stage(:nvt_prod, steps=nvt_win_steps; reset_observables=true, progress=false))
         d = recorded_data(msd_writer)

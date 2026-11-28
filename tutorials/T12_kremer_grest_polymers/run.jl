@@ -1,26 +1,30 @@
 #!/usr/bin/env julia
-# Tutorial T12: Entangled Polymer Melts — Rouse-to-Reptation Crossover & Checkpoint Restarts
+# Tutorial T12: Kremer-Grest Polymer Melts — Rouse Dynamics, Entanglement Onset & Checkpoint Restarts
 # ==============================================================================
 # Showcases the ParticleDynamics v1.0.0 Polymer & Restart Workflow API:
 #   - Canonical Kremer-Grest melt via Workflow API:
 #       `WCA(epsilon=1.0, sigma=1.0, exclude_bonded_pairs=false)` +
 #       `FENEBondForce(k=30.0, R0=1.5)` + `BAOABFast()` / `Langevin(gamma=0.5, kT=1.0)`
 #   - Auhl-style rapid melt equilibration: correlated non-reversing random walks
-#     sampled from the exact 1-3 WCA + bending Boltzmann distribution, rigid-chain
-#     pre-packing MC, and staged `SoftRepulsive` -> `WCA` push-off
+#     sampled from the isolated-triplet 1-3 WCA + bending Boltzmann distribution,
+#     rigid-chain pre-packing MC, and staged `SoftRepulsive` -> `WCA` push-off
 #   - Semi-flexible chain extension via `CosineSquaredAngleForce(k=k_bend, theta0=pi)`
 #     on `Topology(bonds=..., angles=...)` (k_bend = 0, 2, 4, 8 at rho* = 0.85, T* = 1.0)
 #   - Multi-stage `GSDWriter(..., write_unwrapped=true)` + `ParticleSystem.from_gsd`
-#     checkpoint/restart continuation with exact unwrapped coordinate restoration,
-#     zero-drift energy/conformation audit, and dual-schedule (`Every` + `Between`)
+#     checkpoint/restart continuation with unwrapped coordinate restoration,
+#     energy/conformation continuity audit, and dual-schedule (`Every` + `Between`)
 #     unwrapped trajectory capture spanning > 4 decades of lag time
 #
-# Reproduces:
+# Literature context:
 #   1. Kremer & Grest (1990), J. Chem. Phys. 92, 5057-5086
 #      (KG melt conformation <l_b> ~ 0.97, <Ree^2>/<Rg^2> ~ 6.0, C_inf ~ 1.7-1.8;
-#       Rouse-to-reptation crossover in g_1(t), g_2(t), g_3(t) from t^1/2 to t^1/4)
+#       Rouse dynamics for N = 20 and sub-Rouse slowing down at N = 100)
 #   2. Auhl, Everaers, Grest, Kremer & Plimpton (2003), J. Chem. Phys. 119, 12718-12728
 #      (rapid melt equilibration and internal distance plateau <R^2(n)>/(n l_b^2) -> C_inf)
+#   3. Everaers et al. (2004), Science 303, 823; Sukumaran et al. (2005);
+#      Hoy, Foteinopoulou & Kroeger (2009); Hsu & Kremer (2016), J. Chem. Phys. 144, 154907
+#      (primitive-path entanglement length N_e,ppa ~ 85-87 => N = 100 has Z ~ 1.15,
+#       probing entanglement onset rather than asymptotic t^(1/4) reptation)
 #
 # Usage:
 #   TUTORIAL_FAST=1 julia --project tutorials/T12_kremer_grest_polymers/run.jl
@@ -44,10 +48,10 @@ include(joinpath(@__DIR__, "..", "_common.jl"))
 
 """
 Build an inverse-CDF sampler for the bond-to-bond deflection cosine `c = cos(psi) = -cos(theta)`
-from the exact isolated-triplet Boltzmann weight:
+from the isolated-triplet Boltzmann weight:
   w(c) = exp(-[U_WCA(l_b * sqrt(2*(1 + c))) + 0.5 * k_bend * (1 - c)^2] / kT)
-This matches the equilibrium Kremer-Grest chain stiffness (C_inf ~ 1.75 for k_bend = 0,
-increasing smoothly with k_bend > 0) immediately upon generation.
+Used as an approximate initial chain generator (in the dense melt, packing reduces <cos psi>
+while longer-range correlation-hole effects elevate C_inf above the Markovian FRC value).
 """
 function build_deflection_cdf(k_bend::Float64; l_b::Float64=0.97, kT::Float64=1.0, ngrid::Int=4001)
     cs = collect(range(-1.0, 1.0; length=ngrid))
@@ -522,13 +526,13 @@ function main()
         frame_short, thermo_short = 800, 800         # 4.0 tau frames (1,000 frames)
         burst_end_short, burst_every_short = 8_000, 40  # 0.2 tau frames for 40 tau (200 frames)
 
-        M_ent, N_ent = 70, 100                       # 7,000 beads (entangled reptation, L=20.19 sigma)
+        M_ent, N_ent = 70, 100                       # 7,000 beads (entanglement onset Z ~ 1.15; L=20.19 < 2 Ree)
         eq_ent = 400_000                             # 2,000 tau eq on Auhl pre-equilibrated chains
-        stage1_ent, stage2_ent = 3_000_000, 3_000_000  # 15,000 + 15,000 = 30,000 tau total!
+        stage1_ent, stage2_ent = 3_000_000, 3_000_000  # 15,000 + 15,000 = 30,000 tau total
         frame_ent, thermo_ent = 8_000, 4_000         # 40.0 tau GSD frames (375 + 375), 20 tau thermo
         burst_end_ent, burst_every_ent = 32_000, 80  # 0.4 tau burst frames for 160 tau (400 frames)
 
-        M_semi, N_semi = 120, 20                     # 2,400 beads per k_bend (L=14.13 > 1.5 Ree)
+        M_semi, N_semi = 120, 20                     # 2,400 beads per k_bend (L=14.13 sigma)
         eq_semi, prod_semi = 160_000, 320_000        # 800 tau eq, 1,600 tau prod
         frame_semi, thermo_semi = 1_600, 800         # 8.0 tau frames (200 frames)
 
@@ -537,7 +541,7 @@ function main()
     end
 
     println("="^78)
-    @printf("Tutorial T12: Kremer-Grest Entangled Polymer Melts (%s mode)\n", fast ? "TUTORIAL_FAST" : "PRODUCTION")
+    @printf("Tutorial T12: Kremer-Grest Polymer Melts (%s mode)\n", fast ? "TUTORIAL_FAST" : "PRODUCTION")
     @printf("  GPU: %s  |  rho*=%.2f  T*=%.2f  gamma=%.2f  dt=%.4f  prec=%s\n",
             CUDA.name(CUDA.device()), rho, kT, gamma, dt, string(prec))
     println("="^78)
@@ -545,7 +549,7 @@ function main()
     all_grp = Group(:all, AllSelection())
 
     # ------------------------------------------------------------------
-    # Part A: Short Unentangled Flexible Rouse Melt (N = 20 < N_e ~ 35)
+    # Part A: Short Unentangled Flexible Rouse Melt (N = 20 << N_e,ppa ~ 85-87)
     # ------------------------------------------------------------------
     println("\n--- Part A: Unentangled Flexible Rouse Melt (N=$(N_short), M=$(M_short)) ---")
     sys_short, L_short, bonds_short = prepare_equilibrated_melt(
@@ -604,9 +608,9 @@ function main()
             max_bond_length_state(state(sim_short), bonds_short, L_short))
 
     # ------------------------------------------------------------------
-    # Part B: Entangled Flexible Melt (N = 100 >> N_e) + GSD Checkpoint Restart!
+    # Part B: Entanglement-Onset Melt (N = 100, Z = N/N_e,ppa ~ 1.15) + GSD Checkpoint Restart
     # ------------------------------------------------------------------
-    println("\n--- Part B: Entangled Melt (N=$(N_ent), M=$(M_ent)) + GSD Checkpoint Restart ---")
+    println("\n--- Part B: Entanglement-Onset Melt (N=$(N_ent), M=$(M_ent)) + GSD Checkpoint Restart ---")
     sys_ent, L_ent, bonds_ent = prepare_equilibrated_melt(
         M_ent, N_ent;
         rho=rho, kT=kT, gamma=gamma, dt=dt, k_bend=0.0,
@@ -669,7 +673,7 @@ function main()
             N_ent, stage1_ent, stage1_ent * dt, t_b1, stage1_ent / max(t_b1, 1e-6),
             max_bond_length_state(state(sim_s1), bonds_ent, L_ent))
 
-    # --- Exact GSD Checkpoint Reload via `ParticleSystem.from_gsd` ---
+    # --- GSD Checkpoint Reload via `ParticleSystem.from_gsd` ---
     sys_ckpt = ParticleSystem.from_gsd(stage1_gsd; frame=-1)
     thermo_b2 = ThermodynamicObservable(all_grp; name=:thermo)
     press_b2 = PressureObservable(name=:press)
@@ -706,8 +710,8 @@ function main()
     )
     prepare!(sim_s2)
 
-    # Restore exact unwrapped coordinates from checkpoint metadata so unwrapped trajectories
-    # and multi-origin MSD remain seamlessly continuous across the restart boundary!
+    # Restore unwrapped coordinates from checkpoint metadata so unwrapped trajectories
+    # and multi-origin MSD remain continuous across the restart boundary.
     pos_u = sys_ckpt.metadata[:particle_properties][:position_unwrapped]
     st2 = state(sim_s2)
     T2 = eltype(st2.rx_unwrap)

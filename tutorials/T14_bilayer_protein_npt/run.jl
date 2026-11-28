@@ -14,7 +14,8 @@
 #     `DispersionESP` (`LJPME`, `rc = 0.90, 1.10 nm`, `tune_dispersion`)
 #   - Full `GSDWriter` -> `ParticleSystem.from_gsd` + `electrostatics_from_gsd`
 #     + `dispersion_from_gsd` + `restore_barostat!` checkpoint restart audit
-#   - Reproduces Wennberg et al. (2013) JCTC 9:3527 & Leonard et al. (2018) JCTC 14:948
+#   - Demonstrates Wennberg et al. (2013, 2015) & Yu et al. (2021) interfacial
+#     dispersion shift on a self-contained Berger/OPLS/TraPPE UA-DMPC model
 #
 # Part B — Solvated All-Atom α-Helical Polypeptide (`Ace–Ala₁₂–Nme`, 132 atoms)
 #          in Explicit Rigid TIP3P Water:
@@ -275,10 +276,15 @@ const DMPC_ANGLE_PARAMS = Dict{Symbol,Tuple{Float64,Float64}}(
 """
     make_single_dmpc_local()
 
-Build one idealized 46-atom Berger/TraPPE united-atom DMPC molecule in a local frame
+Build one idealized 46-atom Berger/OPLS-style united-atom DMPC molecule in a local frame
 (P at origin, twin C₁₄ myristoyl tails extending down `-z`, zwitterionic PC headgroup
 extending up `+z` with compact lateral radius <= 0.28 nm for clash-free lattice packing).
-Charges follow Chiu et al. (1995) / Berger et al. (1997) (net charge = 0.000000 e exact).
+This self-contained hybrid demonstration model pairs Berger (1997) / OPLS-UA nonbonded
+parameters and TraPPE-UA acyl torsions with scaled zwitterionic PC headgroup partial
+charges summing strictly to `0.000000 e` (balanced for OPLS 1-4 = 0.5 and SPC/E hydration
+without external topology downloads). Because Berger-style LJ parameters were fitted with
+finite cutoffs rather than LJPME, adding full lattice dispersion compresses `A_L` below
+experimental DMPC (Kučerka et al. 2005, 2011) unless refitted (Yu et al. 2021).
 """
 function make_single_dmpc_local()
     # Local indices 1..46:
@@ -346,8 +352,8 @@ function make_single_dmpc_local()
     append!(tids, fill(Int32(11), DMPC_TAIL_BEADS - 1)); push!(tids, Int32(12))       # 21..33: sn-1
     append!(tids, fill(Int32(11), DMPC_TAIL_BEADS - 1)); push!(tids, Int32(12))       # 34..46: sn-2
 
-    # Lipid14/CHARMM-consistent zwitterionic PC + glycerol-ester charges (net = 0.000000 e exact;
-    # balanced with OPLS 1-4 = 0.5 and SPC/E hydration for pore-free planar fluid L_alpha bilayers)
+    # Scaled zwitterionic PC + glycerol-ester charges (net = 0.000000 e exact;
+    # 0.70x Chiu/Berger headgroup dipoles balanced with OPLS 1-4 = 0.5 and SPC/E hydration)
     qs = Float64[
         0.28, 0.28, 0.28, -0.35, 0.21, 0.28,
        -0.56, 1.19, -0.56, -0.56, -0.49,
@@ -800,10 +806,10 @@ function run_part_a!(outdir::String, fast::Bool)
         skin = 0.12
         fire_iters = 600
         shared_nvt = 1_500          # 3.0 ps brief velocity thermalization (no vacuum cavitation!)
-        shared_npt = 200_000        # 400 ps shared :semiisotropic MC NPT equilibration
-        branch_eq  = 300_000        # 600 ps per-Hamiltonian :semiisotropic equilibration
-        prod_steps = 600_000        # 1.20 ns production per case (300k + 300k across GSD restart)
-        sample_every = 1_000        # every 2.0 ps -> 600 samples (8 blocks x 75)
+        shared_npt = 300_000        # 600 ps shared :semiisotropic MC NPT equilibration
+        branch_eq  = 500_000        # 1.00 ns per-Hamiltonian :semiisotropic equilibration (1.60 ns total eq)
+        prod_steps = 800_000        # 1.60 ns production per case (400k + 400k across GSD restart)
+        sample_every = 1_000        # every 2.0 ps -> 800 samples (8 blocks x 100)
         esp_tol = 5e-4
         tune_target = 1e-4
         tune_ref = 1e-6
@@ -841,7 +847,7 @@ function run_part_a!(outdir::String, fast::Bool)
         integrator=Integrator(
             dt=dt, scheme=BAOABFast(),
             forces=make_bilayer_forces(0.90, skin, built.exc4; use_ljpme=false, esp_tol=esp_tol, include_water_springs=true),
-            methods=[Langevin(allp; gamma=1.0, kT=kT)],
+            methods=[Langevin(allp; friction_rate=1.0, kT=kT)],
         ),
     )
     min_res = minimize!(sim_min; method=FIRE(dt_initial=0.001, dt_max=0.005),
@@ -862,16 +868,17 @@ function run_part_a!(outdir::String, fast::Bool)
         typeids=built.typeids, masses=built.masses, charges=built.charges, topology=built.topo,
     )
     forces_eq = make_bilayer_forces(0.90, skin, built.exc4; use_ljpme=true, esp_tol=esp_tol)
-    # Note: in ParticleDynamics, Langevin `gamma` is the Stokes drag m_i / tau_i (units u/ps).
-    # Using gamma = 12.0 u/ps gives tau ~ 1.2 ps for CH2/O (~14-16 u) and 0.5 ps for rigid water COM!
-    gamma_bilayer_eq   = 20.0
-    gamma_bilayer_prod = 12.0
+    # Uniform Langevin collision rate ξ = γ_i / m_i (in ps^-1): couples every atom
+    # (water O/H and united-atom lipid beads alike) with identical velocity relaxation time
+    # τ = 1/ξ while commuting cleanly with rigid-water RATTLE velocity projections.
+    xi_bilayer_eq   = 2.0
+    xi_bilayer_prod = 1.0
 
     sim_eq = Simulation(
         sys_eq; groups=Groups(allp), observables=[thermo], precision=:f32, seed=1404,
         integrator=Integrator(
             dt=dt, scheme=BAOABFast(), forces=forces_eq,
-            methods=[Langevin(allp; gamma=gamma_bilayer_eq, kT=kT)],
+            methods=[Langevin(allp; friction_rate=xi_bilayer_eq, kT=kT)],
             constraints=[rw_constr],
         ),
     )
@@ -880,7 +887,7 @@ function run_part_a!(outdir::String, fast::Bool)
 
     sim_eq.integrator = Integrator(
         dt=dt, scheme=BAOABFast(), forces=forces_eq,
-        methods=[Langevin(allp; gamma=gamma_bilayer_eq, kT=kT)],
+        methods=[Langevin(allp; friction_rate=xi_bilayer_eq, kT=kT)],
         constraints=[rw_constr],
         barostat=MonteCarloBarostat(
             pressure=P_1BAR_GM, kT=kT, interval=25, log_volume_step=0.008,
@@ -918,7 +925,7 @@ function run_part_a!(outdir::String, fast::Bool)
                 forces=[LennardJones(pair_table=pt_t, pairs=:neighborlist,
                                      neighborlist=ClusterPairList(buffer=skin, force_accumulation=:fixed64),
                                      vdw_modifier=:none)],
-                methods=[Langevin(allp; gamma=1.0, kT=kT)],
+                methods=[Langevin(allp; friction_rate=1.0, kT=kT)],
             ),
         )
         prepare!(sim_t)
@@ -978,7 +985,7 @@ function run_part_a!(outdir::String, fast::Bool)
             sys; groups=Groups(allp), observables=[thermo], precision=:f32, seed=1500 + ci,
             integrator=Integrator(
                 dt=dt, scheme=BAOABFast(), forces=forces,
-                methods=[Langevin(allp; gamma=gamma_bilayer_prod, kT=kT)],
+                methods=[Langevin(allp; friction_rate=xi_bilayer_prod, kT=kT)],
                 constraints=[rw_constr],
                 barostat=baro_eq,
             ),
@@ -1004,7 +1011,7 @@ function run_part_a!(outdir::String, fast::Bool)
         )
         sim.integrator = Integrator(
             dt=dt, scheme=BAOABFast(), forces=forces,
-            methods=[Langevin(allp; gamma=gamma_bilayer_prod, kT=kT)],
+            methods=[Langevin(allp; friction_rate=xi_bilayer_prod, kT=kT)],
             constraints=[rw_constr],
             barostat=baro_prod,
         )
@@ -1178,7 +1185,7 @@ function run_part_a!(outdir::String, fast::Bool)
                     sys_s2; groups=Groups(allp), observables=[thermo], precision=:f32, seed=1500 + ci + 77,
                     integrator=Integrator(
                         dt=dt, scheme=BAOABFast(), forces=forces_s2,
-                        methods=[Langevin(allp; gamma=gamma_bilayer_prod, kT=kT)],
+                        methods=[Langevin(allp; friction_rate=xi_bilayer_prod, kT=kT)],
                         constraints=[rw_constr],
                         barostat=baro_prod,
                     ),
@@ -1844,12 +1851,14 @@ function make_helix_forces(rc::Float64, skin::Float64, exc4::Vector{Tuple{Int32,
         PeriodicDihedralForce(k=[1.8828, 6.6107, 2.3012, 0.6700],
                               n=[1, 2, 3, 1],
                               phase=[pi, pi, pi, deg2rad(105.0)], type=:d_psi),
-        PeriodicDihedralForce(k=[3.3472, 0.3347, 1.6736], n=[1, 2, 3], phase=[0.0, pi, 0.0], type=:d_phi_cb),
-        PeriodicDihedralForce(k=[0.4184, 0.2929, 1.6736], n=[1, 2, 3], phase=[0.0, 0.0, 0.0], type=:d_psi_cb),
+        PeriodicDihedralForce(k=[8.36800, 8.36800, 1.67360], n=[1, 2, 3], phase=[0.0, 0.0, 0.0], type=:d_phi_cb),
+        PeriodicDihedralForce(k=[0.83680, 0.83680, 1.67360], n=[1, 2, 3], phase=[0.0, 0.0, 0.0], type=:d_psi_cb),
         PeriodicDihedralForce(k=0.6510, n=3, phase=0.0, type=:d_stagger),
         PeriodicDihedralForce(k=0.6510, n=3, phase=0.0, type=:d_methyl),
-        HarmonicImproperForce(k=350.0, chi0=0.0, type=:imp_C),
-        HarmonicImproperForce(k=150.0, chi0=0.0, type=:imp_N),
+        # AMBER ff99SB planar amide impropers: k = 4*K_imp (10.5 & 1.1 kcal/mol -> 175.728 & 18.4096 kJ/mol/rad^2)
+        # In (central, i, j, l) ordering used above, exact sp2 planarity sits at chi0 = 0.0.
+        HarmonicImproperForce(k=175.728, chi0=0.0, type=:imp_C),
+        HarmonicImproperForce(k=18.4096, chi0=0.0, type=:imp_N),
     ])
     return forces
 end
@@ -1998,7 +2007,7 @@ function run_part_b!(outdir::String, fast::Bool)
         integrator=Integrator(
             dt=0.002, scheme=BAOABFast(),
             forces=make_helix_forces(rc, skin, built.exc4; esp_tol=esp_tol, for_minimization=true),
-            methods=[Langevin(allp; gamma=1.0, kT=kT)],
+            methods=[Langevin(allp; friction_rate=1.0, kT=kT)],
         ),
     )
     min_res = minimize!(sim_min; method=FIRE(dt_initial=0.001, dt_max=0.005),
@@ -2010,10 +2019,10 @@ function run_part_b!(outdir::String, fast::Bool)
             string(min_res.reason), min_res.iterations, min_res.final_energy)
     sim_min = nothing; GC.gc(); CUDA.reclaim()
 
-    # Stokes drag gamma = 1.0 u/ps (matching T04 TIP3P water benchmark: xi_H = 1.0 ps^-1 avoids
-    # SETTLE/BAOAB rotational splitting heating at dt = 4 fs while keeping T = 300 K cleanly!)
-    gamma_helix_eq   = 2.0
-    gamma_helix_prod = 1.0
+    # Uniform Langevin collision rate ξ = γ_i / m_i (ps^-1): identical velocity relaxation
+    # timescale for both 2 fs standard and 4 fs HMR masses with RATTLE-projected constrained BAOAB.
+    xi_helix_eq   = 2.0
+    xi_helix_prod = 1.0
 
     # Step B2: Shared NVT + DeviceCRescale NPT equilibration (300 K, 1 bar, 2 fs)
     println("  [B2] Shared equilibration (NVT + StochasticCellRescaling DeviceCRescale NPT, 300 K, 1 bar)...")
@@ -2028,7 +2037,7 @@ function run_part_b!(outdir::String, fast::Bool)
         sys_eq; groups=Groups(allp), observables=[thermo], precision=:f32, seed=2404,
         integrator=Integrator(
             dt=0.002, scheme=BAOABFast(), forces=forces_md,
-            methods=[Langevin(allp; gamma=gamma_helix_eq, kT=kT)],
+            methods=[Langevin(allp; friction_rate=xi_helix_eq, kT=kT)],
             constraints=[rw_constr, cc_constr],
         ),
     )
@@ -2041,7 +2050,7 @@ function run_part_b!(outdir::String, fast::Bool)
     )
     sim_eq.integrator = Integrator(
         dt=0.002, scheme=BAOABFast(), forces=forces_md,
-        methods=[Langevin(allp; gamma=gamma_helix_eq, kT=kT)],
+        methods=[Langevin(allp; friction_rate=xi_helix_eq, kT=kT)],
         constraints=[rw_constr, cc_constr],
         barostat=baro_eq,
     )
@@ -2092,7 +2101,7 @@ function run_part_b!(outdir::String, fast::Bool)
             sys; groups=Groups(allp), observables=[thermo], precision=:f32, seed=c.seed,
             integrator=Integrator(
                 dt=c.dt, scheme=BAOABFast(), forces=forces_md,
-                methods=[Langevin(allp; gamma=gamma_helix_prod, kT=kT)],
+                methods=[Langevin(allp; friction_rate=xi_helix_prod, kT=kT)],
                 constraints=[rw_constr, cc_constr],
                 barostat=baro,
             ),
@@ -2248,7 +2257,7 @@ function run_part_b!(outdir::String, fast::Bool)
                     sys_s2; groups=Groups(allp), observables=[thermo], precision=:f32, seed=c.seed + 77,
                     integrator=Integrator(
                         dt=c.dt, scheme=BAOABFast(), forces=forces_s2,
-                        methods=[Langevin(allp; gamma=gamma_helix_prod, kT=kT)],
+                        methods=[Langevin(allp; friction_rate=xi_helix_prod, kT=kT)],
                         constraints=[rw_constr, cc_constr],
                         barostat=baro,
                     ),

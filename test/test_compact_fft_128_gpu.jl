@@ -70,10 +70,11 @@ end
                 @test p !== nothing
                 rng = MersenneTwister(2026 + K1 * 17 + K2 * 31 + K3 * 7)
 
+                noct = ES._octant_modes(K1, K2, K3)
                 grid0 = CuArray(T.(randn(rng, K1, K2, K3)))
-                Gq = _hermitian_symmetric_G(rng, T, K1h, K2, K3)
-                Vcq = CuArray(T.(randn(rng, 6, K1h * K2 * K3)))
-                Vc_nan = CUDA.fill(T(NaN), 6, K1h * K2 * K3)
+                Gq = CuArray(T.(rand(rng, noct) .+ 0.1))
+                Vcq = CuArray(T.(randn(rng, 6, noct)))
+                Vc_nan = CUDA.fill(T(NaN), 6, noct)
 
                 ws = ES.MeshWorkspace(T, mesh, false)
                 copyto!(ws.grid, grid0); copyto!(ws.G, Gq); copyto!(ws.Vc, Vcq)
@@ -82,7 +83,7 @@ end
                 mul!(ws.spec, ws.plan_fwd, ws.grid)
                 fill!(ws.acc, 0.0)
                 @cuda threads=mth blocks=mbl ES._solve_kernel!(
-                    ws.spec_flat, ws.G, ws.Vc, ws.acc, Int32(K1), Int32(K1h), nmodes, Val(true))
+                    ws.spec_flat, ws.G, ws.Vc, ws.acc, Int32(K1), Int32(K2), Int32(K3), Val(true))
                 ES._c2r!(ws.grid, ws.plan_bwd, ws.spec)
                 CUDA.synchronize()
                 href = Array(ws.grid)
@@ -118,14 +119,14 @@ end
                 # Dual-mesh (B = 2)
                 dw = ES.DualMeshWorkspace(T, mesh)
                 grid2 = CuArray(T.(randn(rng, K1, K2, K3, 2)))
-                Gd = _hermitian_symmetric_G(rng, T, K1h, K2, K3)
-                Vcd = CuArray(T.(randn(rng, 6, K1h * K2 * K3)))
+                Gd = CuArray(T.(rand(rng, noct) .+ 0.1))
+                Vcd = CuArray(T.(randn(rng, 6, noct)))
 
                 copyto!(dw.grid2, grid2); fill!(dw.acc, 0.0)
                 mul!(dw.spec2, dw.plan_fwd, dw.grid2)
                 @cuda threads=mth blocks=mbl ES._solve_dual_kernel!(
                     dw.spec_q_flat, dw.spec_d_flat, Gq, Vcq, Gd, Vcd, dw.acc,
-                    Int32(K1), Int32(K1h), nmodes, Val(true))
+                    Int32(K1), Int32(K2), Int32(K3), Val(true))
                 ES._c2r!(dw.grid2, dw.plan_bwd, dw.spec2)
                 CUDA.synchronize()
                 dref = Array(dw.grid2)
@@ -170,10 +171,10 @@ end
         for mesh in ((80, 80, 80), (128, 128, 128))
             dw = ES.DualMeshWorkspace(Float32, mesh)
             K1, K2, K3 = mesh
-            nmodes = (K1 ÷ 2 + 1) * K2 * K3
-            Gq = CUDA.ones(Float32, nmodes)
-            Gd = CUDA.ones(Float32, nmodes)
-            Vc = CUDA.zeros(Float32, 6, nmodes)
+            noct = ES._octant_modes(K1, K2, K3)
+            Gq = CUDA.ones(Float32, noct)
+            Gd = CUDA.ones(Float32, noct)
+            Vc = CUDA.zeros(Float32, 6, noct)
             fill!(dw.grid2, 0.25f0)
             g = NL.capture_graph() do
                 ES._compact_fft_solve_dual!(dw.compact_fft, dw.grid2_flat, dw.spec2_flat,

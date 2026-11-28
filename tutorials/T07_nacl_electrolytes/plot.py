@@ -173,7 +173,7 @@ def plot_structure_density(data_dir: Path, out_path: Path) -> None:
 
     ax_ip.axvline(r_cip_min, color=AMBER, linestyle=":", linewidth=1.1, alpha=0.85)
     ax_ip.annotate(
-        f"CIP peak ({r_cip:.2f} nm)\nNo precipitation at 5 m:\nCN = {cn_cip_5:.2f} ± {cn_cip_sem:.2f} (< 1.2)",
+        f"CIP peak ({r_cip:.2f} nm)\nMetastable 5 m (800 ps):\nCN = {cn_cip_5:.2f} ± {cn_cip_sem:.2f} (r_min={r_cip_min:.2f})",
         xy=(r_cip, g_cip + 0.05),
         xytext=(0.215, 2.38),
         fontsize=7.9,
@@ -197,7 +197,7 @@ def plot_structure_density(data_dir: Path, out_path: Path) -> None:
 
     ax_ip.set_xlabel(r"Ion–ion distance $r$ (nm)")
     ax_ip.set_ylabel(r"Pair distribution $g_{\mathrm{Na-Cl}}(r)$")
-    ax_ip.set_title(r"(b) Ion Pairing & Solubility ($g_{\mathrm{Na-Cl}}$)", pad=8)
+    ax_ip.set_title(r"(b) Ion Pairing & Short-Time Dispersion ($g_{\mathrm{Na-Cl}}$)", pad=8)
     ax_ip.set_xlim(0.20, 0.72)
     ymax_ip = max(float(np.max(g_nacl_1)), float(np.max(g_nacl_3)), float(np.max(g_nacl_5)))
     ax_ip.set_ylim(0.0, ymax_ip * 1.25)
@@ -409,6 +409,17 @@ def plot_ionic_transport(data_dir: Path, out_path: Path) -> None:
         label=r"Einstein–Helfand $\sigma_{\mathrm{EH}}$", zorder=3,
     )
 
+    # Experimental NaCl(aq) specific conductivity at 298.15 K (Chambers, Stokes & Stokes 1956)
+    c_tab = np.array([0.0, 0.5, 1.0, 2.0, 3.0, 4.0, 4.5, 5.0, 5.3])
+    k_tab = np.array([0.0, 4.68, 8.58, 14.95, 19.67, 22.85, 23.80, 24.65, 25.10])
+    molarities = np.array([float(r["molarity_M"]) for r in salt_rows])
+    sig_exp = np.interp(molarities, c_tab, k_tab)
+    ax_cond.plot(
+        x_pos, sig_exp, "o--", color=AMBER, linewidth=1.7, markersize=6.4,
+        markeredgecolor="#78350F", markeredgewidth=0.8,
+        label=r"Exp. $\sigma$ (Chambers et al. 1956)", zorder=4,
+    )
+
     # Twin axis for inverse Haven ratio H_R^-1 = sigma_EH / sigma_NE
     ax_hr = ax_cond.twinx()
     ax_hr.spines["top"].set_visible(False)
@@ -449,7 +460,7 @@ def plot_ionic_transport(data_dir: Path, out_path: Path) -> None:
     ax_cond.set_ylabel(r"Ionic conductivity $\sigma$ (S m$^{-1}$)")
     ax_cond.set_title(r"(c) Ionic Conductivity & Haven Ratio ($H_R^{-1} < 1$)", pad=8)
     ax_cond.set_xlim(-0.55, len(salt_rows) - 0.35)
-    ax_cond.set_ylim(0.0, max(float(np.max(sig_ne + sig_ne_s)), float(np.max(sig_eh + sig_eh_s))) * 1.44)
+    ax_cond.set_ylim(0.0, max(float(np.max(sig_ne + sig_ne_s)), float(np.max(sig_eh + sig_eh_s)), float(np.max(sig_exp))) * 1.38)
 
     h1, l1 = ax_cond.get_legend_handles_labels()
     h2, l2 = ax_hr.get_legend_handles_labels()

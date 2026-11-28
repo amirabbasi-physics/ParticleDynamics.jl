@@ -158,7 +158,7 @@ def plot_manning_condensation(data_dir: Path, out_path: Path) -> None:
         zorder=3,
     )
 
-    # Monovalent B-DNA (z=+1, xi=4.2)
+    # Monovalent primitive rod (z=+1, xi=4.2)
     ax_p.plot(
         c_mono["ln_r"][m_pb],
         c_mono["P_pb"][m_pb],
@@ -185,7 +185,7 @@ def plot_manning_condensation(data_dir: Path, out_path: Path) -> None:
         zorder=4,
     )
 
-    # Divalent B-DNA (z=+2, z*xi=8.4)
+    # Divalent primitive rod (z=+2, z*xi=8.4)
     ax_p.plot(
         c_diva["ln_r"][m_pb],
         c_diva["P_pb"][m_pb],
@@ -346,15 +346,15 @@ def plot_manning_condensation(data_dir: Path, out_path: Path) -> None:
 
     y_hi = max(0.22, pk_v * 1.25)
     y_lo = min(-0.065, float(np.min(c_mono["dP"][m_r])) - 0.025)
-    ax_dp.set_xlabel(r"Radial distance from DNA rod axis $r / \sigma$")
-    ax_dp.set_ylabel(r"Over-condensation excess $\Delta P(r) = P_{\mathrm{MD}}(r) - P_{\mathrm{PB}}(r)$")
-    ax_dp.set_title(r"(b) Beyond Mean-Field PB: Divalent Correlation Excess", pad=30)
+    ax_dp.set_xlabel(r"Radial distance from charged rod axis $r / \sigma$")
+    ax_dp.set_ylabel(r"Deviation from point-ion PB $\Delta P(r) = P_{\mathrm{MD}}(r) - P_{\mathrm{PB}}(r)$")
+    ax_dp.set_title(r"(b) Beyond Point-Ion PB: Divalent Excess & Steric Depletion", pad=30)
     ax_dp.set_xlim(1.0, R_inscr)
     ax_dp.set_ylim(y_lo, y_hi)
     ax_dp.legend(loc="upper right", fontsize=7.8)
 
     fig.suptitle(
-        f"DNA / Polyelectrolyte Manning Counterion Condensation vs. Exact Cylindrical PB ($R = {R_cell:.2f}\\,\\sigma$, $r_0 = {r0:.1f}\\,\\sigma$, C²-ESP + CompactFFT)",
+        f"Primitive Cylindrical Polyelectrolyte Model ($\\xi = 4.2$, $R = {R_cell:.2f}\\,\\sigma$, $r_0 = {r0:.1f}\\,\\sigma$, C²-ESP + CompactFFT)",
         fontsize=11.6,
         fontweight="bold",
         color=NAVY,
@@ -575,7 +575,7 @@ def plot_correlations_and_background(data_dir: Path, out_path: Path) -> None:
         zorder=8,
     )
 
-    ax_bg.set_xlabel(r"Radial distance from DNA rod axis $r / \sigma$")
+    ax_bg.set_xlabel(r"Radial distance from charged rod axis $r / \sigma$")
     ax_bg.set_ylabel(r"Cumulative counterion fraction")
     ax_bg.set_title("(b) Uniform Jellium (net_charge=:background) vs. Neutral Cell", pad=10)
     ax_bg.set_xlim(0.85, R_inscr)

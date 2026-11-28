@@ -98,8 +98,106 @@ end
     return v2,trial,du,dq
 end
 
+# Constrained-BAOAB water drift step (B1+RATTLE -> O+RATTLE -> A1+A2) at r_n in Float64
+# intermediates, matching warp-cooperative DF64 and unfused constrained-BAOAB.
+@inline function _rw_baoab_water_f64(old64,u64,f64,f0T,im64,sc,
+                                     g1::Float64,s1::Float64,c1::Float64,rr1::Float64,
+                                     g2::Float64,s2::Float64,c2::Float64,rr2::Float64,
+                                     g3::Float64,s3::Float64,c3::Float64,rr3::Float64,
+                                     h64::Float64,inv_dt64::Float64,
+                                     seed::UInt64,step::UInt64,id1::Integer,id2::Integer,id3::Integer,
+                                     ::Type{T},::Val{UNIFORM},::Val{TRACK}) where {T,UNIFORM,TRACK}
+    v1_0=(u64[1]+(h64*im64[1])*f64[1],u64[2]+(h64*im64[2])*f64[2],u64[3]+(h64*im64[3])*f64[3])
+    v1,ok1=RWC.rattle_water_fast(old64,v1_0,im64,sc,Val(UNIFORM))
+    xi1=philox_normals(T,Val(3),seed,step,id1,UInt32(0))
+    xi2=philox_normals(T,Val(3),seed,step,id2,UInt32(0))
+    xi3=philox_normals(T,Val(3),seed,step,id3,UInt32(0))
+    b11=T(s1)*xi1[1]; b12=T(s1)*xi1[2]; b13=T(s1)*xi1[3]
+    b21=T(s2)*xi2[1]; b22=T(s2)*xi2[2]; b23=T(s2)*xi2[3]
+    b31=T(s3)*xi3[1]; b32=T(s3)*xi3[2]; b33=T(s3)*xi3[3]
+    be1=CC.SVector{3,Float64}(Float64(b11),Float64(b12),Float64(b13))
+    be2=CC.SVector{3,Float64}(Float64(b21),Float64(b22),Float64(b23))
+    be3=CC.SVector{3,Float64}(Float64(b31),Float64(b32),Float64(b33))
+    v2_0=(c1*v1[1]+rr1*be1,c2*v1[2]+rr2*be2,c3*v1[3]+rr3*be3)
+    v2,ok2=RWC.rattle_water_fast(old64,v2_0,im64,sc,Val(UNIFORM))
+    tr1=(old64[1]+h64*v1[1])+h64*v2[1]
+    tr2=(old64[2]+h64*v1[2])+h64*v2[2]
+    tr3=(old64[3]+h64*v1[3])+h64*v2[3]
+    if !TRACK
+        z=zero(T)
+        return v2,(tr1,tr2,tr3),(z,z,z),(z,z,z),ok1 & ok2
+    end
+    if T===Float32
+        v1T1=CC.SVector{3,Float32}(Float32(v1[1][1]),Float32(v1[1][2]),Float32(v1[1][3]))
+        v1T2=CC.SVector{3,Float32}(Float32(v1[2][1]),Float32(v1[2][2]),Float32(v1[2][3]))
+        v1T3=CC.SVector{3,Float32}(Float32(v1[3][1]),Float32(v1[3][2]),Float32(v1[3][3]))
+        v2T1=CC.SVector{3,Float32}(Float32(v2[1][1]),Float32(v2[1][2]),Float32(v2[1][3]))
+        v2T2=CC.SVector{3,Float32}(Float32(v2[2][1]),Float32(v2[2][2]),Float32(v2[2][3]))
+        v2T3=CC.SVector{3,Float32}(Float32(v2[3][1]),Float32(v2[3][2]),Float32(v2[3][3]))
+        du1=_fp_dot3(v1T1,f0T[1]); du2=_fp_dot3(v1T2,f0T[2]); du3=_fp_dot3(v1T3,f0T[3])
+        vb1=0.5f0*(v1T1+v2T1); vb2=0.5f0*(v1T2+v2T2); vb3=0.5f0*(v1T3+v2T3)
+        idt=Float32(inv_dt64)
+        dq1=-Float32(g1)*_fp_dot3(vb1,vb1)+_fp_dot3(vb1,CC.SVector{3,Float32}(b11,b12,b13))*idt
+        dq2=-Float32(g2)*_fp_dot3(vb2,vb2)+_fp_dot3(vb2,CC.SVector{3,Float32}(b21,b22,b23))*idt
+        dq3=-Float32(g3)*_fp_dot3(vb3,vb3)+_fp_dot3(vb3,CC.SVector{3,Float32}(b31,b32,b33))*idt
+        return v2,(tr1,tr2,tr3),(du1,du2,du3),(dq1,dq2,dq3),ok1 & ok2
+    else
+        du1=_fp_dot3(v1[1],f64[1]); du2=_fp_dot3(v1[2],f64[2]); du3=_fp_dot3(v1[3],f64[3])
+        vb1=0.5*(v1[1]+v2[1]); vb2=0.5*(v1[2]+v2[2]); vb3=0.5*(v1[3]+v2[3])
+        dq1=-g1*_fp_dot3(vb1,vb1)+_fp_dot3(vb1,be1)*inv_dt64
+        dq2=-g2*_fp_dot3(vb2,vb2)+_fp_dot3(vb2,be2)*inv_dt64
+        dq3=-g3*_fp_dot3(vb3,vb3)+_fp_dot3(vb3,be3)*inv_dt64
+        return v2,(tr1,tr2,tr3),(du1,du2,du3),(dq1,dq2,dq3),ok1 & ok2
+    end
+end
+
+@inline function _rw_baoab_water_T(oldT,uT,f0T,im,sc,
+                                   g1::T,s1::T,c1::T,rr1::T,
+                                   g2::T,s2::T,c2::T,rr2::T,
+                                   g3::T,s3::T,c3::T,rr3::T,
+                                   hT::T,inv_dtT::T,
+                                   seed::UInt64,step::UInt64,id1::Integer,id2::Integer,id3::Integer,
+                                   ::Val{UNIFORM},::Val{TRACK}) where {T,UNIFORM,TRACK}
+    c1i=hT*im[1]; c2i=hT*im[2]; c3i=hT*im[3]
+    v1_0=(CC.SVector{3,T}(fma(c1i,f0T[1][1],uT[1][1]),fma(c1i,f0T[1][2],uT[1][2]),fma(c1i,f0T[1][3],uT[1][3])),
+          CC.SVector{3,T}(fma(c2i,f0T[2][1],uT[2][1]),fma(c2i,f0T[2][2],uT[2][2]),fma(c2i,f0T[2][3],uT[2][3])),
+          CC.SVector{3,T}(fma(c3i,f0T[3][1],uT[3][1]),fma(c3i,f0T[3][2],uT[3][2]),fma(c3i,f0T[3][3],uT[3][3])))
+    v1,ok1=RWC.rattle_water_fast(oldT,v1_0,im,sc,Val(UNIFORM))
+    xi1=philox_normals(T,Val(3),seed,step,id1,UInt32(0))
+    xi2=philox_normals(T,Val(3),seed,step,id2,UInt32(0))
+    xi3=philox_normals(T,Val(3),seed,step,id3,UInt32(0))
+    bt1=CC.SVector{3,T}(s1*xi1[1],s1*xi1[2],s1*xi1[3])
+    bt2=CC.SVector{3,T}(s2*xi2[1],s2*xi2[2],s2*xi2[3])
+    bt3=CC.SVector{3,T}(s3*xi3[1],s3*xi3[2],s3*xi3[3])
+    v2_0=(CC.SVector{3,T}(fma(c1,v1[1][1],rr1*bt1[1]),fma(c1,v1[1][2],rr1*bt1[2]),fma(c1,v1[1][3],rr1*bt1[3])),
+          CC.SVector{3,T}(fma(c2,v1[2][1],rr2*bt2[1]),fma(c2,v1[2][2],rr2*bt2[2]),fma(c2,v1[2][3],rr2*bt2[3])),
+          CC.SVector{3,T}(fma(c3,v1[3][1],rr3*bt3[1]),fma(c3,v1[3][2],rr3*bt3[2]),fma(c3,v1[3][3],rr3*bt3[3])))
+    v2,ok2=RWC.rattle_water_fast(oldT,v2_0,im,sc,Val(UNIFORM))
+    tr1=CC.SVector{3,T}(fma(hT,v2[1][1],fma(hT,v1[1][1],oldT[1][1])),fma(hT,v2[1][2],fma(hT,v1[1][2],oldT[1][2])),fma(hT,v2[1][3],fma(hT,v1[1][3],oldT[1][3])))
+    tr2=CC.SVector{3,T}(fma(hT,v2[2][1],fma(hT,v1[2][1],oldT[2][1])),fma(hT,v2[2][2],fma(hT,v1[2][2],oldT[2][2])),fma(hT,v2[2][3],fma(hT,v1[2][3],oldT[2][3])))
+    tr3=CC.SVector{3,T}(fma(hT,v2[3][1],fma(hT,v1[3][1],oldT[3][1])),fma(hT,v2[3][2],fma(hT,v1[3][2],oldT[3][2])),fma(hT,v2[3][3],fma(hT,v1[3][3],oldT[3][3])))
+    if !TRACK
+        z=zero(T)
+        return v2,(tr1,tr2,tr3),(z,z,z),(z,z,z),ok1 & ok2
+    end
+    du1=_fp_dot3(v1[1],f0T[1]); du2=_fp_dot3(v1[2],f0T[2]); du3=_fp_dot3(v1[3],f0T[3])
+    vb1=T(0.5)*(v1[1]+v2[1]); vb2=T(0.5)*(v1[2]+v2[2]); vb3=T(0.5)*(v1[3]+v2[3])
+    dq1=fma(-g1,_fp_dot3(vb1,vb1),_fp_dot3(vb1,bt1)*inv_dtT)
+    dq2=fma(-g2,_fp_dot3(vb2,vb2),_fp_dot3(vb2,bt2)*inv_dtT)
+    dq3=fma(-g3,_fp_dot3(vb3,vb3),_fp_dot3(vb3,bt3)*inv_dtT)
+    return v2,(tr1,tr2,tr3),(du1,du2,du3),(dq1,dq2,dq3),ok1 & ok2
+end
+
 @inline function _rw_wrap_box(p::T,L::T,invL::T) where {T}
     return _wrap(fma(-L,round(p*invL),p),L)
+end
+
+# 0-ULP branch-skip fast path for Float32(RWC._mic_ff(a, b, L, invL)):
+# for |a - b| <= 0.499*L, round((a - b) * invL) == 0 is mathematically guaranteed,
+# so Float32(two_diff(a, b)) === a - b identically (~98%+ of water H atoms skip _mic_ff).
+@inline function _rw_mic_f32(a::Float32,b::Float32,L::Float32,invL::Float32)
+    dx=a-b
+    return abs(dx)<=0.499f0*L ? dx : Float32(RWC._mic_ff(a,b,L,invL))
 end
 
 # True 16-byte aligned 128-bit vector global store (NVPTX STG.E.128) for packed Float32 `posq`.
@@ -119,14 +217,13 @@ end
     return nothing
 end
 
-@inline function _rw_pack_posq!(posq_cfg,j::Int32,p1::Float32,p2::Float32,p3::Float32,
-                                Lx::Float32,Ly::Float32,Lz::Float32,
-                                iLx::Float32,iLy::Float32,iLz::Float32,
-                                ::Val{PACK_POSQ},::Val{CHARGED}) where {PACK_POSQ,CHARGED}
+@inline function _rw_pack_posq_s0!(posq_cfg,j::Int32,s0::Int32,p1::Float32,p2::Float32,p3::Float32,
+                                   Lx::Float32,Ly::Float32,Lz::Float32,
+                                   iLx::Float32,iLy::Float32,iLz::Float32,
+                                   ::Val{PACK_POSQ},::Val{CHARGED}) where {PACK_POSQ,CHARGED}
     PACK_POSQ || return nothing
-    posq,slot_of,bcx_f,bcy_f,bcz_f,q_arr=posq_cfg
+    posq,_,bcx_f,bcy_f,bcz_f,q_arr=posq_cfg
     @inbounds begin
-        s0=CUDA.Const(slot_of)[j]
         s=s0+Int32(1)
         c=(s0>>Int32(3))+Int32(1)
         kx=round((p1-CUDA.Const(bcx_f)[c]*Lx)*iLx)
@@ -136,6 +233,22 @@ end
                        CHARGED ? CUDA.Const(q_arr)[j] : 0.0f0)
     end
     return nothing
+end
+
+@inline function _rw_pack_posq_s0!(posq_cfg,j::Int32,::Nothing,p1::Float32,p2::Float32,p3::Float32,
+                                   Lx::Float32,Ly::Float32,Lz::Float32,
+                                   iLx::Float32,iLy::Float32,iLz::Float32,
+                                   ::Val{PACK_POSQ},::Val{CHARGED}) where {PACK_POSQ,CHARGED}
+    PACK_POSQ || return nothing
+    s0=@inbounds CUDA.Const(posq_cfg[2])[j]
+    return _rw_pack_posq_s0!(posq_cfg,j,s0,p1,p2,p3,Lx,Ly,Lz,iLx,iLy,iLz,Val(PACK_POSQ),Val(CHARGED))
+end
+
+@inline function _rw_pack_posq!(posq_cfg,j::Int32,p1::Float32,p2::Float32,p3::Float32,
+                                Lx::Float32,Ly::Float32,Lz::Float32,
+                                iLx::Float32,iLy::Float32,iLz::Float32,
+                                ::Val{PACK_POSQ},::Val{CHARGED}) where {PACK_POSQ,CHARGED}
+    return _rw_pack_posq_s0!(posq_cfg,j,nothing,p1,p2,p3,Lx,Ly,Lz,iLx,iLy,iLz,Val(PACK_POSQ),Val(CHARGED))
 end
 
 @inline function _rw_posq_cfg(run,pack_posq::Bool)

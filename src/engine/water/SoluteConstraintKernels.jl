@@ -1,8 +1,8 @@
 # Included in ParticleDynamics.DeviceEngine. Decoupled solute + constraint-cluster
 # integration kernels (zero dependency on `RigidWaterConstraints` / `RigidWaterFeature`):
 #   - per-step free-solute drift & kick kernels (NVE and BAOAB)
-#   - inter-step fused B2 + RATTLE + B1 + O + A1 + A2 + SHAKE star-cluster (k=1..4)
-#     and free-solute kernels ready for dry-system and general-cluster extensions.
+#   - constrained-BAOAB star-cluster (k=1..3) + free-solute drift & inter-step fused
+#     kernels (B1+RATTLE -> O+RATTLE -> A1+A2+SHAKE; k=4 in SoluteConstraintStar4Kernel.jl).
 
 # Dedicated lightweight solute-only drift kernels for concurrent WaterFastPath || (Solute + CC)
 function _rw_solute_drift_kernel!(state,solute_ids,solute_imass,r,v,f,unwrap,geom,dt::T,flags,
@@ -172,52 +172,92 @@ function _rw_baoab_solute_kick_kernel!(solute_ids,solute_imass,v,f,dt::T,dU,Ekin
 end
 
 # ==============================================================================
-# Fused inter-step solute + star ConstraintClusters BAOAB kernels
-# Replaces 4 tiny solute kernels (kick + rattle_star + drift + shake_star) with 1,
-# matching the unfused 4-kernel sequence bit-for-bit (0 ULP in Float32)!
+# Constrained-BAOAB star ConstraintClusters helpers (shared by k=1..3 & k=4)
 # ==============================================================================
 
 @inline _cc_solute_im(im_arr,scalar_im::T,j::Int32,::Val{PER_MASS}) where {T,PER_MASS}=
     PER_MASS ? (@inbounds im_arr[j]) : scalar_im
 
-@inline function _cc_b2_kick(::Type{P},vx,vy,vz,f_rw,imj::T,dtT::T,h64::Float64,j::Int32,
-                             ::Val{SOL_F64},::Val{TRACK}) where {P,T,SOL_F64,TRACK}
+@inline function _cc_load_v_f(::Type{P},vx,vy,vz,f_rw,imj::T,dtT::T,h64::Float64,j::Int32,
+                              ::Val{DO_B2},::Val{SOL_F64},::Val{TRACK}) where {P,T,DO_B2,SOL_F64,TRACK}
     @inbounds begin
         fxj,fyj,fzj=_rw_load_force!(T,f_rw,j,Val(true))
-        if SOL_F64
-            im64=Float64(imj)
-            u1=T(Float64(vx[j])+(h64*im64)*Float64(fxj))
-            u2=T(Float64(vy[j])+(h64*im64)*Float64(fyj))
-            u3=T(Float64(vz[j])+(h64*im64)*Float64(fzj))
+        fT=CC.SVector{3,T}(fxj,fyj,fzj)
+        if DO_B2
+            if SOL_F64
+                im64=Float64(imj)
+                u1=T(Float64(vx[j])+(h64*im64)*Float64(fxj))
+                u2=T(Float64(vy[j])+(h64*im64)*Float64(fyj))
+                u3=T(Float64(vz[j])+(h64*im64)*Float64(fzj))
+            else
+                ci=(dtT*T(0.5))*imj
+                u1=fma(ci,fxj,vx[j]); u2=fma(ci,fyj,vy[j]); u3=fma(ci,fzj,vz[j])
+            end
+            du=TRACK ? fma(u1,fxj,fma(u2,fyj,u3*fzj)) : zero(T)
+            return CC.SVector{3,P}(P(u1),P(u2),P(u3)),fT,du
         else
-            ci=(dtT*T(0.5))*imj
-            u1=fma(ci,fxj,vx[j]); u2=fma(ci,fyj,vy[j]); u3=fma(ci,fzj,vz[j])
+            return CC.SVector{3,P}(P(vx[j]),P(vy[j]),P(vz[j])),fT,zero(T)
         end
-        du=TRACK ? fma(u1,fxj,fma(u2,fyj,u3*fzj)) : zero(T)
     end
-    return CC.SVector{3,P}(P(u1),P(u2),P(u3)),du
 end
 
-@inline function _cc_baoab_atom_step(r_oldT::CC.SVector{3,T},old_rel::CC.SVector{3,P},
-                                     u_p::CC.SVector{3,P},fx,fy,fz,du_b2::T,imj::T,
-                                     dtT::T,dt64::Float64,inv_dt64::Float64,
-                                     box,inv_boxT,LP,invLP,lcfg_cc,step::UInt64,j::Int32,unwrap,
-                                     ::Val{SOL_F64},::Val{UNWRAP},::Val{TRACK}) where {P,T,SOL_F64,UNWRAP,TRACK}
-    gamma,noise,c64_arr,rr64_arr,cT_arr,rrT_arr,dq,dU,tags,seed=lcfg_cc
-    @inbounds fT=CC.SVector{3,T}(fx[j],fy[j],fz[j])
+@inline function _cc_b1_kick(::Type{P},u_p::CC.SVector{3,P},fT::CC.SVector{3,T},imj::T,
+                             dtT::T,h64::Float64,::Val{SOL_F64}) where {P,T,SOL_F64}
     uT=CC.SVector{3,T}(T(u_p[1]),T(u_p[2]),T(u_p[3]))
+    if SOL_F64
+        v1=_fp_sv64(uT)+(h64*Float64(imj))*_fp_sv64(fT)
+        return CC.SVector{3,P}(P(v1[1]),P(v1[2]),P(v1[3]))
+    else
+        ci=(dtT*T(0.5))*imj
+        v1x=fma(ci,fT[1],uT[1]); v1y=fma(ci,fT[2],uT[2]); v1z=fma(ci,fT[3],uT[3])
+        return CC.SVector{3,P}(P(v1x),P(v1y),P(v1z))
+    end
+end
+
+@inline function _cc_o_kick(::Type{P},v1_p::CC.SVector{3,P},lcfg_cc,step::UInt64,j::Int32,
+                            ::Type{T},::Val{SOL_F64}) where {P,T,SOL_F64}
+    _,noise,c64_arr,rr64_arr,cT_arr,rrT_arr,_,_,tags,seed=lcfg_cc
+    @inbounds begin
+        xi=philox_normals(T,Val(3),seed,step,_noise_id(tags,j),UInt32(0))
+        sj=noise[j]
+        bt=CC.SVector{3,T}(sj*xi[1],sj*xi[2],sj*xi[3])
+        if SOL_F64
+            c64=c64_arr[j]; rr64=rr64_arr[j]
+            v2=c64*_fp_sv64(v1_p)+rr64*_fp_sv64(bt)
+            return CC.SVector{3,P}(P(v2[1]),P(v2[2]),P(v2[3])),bt
+        else
+            cj=cT_arr[j]; rrj=rrT_arr[j]
+            v1x=T(v1_p[1]); v1y=T(v1_p[2]); v1z=T(v1_p[3])
+            v2x=fma(cj,v1x,rrj*bt[1]); v2y=fma(cj,v1y,rrj*bt[2]); v2z=fma(cj,v1z,rrj*bt[3])
+            return CC.SVector{3,P}(P(v2x),P(v2y),P(v2z)),bt
+        end
+    end
+end
+
+@inline function _cc_finish_atom_step(r_oldT::CC.SVector{3,T},old_rel::CC.SVector{3,P},
+                                      v1_p::CC.SVector{3,P},v2_p::CC.SVector{3,P},
+                                      fT::CC.SVector{3,T},bt::CC.SVector{3,T},du_b2::T,
+                                      dtT::T,dt64::Float64,inv_dt64::Float64,
+                                      box,inv_boxT,LP,invLP,lcfg_cc,j::Int32,unwrap,
+                                      ::Val{DO_B2},::Val{SOL_F64},::Val{UNWRAP},::Val{TRACK}) where {P,T,DO_B2,SOL_F64,UNWRAP,TRACK}
+    gamma,_,_,_,_,_,dq,dU,_,_=lcfg_cc
+    v1T=CC.SVector{3,T}(T(v1_p[1]),T(v1_p[2]),T(v1_p[3]))
+    v2T=CC.SVector{3,T}(T(v2_p[1]),T(v2_p[2]),T(v2_p[3]))
+    if TRACK
+        @inbounds begin
+            du_b1=_fp_dot3(v1T,fT)
+            dU[j]=DO_B2 ? ((dU[j]+du_b2)+du_b1) : (dU[j]+du_b1)
+            vb=T(0.5)*(v1T+v2T)
+            dq[j]+=fma(-gamma[j],_fp_dot3(vb,vb),_fp_dot3(vb,bt)*T(inv_dt64))
+        end
+    end
     if SOL_F64
         h64=0.5*dt64
         old64=_fp_sv64(r_oldT)
-        @inbounds v2_64,trial64,du_b1,dq_j=_rw_baoab_atom_cr(old64,_fp_sv64(uT),_fp_sv64(fT),Float64(imj),
-            Float64(gamma[j]),Float64(noise[j]),c64_arr[j],rr64_arr[j],h64,inv_dt64,seed,step,_noise_id(tags,j),T,Val(TRACK))
-        if TRACK
-            @inbounds begin dU[j]=(dU[j]+du_b2)+du_b1; dq[j]+=dq_j end
-        end
+        trial64=(old64+h64*_fp_sv64(v1_p))+h64*_fp_sv64(v2_p)
         p1=_rw_wrap_box(T(trial64[1]),box[1],inv_boxT[1])
         p2=_rw_wrap_box(T(trial64[2]),box[2],inv_boxT[2])
         p3=_rw_wrap_box(T(trial64[3]),box[3],inv_boxT[3])
-        v2T=CC.SVector{3,T}(T(v2_64[1]),T(v2_64[2]),T(v2_64[3]))
         if UNWRAP
             d=trial64-old64
             @inbounds begin
@@ -227,18 +267,15 @@ end
             end
         end
     else
-        hT=dtT*T(0.5); inv_dtT=T(inv_dt64)
-        @inbounds v2T,trialT,du_b1,dq_j=_rw_baoab_atom_T(r_oldT,uT,fT,imj,
-            gamma[j],noise[j],cT_arr[j],rrT_arr[j],hT,inv_dtT,seed,step,_noise_id(tags,j),Val(TRACK))
-        if TRACK
-            @inbounds begin dU[j]=(dU[j]+du_b2)+du_b1; dq[j]+=dq_j end
-        end
-        p1=_rw_wrap_box(trialT[1],box[1],inv_boxT[1])
-        p2=_rw_wrap_box(trialT[2],box[2],inv_boxT[2])
-        p3=_rw_wrap_box(trialT[3],box[3],inv_boxT[3])
+        hT=dtT*T(0.5)
+        tx=fma(hT,v2T[1],fma(hT,v1T[1],r_oldT[1]))
+        ty=fma(hT,v2T[2],fma(hT,v1T[2],r_oldT[2]))
+        tz=fma(hT,v2T[3],fma(hT,v1T[3],r_oldT[3]))
+        p1=_rw_wrap_box(tx,box[1],inv_boxT[1])
+        p2=_rw_wrap_box(ty,box[2],inv_boxT[2])
+        p3=_rw_wrap_box(tz,box[3],inv_boxT[3])
         if UNWRAP
-            d=trialT-r_oldT
-            @inbounds begin unwrap[1][j]+=d[1]; unwrap[2][j]+=d[2]; unwrap[3][j]+=d[3] end
+            @inbounds begin unwrap[1][j]+=tx-r_oldT[1]; unwrap[2][j]+=ty-r_oldT[2]; unwrap[3][j]+=tz-r_oldT[3] end
         end
     end
     pP=CC.SVector{3,P}(P(p1),P(p2),P(p3))
@@ -283,15 +320,15 @@ end
     return rb,rp,bad
 end
 
-function _cc_baoab_fused_step_kernel!(state,topo,dsqs,invm,status,free_ids,free_imass,im_arr,scalar_im::T,
-                                      r,v,f,unwrap,geom,ctrl,lcfg_cc,flags,ref0,pref0,posq_cfg,
-                                      tb2::T,tp2::T,n123::Int32,pad123::Int32,
-                                      ::Val{F64},::Val{SOL_F64},::Val{PER_MASS},::Val{UNWRAP},::Val{FIXED},::Val{TRACK},
-                                      ::Val{PACK_POSQ},::Val{CHARGED}) where {T,F64,SOL_F64,PER_MASS,UNWRAP,FIXED,TRACK,PACK_POSQ,CHARGED}
+@inline function _cc_baoab_star123_body!(state,topo,dsqs,invm,status,free_ids,free_imass,im_arr,scalar_im::T,
+                                         r,v,f,unwrap,geom,ctrl,lcfg_cc,flags,ref0,pref0,posq_cfg,
+                                         tb2::T,tp2::T,n123::Int32,pad123::Int32,
+                                         ::Val{DO_B2},::Val{F64},::Val{SOL_F64},::Val{PER_MASS},::Val{UNWRAP},::Val{FIXED},::Val{TRACK},
+                                         ::Val{PACK_POSQ},::Val{CHARGED}) where {T,DO_B2,F64,SOL_F64,PER_MASS,UNWRAP,FIXED,TRACK,PACK_POSQ,CHARGED}
     c_idx,h1,h2,h3,_,k_bonds=topo
     d1_sq,d2_sq,d3_sq,_=dsqs
     inv_mc,inv_mh1,inv_mh2,inv_mh3,_=invm
-    rx,ry,rz=r; vx,vy,vz=v; fx=f[1]; fy=f[2]; fz=f[3]; f_rw=_rw_force_rw(f)
+    rx,ry,rz=r; vx,vy,vz=v; f_rw=_rw_force_rw(f)
     tol,maxiter,dtT,dt64,inv_dt64,inv_dtP=ctrl
     gamma,noise,c64_arr,rr64_arr,cT_arr,rrT_arr,dq,dU,tags,seed=lcfg_cc
     P=F64 ? Float64 : T
@@ -327,7 +364,7 @@ function _cc_baoab_fused_step_kernel!(state,topo,dsqs,invm,status,free_ids,free_
             step=state[NL.DN_STEP]%UInt64
             rcT=CC.SVector{3,T}(rx[ic],ry[ic],rz[ic])
             oc=CC.SVector{3,P}(P(rcT[1]),P(rcT[2]),P(rcT[3]))
-            uc0,duc_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,imc,dtT,h64,ic,Val(SOL_F64),Val(TRACK))
+            uc0,fcT,duc_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,imc,dtT,h64,ic,Val(DO_B2),Val(SOL_F64),Val(TRACK))
             z3P=CC.SVector{3,P}(zero(P),zero(P),zero(P))
             if k==Int32(1)
                 j1=h1[i]; w1=P(inv_mh1[i])
@@ -336,15 +373,22 @@ function _cc_baoab_fused_step_kernel!(state,topo,dsqs,invm,status,free_ids,free_
                 r1P=CC.SVector{3,P}(P(r1T[1]),P(r1T[2]),P(r1T[3]))
                 d1=CC._mic3_inv(oc-r1P,LP,invLP)
                 oh1=CC._mic3_inv(r1P-oc,LP,invLP)
-                u10,du1_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,Val(SOL_F64),Val(TRACK))
-                uc,u1,ok_r=CC.rattle_star1(d1,uc0,u10,wc,w1)
+                u10,f1T,du1_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,Val(DO_B2),Val(SOL_F64),Val(TRACK))
+                uc,u1,ok0=DO_B2 ? CC.rattle_star1(d1,uc0,u10,wc,w1) : (uc0,u10,true)
+                v1c0=_cc_b1_kick(P,uc,fcT,imc,dtT,h64,Val(SOL_F64))
+                v110=_cc_b1_kick(P,u1,f1T,im1,dtT,h64,Val(SOL_F64))
+                v1c,v11,ok1=CC.rattle_star1(d1,v1c0,v110,wc,w1)
+                v2c0,btc=_cc_o_kick(P,v1c,lcfg_cc,step,ic,T,Val(SOL_F64))
+                v210,bt1=_cc_o_kick(P,v11,lcfg_cc,step,j1,T,Val(SOL_F64))
+                v2cp,v21p,ok2=CC.rattle_star1(d1,v2c0,v210,wc,w1)
+                ok_r=ok0 & ok1 & ok2
                 if !ok_r
                     status[i]=Int32(2); _rw_latch!(state)
                 else
-                    v2c,tc=_cc_baoab_atom_step(rcT,z3P,uc,fx,fy,fz,duc_b2,imc,dtT,dt64,inv_dt64,
-                        box,inv_boxT,LP,invLP,lcfg_cc,step,ic,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
-                    v21,th1=_cc_baoab_atom_step(r1T,oh1,u1,fx,fy,fz,du1_b2,im1,dtT,dt64,inv_dt64,
-                        box,inv_boxT,LP,invLP,lcfg_cc,step,j1,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    v2c,tc=_cc_finish_atom_step(rcT,z3P,v1c,v2cp,fcT,btc,duc_b2,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,ic,unwrap,Val(DO_B2),Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    v21,th1=_cc_finish_atom_step(r1T,oh1,v11,v21p,f1T,bt1,du1_b2,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,j1,unwrap,Val(DO_B2),Val(SOL_F64),Val(UNWRAP),Val(TRACK))
                     xc,xh1,ok_s=CC.shake_star1(-oh1,tc,th1,wc,w1,P(d1_sq[i]))
                     status[i]=ok_s ? Int32(0) : Int32(1)
                     if !ok_s
@@ -364,18 +408,27 @@ function _cc_baoab_fused_step_kernel!(state,topo,dsqs,invm,status,free_ids,free_
                 r2T=CC.SVector{3,T}(rx[j2],ry[j2],rz[j2]); r2P=CC.SVector{3,P}(P(r2T[1]),P(r2T[2]),P(r2T[3]))
                 d1=CC._mic3_inv(oc-r1P,LP,invLP); d2=CC._mic3_inv(oc-r2P,LP,invLP)
                 oh1=CC._mic3_inv(r1P-oc,LP,invLP); oh2=CC._mic3_inv(r2P-oc,LP,invLP)
-                u10,du1_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,Val(SOL_F64),Val(TRACK))
-                u20,du2_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im2,dtT,h64,j2,Val(SOL_F64),Val(TRACK))
-                uc,u1,u2,ok_r=CC.rattle_star2(d1,d2,uc0,u10,u20,wc,w1,w2)
+                u10,f1T,du1_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,Val(DO_B2),Val(SOL_F64),Val(TRACK))
+                u20,f2T,du2_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,im2,dtT,h64,j2,Val(DO_B2),Val(SOL_F64),Val(TRACK))
+                uc,u1,u2,ok0=DO_B2 ? CC.rattle_star2(d1,d2,uc0,u10,u20,wc,w1,w2) : (uc0,u10,u20,true)
+                v1c0=_cc_b1_kick(P,uc,fcT,imc,dtT,h64,Val(SOL_F64))
+                v110=_cc_b1_kick(P,u1,f1T,im1,dtT,h64,Val(SOL_F64))
+                v120=_cc_b1_kick(P,u2,f2T,im2,dtT,h64,Val(SOL_F64))
+                v1c,v11,v12,ok1=CC.rattle_star2(d1,d2,v1c0,v110,v120,wc,w1,w2)
+                v2c0,btc=_cc_o_kick(P,v1c,lcfg_cc,step,ic,T,Val(SOL_F64))
+                v210,bt1=_cc_o_kick(P,v11,lcfg_cc,step,j1,T,Val(SOL_F64))
+                v220,bt2=_cc_o_kick(P,v12,lcfg_cc,step,j2,T,Val(SOL_F64))
+                v2cp,v21p,v22p,ok2=CC.rattle_star2(d1,d2,v2c0,v210,v220,wc,w1,w2)
+                ok_r=ok0 & ok1 & ok2
                 if !ok_r
                     status[i]=Int32(2); _rw_latch!(state)
                 else
-                    v2c,tc=_cc_baoab_atom_step(rcT,z3P,uc,fx,fy,fz,duc_b2,imc,dtT,dt64,inv_dt64,
-                        box,inv_boxT,LP,invLP,lcfg_cc,step,ic,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
-                    v21,th1=_cc_baoab_atom_step(r1T,oh1,u1,fx,fy,fz,du1_b2,im1,dtT,dt64,inv_dt64,
-                        box,inv_boxT,LP,invLP,lcfg_cc,step,j1,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
-                    v22,th2=_cc_baoab_atom_step(r2T,oh2,u2,fx,fy,fz,du2_b2,im2,dtT,dt64,inv_dt64,
-                        box,inv_boxT,LP,invLP,lcfg_cc,step,j2,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    v2c,tc=_cc_finish_atom_step(rcT,z3P,v1c,v2cp,fcT,btc,duc_b2,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,ic,unwrap,Val(DO_B2),Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    v21,th1=_cc_finish_atom_step(r1T,oh1,v11,v21p,f1T,bt1,du1_b2,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,j1,unwrap,Val(DO_B2),Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    v22,th2=_cc_finish_atom_step(r2T,oh2,v12,v22p,f2T,bt2,du2_b2,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,j2,unwrap,Val(DO_B2),Val(SOL_F64),Val(UNWRAP),Val(TRACK))
                     xc,xh1,xh2,ok_s=CC.shake_star2(-oh1,-oh2,tc,th1,th2,wc,w1,w2,P(d1_sq[i]),P(d2_sq[i]),tol,maxiter)
                     status[i]=ok_s ? Int32(0) : Int32(1)
                     if !ok_s
@@ -400,21 +453,32 @@ function _cc_baoab_fused_step_kernel!(state,topo,dsqs,invm,status,free_ids,free_
                 r3T=CC.SVector{3,T}(rx[j3],ry[j3],rz[j3]); r3P=CC.SVector{3,P}(P(r3T[1]),P(r3T[2]),P(r3T[3]))
                 d1=CC._mic3_inv(oc-r1P,LP,invLP); d2=CC._mic3_inv(oc-r2P,LP,invLP); d3=CC._mic3_inv(oc-r3P,LP,invLP)
                 oh1=CC._mic3_inv(r1P-oc,LP,invLP); oh2=CC._mic3_inv(r2P-oc,LP,invLP); oh3=CC._mic3_inv(r3P-oc,LP,invLP)
-                u10,du1_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,Val(SOL_F64),Val(TRACK))
-                u20,du2_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im2,dtT,h64,j2,Val(SOL_F64),Val(TRACK))
-                u30,du3_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im3,dtT,h64,j3,Val(SOL_F64),Val(TRACK))
-                uc,u1,u2,u3,ok_r=CC.rattle_star3(d1,d2,d3,uc0,u10,u20,u30,wc,w1,w2,w3)
+                u10,f1T,du1_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,Val(DO_B2),Val(SOL_F64),Val(TRACK))
+                u20,f2T,du2_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,im2,dtT,h64,j2,Val(DO_B2),Val(SOL_F64),Val(TRACK))
+                u30,f3T,du3_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,im3,dtT,h64,j3,Val(DO_B2),Val(SOL_F64),Val(TRACK))
+                uc,u1,u2,u3,ok0=DO_B2 ? CC.rattle_star3(d1,d2,d3,uc0,u10,u20,u30,wc,w1,w2,w3) : (uc0,u10,u20,u30,true)
+                v1c0=_cc_b1_kick(P,uc,fcT,imc,dtT,h64,Val(SOL_F64))
+                v110=_cc_b1_kick(P,u1,f1T,im1,dtT,h64,Val(SOL_F64))
+                v120=_cc_b1_kick(P,u2,f2T,im2,dtT,h64,Val(SOL_F64))
+                v130=_cc_b1_kick(P,u3,f3T,im3,dtT,h64,Val(SOL_F64))
+                v1c,v11,v12,v13,ok1=CC.rattle_star3(d1,d2,d3,v1c0,v110,v120,v130,wc,w1,w2,w3)
+                v2c0,btc=_cc_o_kick(P,v1c,lcfg_cc,step,ic,T,Val(SOL_F64))
+                v210,bt1=_cc_o_kick(P,v11,lcfg_cc,step,j1,T,Val(SOL_F64))
+                v220,bt2=_cc_o_kick(P,v12,lcfg_cc,step,j2,T,Val(SOL_F64))
+                v230,bt3=_cc_o_kick(P,v13,lcfg_cc,step,j3,T,Val(SOL_F64))
+                v2cp,v21p,v22p,v23p,ok2=CC.rattle_star3(d1,d2,d3,v2c0,v210,v220,v230,wc,w1,w2,w3)
+                ok_r=ok0 & ok1 & ok2
                 if !ok_r
                     status[i]=Int32(2); _rw_latch!(state)
                 else
-                    v2c,tc=_cc_baoab_atom_step(rcT,z3P,uc,fx,fy,fz,duc_b2,imc,dtT,dt64,inv_dt64,
-                        box,inv_boxT,LP,invLP,lcfg_cc,step,ic,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
-                    v21,th1=_cc_baoab_atom_step(r1T,oh1,u1,fx,fy,fz,du1_b2,im1,dtT,dt64,inv_dt64,
-                        box,inv_boxT,LP,invLP,lcfg_cc,step,j1,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
-                    v22,th2=_cc_baoab_atom_step(r2T,oh2,u2,fx,fy,fz,du2_b2,im2,dtT,dt64,inv_dt64,
-                        box,inv_boxT,LP,invLP,lcfg_cc,step,j2,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
-                    v23,th3=_cc_baoab_atom_step(r3T,oh3,u3,fx,fy,fz,du3_b2,im3,dtT,dt64,inv_dt64,
-                        box,inv_boxT,LP,invLP,lcfg_cc,step,j3,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    v2c,tc=_cc_finish_atom_step(rcT,z3P,v1c,v2cp,fcT,btc,duc_b2,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,ic,unwrap,Val(DO_B2),Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    v21,th1=_cc_finish_atom_step(r1T,oh1,v11,v21p,f1T,bt1,du1_b2,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,j1,unwrap,Val(DO_B2),Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    v22,th2=_cc_finish_atom_step(r2T,oh2,v12,v22p,f2T,bt2,du2_b2,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,j2,unwrap,Val(DO_B2),Val(SOL_F64),Val(UNWRAP),Val(TRACK))
+                    v23,th3=_cc_finish_atom_step(r3T,oh3,v13,v23p,f3T,bt3,du3_b2,dtT,dt64,inv_dt64,
+                        box,inv_boxT,LP,invLP,lcfg_cc,j3,unwrap,Val(DO_B2),Val(SOL_F64),Val(UNWRAP),Val(TRACK))
                     xc,xh1,xh2,xh3,ok_s=CC.shake_star3(-oh1,-oh2,-oh3,tc,th1,th2,th3,
                         wc,w1,w2,w3,P(d1_sq[i]),P(d2_sq[i]),P(d3_sq[i]),tol,maxiter)
                     status[i]=ok_s ? Int32(0) : Int32(1)
@@ -445,15 +509,19 @@ function _cc_baoab_fused_step_kernel!(state,topo,dsqs,invm,status,free_ids,free_
                 r_oldT=CC.SVector{3,T}(rx[j],ry[j],rz[j])
                 if SOL_F64
                     im64=Float64(imj)
-                    u1=T(Float64(vx[j])+(h64*im64)*Float64(fT[1]))
-                    u2=T(Float64(vy[j])+(h64*im64)*Float64(fT[2]))
-                    u3=T(Float64(vz[j])+(h64*im64)*Float64(fT[3]))
-                    du_b2=TRACK ? muladd(u1,fT[1],muladd(u2,fT[2],u3*fT[3])) : zero(T)
+                    if DO_B2
+                        u1=T(Float64(vx[j])+(h64*im64)*Float64(fT[1]))
+                        u2=T(Float64(vy[j])+(h64*im64)*Float64(fT[2]))
+                        u3=T(Float64(vz[j])+(h64*im64)*Float64(fT[3]))
+                        du_b2=TRACK ? muladd(u1,fT[1],muladd(u2,fT[2],u3*fT[3])) : zero(T)
+                    else
+                        u1=vx[j]; u2=vy[j]; u3=vz[j]; du_b2=zero(T)
+                    end
                     old64=_fp_sv64(r_oldT)
                     v2_64,trial64,du_b1,dq_j=_rw_baoab_atom_cr(old64,CC.SVector{3,Float64}(Float64(u1),Float64(u2),Float64(u3)),
                         _fp_sv64(fT),im64,Float64(gamma[j]),Float64(noise[j]),c64_arr[j],rr64_arr[j],h64,inv_dt64,seed,step,_noise_id(tags,j),T,Val(TRACK))
                     if TRACK
-                        dU[j]=(dU[j]+du_b2)+du_b1; dq[j]+=dq_j
+                        dU[j]=DO_B2 ? ((dU[j]+du_b2)+du_b1) : (dU[j]+du_b1); dq[j]+=dq_j
                     end
                     p1=_rw_wrap_box(T(trial64[1]),box[1],inv_boxT[1])
                     p2=_rw_wrap_box(T(trial64[2]),box[2],inv_boxT[2])
@@ -468,12 +536,16 @@ function _cc_baoab_fused_step_kernel!(state,topo,dsqs,invm,status,free_ids,free_
                     end
                 else
                     hT=dtT*T(0.5); ci=hT*imj
-                    u1=muladd(ci,fT[1],vx[j]); u2=muladd(ci,fT[2],vy[j]); u3=muladd(ci,fT[3],vz[j])
-                    du_b2=TRACK ? muladd(u1,fT[1],muladd(u2,fT[2],u3*fT[3])) : zero(T)
+                    if DO_B2
+                        u1=muladd(ci,fT[1],vx[j]); u2=muladd(ci,fT[2],vy[j]); u3=muladd(ci,fT[3],vz[j])
+                        du_b2=TRACK ? muladd(u1,fT[1],muladd(u2,fT[2],u3*fT[3])) : zero(T)
+                    else
+                        u1=vx[j]; u2=vy[j]; u3=vz[j]; du_b2=zero(T)
+                    end
                     v2T,trialT,du_b1,dq_j=_rw_baoab_atom_T(r_oldT,CC.SVector{3,T}(u1,u2,u3),fT,imj,
                         gamma[j],noise[j],cT_arr[j],rrT_arr[j],hT,T(inv_dt64),seed,step,_noise_id(tags,j),Val(TRACK))
                     if TRACK
-                        dU[j]=(dU[j]+du_b2)+du_b1; dq[j]+=dq_j
+                        dU[j]=DO_B2 ? ((dU[j]+du_b2)+du_b1) : (dU[j]+du_b1); dq[j]+=dq_j
                     end
                     p1=_rw_wrap_box(trialT[1],box[1],inv_boxT[1])
                     p2=_rw_wrap_box(trialT[2],box[2],inv_boxT[2])
@@ -518,115 +590,22 @@ function _cc_baoab_fused_step_kernel!(state,topo,dsqs,invm,status,free_ids,free_
     return nothing
 end
 
-function _cc_baoab_fused_star4_kernel!(state,topo,dsqs,invm,status,im_arr,scalar_im::T,
-                                       r,v,f,unwrap,geom,ctrl,lcfg_cc,flags,ref0,pref0,posq_cfg,
-                                       tb2::T,tp2::T,start_idx::Int32,count::Int32,
-                                       ::Val{F64},::Val{SOL_F64},::Val{PER_MASS},::Val{UNWRAP},::Val{FIXED},::Val{TRACK},
-                                       ::Val{PACK_POSQ},::Val{CHARGED}) where {T,F64,SOL_F64,PER_MASS,UNWRAP,FIXED,TRACK,PACK_POSQ,CHARGED}
-    c_idx,h1,h2,h3,h4,_=topo
-    d1_sq,d2_sq,d3_sq,d4_sq=dsqs
-    inv_mc,inv_mh1,inv_mh2,inv_mh3,inv_mh4=invm
-    rx,ry,rz=r; vx,vy,vz=v; fx=f[1]; fy=f[2]; fz=f[3]; f_rw=_rw_force_rw(f)
-    tol,maxiter,dtT,dt64,inv_dt64,inv_dtP=ctrl
-    P=F64 ? Float64 : T
-    h64=0.5*dt64
-    sboxT=CuStaticSharedArray(T,6)
-    sboxP=CuStaticSharedArray(P,F64 ? 6 : 1)
-    tid_b=threadIdx().x-Int32(1)
-    @inbounds if tid_b<Int32(3)
-        b=Definitions.box_lengths(geom,Val(3))
-        Lt=tid_b==Int32(0) ? b[1] : (tid_b==Int32(1) ? b[2] : b[3])
-        sboxT[tid_b+Int32(1)]=Lt
-        sboxT[tid_b+Int32(4)]=inv(Lt)
-        if F64
-            Lp=P(Lt)
-            sboxP[tid_b+Int32(1)]=Lp
-            sboxP[tid_b+Int32(4)]=inv(Lp)
-        end
-    end
-    sync_threads()
-    @inbounds begin
-        box=(sboxT[1],sboxT[2],sboxT[3])
-        inv_boxT=(sboxT[4],sboxT[5],sboxT[6])
-        LP=F64 ? (sboxP[1],sboxP[2],sboxP[3]) : box
-        invLP=F64 ? (sboxP[4],sboxP[5],sboxP[6]) : inv_boxT
-    end
-    t=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
-    rb=0.0f0; rp=0.0f0; bad=false
-    if t<=count
-        @inbounds begin
-            i=start_idx+t-Int32(1)
-            ic=c_idx[i]; j1=h1[i]; j2=h2[i]; j3=h3[i]; j4=h4[i]
-            wc=P(inv_mc[i]); w1=P(inv_mh1[i]); w2=P(inv_mh2[i]); w3=P(inv_mh3[i]); w4=P(inv_mh4[i])
-            imc=_cc_solute_im(im_arr,scalar_im,ic,Val(PER_MASS))
-            im1=_cc_solute_im(im_arr,scalar_im,j1,Val(PER_MASS))
-            im2=_cc_solute_im(im_arr,scalar_im,j2,Val(PER_MASS))
-            im3=_cc_solute_im(im_arr,scalar_im,j3,Val(PER_MASS))
-            im4=_cc_solute_im(im_arr,scalar_im,j4,Val(PER_MASS))
-            step=state[NL.DN_STEP]%UInt64
-            rcT=CC.SVector{3,T}(rx[ic],ry[ic],rz[ic]); oc=CC.SVector{3,P}(P(rcT[1]),P(rcT[2]),P(rcT[3]))
-            r1T=CC.SVector{3,T}(rx[j1],ry[j1],rz[j1]); r1P=CC.SVector{3,P}(P(r1T[1]),P(r1T[2]),P(r1T[3]))
-            r2T=CC.SVector{3,T}(rx[j2],ry[j2],rz[j2]); r2P=CC.SVector{3,P}(P(r2T[1]),P(r2T[2]),P(r2T[3]))
-            r3T=CC.SVector{3,T}(rx[j3],ry[j3],rz[j3]); r3P=CC.SVector{3,P}(P(r3T[1]),P(r3T[2]),P(r3T[3]))
-            r4T=CC.SVector{3,T}(rx[j4],ry[j4],rz[j4]); r4P=CC.SVector{3,P}(P(r4T[1]),P(r4T[2]),P(r4T[3]))
-            d1=CC._mic3_inv(oc-r1P,LP,invLP); d2=CC._mic3_inv(oc-r2P,LP,invLP)
-            d3=CC._mic3_inv(oc-r3P,LP,invLP); d4=CC._mic3_inv(oc-r4P,LP,invLP)
-            oh1=CC._mic3_inv(r1P-oc,LP,invLP); oh2=CC._mic3_inv(r2P-oc,LP,invLP)
-            oh3=CC._mic3_inv(r3P-oc,LP,invLP); oh4=CC._mic3_inv(r4P-oc,LP,invLP)
-            uc0,duc_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,imc,dtT,h64,ic,Val(SOL_F64),Val(TRACK))
-            u10,du1_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,Val(SOL_F64),Val(TRACK))
-            u20,du2_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im2,dtT,h64,j2,Val(SOL_F64),Val(TRACK))
-            u30,du3_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im3,dtT,h64,j3,Val(SOL_F64),Val(TRACK))
-            u40,du4_b2=_cc_b2_kick(P,vx,vy,vz,f_rw,im4,dtT,h64,j4,Val(SOL_F64),Val(TRACK))
-            uc,u1,u2,u3,u4,ok_r=CC.rattle_star4(d1,d2,d3,d4,uc0,u10,u20,u30,u40,wc,w1,w2,w3,w4)
-            z3P=CC.SVector{3,P}(zero(P),zero(P),zero(P))
-            if !ok_r
-                status[i]=Int32(2); _rw_latch!(state)
-            else
-                v2c,tc=_cc_baoab_atom_step(rcT,z3P,uc,fx,fy,fz,duc_b2,imc,dtT,dt64,inv_dt64,
-                    box,inv_boxT,LP,invLP,lcfg_cc,step,ic,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
-                v21,th1=_cc_baoab_atom_step(r1T,oh1,u1,fx,fy,fz,du1_b2,im1,dtT,dt64,inv_dt64,
-                    box,inv_boxT,LP,invLP,lcfg_cc,step,j1,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
-                v22,th2=_cc_baoab_atom_step(r2T,oh2,u2,fx,fy,fz,du2_b2,im2,dtT,dt64,inv_dt64,
-                    box,inv_boxT,LP,invLP,lcfg_cc,step,j2,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
-                v23,th3=_cc_baoab_atom_step(r3T,oh3,u3,fx,fy,fz,du3_b2,im3,dtT,dt64,inv_dt64,
-                    box,inv_boxT,LP,invLP,lcfg_cc,step,j3,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
-                v24,th4=_cc_baoab_atom_step(r4T,oh4,u4,fx,fy,fz,du4_b2,im4,dtT,dt64,inv_dt64,
-                    box,inv_boxT,LP,invLP,lcfg_cc,step,j4,unwrap,Val(SOL_F64),Val(UNWRAP),Val(TRACK))
-                xc,xh1,xh2,xh3,xh4,ok_s=CC.shake_star4(-oh1,-oh2,-oh3,-oh4,tc,th1,th2,th3,th4,
-                    wc,w1,w2,w3,w4,P(d1_sq[i]),P(d2_sq[i]),P(d3_sq[i]),P(d4_sq[i]),tol,maxiter)
-                status[i]=ok_s ? Int32(0) : Int32(1)
-                if !ok_s
-                    _rw_latch!(state)
-                else
-                    rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,posq_cfg,box,inv_boxT,LP,invLP,tb2,tp2,
-                        ic,oc,xc,tc,v2c,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED),Val(PACK_POSQ),Val(CHARGED))
-                    rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,posq_cfg,box,inv_boxT,LP,invLP,tb2,tp2,
-                        j1,oc,xh1,th1,v21,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED),Val(PACK_POSQ),Val(CHARGED))
-                    rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,posq_cfg,box,inv_boxT,LP,invLP,tb2,tp2,
-                        j2,oc,xh2,th2,v22,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED),Val(PACK_POSQ),Val(CHARGED))
-                    rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,posq_cfg,box,inv_boxT,LP,invLP,tb2,tp2,
-                        j3,oc,xh3,th3,v23,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED),Val(PACK_POSQ),Val(CHARGED))
-                    rb,rp,bad=_cc_fused_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,posq_cfg,box,inv_boxT,LP,invLP,tb2,tp2,
-                        j4,oc,xh4,th4,v24,inv_dtP,rb,rp,bad,Val(UNWRAP),Val(FIXED),Val(PACK_POSQ),Val(CHARGED))
-                end
-            end
-        end
-    end
-    if FIXED
-        if CUDA.vote_any_sync(0xffffffff,bad) && ((threadIdx().x-Int32(1)) & Int32(31))==Int32(0)
-            infu=reinterpret(UInt32,Inf32)
-            CUDA.atomic_max!(pointer(flags,1),infu)
-            CUDA.atomic_max!(pointer(flags,2),infu)
-        end
-    else
-        sh=CuStaticSharedArray(UInt32,2)
-        ra=_rw_block_max(max(rb,rp),sh,1)
-        rbb=_rw_block_max(rb,sh,2)
-        if threadIdx().x==1
-            ra!=UInt32(0) && CUDA.atomic_max!(pointer(flags,1),ra)
-            rbb!=UInt32(0) && CUDA.atomic_max!(pointer(flags,2),rbb)
-        end
-    end
-    return nothing
+function _cc_baoab_fused_step_kernel!(state,topo,dsqs,invm,status,free_ids,free_imass,im_arr,scalar_im::T,
+                                      r,v,f,unwrap,geom,ctrl,lcfg_cc,flags,ref0,pref0,posq_cfg,
+                                      tb2::T,tp2::T,n123::Int32,pad123::Int32,
+                                      ::Val{F64},::Val{SOL_F64},::Val{PER_MASS},::Val{UNWRAP},::Val{FIXED},::Val{TRACK},
+                                      ::Val{PACK_POSQ},::Val{CHARGED}) where {T,F64,SOL_F64,PER_MASS,UNWRAP,FIXED,TRACK,PACK_POSQ,CHARGED}
+    return _cc_baoab_star123_body!(state,topo,dsqs,invm,status,free_ids,free_imass,im_arr,scalar_im,
+        r,v,f,unwrap,geom,ctrl,lcfg_cc,flags,ref0,pref0,posq_cfg,tb2,tp2,n123,pad123,
+        Val(true),Val(F64),Val(SOL_F64),Val(PER_MASS),Val(UNWRAP),Val(FIXED),Val(TRACK),Val(PACK_POSQ),Val(CHARGED))
+end
+
+function _cc_baoab_drift_step_kernel!(state,topo,dsqs,invm,status,free_ids,free_imass,im_arr,scalar_im::T,
+                                      r,v,f,unwrap,geom,ctrl,lcfg_cc,flags,ref0,pref0,posq_cfg,
+                                      tb2::T,tp2::T,n123::Int32,pad123::Int32,
+                                      ::Val{F64},::Val{SOL_F64},::Val{PER_MASS},::Val{UNWRAP},::Val{FIXED},::Val{TRACK},
+                                      ::Val{PACK_POSQ},::Val{CHARGED}) where {T,F64,SOL_F64,PER_MASS,UNWRAP,FIXED,TRACK,PACK_POSQ,CHARGED}
+    return _cc_baoab_star123_body!(state,topo,dsqs,invm,status,free_ids,free_imass,im_arr,scalar_im,
+        r,v,f,unwrap,geom,ctrl,lcfg_cc,flags,ref0,pref0,posq_cfg,tb2,tp2,n123,pad123,
+        Val(false),Val(F64),Val(SOL_F64),Val(PER_MASS),Val(UNWRAP),Val(FIXED),Val(TRACK),Val(PACK_POSQ),Val(CHARGED))
 end

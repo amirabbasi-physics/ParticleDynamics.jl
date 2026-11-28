@@ -154,7 +154,7 @@ def plot_aoup_figure(data_dir: Path, out_path: Path) -> None:
     ax_a.text(
         0.04,
         0.92,
-        "Solid lines: exact theory\nMarkers: GPU EulerHeun()",
+        "Solid lines: analytical MSD\nMarkers: GPU EulerHeun()",
         transform=ax_a.transAxes,
         fontsize=7.6,
         color=NAVY,
@@ -217,7 +217,7 @@ def plot_aoup_figure(data_dir: Path, out_path: Path) -> None:
     ax_b.set_title(r"(b) Persistence-Driven MIPS Coexistence $P(\phi_{\mathrm{loc}})$", pad=8)
     ax_b.legend(loc="upper left", fontsize=7.4)
 
-    # Inset: Sarle bimodality coefficient BC(tau) crossing 5/9 = 0.556 in clean upper-left open area
+    # Inset: Sarle bimodality coefficient BC(tau) crossing 5/9 = 0.556
     ax_bin = ax_b.inset_axes([0.08, 0.36, 0.35, 0.34])
     ax_bin.set_facecolor("white")
     ax_bin.patch.set_alpha(1.0)
@@ -287,7 +287,6 @@ def plot_aoup_figure(data_dir: Path, out_path: Path) -> None:
     cbar.set_label(r"Local packing fraction $\phi_{\mathrm{loc}}$", fontsize=8.8, color=NAVY)
     cbar.ax.tick_params(labelsize=8.0)
 
-    # Shared subpanel label for (c)
     ax_c1.text(
         0.0,
         1.14,
@@ -313,7 +312,6 @@ def plot_aoup_figure(data_dir: Path, out_path: Path) -> None:
     tk_mean = np.array([float(r["tkin_mean"]) for r in tau_rows])
     tk_sem = np.array([float(r["tkin_sem"]) for r in tau_rows])
 
-    # Positive mask for log-y plot of tau * s_Fodor
     pos_m = ts_mean > 0
     l1 = ax_d.errorbar(
         taus_all[pos_m],
@@ -327,16 +325,16 @@ def plot_aoup_figure(data_dir: Path, out_path: Path) -> None:
         linewidth=1.8,
         capsize=3.0,
         zorder=5,
-        label=r"Entropy per persistence time $\tau\,\dot{s}_{\mathrm{Fodor}}$",
+        label=r"Entropy per $\tau$, $\tau\,\dot{s}_{\mathrm{Fodor}}$",
     )
     ax_d.set_xscale("log")
     ax_d.set_yscale("log")
     ax_d.set_xlabel(r"Persistence time $\tau$")
-    ax_d.set_ylabel(r"Entropy production per $\tau$, $\tau\,\dot{s}_{\mathrm{Fodor}}$ ($k_B$)", color=CRIMSON)
+    ax_d.set_ylabel(r"Entropy per $\tau$, $\tau\,\dot{s}_{\mathrm{Fodor}}$ ($k_B$)", color=CRIMSON)
     ax_d.tick_params(axis="y", colors=CRIMSON)
     ax_d.set_ylim(8e-4, max(ts_mean) * 120.0)
 
-    # Twin axis: Active kinetic temperature T_kin / T_a -> 1 (equilibrium FDT) to ~0.12 (MIPS)
+    # Twin axis: Active kinetic ratio T_kin / T_a -> 1 (as tau -> 0) to ~0.12 (MIPS)
     ax_d2 = ax_d.twinx()
     ax_d2.spines["top"].set_visible(False)
     ax_d2.spines["right"].set_color(NAVY)
@@ -359,7 +357,7 @@ def plot_aoup_figure(data_dir: Path, out_path: Path) -> None:
     ax_d2.tick_params(axis="y", colors=NAVY)
     ax_d2.set_ylim(0.0, 1.56)
 
-    # Inset attached to ax_d2 in top-center open wedge strictly above both curves
+    # Inset: non-monotonic physical EPR rate sdot_Fodor(tau)
     ax_din = ax_d2.inset_axes([0.23, 0.67, 0.44, 0.27])
     ax_din.set_facecolor("white")
     ax_din.patch.set_alpha(1.0)
@@ -382,10 +380,9 @@ def plot_aoup_figure(data_dir: Path, out_path: Path) -> None:
     ax_din.set_xscale("log")
     ax_din.set_xlabel(r"$\tau$", fontsize=7.1, labelpad=0.8)
     ax_din.set_ylabel(r"$\dot{s}_{\mathrm{Fodor}}$", fontsize=7.1, labelpad=1.2)
-    ax_din.set_title(r"EPR rate ($\dot{s}\to 0$ as $\tau\to 0$)", fontsize=7.0, color=NAVY, pad=2)
+    ax_din.set_title(r"Non-monotonic rate $\dot{s}_{\mathrm{Fodor}}(\tau)$", fontsize=6.9, color=NAVY, pad=2)
     ax_din.tick_params(labelsize=6.4)
 
-    # Combine legends cleanly in open lower-center wedge
     handles = [l1, l2]
     labels = [h.get_label() for h in handles]
     ax_d2.legend(handles, labels, loc="lower center", fontsize=7.5, framealpha=0.96)
@@ -407,7 +404,7 @@ def plot_aoup_figure(data_dir: Path, out_path: Path) -> None:
 
 
 # ==============================================================================
-# Figure 2: Part B — Two-Temperature Binary 2D LJ Mixture (Weber, Weber & Frey 2016)
+# Figure 2: Part B — Two-Temperature Binary 2D WCA Mixture (Weber, Weber & Frey 2016)
 # ==============================================================================
 
 
@@ -425,20 +422,24 @@ def plot_twot_figure(data_dir: Path, out_path: Path) -> None:
     T_C = float(meta["twot_TC"])
     gamma_twot = float(meta["twot_gamma"])
     t_ckpt = float(meta["twot_stage1_time"])
+    pot_lbl = meta.get("twot_potential", "WCA")
+
+    ratios = np.array([float(r["ratio"]) for r in sum_rows])
+    ratio_hi = float(meta.get("twot_ratio_hi", f"{float(np.max(ratios)):g}"))
 
     fig = plt.figure(figsize=(13.6, 9.6), dpi=300)
     outer = gridspec.GridSpec(2, 2, figure=fig, hspace=0.34, wspace=0.28)
 
     # ------------------------------------------------------------------
-    # Panel (a): 2D Real-Space Snapshots (Equilibrium Mixed vs Weber-Frey Demixed)
+    # Panel (a): 2D Real-Space Snapshots (Equilibrium Fluid vs Weber-Frey Demixed)
     # ------------------------------------------------------------------
     sub_a = gridspec.GridSpecFromSubplotSpec(1, 2, subplot_spec=outer[0, 0], wspace=0.08)
     ax_a1 = fig.add_subplot(sub_a[0, 0])
     ax_a2 = fig.add_subplot(sub_a[0, 1])
 
     for ax_s, srows, title_s in [
-        (ax_a1, snap_eq, r"Equilibrium ($T_H / T_C = 1$)"),
-        (ax_a2, snap_dm, r"Demixed ($T_H / T_C = 20$)"),
+        (ax_a1, snap_eq, r"Equilibrium Fluid ($T_H / T_C = 1$)"),
+        (ax_a2, snap_dm, rf"Demixed ($T_H / T_C = {ratio_hi:g}$)"),
     ]:
         xs = np.array([float(r["x"]) for r in srows])
         ys = np.array([float(r["y"]) for r in srows])
@@ -446,7 +447,7 @@ def plot_twot_figure(data_dir: Path, out_path: Path) -> None:
         cold_m = tids == 1
         hot_m = tids == 2
         sz = 5.2 if n_twot >= 1500 else 15.0
-        # Plot hot fluid first, then cold dense domains on top for crisp visual contrast
+        # Plot hot fluid first, then cold dense domains on top for clear contrast
         ax_s.scatter(
             xs[hot_m],
             ys[hot_m],
@@ -480,7 +481,7 @@ def plot_twot_figure(data_dir: Path, out_path: Path) -> None:
     ax_a1.text(
         0.0,
         1.12,
-        r"(a) Weber, Weber & Frey (2016) Hot–Cold Demixing",
+        r"(a) Weber, Weber & Frey (2016) Repulsive WCA Demixing",
         transform=ax_a1.transAxes,
         fontsize=10.5,
         fontweight="bold",
@@ -495,7 +496,6 @@ def plot_twot_figure(data_dir: Path, out_path: Path) -> None:
     ax_b = fig.add_subplot(outer[0, 1])
     style_axes(ax_b)
 
-    ratios = np.array([float(r["ratio"]) for r in sum_rows])
     fl_m = np.array([float(r["f_like_mean"]) for r in sum_rows])
     fl_e = np.array([float(r["f_like_sem"]) for r in sum_rows])
     fc_m = np.array([float(r["f_like_C_mean"]) for r in sum_rows])
@@ -509,7 +509,7 @@ def plot_twot_figure(data_dir: Path, out_path: Path) -> None:
     hH_m = np.array([float(r["psi6_H_mean"]) for r in sum_rows])
     hH_e = np.array([float(r["psi6_H_sem"]) for r in sum_rows])
 
-    ax_b.axhline(0.50, color=SLATE, linestyle=":", linewidth=1.2, zorder=2, label=r"Random mix ($0.50$)")
+    ax_b.axhline(0.50, color=SLATE, linestyle=":", linewidth=1.2, zorder=2, label=r"Exchangeable mix ($0.50$)")
     ax_b.errorbar(
         ratios,
         fl_m,
@@ -570,15 +570,15 @@ def plot_twot_figure(data_dir: Path, out_path: Path) -> None:
     ax_b.set_xscale("log")
     ax_b.set_xticks(ratios)
     ax_b.set_xticklabels([f"{r:g}" for r in ratios])
-    ax_b.set_xlim(0.88, 24.0)
-    ax_b.set_ylim(0.04, 0.96)
+    ax_b.set_xlim(0.85, ratio_hi * 1.28)
+    ax_b.set_ylim(0.06, 0.98)
     ax_b.set_xlabel(r"Bath temperature ratio $T_H / T_C$")
     ax_b.set_ylabel(r"Demixing fraction & local packing fraction")
-    ax_b.set_title(r"(b) Demixing, Density Contrast & Hexatic Ordering", pad=8)
+    ax_b.set_title(r"(b) Demixing, Cold Compression & Hexatic Ordering", pad=8)
     ax_b.legend(loc="upper left", fontsize=7.2, framealpha=0.95)
 
-    # Inset: Local 6-fold hexatic order |psi_6| cleanly in empty lower-left whitespace
-    ax_bin = ax_b.inset_axes([0.09, 0.11, 0.40, 0.29])
+    # Inset: Local 6-fold hexatic order |psi_6| rising in cold domains from fluid baseline
+    ax_bin = ax_b.inset_axes([0.09, 0.09, 0.42, 0.30])
     ax_bin.set_facecolor("white")
     ax_bin.patch.set_alpha(1.0)
     ax_bin.set_zorder(10)
@@ -588,14 +588,15 @@ def plot_twot_figure(data_dir: Path, out_path: Path) -> None:
     ax_bin.errorbar(ratios, hC_m, yerr=hC_e, fmt="^-", color=COBALT, markersize=3.8, linewidth=1.3, label=r"Cold $|\psi_6|$")
     ax_bin.errorbar(ratios, hH_m, yerr=hH_e, fmt="v--", color=CRIMSON, markersize=3.8, linewidth=1.3, label=r"Hot $|\psi_6|$")
     ax_bin.set_xscale("log")
-    ax_bin.set_xticks([1, 5, 20])
-    ax_bin.set_xticklabels(["1", "5", "20"], fontsize=6.6)
-    ax_bin.set_ylim(0.18, 0.92)
+    inset_ticks = [ratios[0], ratios[len(ratios) // 2], ratios[-1]]
+    ax_bin.set_xticks(inset_ticks)
+    ax_bin.set_xticklabels([f"{r:g}" for r in inset_ticks], fontsize=6.6)
+    ax_bin.set_ylim(0.18, max(0.82, float(np.max(hC_m)) * 1.18))
     ax_bin.set_xlabel(r"$T_H / T_C$", fontsize=6.9, labelpad=0.4)
     ax_bin.set_ylabel(r"$\langle|\psi_6|\rangle$", fontsize=6.9, labelpad=1.2)
     ax_bin.set_title(r"6-fold hexatic order", fontsize=7.0, color=NAVY, pad=2)
     ax_bin.tick_params(labelsize=6.6)
-    ax_bin.legend(loc="lower left", fontsize=6.3, framealpha=0.94)
+    ax_bin.legend(loc="upper left", fontsize=6.3, framealpha=0.94)
 
     # ------------------------------------------------------------------
     # Panel (c): Steady-State Heat Flux, BathExchange EPR & Kinetic Temp Shift
@@ -638,7 +639,7 @@ def plot_twot_figure(data_dir: Path, out_path: Path) -> None:
         markersize=7.2,
         markeredgewidth=1.6,
         zorder=6,
-        label=r"$\dot{Q}_C/T_C + \dot{Q}_H/T_H$ (exact parity)",
+        label=r"$\dot{Q}_C/T_C + \dot{Q}_H/T_H$ (species $\Delta q$ sum)",
     )
     ax_c.errorbar(
         ratios[nz],
@@ -674,14 +675,14 @@ def plot_twot_figure(data_dir: Path, out_path: Path) -> None:
     ax_c.set_yscale("log")
     ax_c.set_xticks(ratios[nz])
     ax_c.set_xticklabels([f"{r:g}" for r in ratios[nz]])
-    ax_c.set_xlim(1.6, 25.0)
-    ax_c.set_ylim(min(qc_m[nz]) * 0.06, max(so_m[nz]) * 3.8)
+    ax_c.set_xlim(float(np.min(ratios[nz])) * 0.78, ratio_hi * 1.28)
+    ax_c.set_ylim(max(1e-2, float(np.min(qc_m[nz])) * 0.06), float(np.max(so_m[nz])) * 4.5)
     ax_c.set_xlabel(r"Bath temperature ratio $T_H / T_C$")
     ax_c.set_ylabel(r"Steady heat flux $\dot{Q}$ & EPR $\dot{S}$")
     ax_c.set_title(r"(c) Steady Heat Flux & Entropy Production Rate", pad=8)
     ax_c.legend(loc="upper left", fontsize=7.3, framealpha=0.95)
 
-    # Inset: Effective kinetic temperature shifts cleanly below heat-flux curve in lower right
+    # Inset: Effective kinetic temperature shifts in lower right
     ax_cin = ax_c.inset_axes([0.55, 0.10, 0.42, 0.30])
     ax_cin.set_facecolor("white")
     ax_cin.patch.set_alpha(1.0)
@@ -693,9 +694,9 @@ def plot_twot_figure(data_dir: Path, out_path: Path) -> None:
     ax_cin.plot(ratios, tc_m / T_C, "o-", color=COBALT, markersize=4.0, linewidth=1.35, label=r"$T_{\mathrm{kin},C}/T_C$")
     ax_cin.plot(ratios, th_m / th_bath, "s--", color=CRIMSON, markersize=4.0, linewidth=1.35, label=r"$T_{\mathrm{kin},H}/T_H$")
     ax_cin.set_xscale("log")
-    ax_cin.set_xticks([1, 5, 20])
-    ax_cin.set_xticklabels(["1", "5", "20"], fontsize=6.6)
-    ax_cin.set_ylim(0.75, max(tc_m / T_C) * 1.18)
+    ax_cin.set_xticks(inset_ticks)
+    ax_cin.set_xticklabels([f"{r:g}" for r in inset_ticks], fontsize=6.6)
+    ax_cin.set_ylim(0.70, float(np.max(tc_m / T_C)) * 1.18)
     ax_cin.set_xlabel(r"$T_H / T_C$", fontsize=7.0, labelpad=1.0)
     ax_cin.set_ylabel(r"$T_{\mathrm{kin}} / T_{\mathrm{bath}}$", fontsize=6.9, labelpad=1.5)
     ax_cin.set_title(r"Kinetic shift ($T_C\uparrow, T_H\downarrow$)", fontsize=7.0, color=NAVY, pad=2)
@@ -728,39 +729,47 @@ def plot_twot_figure(data_dir: Path, out_path: Path) -> None:
     l2 = ax_d.plot(t1, pC1, "^--", color=TEAL, markersize=4.5, linewidth=1.45, label=r"$\langle\phi_{\mathrm{loc}}\rangle_C(t)$", zorder=4)[0]
     ax_d.plot(t2, pC2, "^--", color=TEAL, markersize=4.5, linewidth=1.45, zorder=4)
 
-    # Mean bands across Stage 1 and Stage 2 for f_like
     fl1_m = float(stg_rows["f_like"]["stage1_mean"])
     fl2_m = float(stg_rows["f_like"]["stage2_mean"])
     ax_d.hlines(fl1_m, 0.0, t_ckpt, colors=COBALT, linestyles=":", linewidth=1.3, zorder=3)
     ax_d.hlines(fl2_m, t_ckpt, t_all_max, colors=COBALT, linestyles=":", linewidth=1.3, zorder=3)
 
     ax_d.set_xlim(0.0, t_all_max * 1.02)
-    y_lo = min(min(fl1), min(fl2), min(pC1), min(pC2)) - 0.10
-    y_hi = max(max(fl1), max(fl2), max(pC1), max(pC2)) + 0.16
-    ax_d.set_ylim(max(0.42, y_lo), min(1.02, y_hi))
-    ax_d.set_xlabel(r"Production time $t / \tau_{\mathrm{LJ}}$ ($T_H / T_C = 20$)")
+    y_lo = max(0.38, min(float(np.min(fl1)), float(np.min(fl2)), float(np.min(pC1)), float(np.min(pC2))) - 0.12)
+    y_hi = min(1.04, max(float(np.max(fl1)), float(np.max(fl2)), float(np.max(pC1)), float(np.max(pC2))) + 0.18)
+    ax_d.set_ylim(y_lo, y_hi)
+    ax_d.set_xlabel(rf"Production time $t / \tau_{{\mathrm{{WCA}}}}$ ($T_H / T_C = {ratio_hi:g}$)")
     ax_d.set_ylabel(r"Order parameter $f_{\mathrm{like}}$ & $\langle\phi_{\mathrm{loc}}\rangle_C$", color=NAVY)
 
     # Twin axis for entropy production rate Sdot(t) across checkpoint
     ax_d2 = ax_d.twinx()
     ax_d2.spines["top"].set_visible(False)
     ax_d2.spines["right"].set_color(CRIMSON)
-    sd_scale = 1e3 if max(sd1) > 2000 else 1.0
-    sd_lbl = r"$\dot{S}(t)\;/\;10^3$" if sd_scale > 1.0 else r"$\dot{S}(t)$"
+    sd_max_raw = max(float(np.max(sd1)), float(np.max(sd2)))
+    if sd_max_raw > 5e4:
+        sd_scale = 1e4
+        sd_lbl = r"$\dot{S}(t)\;/\;10^4$"
+    elif sd_max_raw > 2e3:
+        sd_scale = 1e3
+        sd_lbl = r"$\dot{S}(t)\;/\;10^3$"
+    else:
+        sd_scale = 1.0
+        sd_lbl = r"$\dot{S}(t)$"
     l3 = ax_d2.plot(t1, sd1 / sd_scale, "s-", color=CRIMSON, markersize=4.2, linewidth=1.5, alpha=0.88, label=r"$\dot{S}(t)$ (BathExchange)", zorder=4)[0]
     ax_d2.plot(t2, sd2 / sd_scale, "s-", color=CRIMSON, markersize=4.2, linewidth=1.5, alpha=0.88, zorder=4)
-    sd_min = min(min(sd1), min(sd2)) / sd_scale
-    sd_max = max(max(sd1), max(sd2)) / sd_scale
+    sd_min = min(float(np.min(sd1)), float(np.min(sd2))) / sd_scale
+    sd_max = sd_max_raw / sd_scale
     ax_d2.set_ylim(sd_min * 0.70, sd_max * 1.28)
     ax_d2.set_ylabel(sd_lbl, color=CRIMSON)
     ax_d2.tick_params(axis="y", colors=CRIMSON)
 
-    ax_d.text(t_ckpt * 0.06, y_hi - 0.025, "Stage 1", fontsize=8.4, fontweight="bold", color=SLATE, va="top")
-    ax_d.text(t_ckpt * 1.06, y_hi - 0.025, "Stage 2 (from_gsd restart)", fontsize=8.4, fontweight="bold", color=SLATE, va="top")
+    y_span = y_hi - y_lo
+    ax_d.text(t_ckpt * 0.06, y_hi - 0.04 * y_span, "Stage 1", fontsize=8.4, fontweight="bold", color=SLATE, va="top")
+    ax_d.text(t_ckpt * 1.06, y_hi - 0.04 * y_span, "Stage 2 (from_gsd restart)", fontsize=8.4, fontweight="bold", color=SLATE, va="top")
     ax_d.annotate(
         "GSDWriter $\\to$ from_gsd\n($\\max|\\Delta r| < 10^{-5}$)",
-        xy=(t_ckpt, y_hi - 0.088),
-        xytext=(t_ckpt * 0.44, y_hi - 0.088),
+        xy=(t_ckpt, y_hi - 0.16 * y_span),
+        xytext=(t_ckpt * 0.44, y_hi - 0.16 * y_span),
         fontsize=7.3,
         fontweight="bold",
         color=NAVY,
@@ -773,12 +782,12 @@ def plot_twot_figure(data_dir: Path, out_path: Path) -> None:
 
     handles_d = [l1, l2, l3]
     ax_d2.legend(handles_d, [h.get_label() for h in handles_d], loc="lower right", fontsize=7.3, framealpha=0.96)
-    ax_d.set_title(r"(d) Seamless GSD Checkpoint Restart Continuity", pad=8)
+    ax_d.set_title(r"(d) GSD Checkpoint Restart Continuity", pad=8)
 
     fig.suptitle(
-        f"Part B — Two-Temperature Binary 2D LJ Mixture ($N={n_twot}$, $\\phi={phi_twot:.2f}$, $T_C={T_C:g}$, $\\gamma={gamma_twot:g}$, BAOAB): "
+        f"Part B — Two-Temperature Binary 2D {pot_lbl} Mixture ($N={n_twot}$, $\\phi={phi_twot:.2f}$, $T_C={T_C:g}$, $\\gamma={gamma_twot:g}$, BAOAB): "
         "Weber, Weber & Frey (2016) Demixing, Heat/EPR & GSD Restart",
-        fontsize=11.1,
+        fontsize=11.0,
         fontweight="bold",
         color=NAVY,
         y=0.985,

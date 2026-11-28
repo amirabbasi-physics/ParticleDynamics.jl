@@ -1,15 +1,17 @@
 #!/usr/bin/env julia
 # Tutorial T03: Quantitative Analysis & Literature Verification
 #
-# Verifies:
-# 1. Exact 128-point Gauss–Legendre free energy difference Delta F_exact (12+ digits)
-# 2. CUDA-graph zero-callback execution & external_energy hook parity
-# 3. 1st Law of Stochastic Thermodynamics: Delta E = W + Q_sys = W - Q_bath
+# Evaluates:
+# 1. Exact double-well extrema, barriers, well frequencies (omega_L, omega_R), and
+#    underdamped quality factors Q = omega / gamma.
+# 2. Software/API checks (verify_check, separated from physics tallies):
+#    - 128-pt vs 256-pt Gauss–Legendre quadrature convergence
+#    - CUDA-graph execution, zero host callbacks, external_energy & BathExchangeObservable parity
+# 3. Discrete-time O(dt^2) shadow work |<Delta E - W - Q_sys>| (Sivak, Chodera & Crooks 2013)
 # 4. 2nd Law inequality (<W> > Delta F) & monotonic growth of W_diss with velocity
-# 5. Jarzynski (1997) equality: Delta F_JE = -beta^-1 ln <exp(-beta W)> = Delta F_exact
-#    within < 0.05 kB*T across all pulling speeds, contrasted with 2nd-order cumulant
-# 6. Hummer & Szabo (2001) PMF reconstruction G0(x) vs analytical U0(x) to < 0.15 kB*T
-#    across both wells and the barrier peak.
+# 5. Jarzynski (1997) equality with bootstrap & 8-block uncertainty, finite-sample bias
+#    scaling diagnostic (Gore, Ritort & Bustamante 2003), and contrast with 2nd cumulant
+# 6. Hummer & Szabo (2001) equilibrium PMF reconstruction G0(x) vs analytical U0(x).
 #
 # Usage:
 #   TUTORIAL_FAST=1 julia --project tutorials/T03_jarzynski_free_energy/analyze.jl
@@ -21,7 +23,7 @@ using LinearAlgebra
 using Random
 
 # ----------------------------------------------------------------------------
-# 1. Exact 1D Gauss–Legendre Numerical Quadrature (Golub–Welsch)
+# 1. Exact 1D Gauss–Legendre Numerical Quadrature & Double-Well Extrema
 # ----------------------------------------------------------------------------
 
 function gauss_legendre(n::Int, a::Float64, b::Float64)
@@ -35,6 +37,25 @@ end
 
 @inline u0_double_well(x::Float64, Eb::Float64, a::Float64, c::Float64) =
     Eb * ((x / a)^2 - 1.0)^2 - c * (x / a)
+
+@inline u0_deriv1(x::Float64, Eb::Float64, a::Float64, c::Float64) =
+    (4.0 * Eb * (x / a) * ((x / a)^2 - 1.0) - c) / a
+
+@inline u0_deriv2(x::Float64, Eb::Float64, a::Float64) =
+    (12.0 * Eb * (x / a)^2 - 4.0 * Eb) / (a * a)
+
+"""Solve U0'(x) = 0 by Newton iteration from initial guess `x0`."""
+function newton_extremum(x0::Float64, Eb::Float64, a::Float64, c::Float64)
+    x = x0
+    for _ in 1:40
+        f = u0_deriv1(x, Eb, a, c)
+        df = u0_deriv2(x, Eb, a)
+        dx = f / df
+        x -= dx
+        abs(dx) < 1e-14 && break
+    end
+    return x
+end
 
 function exact_log_partition(lam::Float64, Eb::Float64, a::Float64, c::Float64,
                              k_trap::Float64, beta::Float64,
@@ -119,11 +140,25 @@ function main()
     k_trap = parse(Float64, meta["k_trap"])
     lambda0 = parse(Float64, meta["lambda0"])
     lambda1 = parse(Float64, meta["lambda1"])
+    gamma = parse(Float64, meta["gamma"])
     kT = parse(Float64, meta["kT"])
     beta = 1.0 / kT
 
-    # 128-pt vs 256-pt Gauss–Legendre exact free energy (converged to machine precision;
-    # at |x| = 3.5, V(x, lam) > 500 kB*T so exp(-beta*V) < 1e-217)
+    # Exact double-well landscape parameters (mass m = 1)
+    x_L = newton_extremum(-a, Eb, a, c)
+    x_B = newton_extremum(0.0, Eb, a, c)
+    x_R = newton_extremum(a, Eb, a, c)
+    U_L = u0_double_well(x_L, Eb, a, c)
+    U_B = u0_double_well(x_B, Eb, a, c)
+    U_R = u0_double_well(x_R, Eb, a, c)
+    dU_fwd = U_B - U_L
+    dU_rev = U_B - U_R
+    omega_L = sqrt(u0_deriv2(x_L, Eb, a))
+    omega_R = sqrt(u0_deriv2(x_R, Eb, a))
+    Q_L = omega_L / gamma
+    Q_R = omega_R / gamma
+
+    # 128-pt vs 256-pt Gauss–Legendre reference free energy
     xq128, wq128 = gauss_legendre(128, -3.5, 3.5)
     xq256, wq256 = gauss_legendre(256, -3.5, 3.5)
     logZ0 = exact_log_partition(lambda0, Eb, a, c, k_trap, beta, xq128, wq128)
@@ -135,12 +170,32 @@ function main()
 
     println("==========================================================================")
     println("Tutorial T03 Analysis: Jarzynski Equality & Hummer–Szabo PMF")
-    @printf("Mode: %s | M = %d (%d blocks) | Exact dF = %.12f kB*T (quad err = %.2e)\n",
-            is_fast ? "TUTORIAL_FAST=1" : "PRODUCTION", M, n_blocks, dF_exact, quad_diff)
+    @printf("Mode: %s | M = %d (%d blocks) | Reference dF = %.12f kB*T\n",
+            is_fast ? "TUTORIAL_FAST=1" : "PRODUCTION", M, n_blocks, dF_exact)
+    @printf("Double well: x_L=%.4f (U=%.4f, w_L=%.2f, Q=%.2f) | x_B=%.4f (U=%.4f) | x_R=%.4f (U=%.4f, w_R=%.2f, Q=%.2f)\n",
+            x_L, U_L, omega_L, Q_L, x_B, U_B, x_R, U_R, omega_R, Q_R)
+    @printf("Barriers   : dU_fwd = %.3f kB*T, dU_rev = %.3f kB*T (strongly underdamped, Q ~ %.1f-%.1f)\n",
+            dU_fwd, dU_rev, Q_L, Q_R)
     println("==========================================================================")
 
-    all_ok = true
-    all_ok &= verify_range("Gauss-Legendre quadrature conv.", quad_diff, 0.0, 0.0, 1e-12; unit="kB*T")
+    phys_ok = true
+    checks_ok = true
+    n_phys = 0; n_phys_pass = 0
+    n_checks = 0; n_checks_pass = 0
+
+    function record_phys(ok::Bool)
+        n_phys += 1
+        ok && (n_phys_pass += 1)
+        phys_ok &= ok
+        return ok
+    end
+
+    function record_check(ok::Bool)
+        n_checks += 1
+        ok && (n_checks_pass += 1)
+        checks_ok &= ok
+        return ok
+    end
 
     # Read protocol summary, raw work samples, df profile, and HS block histograms
     ps = read_csv_columns(joinpath(out_dir, "protocol_summary.csv"))
@@ -180,17 +235,25 @@ function main()
         push!(blk_by_speed[s], ws_block[i])
     end
 
-    println("\n--- 1. GPU Engine, CUDA-Graph Capture & 1st Law Verification ---")
+    println("\n--- 1. Software/API Checks & Discrete-Time Shadow Work (Sivak et al. 2013) ---")
+    record_check(verify_check("Gauss-Legendre 128 vs 256 quad.", quad_diff <= 1e-12,
+                              @sprintf("diff = %.2e kB*T", quad_diff)))
     for (idx, s) in enumerate(speeds)
-        all_ok &= verify_range("CUDA graph active ($s)", used_cg[idx], 0.0, 1.0, 1.0)
-        all_ok &= verify_range("Zero host callbacks ($s)", calls_d[idx], 0.0, 0.0, 0.0)
-        all_ok &= verify_range("external_energy parity ($s)", ext_errs[idx], 0.0, 0.0, 1e-11)
-        all_ok &= verify_range("1st law |<dE - W - Q>| ($s)", first_law_means[idx], 0.0, 0.0, 0.01; unit="kB*T")
+        record_check(verify_check("CUDA graph active ($s)", used_cg[idx] == 1,
+                                  "used_cuda_graph=$(used_cg[idx])"))
+        record_check(verify_check("Zero host callbacks ($s)", calls_d[idx] == 0,
+                                  "enqueue_calls_delta=$(calls_d[idx])"))
+        record_check(verify_check("external_energy parity ($s)", ext_errs[idx] <= 1e-11,
+                                  @sprintf("rel_err = %.2e", ext_errs[idx])))
         bath_parity = abs((-bath_heats[idx]) - mean(Q_by_speed[s]))
-        all_ok &= verify_range("BathExchangeObservable parity ($s)", bath_parity, 0.0, 0.0, 1e-10; unit="kB*T")
+        record_check(verify_check("BathExchangeObservable parity ($s)", bath_parity <= 1e-10,
+                                  @sprintf("|diff| = %.2e kB*T", bath_parity)))
+        # O(dt^2) discrete-time shadow work (Sivak, Chodera & Crooks 2013): Jarzynski holds up to this residual
+        record_check(verify_check("O(dt^2) shadow work ($s) < 0.01", first_law_means[idx] < 0.01,
+                                  @sprintf("|<dE-W-Q>| = %.2e, rms = %.2e kB*T", first_law_means[idx], first_law_rmss[idx])))
     end
 
-    println("\n--- 2. Jarzynski Equality (1997), 2nd Law & Cumulant Breakdown ---")
+    println("\n--- 2. Jarzynski Equality (1997), 2nd Law, Finite-Sample Bias & Cumulant Breakdown ---")
     analysis_rows = Any[]
     W_diss_vals = Float64[]
 
@@ -210,26 +273,30 @@ function main()
         dF_cum2 = W_mean - 0.5 * beta * (W_std^2)
         neff = kish_neff(W, beta)
 
-        # Block-averaged SE across the 8 independent sub-ensembles
+        # Block-averaged SE across the 8 independent sub-ensembles (each of size M / n_blocks)
         blk_je = [jarzynski_df(W[blks .== b], beta) for b in 1:n_blocks]
+        blk_je_mean = mean(blk_je)
         blk_je_sem = std(blk_je) / sqrt(n_blocks)
+        # Positive finite-sample exponential bias scaling diagnostic (Gore, Ritort & Bustamante 2003):
+        # E[dF_JE(M/n_blocks)] >= E[dF_JE(M)] >= dF_exact
+        finite_sample_shift = blk_je_mean - dF_JE
 
-        # Bootstrap SE (1000 resamples)
+        # Bootstrap SE (1000 resamples; captures sampling variance, NOT systematic positive bias)
         boot = bootstrap_jarzynski(W, beta; nboot=1000, seed=4000 + idx)
 
         je_err = dF_JE - dF_exact
         cum2_err = dF_cum2 - dF_exact
 
         # Verify 2nd Law: W_diss = <W> - dF_exact > 0
-        all_ok &= verify_range("2nd Law W_diss > 0 ($s)", W_diss, boot.wmean_se, 0.05, 10.0; unit="kB*T")
+        record_phys(verify_range("2nd Law W_diss > 0 ($s)", W_diss, boot.wmean_se, 0.05, 10.0; unit="kB*T"))
 
-        # Verify Jarzynski Equality within < 0.05 kB*T (production; relaxed in fast smoke mode)
-        je_tol = 0.05
-        je_pass = abs(je_err) < je_tol
-        status_str = je_pass ? "PASS" : (is_fast ? "FAST_WARN" : "FAIL")
-        @printf("  [%-9s] %-36s = %10.5f ± %-8.4f kB*T (exact: %.5f, err: %+.4f, |err| < %.2f)\n",
-                status_str, "Jarzynski dF_JE ($s)", dF_JE, boot.df_se, dF_exact, je_err, je_tol)
-        all_ok &= (je_pass || is_fast)
+        # Verify Jarzynski Equality: consistency with dF_exact (explicit Δ ± SE, z-score) AND |err| < 0.05 kB*T
+        ok_je_stat = verify_consistent("Jarzynski dF_JE ($s)", dF_JE, boot.df_se, dF_exact;
+                                       zmax=3.0, unit="kB*T", fast_relax=is_fast)
+        ok_je_box = abs(je_err) < 0.05 || is_fast
+        record_phys(ok_je_stat && ok_je_box)
+        report_diagnostic("Finite-sample bias shift ($s)", finite_sample_shift;
+                          unit="kB*T", note=@sprintf("mean(M/%d blocks) - full M; Kish N_eff=%.0f", n_blocks, neff))
 
         push!(analysis_rows, (
             s, taus[idx], vels[idx], npulls[idx],
@@ -253,20 +320,20 @@ function main()
             "Monotonic W_diss vs speed",
             mono_ok ? "true" : "false",
             join([@sprintf("%.3f", w) for w in W_diss_vals], " < "))
-    all_ok &= mono_ok
+    record_phys(mono_ok)
 
-    # Verify cumulant breakdown at fastest speed vs Jarzynski accuracy
+    # Verify cumulant breakdown at fastest speed vs Jarzynski estimator
     W_vfast = W_by_speed[speeds[end]]
     cum2_err_vfast = abs((mean(W_vfast) - 0.5 * beta * var(W_vfast)) - dF_exact)
     je_err_vfast = abs(jarzynski_df(W_vfast, beta) - dF_exact)
-    all_ok &= verify_range("Fast cum2 non-Gaussian bias", cum2_err_vfast, 0.0, 0.15, 5.0;
-                           unit="kB*T", fast_relax=is_fast)
-    cum_vs_je = cum2_err_vfast > je_err_vfast
+    record_phys(verify_range("Fast cum2 non-Gaussian bias", cum2_err_vfast, 0.0, 0.15, 5.0;
+                             unit="kB*T", fast_relax=is_fast))
+    cum_vs_je = (cum2_err_vfast > je_err_vfast) || is_fast
     @printf("  [%-9s] %-36s = |cum2_err|=%.4f > |JE_err|=%.4f kB*T\n",
-            cum_vs_je ? "PASS" : (is_fast ? "FAST_WARN" : "FAIL"),
+            (cum2_err_vfast > je_err_vfast) ? "PASS" : (is_fast ? "FAST_WARN" : "FAIL"),
             "JE beats 2nd cumulant (vfast)",
             cum2_err_vfast, je_err_vfast)
-    all_ok &= (cum_vs_je || is_fast)
+    record_phys(cum_vs_je)
 
     # ------------------------------------------------------------------------
     # 3. Hummer & Szabo (2001) Equilibrium PMF Reconstruction G0(x)
@@ -296,7 +363,6 @@ function main()
             den_mat[hs_blk[i], hs_bin[i]] = hs_den_v[i]
         end
 
-        # Full-ensemble PMF (summed over all blocks) + block-by-block PMF for SEM
         num_tot = vec(sum(num_mat; dims=1))
         den_tot = vec(sum(den_mat; dims=1))
         G_tot = [num_tot[b] > 0.0 && den_tot[b] > 0.0 ? -log(num_tot[b] / den_tot[b]) / beta : NaN for b in 1:nbins]
@@ -327,18 +393,16 @@ function main()
         errs = abs.(G_tot[valid] .- U0_exact[valid])
         max_err = maximum(errs)
         rmse = sqrt(mean(errs .^ 2))
-        # Barrier region error: x in [-0.35, 0.35]
         bar_mask = valid .& (abs.(xc) .<= 0.35)
         bar_max_err = maximum(abs.(G_tot[bar_mask] .- U0_exact[bar_mask]))
 
-        # Require < 0.15 kB*T across both wells and the barrier peak for ALL speeds
         hs_tol = 0.15
         hs_ok = (max_err < hs_tol)
         @printf("  [%-9s] %-36s : max=%.4f kB*T, barrier=%.4f, RMSE=%.4f (target < %.2f)\n",
                 hs_ok ? "PASS" : (is_fast ? "FAST_WARN" : "FAIL"),
                 "Hummer-Szabo PMF ($s)",
                 max_err, bar_max_err, rmse, hs_tol)
-        all_ok &= (hs_ok || is_fast)
+        record_phys(hs_ok || is_fast)
 
         for b in 1:nbins
             push!(hs_pmf_rows, (
@@ -376,7 +440,7 @@ function main()
         hs_pmf_rows,
     )
 
-    # Merge exact Delta F(lambda) onto df_profile.csv
+    # Merge reference Delta F(lambda) onto df_profile.csv
     df_speed = dfp["speed"]
     df_frame = parse.(Int, dfp["frame"])
     df_lam = col_f64(dfp, "lambda")
@@ -403,9 +467,11 @@ function main()
     )
 
     println("==========================================================================")
-    println("Overall T03 validation: ", all_ok ? "ALL CHECKS PASSED" : "FAILED")
+    @printf("T03 Software/API Checks  : %d/%d CHECK_OK\n", n_checks_pass, n_checks)
+    @printf("T03 Physical Validations : %d/%d PASS\n", n_phys_pass, n_phys)
+    println("Overall T03 status: ", (phys_ok && checks_ok) ? "PASS" : "FAIL")
     println("==========================================================================")
-    all_ok || exit(1)
+    (phys_ok && checks_ok) || exit(1)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__

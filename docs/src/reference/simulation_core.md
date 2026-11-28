@@ -170,6 +170,7 @@ ParticleDynamics.Filters.resolve_gpu
 ParticleDynamics.Filters.selection
 ParticleDynamics.Filters.set_corr_time!
 ParticleDynamics.Filters.set_friction!
+ParticleDynamics.Filters.set_friction_rate!
 ParticleDynamics.Filters.set_noise_scale!
 ParticleDynamics.Filters.set_ou_spectrum!
 ParticleDynamics.Filters.set_temperature!

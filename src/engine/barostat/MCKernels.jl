@@ -4,10 +4,129 @@
 
 # Feature-detected adapter for Stream 1's E_SCALAR (`Val(:scalar)` + `eng.E_scalar`).
 @inline _mc_use_scalar_energy(eng) = hasproperty(eng, :E_scalar)
+@inline _mc_is_bonded_feature(f) = f isa Union{BondFeature,BondedTermsFeature}
+@inline _mc_is_other_energy_feature(f) = !(f isa Union{
+    UnwrapFeature,MassFeature,BondExclusionFeature,CollisionFeature,
+    RigidWaterFeature,ConstraintClustersFeature,OUFeature,BondFeature,BondedTermsFeature})
 @inline _mc_has_bonded_energy(run) = any(
     f -> !(f isa Union{UnwrapFeature,MassFeature,BondExclusionFeature,CollisionFeature,
                        RigidWaterFeature,ConstraintClustersFeature,OUFeature}),
     run.features)
+
+# Host-side capture-time molecule id map built from `bar`'s rigid scaling groups.
+# Returns `nothing` immediately in O(1) for atomic scaling (`scale === :atoms`) or
+# monatomic-only systems where no multi-atom rigid groups exist.
+function _mc_mol_ids(bar::DeviceMonteCarloBarostat, N::Int)
+    (bar.waters === nothing && length(bar.mol_off) <= 1 && length(bar.lmol_atom_off) <= 1) && return nothing
+    mol_of = zeros(Int32, N)
+    nid = Int32(0)
+    if bar.waters !== nothing
+        @inbounds for (o, h1, h2) in Array(bar.waters[1])
+            nid += Int32(1)
+            mol_of[Int(o)] = nid; mol_of[Int(h1)] = nid; mol_of[Int(h2)] = nid
+        end
+    end
+    if length(bar.mol_off) > 1
+        off = Array(bar.mol_off); at = Array(bar.mol_atoms)
+        @inbounds for m in 1:(length(off) - 1)
+            nid += Int32(1)
+            for k in Int(off[m]):(Int(off[m + 1]) - 1)
+                mol_of[Int(at[k])] = nid
+            end
+        end
+    end
+    if length(bar.lmol_atom_off) > 1
+        loff = Array(bar.lmol_atom_off); lat = Array(bar.lmol_atoms)
+        @inbounds for m in 1:(length(loff) - 1)
+            nid += Int32(1)
+            for k in Int(loff[m]):(Int(loff[m + 1]) - 1)
+                mol_of[Int(lat[k])] = nid
+            end
+        end
+    end
+    if !isempty(bar.free_idx)
+        @inbounds for a in Array(bar.free_idx)
+            nid += Int32(1)
+            mol_of[Int(a)] = nid
+        end
+    end
+    return mol_of
+end
+
+# Exact check: under rigid molecular COM scaling (`scale === :molecules`), every intramolecular
+# bonded term has strictly invariant internal distances (ΔU_bonded ≡ 0), so MC steps & trials
+# can compute forces only (`energy=false`) and skip virial_bonded zeroing/atomics + Epot reductions.
+function _mc_bonded_invariant(run, bar::DeviceMonteCarloBarostat; mol_of=nothing)
+    any(_mc_is_bonded_feature, run.features) || return false
+    any(_mc_is_other_energy_feature, run.features) && return false
+    mo = mol_of === nothing ? _mc_mol_ids(bar, length(run.r[1])) : mol_of
+    mo === nothing && return false
+    for f in run.features
+        if f isa BondFeature
+            (f.tag === nothing && f.slot_of === nothing) || return false
+            bidx = Array(f.bonds.index); bflat = Array(f.bonds.flat); bcnt = Array(f.bonds.counts)
+            @inbounds for i in eachindex(bcnt)
+                mi = mo[i]
+                off = Int(bidx[i])
+                for c in 1:Int(bcnt[i])
+                    j = Int(bflat[off + c])
+                    (mi != Int32(0) && mo[j] == mi) || return false
+                end
+            end
+        elseif f isa BondedTermsFeature
+            (f.tag === nothing && f.slot_of === nothing) || return false
+            for fam in f.terms.families
+                cols = fam.table.atoms
+                K = length(cols)
+                hcols = ntuple(c -> Array(cols[c]), K)
+                nt = length(hcols[1])
+                @inbounds for t in 1:nt
+                    m1 = mo[Int(hcols[1][t])]
+                    m1 == Int32(0) && return false
+                    for c in 2:K
+                        mo[Int(hcols[c][t])] == m1 || return false
+                    end
+                end
+            end
+        end
+    end
+    return true
+end
+
+# Exact check: all excluded / 1-4 pairs are strictly intramolecular under `scale === :molecules`,
+# allowing MC steps & trials to compute 1-4 forces via fused `Static14Table` with `energy=false`.
+function _mc_exceptions_invariant(run, cb, bar::DeviceMonteCarloBarostat; mol_of=nothing)
+    cb.static14 === nothing && return false
+    eng = cb.eng
+    (eng.exo === nothing || eng.exj === nothing) && return false
+    mo = mol_of === nothing ? _mc_mol_ids(bar, length(run.r[1])) : mol_of
+    mo === nothing && return false
+    exo_h = Array(eng.exo); exj_h = Array(eng.exj)
+    @inbounds for i in 1:eng.list.N
+        p0 = Int(exo_h[i]); p1 = Int(exo_h[i + 1]) - 1
+        p0 <= p1 || continue
+        mi = mo[i]
+        mi == Int32(0) && return false
+        for p in p0:p1
+            mo[Int(exj_h[p])] == mi || return false
+        end
+    end
+    c = eng.corrections
+    if c !== nothing && c.coul_shift !== nothing
+        cs1 = Array(c.coul_shift[1]); cs2 = Array(c.coul_shift[2])
+        @inbounds for k in eachindex(cs1)
+            m1 = mo[Int(cs1[k])]
+            (m1 != Int32(0) && mo[Int(cs2[k])] == m1) || return false
+        end
+    end
+    return true
+end
+
+function _mc_invariance_flags(run, cb, bar::DeviceMonteCarloBarostat)
+    mol_of = _mc_mol_ids(bar, length(run.r[1]))
+    mol_of === nothing && return false, false
+    return _mc_bonded_invariant(run, bar; mol_of), _mc_exceptions_invariant(run, cb, bar; mol_of)
+end
 
 function _mc_enqueue_pairs_energy!(eng::CP.ClusterPairEngine)
     if _mc_use_scalar_energy(eng)
@@ -18,9 +137,39 @@ function _mc_enqueue_pairs_energy!(eng::CP.ClusterPairEngine)
     return nothing
 end
 
-function _mc_enqueue_scatter_energy!(eng::CP.ClusterPairEngine, rx, ry, rz, q, typ, fx, fy, fz, Epot, V; add::Bool=false)
+function _mc_enqueue_scatter_energy!(eng::CP.ClusterPairEngine{T}, rx, ry, rz, q, typ, fx, fy, fz, Epot, V;
+                                     add::Bool=false, skip_14_energy::Bool=false, emit_14::Bool=true,
+                                     in_rlist::Bool=false, static14=nothing) where {T}
     if _mc_use_scalar_energy(eng)
-        CP.enqueue_scatter!(eng, rx, ry, rz, q, fx, fy, fz, Epot, V, Val(:scalar); trace=false, add=add)
+        if skip_14_energy
+            L = eng.list
+            th, bl = CP._launch1(L.nslot)
+            charged = eng.coulomb && q !== nothing
+            @cuda threads=th blocks=bl CP._scatter_scalar_kernel!(
+                fx, fy, fz, eng.E_scalar, CP._slot_forces(eng), L.perm,
+                charged ? q : L.qs, T(0.5) * eng.coul.C * eng.selfc,
+                Val(charged), Val(add),
+                L.s6, T(0.5) * eng.dselfc, Val(eng.dispersion), L.counts)
+            if emit_14
+                _enqueue_exceptions!(eng, rx, ry, rz, q, typ, fx, fy, fz, Epot, V, false;
+                                     trace=false, in_rlist, static14)
+            end
+        elseif static14 !== nothing
+            L = eng.list
+            th, bl = CP._launch1(L.nslot)
+            charged = eng.coulomb && q !== nothing
+            @cuda threads=th blocks=bl CP._scatter_scalar_kernel!(
+                fx, fy, fz, eng.E_scalar, CP._slot_forces(eng), L.perm,
+                charged ? q : L.qs, T(0.5) * eng.coul.C * eng.selfc,
+                Val(charged), Val(add),
+                L.s6, T(0.5) * eng.dselfc, Val(eng.dispersion), L.counts)
+            if emit_14
+                _enqueue_exceptions!(eng, rx, ry, rz, q, typ, fx, fy, fz, eng.E_scalar, V, Val(:scalar);
+                                     trace=false, in_rlist, static14)
+            end
+        else
+            CP.enqueue_scatter!(eng, rx, ry, rz, q, fx, fy, fz, Epot, V, Val(:scalar); trace=false, add=add)
+        end
     else
         CP.enqueue_scatter!(eng, rx, ry, rz, q, fx, fy, fz, Epot, V, true; add=add)
     end
@@ -117,12 +266,12 @@ function _mc_reduce_energy!(buf, slot::Int32, scratch, Epot)
 end
 
 function _mc_reduce_total_energy!(buf, slot::Int32, scratch, run, cb, geom;
-                                  state=nothing, launch::Bool=true)
+                                  state=nothing, launch::Bool=true, skip_bonded_epot::Bool=false)
     eng = cb.eng
     use_scalar = _mc_use_scalar_energy(eng)
     e_scalar = use_scalar ? eng.E_scalar : nothing
     acc_q, acc_d, ubg_v = _mc_mesh_energy_terms(cb)
-    need_epot = !use_scalar || _mc_has_bonded_energy(run)
+    need_epot = !use_scalar || (!skip_bonded_epot && _mc_has_bonded_energy(run))
     if !need_epot
         if state === nothing
             k = @cuda launch=false _mc_scalar_total_kernel!(buf, slot, acc_q, acc_d, geom, ubg_v, e_scalar)

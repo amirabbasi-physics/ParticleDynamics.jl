@@ -17,6 +17,11 @@ using .NeighborReference
 include("test_neighbor_reference.jl")
 include("test_rigid_water_math.jl")
 include("test_periodic_displacement_math.jl")
+include("test_w1_recip_octant_math.jl")
+include("test_w1_runtime_cpu.jl")
+include("test_w2_autotune_dualrc_cpu.jl")
+include("test_w3_respa_cpu.jl")
+include("test_friction_rate_cpu.jl")
 
 include("utils.jl")
 using .TestUtils
@@ -134,6 +139,11 @@ using .TestUtils
         include("test_w3_direct_pairs_gpu.jl")
         include("test_w3_fast_prune_gpu.jl")
         include("test_w3_kspace_gpu.jl")
+        include("test_w1_recip_octant_posq_gpu.jl")
+        include("test_w2_compact_fft_mc_split_gpu.jl")
+        include("test_w2_dualrc_p5_gpu.jl")
+        include("test_w2_mc_oop_gpu.jl")
+        include("test_w3_respa_gpu.jl")
         include("test_w3_bonded_integ_gpu.jl")
         include("test_p1a_nhc_thermo_gpu.jl")
         include("test_p1a_pairs_es_baro_gpu.jl")
@@ -147,6 +157,7 @@ using .TestUtils
         include("test_p1e2_scatter_prune_gpu.jl")
         include("test_p1e2_general_constr_gpu.jl")
         include("test_generalization_units_gpu.jl")
+        include("test_constrained_baoab_gpu.jl")
         include("test_regressions.jl")
     end
 end

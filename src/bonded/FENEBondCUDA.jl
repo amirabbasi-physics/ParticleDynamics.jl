@@ -49,15 +49,26 @@ end
 @inline _fene_denom(r2, R02) = (R02 - r2) / R02
 @inline _fene_log(r2, R02, denom) = r2 < R02 / 2 ? log1p(-r2 / R02) : log(denom)
 
+@inline function _fene_record_invalid!(invalid, state, err_idx::Int, err_code::Int64, row::Int32)
+    if invalid !== nothing
+        CUDA.atomic_min!(pointer(invalid, 1), row)
+    end
+    if state !== nothing
+        @inbounds state[err_idx] == Int64(0) && (state[err_idx] = err_code)
+    end
+    return nothing
+end
+
 # ------------------------------------------------------------------
-# FENE kernels
+# FENE kernels (single-division force + optional inline domain check & latch)
 # ------------------------------------------------------------------
 
 @inline function _fene2_body!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, E, V,
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    box, k::T, R0::T, tag, slot_of, ::Val{DO_E}, ::Val{DO_V}) where {T<:AbstractFloat,DO_E,DO_V}
+    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64,
+    ::Val{DO_E}, ::Val{DO_V}) where {T<:AbstractFloat,DO_E,DO_V}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx)
     i > N && return nothing
@@ -65,28 +76,40 @@ end
     halfLx = T(0.5) * Lx
     halfLy = T(0.5) * Ly
     R02 = R0 * R0
+    kR02 = -k * R02
+    halfR02 = T(0.5) * R02
+    inv_R02 = DO_E ? inv(R02) : zero(T)
+    rx_c = CUDA.Const(rx); ry_c = CUDA.Const(ry)
+    idx_c = CUDA.Const(index); flat_c = CUDA.Const(flat); cnt_c = CUDA.Const(counts)
     @inbounds begin
-        xi = rx[i]; yi = ry[i]
+        xi = rx_c[i]; yi = ry_c[i]
         accx = zero(T); accy = zero(T)
         eacc = zero(T)
         vxx = zero(T); vyy = zero(T); vxy = zero(T)
         row = _brow(i, tag)
-        base = index[row]
-        nb = counts[row]
+        base = idx_c[row]
+        nb = cnt_c[row]
+        ok = true
         for t in 0:Int(nb - 1)
-            j = _bslot(flat[base + t + 1], slot_of)
-            dx = Definitions.periodic_delta(xi, rx[j], halfLx, Lx)
-            dy = Definitions.periodic_delta(yi, ry[j], halfLy, Ly)
+            j = _bslot(flat_c[base + t + 1], slot_of)
+            dx = Definitions.periodic_delta(xi, rx_c[j], halfLx, Lx)
+            dy = Definitions.periodic_delta(yi, ry_c[j], halfLy, Ly)
             r2 = muladd(dx, dx, dy * dy)
+            if invalid !== nothing && !(isfinite(r2) && r2 < R02)
+                _fene_record_invalid!(invalid, state, err_idx, err_code, Int32(row))
+                ok = false
+                break
+            end
             if r2 > zero(T)
-                denom = _fene_denom(r2, R02)
-                f_over_r = -k / denom
+                diff = R02 - r2
+                f_over_r = kR02 / diff
                 fxij = f_over_r * dx
                 fyij = f_over_r * dy
                 accx += fxij
                 accy += fyij
                 if DO_E
-                    eacc += T(0.5) * (-T(0.5) * k * (R0 * R0) * _fene_log(r2, R02, denom))
+                    lg = r2 < halfR02 ? log1p(-r2 * inv_R02) : log(diff * inv_R02)
+                    eacc += T(0.25) * kR02 * lg
                 end
                 if DO_V
                     dvxx, dvyy, dvxy = _half_virial2(dx, dy, fxij, fyij)
@@ -94,6 +117,7 @@ end
                 end
             end
         end
+        ok || return nothing
         fx[i] += accx; fy[i] += accy
         DO_E && (E[i] += eacc)
         if DO_V
@@ -107,7 +131,8 @@ end
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T}, E, V,
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    box, k::T, R0::T, tag, slot_of, ::Val{DO_E}, ::Val{DO_V}) where {T<:AbstractFloat,DO_E,DO_V}
+    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64,
+    ::Val{DO_E}, ::Val{DO_V}) where {T<:AbstractFloat,DO_E,DO_V}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx)
     i > N && return nothing
@@ -116,30 +141,42 @@ end
     halfLy = T(0.5) * Ly
     halfLz = T(0.5) * Lz
     R02 = R0 * R0
+    kR02 = -k * R02
+    halfR02 = T(0.5) * R02
+    inv_R02 = DO_E ? inv(R02) : zero(T)
+    rx_c = CUDA.Const(rx); ry_c = CUDA.Const(ry); rz_c = CUDA.Const(rz)
+    idx_c = CUDA.Const(index); flat_c = CUDA.Const(flat); cnt_c = CUDA.Const(counts)
     @inbounds begin
-        xi = rx[i]; yi = ry[i]; zi = rz[i]
+        xi = rx_c[i]; yi = ry_c[i]; zi = rz_c[i]
         accx = zero(T); accy = zero(T); accz = zero(T)
         eacc = zero(T)
         vxx = zero(T); vyy = zero(T); vzz = zero(T)
         vxy = zero(T); vxz = zero(T); vyz = zero(T)
         row = _brow(i, tag)
-        base = index[row]
-        nb = counts[row]
+        base = idx_c[row]
+        nb = cnt_c[row]
+        ok = true
         for t in 0:Int(nb - 1)
-            j = _bslot(flat[base + t + 1], slot_of)
-            dx = Definitions.periodic_delta(xi, rx[j], halfLx, Lx)
-            dy = Definitions.periodic_delta(yi, ry[j], halfLy, Ly)
-            dz = Definitions.periodic_delta(zi, rz[j], halfLz, Lz)
+            j = _bslot(flat_c[base + t + 1], slot_of)
+            dx = Definitions.periodic_delta(xi, rx_c[j], halfLx, Lx)
+            dy = Definitions.periodic_delta(yi, ry_c[j], halfLy, Ly)
+            dz = Definitions.periodic_delta(zi, rz_c[j], halfLz, Lz)
             r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
+            if invalid !== nothing && !(isfinite(r2) && r2 < R02)
+                _fene_record_invalid!(invalid, state, err_idx, err_code, Int32(row))
+                ok = false
+                break
+            end
             if r2 > zero(T)
-                denom = _fene_denom(r2, R02)
-                f_over_r = -k / denom
+                diff = R02 - r2
+                f_over_r = kR02 / diff
                 fxij = f_over_r * dx
                 fyij = f_over_r * dy
                 fzij = f_over_r * dz
                 accx += fxij; accy += fyij; accz += fzij
                 if DO_E
-                    eacc += T(0.5) * (-T(0.5) * k * (R0 * R0) * _fene_log(r2, R02, denom))
+                    lg = r2 < halfR02 ? log1p(-r2 * inv_R02) : log(diff * inv_R02)
+                    eacc += T(0.25) * kR02 * lg
                 end
                 if DO_V
                     dvxx, dvyy, dvzz, dvxy, dvxz, dvyz = _half_virial3(dx, dy, dz, fxij, fyij, fzij)
@@ -148,6 +185,7 @@ end
                 end
             end
         end
+        ok || return nothing
         fx[i] += accx; fy[i] += accy; fz[i] += accz
         DO_E && (E[i] += eacc)
         if DO_V
@@ -163,7 +201,7 @@ function _fene2_E!(
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, E::CuDeviceVector{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
     box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
-    _fene2_body!(rx, ry, fx, fy, E, nothing, index, flat, counts, box, k, R0, tag, slot_of, Val(true), Val(false))
+    _fene2_body!(rx, ry, fx, fy, E, nothing, index, flat, counts, box, k, R0, tag, slot_of, nothing, nothing, 0, Int64(0), Val(true), Val(false))
     return
 end
 
@@ -172,7 +210,7 @@ function _fene2_EV!(
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, E::CuDeviceVector{T}, V::CuDeviceMatrix{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
     box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
-    _fene2_body!(rx, ry, fx, fy, E, V, index, flat, counts, box, k, R0, tag, slot_of, Val(true), Val(true))
+    _fene2_body!(rx, ry, fx, fy, E, V, index, flat, counts, box, k, R0, tag, slot_of, nothing, nothing, 0, Int64(0), Val(true), Val(true))
     return
 end
 
@@ -181,7 +219,7 @@ function _fene2_noE!(
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
     box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
-    _fene2_body!(rx, ry, fx, fy, nothing, nothing, index, flat, counts, box, k, R0, tag, slot_of, Val(false), Val(false))
+    _fene2_body!(rx, ry, fx, fy, nothing, nothing, index, flat, counts, box, k, R0, tag, slot_of, nothing, nothing, 0, Int64(0), Val(false), Val(false))
     return
 end
 
@@ -190,7 +228,7 @@ function _fene3_E!(
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T}, E::CuDeviceVector{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
     box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
-    _fene3_body!(rx, ry, rz, fx, fy, fz, E, nothing, index, flat, counts, box, k, R0, tag, slot_of, Val(true), Val(false))
+    _fene3_body!(rx, ry, rz, fx, fy, fz, E, nothing, index, flat, counts, box, k, R0, tag, slot_of, nothing, nothing, 0, Int64(0), Val(true), Val(false))
     return
 end
 
@@ -199,7 +237,7 @@ function _fene3_EV!(
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T}, E::CuDeviceVector{T}, V::CuDeviceMatrix{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
     box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
-    _fene3_body!(rx, ry, rz, fx, fy, fz, E, V, index, flat, counts, box, k, R0, tag, slot_of, Val(true), Val(true))
+    _fene3_body!(rx, ry, rz, fx, fy, fz, E, V, index, flat, counts, box, k, R0, tag, slot_of, nothing, nothing, 0, Int64(0), Val(true), Val(true))
     return
 end
 
@@ -208,7 +246,62 @@ function _fene3_noE!(
     fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
     box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
-    _fene3_body!(rx, ry, rz, fx, fy, fz, nothing, nothing, index, flat, counts, box, k, R0, tag, slot_of, Val(false), Val(false))
+    _fene3_body!(rx, ry, rz, fx, fy, fz, nothing, nothing, index, flat, counts, box, k, R0, tag, slot_of, nothing, nothing, 0, Int64(0), Val(false), Val(false))
+    return
+end
+
+# 1-kernel device-engine FENE entrypoints with inline domain check + DN_ERROR latch.
+function _fene2_E_checked!(
+    rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
+    fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, E::CuDeviceVector{T},
+    index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
+    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat}
+    _fene2_body!(rx, ry, fx, fy, E, nothing, index, flat, counts, box, k, R0, tag, slot_of, invalid, state, err_idx, err_code, Val(true), Val(false))
+    return
+end
+
+function _fene2_EV_checked!(
+    rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
+    fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, E::CuDeviceVector{T}, V::CuDeviceMatrix{T},
+    index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
+    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat}
+    _fene2_body!(rx, ry, fx, fy, E, V, index, flat, counts, box, k, R0, tag, slot_of, invalid, state, err_idx, err_code, Val(true), Val(true))
+    return
+end
+
+function _fene2_noE_checked!(
+    rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
+    fx::CuDeviceVector{T}, fy::CuDeviceVector{T},
+    index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
+    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat}
+    _fene2_body!(rx, ry, fx, fy, nothing, nothing, index, flat, counts, box, k, R0, tag, slot_of, invalid, state, err_idx, err_code, Val(false), Val(false))
+    return
+end
+
+function _fene3_E_checked!(
+    rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
+    fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T}, E::CuDeviceVector{T},
+    index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
+    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat}
+    _fene3_body!(rx, ry, rz, fx, fy, fz, E, nothing, index, flat, counts, box, k, R0, tag, slot_of, invalid, state, err_idx, err_code, Val(true), Val(false))
+    return
+end
+
+function _fene3_EV_checked!(
+    rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
+    fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T}, E::CuDeviceVector{T}, V::CuDeviceMatrix{T},
+    index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
+    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat}
+    _fene3_body!(rx, ry, rz, fx, fy, fz, E, V, index, flat, counts, box, k, R0, tag, slot_of, invalid, state, err_idx, err_code, Val(true), Val(true))
+    return
+end
+
+function _fene3_noE_checked!(
+    rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
+    fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T},
+    index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
+    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat}
+    _fene3_body!(rx, ry, rz, fx, fy, fz, nothing, nothing, index, flat, counts, box, k, R0, tag, slot_of, invalid, state, err_idx, err_code, Val(false), Val(false))
     return
 end
 

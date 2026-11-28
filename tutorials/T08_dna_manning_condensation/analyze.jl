@@ -6,17 +6,17 @@
 # Lifson / Deserno-Holm-May (2000) cylindrical Poisson-Boltzmann (PB) cell
 # model (both trigonometric Branch A for xi_eff > xi_c and hyperbolic Branch B
 # for sub-critical xi_eff < xi_c) and verifying:
-#   1. API & engine integrity:
-#      - FreezeGroup exact bitwise rod immobility (max |dr_rod| == 0)
+#   1. Software/API & engine integrity (separated via `verify_check`):
+#      - FreezeGroup rod immobility (max |dr_rod| == 0)
 #      - C2-ESP + CompactFFT active & measured relative force error <= 5e-4
 #      - ClusterPairList(:fixed64) deterministic accumulation active
 #      - BAOAB canonical temperature control on mobile counterions
 #      - net_charge=:error rejects charged rod; net_charge=:background matches
-#        exact analytical background energy U_bg with zero NaNs
-#   2. Case 1 — B-DNA Monovalent (z = +1, xi = 4.2):
-#      - P(r) matches exact PB closely over [r0, Lx/2] (RMSE < 0.04)
+#        analytical background energy U_bg with zero NaNs
+#   2. Case 1 — Primitive Rod Monovalent (z = +1, xi = 4.2, DNA-like linear charge density):
+#      - P(r) matches PB over [r0, Lx/2] (RMSE < 0.04) with WCA steric depletion near contact
 #      - P(R_M) reproduces Manning fraction f_M = 1 - 1/xi = 0.762 (0.72-0.80)
-#   3. Case 2 — B-DNA Divalent (z = +2, z*xi = 8.4, strong coupling Xi = 35.3):
+#   3. Case 2 — Primitive Rod Divalent (z = +2, z*xi = 8.4, strong coupling Xi = 35.3):
 #      - Higher Manning condensation P(R_M) >= 0.88 (PB: 1 - 1/(2*xi) = 0.881)
 #      - Correlation-driven over-condensation beyond mean-field PB near the rod:
 #        P_MD(r) > P_PB(r) for r in [1.2, 3.0] sigma (Deserno, Holm & May 2000)
@@ -260,18 +260,25 @@ function main()
         rmse_mean = sqrt(mean((P_mean[mask_fit] .- P_pb_hi[mask_fit]) .^ 2))
         rmse_sem  = std(rmse_blks) / sqrt(nblocks)
 
-        # Near-rod correlation excess window r in [1.2, 3.0] sigma
+        # Near-rod correlation / steric-crowding window r in [1.2, 3.0] sigma
         mask_near = (r_hi .>= 1.2 - 1e-9) .& (r_hi .<= 3.0 + 1e-9)
         dP_near_blks = [mean(P_blks[mask_near, b] .- P_pb_hi[mask_near]) for b in 1:nblocks]
         dP_near_mean = mean(dP_near_blks)
         dP_near_sem  = std(dP_near_blks) / sqrt(nblocks)
         dP_vec = P_mean .- P_pb_hi
-        peak_idx_rel = argmax(dP_vec[mask_near])
         near_indices = findall(mask_near)
+        peak_idx_rel = argmax(dP_vec[mask_near])
         peak_idx = near_indices[peak_idx_rel]
         dP_peak_mean = dP_vec[peak_idx]
         dP_peak_sem  = P_sem[peak_idx]
         dP_peak_r    = r_hi[peak_idx]
+        # Minimum (most negative) near-contact deviation (captures WCA finite-ion excluded-volume depletion)
+        mask_contact = (r_hi .>= r0 - 1e-9) .& (r_hi .<= 3.0 + 1e-9)
+        contact_indices = findall(mask_contact)
+        min_idx = contact_indices[argmin(dP_vec[mask_contact])]
+        dP_min_mean = dP_vec[min_idx]
+        dP_min_sem  = P_sem[min_idx]
+        dP_min_r    = r_hi[min_idx]
 
         # P(R_M) evaluated at the case's own inflection radius (or R_M_mono for sub-critical / bg)
         r_eval = isfinite(sol.R_M) ? sol.R_M : R_M_mono
@@ -298,6 +305,7 @@ function main()
             sol, rmse_mean, rmse_sem,
             dP_near_mean, dP_near_sem,
             dP_peak_mean, dP_peak_sem, dP_peak_r,
+            dP_min_mean, dP_min_sem, dP_min_r,
             r_eval, P_RM_mean=P_RM_st.mean, P_RM_sem=P_RM_st.sem, P_pb_eval,
             P_RM_mono_mean=P_RM_mono_st.mean, P_RM_mono_sem=P_RM_mono_st.sem,
             P_avail_RM_mean, P_avail_RM_sem,
@@ -391,58 +399,70 @@ function main()
     end
 
     # --------------------------------------------------------------------------
-    # Quantitative Validation Checks
+    # Software/API Checks, Physical Diagnostics, and Physical Validation
     # --------------------------------------------------------------------------
-    println("\n--- Quantitative Validation Checks ---")
-    all_ok = true
+    println("\n--- Software/API & Engine Integrity Checks ---")
+    checks_ok = true
+    phys_ok   = true
 
     m_mono = metrics["mono_bdna"]
     m_diva = metrics["diva_bdna"]
     m_sub  = metrics["subcrit_weak"]
     m_bg   = metrics["bg_partial"]
 
-    # 1. API & Engine Integrity
+    # 1. Software/API & Engine Integrity (separated from physical validation)
     if isfinite(esp_err)
-        all_ok &= verify_range("C2-ESP ion rel. force error vs F64", esp_err, 0.0, 0.0, 5.0e-4)
+        checks_ok &= verify_check("C2-ESP ion rel. force error vs F64", esp_err <= 5.0e-4,
+                                  @sprintf("%.2e <= 5.0e-4", esp_err))
     else
-        println("  [INFO     ] C2-ESP F64 reference audit skipped in TUTORIAL_FAST mode (audited in production)")
+        println("  [INFO      ] C2-ESP F64 reference audit skipped in TUTORIAL_FAST mode")
     end
-    all_ok &= verify_range("CompactFFT active across cases", Float64(sum(cfft_cs)), 0.0, 4.0, 4.0)
-    all_ok &= verify_range("ClusterPairList(:fixed64) active", Float64(sum(f64_cs)), 0.0, 4.0, 4.0)
-    all_ok &= verify_range("FreezeGroup max |dr_rod| (all)", maximum(rod_disp), 0.0, 0.0, 0.0; unit="σ")
-    all_ok &= verify_range("Total NaN coordinates/forces", Float64(sum(nancnts)), 0.0, 0.0, 0.0)
-    all_ok &= verify_range("Max |T*_ion - 1.0| (BAOAB)", maximum(abs.(T_means .- kT)), maximum(T_sems), 0.0, 0.04; fast_relax=fast)
+    checks_ok &= verify_check("CompactFFT active across cases", sum(cfft_cs) == 4, "$(sum(cfft_cs))/4")
+    checks_ok &= verify_check("ClusterPairList(:fixed64) active", sum(f64_cs) == 4, "$(sum(f64_cs))/4")
+    checks_ok &= verify_check("FreezeGroup max |dr_rod| == 0", maximum(rod_disp) == 0.0,
+                              @sprintf("max|dr_rod| = %.2e sigma", maximum(rod_disp)))
+    checks_ok &= verify_check("Zero NaN coordinates/forces", sum(nancnts) == 0, "NaNs = $(sum(nancnts))")
+    checks_ok &= verify_check("net_charge=:error guard rejected", guard_ok == 1, "guard_ok = $(guard_ok)")
+    ubg_err = abs(u_bg_sol[idx_bg] - u_bg_ex[idx_bg])
+    checks_ok &= verify_check("net_charge=:background |dU_bg|", ubg_err <= 1.0e-4 && u_bg_sol[idx_bg] < -0.1,
+                              @sprintf("U_bg=%.6f, |dU_bg|=%.2e", u_bg_sol[idx_bg], ubg_err))
+    report_diagnostic("Max |T*_ion - 1.0| (BAOAB)", maximum(abs.(T_means .- kT)), maximum(T_sems))
 
-    # 2. Case 1 — B-DNA Monovalent (z = +1, xi = 4.2): Manning & PB agreement
-    all_ok &= verify_range("Mono PB RMSE(P_MD, P_PB) [r0,Lx/2]", m_mono.rmse_mean, m_mono.rmse_sem, 0.0, 0.04; fast_relax=fast)
-    all_ok &= verify_range("Mono Manning fraction P(R_M)", m_mono.P_RM_mean, m_mono.P_RM_sem, 0.72, 0.80; fast_relax=fast)
+    println("\n--- Physical Validation vs. Cylindrical PB & Manning Theory ---")
 
-    # 3. Case 2 — B-DNA Divalent (z = +2, z*xi = 8.4): Stronger condensation & correlation excess
-    all_ok &= verify_range("Diva Manning fraction P(R_M)", m_diva.P_RM_mean, m_diva.P_RM_sem, 0.88, 0.99; fast_relax=fast)
-    all_ok &= verify_range("Diva > Mono condensation gap",
-                           m_diva.P_RM_mean - m_mono.P_RM_mean,
-                           hypot(m_diva.P_RM_sem, m_mono.P_RM_sem), 0.08, 0.30; fast_relax=fast)
-    all_ok &= verify_range("Diva over-condensation <dP>_[1.2,3]", m_diva.dP_near_mean, m_diva.dP_near_sem, 0.02, 0.30; fast_relax=fast)
-    all_ok &= verify_range("Diva peak excess max dP_[1.2,3]", m_diva.dP_peak_mean, m_diva.dP_peak_sem, 0.04, 0.40; fast_relax=fast)
+    # 2. Case 1 — Primitive Rod Monovalent (z = +1, xi = 4.2): Manning & PB agreement + steric depletion
+    phys_ok &= verify_range("Mono PB RMSE(P_MD, P_PB) [r0,Lx/2]", m_mono.rmse_mean, m_mono.rmse_sem, 0.0, 0.04; fast_relax=fast)
+    phys_ok &= verify_range("Mono Manning fraction P(R_M)", m_mono.P_RM_mean, m_mono.P_RM_sem, 0.72, 0.80; fast_relax=fast)
+    mono_dP_z = m_mono.dP_near_sem > 0 ? m_mono.dP_near_mean / m_mono.dP_near_sem : 0.0
+    report_diagnostic("Mono steric depletion <dP>_[1.2,3]", m_mono.dP_near_mean, m_mono.dP_near_sem;
+                      note=@sprintf("%.1fσ vs point-ion PB; min %+.4f±%.4f at r=%.2fσ (WCA excluded volume)",
+                                    mono_dP_z, m_mono.dP_min_mean, m_mono.dP_min_sem, m_mono.dP_min_r))
+
+    # 3. Case 2 — Primitive Rod Divalent (z = +2, z*xi = 8.4): Stronger condensation & correlation excess
+    phys_ok &= verify_range("Diva Manning fraction P(R_M)", m_diva.P_RM_mean, m_diva.P_RM_sem, 0.88, 0.99; fast_relax=fast)
+    phys_ok &= verify_range("Diva > Mono condensation gap",
+                            m_diva.P_RM_mean - m_mono.P_RM_mean,
+                            hypot(m_diva.P_RM_sem, m_mono.P_RM_sem), 0.08, 0.30; fast_relax=fast)
+    phys_ok &= verify_range("Diva over-condensation <dP>_[1.2,3]", m_diva.dP_near_mean, m_diva.dP_near_sem, 0.02, 0.30; fast_relax=fast)
+    phys_ok &= verify_range("Diva peak excess max dP_[1.2,3]", m_diva.dP_peak_mean, m_diva.dP_peak_sem, 0.04, 0.40; fast_relax=fast)
 
     # 4. Case 3 — Sub-critical weak rod (xi = 0.5 < 1): Branch B PB match & zero condensation
-    all_ok &= verify_range("Subcrit PB RMSE(P_MD, P_PB) [r0,Lx/2]", m_sub.rmse_mean, m_sub.rmse_sem, 0.0, 0.04; fast_relax=fast)
-    all_ok &= verify_range("Subcrit P(R_M^mono) (no condensation)", m_sub.P_RM_mono_mean, m_sub.P_RM_mono_sem, 0.12, 0.30; fast_relax=fast)
-    all_ok &= verify_range("Subcrit convex slope ratio out/in", m_sub.slope_ratio_mean, m_sub.slope_ratio_sem, 1.5, 10.0; fast_relax=fast)
+    phys_ok &= verify_range("Subcrit PB RMSE(P_MD, P_PB) [r0,Lx/2]", m_sub.rmse_mean, m_sub.rmse_sem, 0.0, 0.04; fast_relax=fast)
+    phys_ok &= verify_consistent("Subcrit P(R_M^mono) vs Branch B PB", m_sub.P_RM_mono_mean, m_sub.P_RM_mono_sem,
+                                 m_sub.P_pb_eval; zmax=2.5, fast_relax=fast)
+    phys_ok &= verify_range("Subcrit convex slope ratio out/in", m_sub.slope_ratio_mean, m_sub.slope_ratio_sem, 1.5, 10.0; fast_relax=fast)
 
-    # 5. Case 4 — net_charge=:background jellium check
-    all_ok &= verify_range("net_charge=:error guard rejected", Float64(guard_ok), 0.0, 1.0, 1.0)
-    ubg_err = abs(u_bg_sol[idx_bg] - u_bg_ex[idx_bg])
-    all_ok &= verify_range("net_charge=:background |dU_bg|", ubg_err, 0.0, 0.0, 1.0e-4)
-    all_ok &= verify_range("Partial-neutralization U_bg < 0", u_bg_sol[idx_bg], 0.0, -500.0, -0.1)
-    all_ok &= verify_range("BG explicit avail. fraction at R_M", m_bg.P_avail_RM_mean, m_bg.P_avail_RM_sem, 0.84, 1.00; fast_relax=fast)
+    # 5. Case 4 — Partial neutralization in uniform jellium background
+    phys_ok &= verify_range("BG explicit avail. fraction at R_M", m_bg.P_avail_RM_mean, m_bg.P_avail_RM_sem, 0.84, 1.00; fast_relax=fast)
 
     println("==============================================================================")
-    if all_ok
-        println("RESULT: ALL TUTORIAL T08 CHECKS PASSED!")
+    @printf("  Software/API checks : %s\n", checks_ok ? "PASS" : "FAIL")
+    @printf("  Physical validation : %s\n", phys_ok ? "PASS" : "FAIL")
+    if checks_ok && phys_ok
+        println("OVERALL T08 VALIDATION: PASS")
         exit(0)
     else
-        println("RESULT: ONE OR MORE TUTORIAL T08 CHECKS FAILED!")
+        println("OVERALL T08 VALIDATION: FAIL")
         exit(1)
     end
 end

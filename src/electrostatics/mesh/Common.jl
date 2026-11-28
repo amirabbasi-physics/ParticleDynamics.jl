@@ -8,6 +8,29 @@
 @inline _const_ro(a::CuDeviceArray) = CUDA.Const(a)
 @inline _const_ro(a) = a
 
+# 16-byte aligned LDG.128 load for slot-packed `(x, y, z, q)` coordinates.
+# Do NOT wrap `posq` in `CUDA.Const` when passing here (`!invariant.load` is emitted directly).
+@inline function _ldg_posq(posq::CuDeviceVector{NTuple{4,Float32}}, idx::Int32)
+    p = pointer(posq, idx)
+    return Base.llvmcall(("""
+    define [4 x float] @entry(ptr addrspace(1) %p) #0 {
+        %v = load <4 x float>, ptr addrspace(1) %p, align 16, !invariant.load !0
+        %x = extractelement <4 x float> %v, i32 0
+        %y = extractelement <4 x float> %v, i32 1
+        %z = extractelement <4 x float> %v, i32 2
+        %w = extractelement <4 x float> %v, i32 3
+        %r0 = insertvalue [4 x float] undef, float %x, 0
+        %r1 = insertvalue [4 x float] %r0, float %y, 1
+        %r2 = insertvalue [4 x float] %r1, float %z, 2
+        %r3 = insertvalue [4 x float] %r2, float %w, 3
+        ret [4 x float] %r3
+    }
+    attributes #0 = { alwaysinline nounwind readonly }
+    !0 = !{}
+    """, "entry"), NTuple{4,Float32}, Tuple{Core.LLVMPtr{NTuple{4,Float32},1}}, p)
+end
+@inline _ldg_posq(posq, idx::Int32) = @inbounds posq[idx]
+
 # 2-bit bijection on 0..63 matching C_8 low-4/high-4 packing:
 # warps 0..1 (atom 0..31) visit low-4 slots 0..3 of all 8 C_8 clusters;
 # warps 2..3 (atom 32..63) visit high-4 slots 4..7 of all 8 C_8 clusters.
@@ -141,6 +164,8 @@ const SPREAD_P4_LARGE_TILE_CAP_F32 = 1792 # 7.0 KiB Float32 (dense P=4 meshes up
 const SPREAD_P4_TILE_CAP_F64 = 1331       # 11³ (10.4 KiB Float64)
 const SPREAD_DUAL_TILE_CAP_F32 = 1728     # 12³ × 2 (13.5 KiB Float32)
 const SPREAD_DUAL_TILE_CAP_F64 = 1000     # 10³ × 2 (15.6 KiB Float64)
+const SPREAD_P4_DUAL_SMALL_TILE_CAP_F32 = 1024 # 8.0 KiB Float32 (compact LJPME meshes)
+const SPREAD_P4_DUAL_MED_TILE_CAP_F32 = 1280   # 10.0 KiB Float32 (medium-density LJPME meshes)
 const SPREAD_P4_DUAL_TILE_CAP_F32 = 1728  # 12³ × 2 (13.5 KiB Float32, covers 80³ tiles)
 const SPREAD_P4_DUAL_TILE_CAP_F64 = 1000
 
@@ -151,6 +176,8 @@ const GATHER_TILE_CAP_F32 = 1536          # 6.0 KiB Float32 (medium-density P=4 
 const GATHER_P4_LARGE_TILE_CAP_F32 = 1792 # 7.0 KiB Float32 (dense P=4 meshes up to 12³ = 1728 voxels)
 const GATHER_TILE_CAP_F64 = 1331          # 11³ = 10.4 KiB Float64
 const GATHER_DUAL_TILE_CAP_F32 = 1331     # 2 × 11³ × 4 = 10.4 KiB Float32
+const GATHER_P4_DUAL_SMALL_TILE_CAP_F32 = 1024 # 8.0 KiB Float32 (compact LJPME meshes)
+const GATHER_P4_DUAL_MED_TILE_CAP_F32 = 1280   # 10.0 KiB Float32 (medium-density LJPME meshes)
 const GATHER_P4_DUAL_TILE_CAP_F32 = 1728  # 12³ × 2 × 4 = 13.5 KiB Float32 (covers 80³ tiles)
 const GATHER_DUAL_TILE_CAP_F64 = 1152     # 2 × 1152 × 8 = 18.0 KiB Float64
 
@@ -199,6 +226,16 @@ const GATHER_DUAL_TILE_CAP_F64 = 1152     # 2 × 1152 × 8 = 18.0 KiB Float64
     v = side * side * side
     v <= 720.0 && return 1
     v <= 920.0 && return 2
+    return 3
+end
+
+# Mesh-density tier for dual-mesh P = 4 Float32 static SMEM tile capacity (1024 / 1280 / 1728).
+@inline function _p4_dual_tile_tier(N::Integer, K1::Integer, K2::Integer, K3::Integer)
+    M = Float64(K1) * Float64(K2) * Float64(K3)
+    side = cbrt(64.0 * M / Float64(max(N, 1))) + 3.0
+    v = side * side * side
+    v <= 590.0 && return 1
+    v <= 740.0 && return 2
     return 3
 end
 
@@ -444,8 +481,35 @@ end
     return dmin1, dmax1, dmin2, dmax2, dmin3, dmax3, qmax, dmax
 end
 
+const _BBOX_INF = Int32(1_000_000)
+
+# Zero-barrier super-cluster tile reference from optional centroid arrays `(bcx, bcy, bcz)`,
+# falling back to race-free `_smem_pick_ref` when `bc === nothing`.
+@inline function _smem_ref_or_pick(bc::Nothing, b1::Int32, b2::Int32, b3::Int32,
+                                   pred::Bool, inv_Lx::T, inv_Ly::T, inv_Lz::T,
+                                   K1::Int32, K2::Int32, K3::Int32, stencil, S_id::Int32,
+                                   lane::Int32, warp_id::Int32, ::Val{NWARPS}) where {T,NWARPS}
+    return _smem_pick_ref(b1, b2, b3, pred, lane, warp_id, Val(NWARPS))
+end
+
+@inline function _smem_ref_or_pick(bc::Tuple, b1::Int32, b2::Int32, b3::Int32,
+                                   pred::Bool, inv_Lx::T, inv_Ly::T, inv_Lz::T,
+                                   K1::Int32, K2::Int32, K3::Int32, stencil, S_id::Int32,
+                                   lane::Int32, warp_id::Int32, ::Val{NWARPS}) where {T,NWARPS}
+    bc1 = _const_ro(bc[1]); bc2 = _const_ro(bc[2]); bc3 = _const_ro(bc[3])
+    @inbounds begin
+        cx = T(bc1[S_id]); cy = T(bc2[S_id]); cz = T(bc3[S_id])
+    end
+    isfinite(cx) || return Int32(-1), Int32(-1), Int32(-1)
+    ref1, _ = _grid_cell_p4(stencil, cx, inv_Lx, K1)
+    ref2, _ = _grid_cell_p4(stencil, cy, inv_Ly, K2)
+    ref3, _ = _grid_cell_p4(stencil, cz, inv_Lz, K3)
+    return ref1, ref2, ref3
+end
+
 # Periodic-aware tight super-cluster bounding box + optional Float32 max-abs reduction
 # (`NMAX` = 0: bbox only, 1: bbox + qmax, 2: bbox + qmax & dmax).
+# Inactive threads use sentinel ±_BBOX_INF so the box stays tight around active atoms even with centroid ref.
 @inline function _smem_tile_bbox(b1::Int32, b2::Int32, b3::Int32,
                                  ref1::Int32, ref2::Int32, ref3::Int32,
                                  active::Bool, K1::Int32, K2::Int32, K3::Int32, P::Int32,
@@ -454,7 +518,9 @@ end
     d1 = active ? _mic_idx(b1, ref1, K1) : Int32(0)
     d2 = active ? _mic_idx(b2, ref2, K2) : Int32(0)
     d3 = active ? _mic_idx(b3, ref3, K3) : Int32(0)
-    mn1 = d1; mx1 = d1; mn2 = d2; mx2 = d2; mn3 = d3; mx3 = d3
+    mn1 = active ? d1 : _BBOX_INF; mx1 = active ? d1 : -_BBOX_INF
+    mn2 = active ? d2 : _BBOX_INF; mx2 = active ? d2 : -_BBOX_INF
+    mn3 = active ? d3 : _BBOX_INF; mx3 = active ? d3 : -_BBOX_INF
     offs = TPA == 1 ? (Int32(16), Int32(8), Int32(4), Int32(2), Int32(1)) :
            TPA == 2 ? (Int32(16), Int32(8), Int32(4), Int32(2)) :
                       (Int32(16), Int32(8), Int32(4))
@@ -475,4 +541,93 @@ end
     nz = (dmax3 - dmin3) + P
     nvox64 = Int64(nx) * Int64(ny) * Int64(nz)
     return d1, d2, d3, dmin1, dmin2, dmin3, nx, ny, nz, nvox64, qmax, dmax
+end
+
+@inline function _smem_dual_block_reduce(mn1::Int32, mx1::Int32, mn2::Int32, mx2::Int32, mn3::Int32, mx3::Int32,
+                                         wflags::Int32, qm::Float32, dm::Float32,
+                                         lane::Int32, warp_id::Int32, ::Val{0})
+    sbb = CuStaticSharedArray(Int32, (7, 4))
+    if lane == Int32(0)
+        w = warp_id + Int32(1)
+        @inbounds begin
+            sbb[1, w] = mn1; sbb[2, w] = mx1; sbb[3, w] = mn2; sbb[4, w] = mx2; sbb[5, w] = mn3; sbb[6, w] = mx3
+            sbb[7, w] = wflags
+        end
+    end
+    sync_threads()
+    @inbounds begin
+        bf = sbb[7, 1] | sbb[7, 2] | sbb[7, 3] | sbb[7, 4]
+        return (
+            min(min(sbb[1, 1], sbb[1, 2]), min(sbb[1, 3], sbb[1, 4])),
+            max(max(sbb[2, 1], sbb[2, 2]), max(sbb[2, 3], sbb[2, 4])),
+            min(min(sbb[3, 1], sbb[3, 2]), min(sbb[3, 3], sbb[3, 4])),
+            max(max(sbb[4, 1], sbb[4, 2]), max(sbb[4, 3], sbb[4, 4])),
+            min(min(sbb[5, 1], sbb[5, 2]), min(sbb[5, 3], sbb[5, 4])),
+            max(max(sbb[6, 1], sbb[6, 2]), max(sbb[6, 3], sbb[6, 4])),
+            (bf & Int32(1)) != Int32(0), (bf & Int32(2)) != Int32(0), 1.0f0, 1.0f0)
+    end
+end
+
+@inline function _smem_dual_block_reduce(mn1::Int32, mx1::Int32, mn2::Int32, mx2::Int32, mn3::Int32, mx3::Int32,
+                                         wflags::Int32, qm::Float32, dm::Float32,
+                                         lane::Int32, warp_id::Int32, ::Val{2})
+    sbb = CuStaticSharedArray(Int32, (7, 4))
+    sqm = CuStaticSharedArray(Float32, (2, 4))
+    if lane == Int32(0)
+        w = warp_id + Int32(1)
+        @inbounds begin
+            sbb[1, w] = mn1; sbb[2, w] = mx1; sbb[3, w] = mn2; sbb[4, w] = mx2; sbb[5, w] = mn3; sbb[6, w] = mx3
+            sbb[7, w] = wflags
+            sqm[1, w] = qm; sqm[2, w] = dm
+        end
+    end
+    sync_threads()
+    @inbounds begin
+        bf = sbb[7, 1] | sbb[7, 2] | sbb[7, 3] | sbb[7, 4]
+        return (
+            min(min(sbb[1, 1], sbb[1, 2]), min(sbb[1, 3], sbb[1, 4])),
+            max(max(sbb[2, 1], sbb[2, 2]), max(sbb[2, 3], sbb[2, 4])),
+            min(min(sbb[3, 1], sbb[3, 2]), min(sbb[3, 3], sbb[3, 4])),
+            max(max(sbb[4, 1], sbb[4, 2]), max(sbb[4, 3], sbb[4, 4])),
+            min(min(sbb[5, 1], sbb[5, 2]), min(sbb[5, 3], sbb[5, 4])),
+            max(max(sbb[6, 1], sbb[6, 2]), max(sbb[6, 3], sbb[6, 4])),
+            (bf & Int32(1)) != Int32(0), (bf & Int32(2)) != Int32(0),
+            max(max(sqm[1, 1], sqm[1, 2]), max(sqm[1, 3], sqm[1, 4])),
+            max(max(sqm[2, 1], sqm[2, 2]), max(sqm[2, 3], sqm[2, 4])))
+    end
+end
+
+# Dual-mesh P=4 (4 warps, TPA=2) single-barrier reduction of the shared active bounding box,
+# `block_has_q`/`block_has_d` activity flags (1 bit each), and optional Float32 `(qmax, dmax)`
+# (`NMAX = 2` for Int32-scaled spread, `0` for gather/Float64). Zero extra register pressure.
+@inline function _smem_dual_tile_bbox(b1::Int32, b2::Int32, b3::Int32,
+                                      ref1::Int32, ref2::Int32, ref3::Int32,
+                                      has_q::Bool, has_d::Bool, K1::Int32, K2::Int32, K3::Int32,
+                                      P::Int32, lane::Int32, warp_id::Int32,
+                                      qm::Float32, dm::Float32, ::Val{NMAX}) where {NMAX}
+    active = has_q | has_d
+    d1 = active ? _mic_idx(b1, ref1, K1) : Int32(0)
+    d2 = active ? _mic_idx(b2, ref2, K2) : Int32(0)
+    d3 = active ? _mic_idx(b3, ref3, K3) : Int32(0)
+    mn1 = active ? d1 : _BBOX_INF; mx1 = active ? d1 : -_BBOX_INF
+    mn2 = active ? d2 : _BBOX_INF; mx2 = active ? d2 : -_BBOX_INF
+    mn3 = active ? d3 : _BBOX_INF; mx3 = active ? d3 : -_BBOX_INF
+    wflags = (vote_any_sync(0xffffffff, has_q) ? Int32(1) : Int32(0)) |
+             (vote_any_sync(0xffffffff, has_d) ? Int32(2) : Int32(0))
+    for off in (Int32(16), Int32(8), Int32(4), Int32(2))
+        mn1 = min(mn1, shfl_down_sync(0xffffffff, mn1, off)); mx1 = max(mx1, shfl_down_sync(0xffffffff, mx1, off))
+        mn2 = min(mn2, shfl_down_sync(0xffffffff, mn2, off)); mx2 = max(mx2, shfl_down_sync(0xffffffff, mx2, off))
+        mn3 = min(mn3, shfl_down_sync(0xffffffff, mn3, off)); mx3 = max(mx3, shfl_down_sync(0xffffffff, mx3, off))
+        if NMAX == 2
+            qm = max(qm, shfl_down_sync(0xffffffff, qm, off))
+            dm = max(dm, shfl_down_sync(0xffffffff, dm, off))
+        end
+    end
+    dmin1, dmax1, dmin2, dmax2, dmin3, dmax3, block_has_q, block_has_d, qmax, dmax = _smem_dual_block_reduce(
+        mn1, mx1, mn2, mx2, mn3, mx3, wflags, qm, dm, lane, warp_id, Val(NMAX))
+    nx = (dmax1 - dmin1) + P
+    ny = (dmax2 - dmin2) + P
+    nz = (dmax3 - dmin3) + P
+    nvox64 = Int64(nx) * Int64(ny) * Int64(nz)
+    return d1, d2, d3, dmin1, dmin2, dmin3, nx, ny, nz, nvox64, block_has_q, block_has_d, qmax, dmax
 end

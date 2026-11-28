@@ -2,26 +2,45 @@
 #   Spectral solve, ik-differentiation, and 16-lane global line spread/gather kernels
 # =========================
 
-# Multiply the transformed charge grid by G in place. With ENERGY, also reduce
+@inline _apply_fscale(v::T, ::Nothing) where {T} = v
+@inline _apply_fscale(v::T, s::T) where {T} = v * s
+
+# Multiply the transformed charge grid by octant G in place. With ENERGY, also reduce
 # the mesh energy ½ Σ w |b̂|² G (acc[1]) and the six virial components
-# ½ Σ w |b̂|² Vc[ab] (acc[2:7]); w is the Hermitian weight of the R2C axis.
+# ½ Σ w |b̂|² Vc[ab] (acc[2:7]) with exact orthorhombic octant sign parity on shear terms;
+# w is the Hermitian weight of the R2C axis.
 function _solve_kernel!(spec::CuDeviceVector{Complex{T}}, G::CuDeviceVector{T},
                         Vc::CuDeviceMatrix{T}, acc::CuDeviceVector{Float64},
-                        K1::Int32, K1h::Int32, nmodes::Int32, ::Val{ENERGY}) where {T,ENERGY}
+                        K1::Int32, K2::Int32, K3::Int32, ::Val{ENERGY}) where {T,ENERGY}
     G = _const_ro(G); Vc = _const_ro(Vc)
+    K1h = (K1 >> Int32(1)) + Int32(1)
+    K2h = (K2 >> Int32(1)) + Int32(1)
+    nmodes = K1h * K2 * K3
     idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     e = 0.0; v1 = 0.0; v2 = 0.0; v3 = 0.0; v4 = 0.0; v5 = 0.0; v6 = 0.0
     if idx <= nmodes
         @inbounds begin
             z = spec[idx]
-            Gm = G[idx]
+            z0 = idx - Int32(1)
+            m1 = z0 % K1h
+            rest = z0 ÷ K1h
+            m2 = rest % K2
+            m3 = rest ÷ K2
+            neg2 = m2 > (K2 >> Int32(1))
+            neg3 = m3 > (K3 >> Int32(1))
+            ky_o = neg2 ? (K2 - m2) : m2
+            kz_o = neg3 ? (K3 - m3) : m3
+            oct = m1 + K1h * (ky_o + K2h * kz_o) + Int32(1)
+            Gm = G[oct]
             if ENERGY
-                m1 = (idx - Int32(1)) % K1h
-                w = (m1 == Int32(0)) | (iseven(K1) & (m1 == K1 ÷ Int32(2))) ? 0.5 : 1.0
+                w = (m1 == Int32(0)) | (iseven(K1) & (m1 == (K1 >> Int32(1)))) ? 0.5 : 1.0
                 a = w * Float64(abs2(z))
+                a2 = neg2 ? -a : a
+                a3 = neg3 ? -a : a
+                a23 = (neg2 != neg3) ? -a : a
                 e = a * Float64(Gm)
-                v1 = a * Float64(Vc[1, idx]); v2 = a * Float64(Vc[2, idx]); v3 = a * Float64(Vc[3, idx])
-                v4 = a * Float64(Vc[4, idx]); v5 = a * Float64(Vc[5, idx]); v6 = a * Float64(Vc[6, idx])
+                v1 = a * Float64(Vc[1, oct]); v2 = a * Float64(Vc[2, oct]); v3 = a * Float64(Vc[3, oct])
+                v4 = a2 * Float64(Vc[4, oct]); v5 = a3 * Float64(Vc[5, oct]); v6 = a23 * Float64(Vc[6, oct])
             end
             spec[idx] = z * Gm
         end
@@ -55,11 +74,11 @@ function _ik_field_kernel!(out::CuDeviceVector{Complex{T}}, spec::CuDeviceVector
 end
 
 # ik gather: F_i = q_i Σ W E_ℓ; with ENERGY, E_i += ½ q_i u_i + bg q_i.
-function _gather_ik_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order,
+@inline function _gather_ik_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order,
                             ex::CuDeviceVector{T}, ey::CuDeviceVector{T}, ez::CuDeviceVector{T},
                             pot::CuDeviceVector{T},
                             box::Union{NTuple{3,T},AbstractVector{T}}, K1::Int32, K2::Int32, K3::Int32,
-                            stencil::S, bg_v::Float64, ::Val{ENERGY}) where {T,S,ENERGY}
+                            stencil::S, bg_v::Float64, ::Val{ENERGY}, f_scale) where {T,S,ENERGY}
     rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz); q = _const_ro(q); order = _const_ro(order)
     ex = _const_ro(ex); ey = _const_ro(ey); ez = _const_ro(ez); pot = _const_ro(pot); box = _const_ro(box)
     @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
@@ -91,14 +110,23 @@ function _gather_ik_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order,
                 end
             end
         end
-        fx[i] += qi * sx
-        fy[i] += qi * sy
-        fz[i] += qi * sz
+        qfs = _apply_fscale(qi, f_scale)
+        fx[i] += qfs * sx
+        fy[i] += qfs * sy
+        fz[i] += qfs * sz
         if ENERGY
             bg = bg_v != 0.0 ? T(bg_v / (Float64(Lx) * Float64(Ly) * Float64(Lz))) : zero(T)
             Epot[i] += T(0.5) * qi * phi + bg * qi
         end
     end
+    return
+end
+function _gather_ik_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order,
+                            ex::CuDeviceVector{T}, ey::CuDeviceVector{T}, ez::CuDeviceVector{T},
+                            pot::CuDeviceVector{T},
+                            box::Union{NTuple{3,T},AbstractVector{T}}, K1::Int32, K2::Int32, K3::Int32,
+                            stencil::S, bg_v::Float64, ::Val{ENERGY}) where {T,S,ENERGY}
+    _gather_ik_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order, ex, ey, ez, pot, box, K1, K2, K3, stencil, bg_v, Val(ENERGY), nothing)
     return
 end
 
@@ -286,25 +314,32 @@ end
     return t, lane, i, qi, phi, gx, gy, gz, Lx, Ly, Lz
 end
 
-function _gather_ad_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order, grid::CuDeviceVector{T},
+@inline function _gather_ad_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order, grid::CuDeviceVector{T},
                                   box::Union{NTuple{3,T},AbstractVector{T}}, K1::Int32, K2::Int32, K3::Int32,
-                                  stencil::S, bg_v::Float64, ::Val{ENERGY}, ::Val{SET}) where {T,S,ENERGY,SET}
+                                  stencil::S, bg_v::Float64, ::Val{ENERGY}, ::Val{SET}, f_scale) where {T,S,ENERGY,SET}
     t, lane, i, qi, phi, gx, gy, gz, Lx, Ly, Lz = _gather_ad_lines_sums(rx, ry, rz, q, order, grid, box, K1, K2, K3, stencil)
     gx = _sum16(gx); gy = _sum16(gy); gz = _sum16(gz)
     ENERGY && (phi = _sum16(phi))
     bg = (ENERGY && bg_v != 0.0) ? T(bg_v / (Float64(Lx) * Float64(Ly) * Float64(Lz))) : zero(T)
+    qfs = _apply_fscale(qi, f_scale)
     # SET: the mesh force (and energy) replaces the slot, for every particle of `order`
     # (zero when uncharged); the pair scatter then adds to it
     @inbounds if SET && lane == Int32(0) && t <= length(order)
-        fx[i] = -(qi * gx * (T(K1) / Lx))
-        fy[i] = -(qi * gy * (T(K2) / Ly))
-        fz[i] = -(qi * gz * (T(K3) / Lz))
+        fx[i] = -(qfs * gx * (T(K1) / Lx))
+        fy[i] = -(qfs * gy * (T(K2) / Ly))
+        fz[i] = -(qfs * gz * (T(K3) / Lz))
         ENERGY && (Epot[i] = T(0.5) * qi * phi + bg * qi)
     elseif !SET && lane == Int32(0) && t <= length(order) && qi != zero(T)
-        fx[i] -= qi * gx * (T(K1) / Lx)
-        fy[i] -= qi * gy * (T(K2) / Ly)
-        fz[i] -= qi * gz * (T(K3) / Lz)
+        fx[i] -= qfs * gx * (T(K1) / Lx)
+        fy[i] -= qfs * gy * (T(K2) / Ly)
+        fz[i] -= qfs * gz * (T(K3) / Lz)
         ENERGY && (Epot[i] += T(0.5) * qi * phi + bg * qi)
     end
+    return
+end
+function _gather_ad_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order, grid::CuDeviceVector{T},
+                                  box::Union{NTuple{3,T},AbstractVector{T}}, K1::Int32, K2::Int32, K3::Int32,
+                                  stencil::S, bg_v::Float64, ::Val{ENERGY}, ::Val{SET}) where {T,S,ENERGY,SET}
+    _gather_ad_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order, grid, box, K1, K2, K3, stencil, bg_v, Val(ENERGY), Val(SET), nothing)
     return
 end

@@ -19,19 +19,31 @@ function _zero_bcnt_and_err_kernel!(bcnt, counts)
     return
 end
 
+@inline _anc_wrap(x::T, xa::T, L::T) where {T} = abs(x - xa) < T(0.25) * L ? xa : x
+
 # Fused column+z-bin key computation AND relaxed bin histogram (eliminates L.col and 2nd histogram).
-function _column_key_hist_kernel!(bin, bcnt, counts, rx, ry, rz,
+function _column_key_hist_kernel!(bin, bcnt, counts, rx, ry, rz, anc,
                                   box::Union{NTuple{3,T},AbstractVector{T}},
-                                  ncx::Int32, ncy::Int32, nzb::Int32) where {T}
+                                  ncx::Int32, ncy::Int32, nzb::Int32,
+                                  ::Val{HAS_ANC}) where {T,HAS_ANC}
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
     i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     i > length(rx) && return
     rx_c = CUDA.Const(rx); ry_c = CUDA.Const(ry); rz_c = CUDA.Const(rz)
+    anc_c = HAS_ANC ? CUDA.Const(anc) : anc
     @inbounds begin
         x = _build_wrap(rx_c[i], Lx); y = _build_wrap(ry_c[i], Ly); z = _build_wrap(rz_c[i], Lz)
         if !(isfinite(x) & isfinite(y) & isfinite(z))
             counts[CL_ERR] = CL_ERR_NONFINITE
             x = zero(T); y = zero(T); z = zero(T)
+        elseif HAS_ANC
+            a = anc_c[i]
+            if a != i
+                xa = _build_wrap(rx_c[a], Lx); ya = _build_wrap(ry_c[a], Ly); za = _build_wrap(rz_c[a], Lz)
+                if isfinite(xa) & isfinite(ya) & isfinite(za)
+                    x = _anc_wrap(x, xa, Lx); y = _anc_wrap(y, ya, Ly); z = _anc_wrap(z, za, Lz)
+                end
+            end
         end
         ox = T === Float32 ? T(0.5) * Lx : zero(T)
         oy = T === Float32 ? T(0.5) * Ly : zero(T)
@@ -185,11 +197,12 @@ end
                                                  bcx, bcy, bcz, bhx, bhy, bhz,
                                                  bcx_f, bcy_f, bcz_f,
                                                  sbcx, sbcy, sbcz, sbhx, sbhy, sbhz,
-                                                 bb_lo, bb_hi,
+                                                 bb_lo, bb_hi, out_order,
                                                  order, sc_first, sc_n, counts, rx, ry, rz,
-                                                 typ, has_lj_t,
+                                                 typ, has_lj_t, anc,
                                                  box::Union{NTuple{3,T},AbstractVector{T}},
-                                                 ::Val{PACKED}, ::Val{SEG_ZLJ}) where {T,PACKED,SEG_ZLJ}
+                                                 ::Val{PACKED}, ::Val{SEG_ZLJ},
+                                                 ::Val{HAS_ANC}) where {T,PACKED,SEG_ZLJ,HAS_ANC}
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
     S = blockIdx().x
     t = threadIdx().x - Int32(1)
@@ -230,9 +243,11 @@ end
     s_perm = CuStaticSharedArray(Int32, SUPER)
     s_ox = CuStaticSharedArray(T, SUPER); s_oy = CuStaticSharedArray(T, SUPER); s_oz = CuStaticSharedArray(T, SUPER)
     s_sb = CuStaticSharedArray(T, (6, CLUSTER))
+    s_w0 = CuStaticSharedArray(Int32, 1)
     rx_c = CUDA.Const(rx); ry_c = CUDA.Const(ry); rz_c = CUDA.Const(rz)
     typ_c = SEG_ZLJ ? CUDA.Const(typ) : typ
     has_lj_t_c = SEG_ZLJ ? CUDA.Const(has_lj_t) : has_lj_t
+    anc_c = HAS_ANC ? CUDA.Const(anc) : anc
 
     @inbounds begin
         s_perm[t + Int32(1)] = Int32(0)
@@ -241,10 +256,21 @@ end
         i = Int32(0)
         lj_t = Int32(0)
         xt = zero(T); yt = zero(T); zt = zero(T)
+        ax = zero(T); ay = zero(T); az = zero(T)
         if t < n
             i = Int32(order[sc_first[S] + t + Int32(1)])
             xt = _build_wrap(rx_c[i], Lx); yt = _build_wrap(ry_c[i], Ly); zt = _build_wrap(rz_c[i], Lz)
-            sx[t + Int32(1)] = xt; sy[t + Int32(1)] = yt; sz[t + Int32(1)] = zt
+            ax = xt; ay = yt; az = zt
+            if HAS_ANC
+                a = anc_c[i]
+                if a != i
+                    xa = _build_wrap(rx_c[a], Lx); ya = _build_wrap(ry_c[a], Ly); za = _build_wrap(rz_c[a], Lz)
+                    if isfinite(xa) & isfinite(ya) & isfinite(za)
+                        ax = _anc_wrap(xt, xa, Lx); ay = _anc_wrap(yt, ya, Ly); az = _anc_wrap(zt, za, Lz)
+                    end
+                end
+            end
+            sx[t + Int32(1)] = ax; sy[t + Int32(1)] = ay; sz[t + Int32(1)] = az
             if SEG_ZLJ
                 lj_t = has_lj_t_c[typ_c[i]] != UInt8(0) ? Int32(1) : Int32(0)
             end
@@ -255,7 +281,7 @@ end
             r = Int32(0)
             for u in Int32(0):(n - Int32(1))
                 xu = sx[u + Int32(1)]
-                r += ((xu < xt) | ((xu == xt) & (u < t))) ? Int32(1) : Int32(0)
+                r += ((xu < ax) | ((xu == ax) & (u < t))) ? Int32(1) : Int32(0)
             end
             hx = r >= (n + Int32(1)) >> 1 ? Int32(1) : Int32(0)
             shx[t + Int32(1)] = hx
@@ -267,7 +293,7 @@ end
                 if shx[u + Int32(1)] == hx
                     m += Int32(1)
                     yu = sy[u + Int32(1)]
-                    r += ((yu < yt) | ((yu == yt) & (u < t))) ? Int32(1) : Int32(0)
+                    r += ((yu < ay) | ((yu == ay) & (u < t))) ? Int32(1) : Int32(0)
                 end
             end
             hy = r >= (m + Int32(1)) >> 1 ? Int32(1) : Int32(0)
@@ -281,7 +307,7 @@ end
                 if (shx[u + Int32(1)] == hx) & (shy[u + Int32(1)] == hy)
                     m += Int32(1)
                     zu = sz[u + Int32(1)]
-                    r += ((zu < zt) | ((zu == zt) & (u < t))) ? Int32(1) : Int32(0)
+                    r += ((zu < az) | ((zu == az) & (u < t))) ? Int32(1) : Int32(0)
                 end
             end
             m0 = (m + Int32(1)) >> 1
@@ -306,7 +332,7 @@ end
                     if (ou >> Int32(1)) == coct
                         lju = ou & Int32(1)
                         zu = sz[u + Int32(1)]
-                        before = (lju > lj_t) | ((lju == lj_t) & ((zu < zt) | ((zu == zt) & (u < t))))
+                        before = (lju > lj_t) | ((lju == lj_t) & ((zu < az) | ((zu == az) & (u < t))))
                         pos += before ? Int32(1) : Int32(0)
                     end
                 end
@@ -323,6 +349,13 @@ end
         perm[s] = pi
         occ[s] = pi != Int32(0) ? Int32(1) : Int32(0)
         xs[s] = x; ys[s] = y; zs[s] = z
+        lrank = Int32(0)
+        if out_order !== nothing
+            lane_o = t & Int32(31)
+            bal_o = vote_ballot_sync(0xffffffff, pi != Int32(0))
+            lrank = Int32(count_ones(bal_o & ((UInt32(1) << lane_o) - UInt32(1))))
+            t == Int32(0) && (s_w0[1] = Int32(count_ones(bal_o)))
+        end
 
         live = (pi != Int32(0)) & !isnan(x) & !isnan(y) & !isnan(z)
         lx = live ? x : T(Inf); ux = live ? x : T(-Inf)
@@ -370,6 +403,9 @@ end
             end
         end
         sync_threads()
+        if out_order !== nothing && pi != Int32(0)
+            out_order[sc_first[S] + (t >= Int32(32) ? s_w0[1] : Int32(0)) + lrank + Int32(1)] = pi
+        end
         if t == Int32(0)
             slx = s_sb[1, 1]; sux = s_sb[2, 1]
             sly = s_sb[3, 1]; suy = s_sb[4, 1]
@@ -405,9 +441,9 @@ function _cluster_assign_pack_bbox_kernel!(perm, slot_of, occ, xs, ys, zs,
                                     bcx, bcy, bcz, bhx, bhy, bhz,
                                     bcx_f, bcy_f, bcz_f,
                                     sbcx, sbcy, sbcz, sbhx, sbhy, sbhz,
-                                    bb_lo, bb_hi,
+                                    bb_lo, bb_hi, nothing,
                                     order, sc_first, sc_n, counts, rx, ry, rz,
-                                    perm, perm, box, vpack, Val(false))
+                                    perm, perm, perm, box, vpack, Val(false), Val(false))
     return
 end
 
@@ -425,9 +461,30 @@ function _cluster_assign_pack_bbox_kernel!(perm, slot_of, occ, xs, ys, zs,
                                     bcx, bcy, bcz, bhx, bhy, bhz,
                                     bcx_f, bcy_f, bcz_f,
                                     sbcx, sbcy, sbcz, sbhx, sbhy, sbhz,
-                                    bb_lo, bb_hi,
+                                    bb_lo, bb_hi, nothing,
                                     order, sc_first, sc_n, counts, rx, ry, rz,
-                                    typ, has_lj_t, box, vpack, vseg)
+                                    typ, has_lj_t, perm, box, vpack, vseg, Val(false))
+    return
+end
+
+function _cluster_assign_pack_bbox_order_kernel!(perm, slot_of, occ, xs, ys, zs,
+                                                 bcx, bcy, bcz, bhx, bhy, bhz,
+                                                 bcx_f, bcy_f, bcz_f,
+                                                 sbcx, sbcy, sbcz, sbhx, sbhy, sbhz,
+                                                 bb_lo, bb_hi, out_order,
+                                                 order, sc_first, sc_n, counts, rx, ry, rz,
+                                                 typ, has_lj_t, anc,
+                                                 box::Union{NTuple{3,T},AbstractVector{T}},
+                                                 vpack::Val{PACKED},
+                                                 vseg::Val{SEG_ZLJ},
+                                                 vanc::Val{HAS_ANC}) where {T,PACKED,SEG_ZLJ,HAS_ANC}
+    _cluster_assign_pack_bbox_body!(perm, slot_of, occ, xs, ys, zs,
+                                    bcx, bcy, bcz, bhx, bhy, bhz,
+                                    bcx_f, bcy_f, bcz_f,
+                                    sbcx, sbcy, sbcz, sbhx, sbhy, sbhz,
+                                    bb_lo, bb_hi, out_order,
+                                    order, sc_first, sc_n, counts, rx, ry, rz,
+                                    typ, has_lj_t, anc, box, vpack, vseg, vanc)
     return
 end
 
@@ -448,7 +505,13 @@ function _build_bin_and_cols!(L::ClusterPairList{T}, rx, ry, rz) where {T}
     th, bl = _launch1(N)
     tb, bb = _launch1(L.nbin)
     @cuda threads=tb blocks=bb _zero_bcnt_and_err_kernel!(L.bcnt, c)
-    @cuda threads=th blocks=bl _column_key_hist_kernel!(L.bin, L.bcnt, c, rx, ry, rz, g, L.ncx, L.ncy, L.nzb)
+    if length(L.anchor) == N
+        @cuda threads=th blocks=bl _column_key_hist_kernel!(L.bin, L.bcnt, c, rx, ry, rz, L.anchor,
+                                                            g, L.ncx, L.ncy, L.nzb, Val(true))
+    else
+        @cuda threads=th blocks=bl _column_key_hist_kernel!(L.bin, L.bcnt, c, rx, ry, rz, L.bin,
+                                                            g, L.ncx, L.ncy, L.nzb, Val(false))
+    end
     incl = scan!(L.scan_bin, L.bcnt)
     @cuda threads=tb blocks=bb _exclusive_kernel!(L.cursor, incl, L.bcnt)
     @cuda threads=th blocks=bl _bin_scatter_fast_kernel!(L.border, L.cursor, L.bin)

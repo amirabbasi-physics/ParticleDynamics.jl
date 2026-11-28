@@ -36,71 +36,6 @@ end
 @inline poly_eval(c::CoulombPolynomial{T,NE,NF,true}, p::NTuple, x::T, ::Val{false}) where {T,NE,NF} = horner(p, x)
 @inline poly_eval(c::CoulombPolynomial{T,NE,NF,false}, p::NTuple, x::T, ::Val{F}) where {T,NE,NF,F} = ES.clenshaw(p, x)
 
-# Chebyshev series in x → monomial coefficients in x.
-function _chebyshev_to_monomial(c::AbstractVector{<:Real})
-    n = length(c)
-    t0 = zeros(n); t0[1] = 1.0
-    m = c[1] .* t0
-    n == 1 && return m
-    t1 = zeros(n); t1[2] = 1.0
-    m .+= c[2] .* t1
-    for k in 3:n
-        t2 = zeros(n)
-        t2[2:end] .= 2.0 .* t1[1:(end - 1)]
-        t2 .-= t0
-        m .+= c[k] .* t2
-        t0, t1 = t1, t2
-    end
-    return m
-end
-
-# Infer splitting tolerance from the radial split so Float32 force polynomials
-# stay >= 500x finer than the splitting error without unnecessary Horner terms.
-_split_tolerance(sp::ES.GaussianSplit, ::Any, rc::Float64) = ES._host_erfc(sp.alpha * rc)
-_split_tolerance(::ES.ProlateSplit, src::ES.ProlateCorrection, ::Float64) =
-    abs(src.pf(1.0)) / ES.prolate_l2_norm(src.pf)
-_split_tolerance(::ES.C2ProlateSplit, src::ES.ProlateCorrection, ::Float64) =
-    ES.generalized_prolate_sidelobe(src.pf)[1] / 0.30
-function _dispersion_split_tolerance(sp::ES.GaussianDispersionSplit, rc::Float64)
-    z = (sp.beta * rc)^2
-    return exp(-z) * (1.0 + z + 0.5 * z * z)
-end
-_split_tolerance(::ES.AbstractSplit, ::Any, ::Float64) = 5e-5
-_dispersion_split_tolerance(sp::ES.C2ProlateDispersionSplit, ::Float64) =
-    ES.generalized_prolate_sidelobe(sp.pf)[1] / 0.30
-_dispersion_split_tolerance(::ES.AbstractDispersionSplit, ::Float64) = 5e-5
-
-@inline _float32_poly_tol(split_tol::Float64) = clamp(split_tol / 500.0, 1e-7, 1e-6)
-
-# Minimum-degree monomial fit on [-1, 1] achieving relative error <= tol in both
-# Float64 Chebyshev evaluation and Float32 Horner evaluation (falls back to
-# `nothing` when degree > max_degree).
-function _fit_float32_monomial(f, tol::Float64; max_degree::Int=19)
-    check = [cos(pi * (k + 0.25) / 1024) for k in 0:1023]
-    fcheck = f.(check)
-    scale = max(maximum(abs, fcheck), floatmin(Float64))
-    thresh64 = tol * scale
-    thresh32 = max(tol, 3e-7) * scale
-    for deg in 2:max_degree
-        c = ES.chebyshev_fit(f, deg)
-        err64 = 0.0
-        @inbounds for i in eachindex(check)
-            e = abs(ES.chebyshev_eval(c, check[i]) - fcheck[i])
-            e > err64 && (err64 = e)
-        end
-        err64 <= thresh64 || continue
-        m = _chebyshev_to_monomial(c)
-        mt = Tuple(Float32.(m))
-        err32 = 0.0
-        @inbounds for i in eachindex(check)
-            e = abs(Float64(horner(mt, Float32(check[i]))) - fcheck[i])
-            e > err32 && (err32 = e)
-        end
-        err32 <= thresh32 && return m
-    end
-    return nothing
-end
-
 """
     coulomb_polynomial(split, C; T=Float32, cutoff=nothing, eshift=0, tol=nothing, energy_tol=nothing)
 
@@ -127,22 +62,33 @@ function coulomb_polynomial(split::ES.AbstractSplit, C::Real; T::Type=Float32, c
     etol = energy_tol === nothing ? (T === Float64 ? f64tol : 1e-8) : Float64(energy_tol)
     fe(x) = -ES.long_range_correction(src, s_of(x))[1]
     ff(x) = ES.long_range_correction(src, s_of(x))[2]
-    if T === Float32
+    cp = if T === Float32
         me = _fit_float32_monomial(fe, etol)
         mf = _fit_float32_monomial(ff, ftol)
         if me !== nothing && mf !== nothing
-            return CoulombPolynomial{Float32,length(me),length(mf),true}(
+            CoulombPolynomial{Float32,length(me),length(mf),true}(
                 Float32(C), Float32(rc2), Float32(2 / rc2), Float32(eshift), true,
                 Tuple(Float32.(me)), Tuple(Float32.(mf)))
+        else
+            nothing
         end
+    else
+        nothing
     end
-    ce = ES.chebyshev_fit_adaptive(fe; tol=etol)
-    cf = ES.chebyshev_fit_adaptive(ff; tol=ftol)
-    mono = T === Float32 && max(length(ce), length(cf)) <= 20
-    pe = mono ? _chebyshev_to_monomial(ce) : ce
-    pf = mono ? _chebyshev_to_monomial(cf) : cf
-    return CoulombPolynomial{T,length(pe),length(pf),mono}(T(C), T(rc2), T(2 / rc2), T(eshift), true,
-                                                           Tuple(T.(pe)), Tuple(T.(pf)))
+    if cp === nothing
+        ce = ES.chebyshev_fit_adaptive(fe; tol=etol)
+        cf = ES.chebyshev_fit_adaptive(ff; tol=ftol)
+        mono = T === Float32 && max(length(ce), length(cf)) <= 20
+        pe = mono ? _chebyshev_to_monomial(ce) : ce
+        pf = mono ? _chebyshev_to_monomial(cf) : cf
+        cp = CoulombPolynomial{T,length(pe),length(pf),mono}(T(C), T(rc2), T(2 / rc2), T(eshift), true,
+                                                             Tuple(T.(pe)), Tuple(T.(pf)))
+    end
+    if T === Float32 && length(cp.pf) >= CUBIC_TABLE_MIN_COEFFS
+        tbl = fit_piecewise_cubic_f32(s -> ES.long_range_correction(src, s)[2], rc2, min(ftol, 2e-7))
+        tbl !== nothing && _register_cubic_cache!(_COUL_CUBIC_CACHE, cp, tbl)
+    end
+    return cp
 end
 
 """
@@ -247,24 +193,37 @@ function dispersion_polynomial(split::ES.AbstractDispersionSplit; T::Type=Float3
     inv_dw = 1.0 / max(rc - rsw, 1e-12 * max(rc, floatmin(Float64)))
     s_of(x) = (x + 1.0) * rc2 / 2
     fe(x) = ES.dispersion_long_range_correction(split, s_of(x))[1]
-    ff(x) = ES.dispersion_long_range_correction(split, s_of(x))[2]
-    if T === Float32
+    ff(x) = _exact_disp_pf(split, s_of(x))
+    dp = if T === Float32
         me = _fit_float32_monomial(fe, etol)
         mf = _fit_float32_monomial(ff, ftol)
         if me !== nothing && mf !== nothing
-            return DispersionPolynomial{Float32,length(me),length(mf),true}(
+            DispersionPolynomial{Float32,length(me),length(mf),true}(
                 Float32(rc2), Float32(2 / rc2), Float32(rsw), Float32(inv_dw), true,
                 Tuple(Float32.(me)), Tuple(Float32.(mf)))
+        else
+            nothing
         end
+    else
+        nothing
     end
-    ce = ES.chebyshev_fit_adaptive(fe; tol=etol)
-    cf = ES.chebyshev_fit_adaptive(ff; tol=ftol)
-    mono = T === Float32 && max(length(ce), length(cf)) <= 20
-    pe = mono ? _chebyshev_to_monomial(ce) : ce
-    pf = mono ? _chebyshev_to_monomial(cf) : cf
-    return DispersionPolynomial{T,length(pe),length(pf),mono}(T(rc2), T(2 / rc2), T(rsw), T(inv_dw), true,
-                                                              Tuple(T.(pe)), Tuple(T.(pf)))
+    if dp === nothing
+        ce = ES.chebyshev_fit_adaptive(fe; tol=etol)
+        cf = ES.chebyshev_fit_adaptive(ff; tol=ftol)
+        mono = T === Float32 && max(length(ce), length(cf)) <= 20
+        pe = mono ? _chebyshev_to_monomial(ce) : ce
+        pf = mono ? _chebyshev_to_monomial(cf) : cf
+        dp = DispersionPolynomial{T,length(pe),length(pf),mono}(T(rc2), T(2 / rc2), T(rsw), T(inv_dw), true,
+                                                                Tuple(T.(pe)), Tuple(T.(pf)))
+    end
+    if T === Float32 && length(dp.pf) >= CUBIC_TABLE_MIN_COEFFS
+        tbl = fit_piecewise_cubic_f32(s -> _exact_disp_pf(split, s), rc2, min(ftol, 2e-7))
+        tbl !== nothing && _register_cubic_cache!(_DISP_CUBIC_CACHE, dp, tbl)
+    end
+    return dp
 end
+
+include("PairTableF32.jl")
 
 # C² short-range LJ switch for ClusterPairs (`MODE`: 0 = unmodified, 1 = :force_switch, 2 = :potential_switch)
 struct LJClusterSwitch{T,MODE}
@@ -314,6 +273,8 @@ const LJ_LB_SHARED = 5
 const LJ_UNIFORM = 6
 const MAX_SHARED_TABLE = 256
 const MAX_SHARED_TABLE_ACT = 1024
+const SMALL_SMEM_NACT = 8
+const SMALL_SMEM_CAP = 64
 const MAX_LB_TYPES = 256
 
 """
@@ -455,13 +416,18 @@ end
     return f, e
 end
 
+@inline _disp_x6(disp::DispersionPolynomial{T}, r2::T, x_c::T, ::Val{SHARE_X}) where {T,SHARE_X} =
+    SHARE_X ? x_c : muladd(r2, disp.sx, -one(T))
+@inline _disp_pf_eval(disp::DispersionPolynomial{T}, ::T, x6::T, vf::Val{F}) where {T,F} =
+    poly_eval(disp, disp.pf, x6, vf)
+
 # LJ/dispersion-only force (and optional scalar energy) for non-excluded active LJ pairs,
 # sharing `rinv`, `rinv2`, and (when `SAME_RC && COUL`) `x_c` already computed for Coulomb.
 @inline function pair_force_lj_plain(r2::T, rinv::T, rinv2::T, x_c::T, c6::T, c12::T, lrc2::T, esh::T,
-                                     ::Val{LJK}, ::Val{COUL}, disp::DispersionPolynomial{T}, ::Val{DISP},
+                                     ::Val{LJK}, ::Val{COUL}, disp::DPL, ::Val{DISP},
                                      c6m::T, ljsw::LJClusterSwitch{T,VDWMOD},
                                      ::Val{PREFOLD_LJ6}, ::Val{PREFOLD_LJ12},
-                                     ::Val{SAME_RC}, ::Val{E}) where {T,LJK,COUL,DISP,VDWMOD,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC,E}
+                                     ::Val{SAME_RC}, ::Val{E}) where {T,DPL,LJK,COUL,DISP,VDWMOD,PREFOLD_LJ6,PREFOLD_LJ12,SAME_RC,E}
     r2 > zero(T) || return zero(T), zero(T)
     f = zero(T)
     en = zero(T)
@@ -471,14 +437,14 @@ end
         if (in_lj | in_d) && ((c6m != zero(T)) | (c12 != zero(T)) | (c6 != zero(T)))
             ir6 = rinv2 * rinv2 * rinv2
             ir8 = ir6 * rinv2
-            x6 = (SAME_RC && COUL) ? x_c : muladd(r2, disp.sx, -one(T))
+            x6 = _disp_x6(disp, r2, x_c, Val(SAME_RC && COUL))
             if in_lj
                 f12 = PREFOLD_LJ12 ? (c12 * ir6 * ir8) : (T(12) * c12 * ir6 * ir8)
                 f += f12
                 E && (en += c12 * ir6 * ir6 - esh)
             end
             if in_d
-                pf6 = poly_eval(disp, disp.pf, x6, Val(!E))
+                pf6 = _disp_pf_eval(disp, r2, x6, Val(!E))
                 f = muladd(-c6m, muladd(T(6), ir8, -pf6), f)
                 if E
                     pe6 = poly_eval(disp, disp.pe, x6, Val(false))

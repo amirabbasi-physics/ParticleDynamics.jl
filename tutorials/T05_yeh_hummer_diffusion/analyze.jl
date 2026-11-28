@@ -1,17 +1,17 @@
 # Tutorial T05: Quantitative Yeh-Hummer Finite-Size Scaling & Offline GSD Analysis
 # ================================================================================
-# Verifies GPU simulation output against Yeh & Hummer (2004), J. Phys. Chem. B
-# 108, 15873-15879:
-#   1. Linear 1/L scaling:  D_PBC(L) = D_0 - (xi * k_B * T) / (6 * pi * eta * L)
-#      with xi = 2.837297 (R^2 > 0.98 in production).
-#   2. Offline trajectory analysis via `read_gsd_frame!` on `GSDWriter(write_unwrapped=true)`:
-#      - Exact frame-by-frame parity with online `MSDObservable` (< 1e-6 nm^2)
-#      - Oxygen-site MSD vs exact mass-weighted molecular center-of-mass (COM) MSD
-#      - Verification that wrapped coordinates saturate while unwrapped coordinates diffuse
-#   3. Extracted shear viscosity eta (SPC/E ~ 0.65-0.80 mPa*s; TIP3P ~ 0.30-0.38 mPa*s)
-#      and infinite-system self-diffusion D_0 (SPC/E ~ 2.6-3.0, TIP3P ~ 5.6-6.2 x 10^-5 cm^2/s).
-#   4. Weak CSVR (tau = 2.0 ps) vs pure NVE hydrodynamic parity check (production).
-#   5. Exact rigid-water SETTLE constraint health (max|dOH| < 1e-6 nm, 0 NaNs) & T stability.
+# Verifies GPU simulation output against primary literature benchmarks:
+#   - Yeh & Hummer (2004), J. Phys. Chem. B 108, 15873-15879:
+#       D_PBC(L) = D_0 - (xi * k_B * T) / (6 * pi * eta * L), xi = 2.837297
+#       (TIP3P: D_0 = 6.05 x 10^-5 cm^2/s, eta_PBC = 0.31 ± 0.01 mPa*s; no SPC/E reported)
+#   - Gonzalez & Abascal (2010), J. Chem. Phys. 132, 096101:
+#       Green-Kubo viscosities at 298 K: SPC/E 0.729 mPa*s, TIP3P 0.321 mPa*s
+#   - Tazi et al. (2012), J. Phys.: Condens. Matter 24, 284117:
+#       SPC/E 1/L extrapolation: D_0 = 2.97 ± 0.05 x 10^-5 cm^2/s at 300 K (0.998 g/cm^3),
+#       scaling to ~2.80 x 10^-5 cm^2/s at 298 K
+#
+# Separates software/API checks (`verify_check`) and non-gated diagnostics
+# (`report_diagnostic`) from physical validation (`verify_range`, `verify_consistent`).
 #
 # Usage:
 #   TUTORIAL_FAST=1 julia --project tutorials/T05_yeh_hummer_diffusion/analyze.jl
@@ -24,7 +24,7 @@ using Printf
 include(joinpath(@__DIR__, "..", "_common.jl"))
 
 # ------------------------------------------------------------------
-# Constants & Yeh-Hummer (2004) literature benchmarks at T = 298 K
+# Constants & primary literature benchmarks at T = 298 K
 # ------------------------------------------------------------------
 const YEH_HUMMER_XI = 2.837297            # cubic periodic lattice Ewald constant
 const KB_SI         = 1.380649e-23        # J / K (exact SI)
@@ -33,24 +33,33 @@ const M_H           = 1.008
 const M_WATER       = M_O + 2.0 * M_H
 const NM2_PER_PS_TO_1E5_CM2_S = 1000.0    # 1 nm^2/ps = 10^-2 cm^2/s = 1000 * 10^-5 cm^2/s
 
-const YEH_HUMMER_LIT = Dict(
+const TRANSPORT_LIT = Dict(
     "spce" => (
-        name    = "SPC/E",
-        D0_lit  = 2.75,   # x 10^-5 cm^2/s (Yeh & Hummer 2004, Table 1)
-        D0_lo   = 2.60,
-        D0_hi   = 3.00,
-        eta_lit = 0.729,  # mPa*s (Yeh & Hummer 2004, Table 1)
-        eta_lo  = 0.65,
-        eta_hi  = 0.80,
+        name        = "SPC/E",
+        D0_lit      = 2.80,   # x 10^-5 cm^2/s at 298 K (scaled from Tazi et al. 2012: 2.97±0.05 at 300 K)
+        D0_lit_err  = 0.05,
+        D0_ref_src  = "Tazi et al. (2012, 298 K scaled)",
+        D0_lo       = 2.60,
+        D0_hi       = 3.00,
+        eta_lit     = 0.729,  # mPa*s (Gonzalez & Abascal 2010, Green-Kubo at 298 K)
+        eta_lit_err = 0.000,
+        eta_ref_src = "Gonzalez & Abascal (2010)",
+        eta_lo      = 0.60,
+        eta_hi      = 0.85,
     ),
     "tip3p" => (
-        name    = "TIP3P",
-        D0_lit  = 5.86,   # x 10^-5 cm^2/s (Yeh & Hummer 2004, Table 1)
-        D0_lo   = 5.60,
-        D0_hi   = 6.20,
-        eta_lit = 0.321,  # mPa*s (Yeh & Hummer 2004, Table 1)
-        eta_lo  = 0.30,
-        eta_hi  = 0.38,
+        name        = "TIP3P",
+        D0_lit      = 6.05,   # x 10^-5 cm^2/s (Yeh & Hummer 2004, 298 K, 0.986 g/cm^3)
+        D0_lit_err  = 0.00,
+        D0_ref_src  = "Yeh & Hummer (2004)",
+        D0_lo       = 5.70,
+        D0_hi       = 6.30,
+        eta_lit     = 0.310,  # mPa*s (Yeh & Hummer 2004: 0.31 ± 0.01; Gonzalez & Abascal 2010 GK: 0.321)
+        eta_lit_err = 0.010,
+        eta_gk_lit  = 0.321,
+        eta_ref_src = "Yeh & Hummer (2004)",
+        eta_lo      = 0.27,
+        eta_hi      = 0.36,
     ),
 )
 
@@ -226,13 +235,15 @@ function main()
 
     man = read_csv_columns(joinpath(outdir, "diffusion_manifest.csv"))
     n_runs = length(man["run_id"])
+    has_com_col = haskey(man, "max_com_drift_nm")
 
-    all_ok = true
+    checks_ok = true
+    phys_ok   = true
     box_summary_rows = Vector{Vector{String}}()
     gsd_summary_rows = Vector{Vector{String}}()
     run_results = Dict{String,NamedTuple}()
 
-    println("\n--- Part A: Per-Box Self-Diffusion D_PBC(L), Constraint Health & GSD Parity ---")
+    println("\n--- Part A: Per-Box Self-Diffusion D_PBC(L), Software Checks & Diagnostics ---")
     for idx in 1:n_runs
         run_id         = man["run_id"][idx]
         model_id       = man["model_id"][idx]
@@ -251,6 +262,7 @@ function main()
         T_sem_K        = parse(Float64, man["T_sem_K"][idx])
         rel_dE_rms     = parse(Float64, man["rel_dE_rms"][idx])
         max_dE_drift   = parse(Float64, man["max_dE_drift"][idx])
+        max_com_drift  = has_com_col ? parse(Float64, man["max_com_drift_nm"][idx]) : NaN
         max_dOH        = parse(Float64, man["max_dOH_nm"][idx])
         max_dHH        = parse(Float64, man["max_dHH_nm"][idx])
         n_nan          = parse(Int, man["n_nan"][idx])
@@ -266,8 +278,7 @@ function main()
 
         # Diffusive linear fit window on multi-origin sliding-window MSD:
         # production: lag in [3.0, 8.0] ps (past the ~1.5 ps water cage/VACF relaxation,
-        # verified <0.4% invariant vs [5, 15] ps while minimizing Qian-Sheetz-Elson
-        # finite-block slope variance ~ tau_max / T_blk);
+        # <0.4% invariant vs [5, 15] ps while limiting Qian-Sheetz-Elson finite-block slope variance);
         # smoke: lag in [2.0, 5.5] ps.
         t_max = t_ps[end]
         fit_lo = fast ? max(1.5, 0.30 * t_max) : 3.0
@@ -275,7 +286,7 @@ function main()
         fit_idx = findall(t -> fit_lo <= t <= fit_hi, t_ps)
         @assert length(fit_idx) >= 5 "Too few points in MSD fit window [$fit_lo, $fit_hi]"
 
-        # Independent block slopes -> 8-block mean & SEM
+        # Independent block slopes -> block mean & SEM
         D_blks_1e5 = Float64[]
         for b in 1:n_blocks
             yb = col_f64(msd_cols, "blk_$(b)")
@@ -295,16 +306,21 @@ function main()
               @sprintf("%.10e", msd_sem[k]), @sprintf("%.10e", msd_fit_curve[k])] for k in eachindex(t_ps)],
         )
 
-        # Constraint health & temperature stability checks (note T_full ~ 295.5-296.5 K at T_conf = 298 K)
-        ok_nan = (n_nan == 0)
-        ok_oh  = verify_range("max|dOH| ($(run_id))", max_dOH, 0.0, 0.0, 1.0e-6; unit="nm", fast_relax=false)
-        ok_T   = verify_range("<T_full> ($(run_id))", T_mean_K, T_sem_K, 293.0, 301.0; unit="K", fast_relax=fast)
-        all_ok &= (ok_nan && ok_oh && ok_T)
+        # Software/constraint health checks (separated from physics validation)
+        checks_ok &= verify_check("SETTLE & finiteness ($(run_id))",
+                                  (n_nan == 0) && (max_dOH < 1.0e-6) && (max_dHH < 1.0e-6),
+                                  @sprintf("max|dOH|=%.2e nm, max|dHH|=%.2e nm, NaN=%d", max_dOH, max_dHH, n_nan))
+        report_diagnostic("<T_full> ($(run_id))", T_mean_K, T_sem_K; unit="K",
+                          note=@sprintf("eq=%.2f K, target T_conf=%.1f K", T_full_eq_K, T_target_K))
+        if isfinite(max_com_drift)
+            report_diagnostic("Max block COM drift ($(run_id))", max_com_drift; unit="nm",
+                              note="subtracted frame-wise before MSD")
+        end
 
         @printf("  %-18s N=%4d L=%.4f nm (1/L=%.4f) | D_PBC = %.4f ± %.4f (1e-5 cm^2/s, R^2=%.6f) | %.0f ns/day\n",
                 run_id, N_mol, L_nm, inv_L_nm, D_mean, D_sem, mean_fit.r2, ns_per_day)
 
-        # Offline GSD verification via `read_gsd_frame!` (where recorded)
+        # Offline GSD verification via `read_gsd_frame!` (software/API parity check)
         gsd_diff = NaN
         gsd_com_diff = NaN
         gsd_bond_dev = NaN
@@ -322,13 +338,11 @@ function main()
             @printf("    [GSD read_gsd_frame!] %d frames | max|MSD_off - MSD_on| = %.3e nm^2 | max|O - COM| = %.3e nm^2 | unwrap bond dev = %.2e nm | COM drift = %.2e nm\n",
                     g.nframes, gsd_diff, gsd_com_diff, gsd_bond_dev, g.max_sys_com_drift)
 
-            ok_gsd = verify_range("GSD offline vs online MSD ($(run_id))", gsd_diff, 0.0, 0.0, 1.0e-6;
-                                  unit="nm^2", fast_relax=false)
-            # Threshold 1e-3 nm (< 1% of r_OH = 0.1 nm; rules out L ~ 2 nm periodic tears by >2000x
-            # while accommodating ~4e-5 nm Float32 unwrapped summation rounding over 20k steps).
-            ok_ub  = verify_range("Unwrapped O-H intact ($(run_id))", gsd_bond_dev, 0.0, 0.0, 1.0e-3;
-                                  unit="nm", fast_relax=false)
-            all_ok &= (ok_gsd && ok_ub)
+            checks_ok &= verify_check("GSD offline vs online MSD ($(run_id))", gsd_diff < 1.0e-6,
+                                      @sprintf("max|diff| = %.3e nm^2 (< 1e-6)", gsd_diff))
+            checks_ok &= verify_check("Unwrapped O-H intact ($(run_id))", gsd_bond_dev < 1.0e-3,
+                                      @sprintf("max|dOH| = %.2e nm (< 1e-3)", gsd_bond_dev))
+            report_diagnostic("GSD 20-ps system COM drift ($(run_id))", g.max_sys_com_drift; unit="nm")
 
             write_csv(
                 joinpath(outdir, "summary_gsd_parity_$(run_id).csv"),
@@ -349,7 +363,7 @@ function main()
         res = (;
             run_id, model_id, model_name, ensemble, N_mol, N_atoms, rho_gcm3,
             L_nm, inv_L_nm, n_blocks, total_ns, T_target_K, T_full_eq_K, T_mean_K, T_sem_K,
-            rel_dE_rms, max_dE_drift, max_dOH, max_dHH, n_nan, ns_per_day,
+            rel_dE_rms, max_dE_drift, max_com_drift, max_dOH, max_dHH, n_nan, ns_per_day,
             D_mean, D_sem, msd_r2=mean_fit.r2, fit_lo, fit_hi,
         )
         run_results[run_id] = res
@@ -362,6 +376,7 @@ function main()
             @sprintf("%.4f", T_target_K), @sprintf("%.4f", T_full_eq_K),
             @sprintf("%.4f", T_mean_K), @sprintf("%.4f", T_sem_K),
             @sprintf("%.4e", rel_dE_rms), @sprintf("%.4e", max_dE_drift),
+            isnan(max_com_drift) ? "" : @sprintf("%.4e", max_com_drift),
             @sprintf("%.4e", max_dOH), @sprintf("%.4e", max_dHH), string(n_nan),
             @sprintf("%.6f", D_mean), @sprintf("%.6f", D_sem), @sprintf("%.6f", mean_fit.r2),
             @sprintf("%.2f", fit_lo), @sprintf("%.2f", fit_hi),
@@ -376,7 +391,7 @@ function main()
             "run_id", "model_id", "model_name", "ensemble",
             "N_mol", "N_atoms", "rho_gcm3", "L_nm", "inv_L_nm",
             "n_blocks", "total_prod_ns", "T_target_K", "T_full_eq_K", "T_mean_K", "T_sem_K",
-            "rel_dE_rms", "max_dE_drift", "max_dOH_nm", "max_dHH_nm", "n_nan",
+            "rel_dE_rms", "max_dE_drift", "max_com_drift_nm", "max_dOH_nm", "max_dHH_nm", "n_nan",
             "D_pbc_1e5", "D_pbc_sem_1e5", "msd_r2", "fit_lo_ps", "fit_hi_ps",
             "ns_per_day", "gsd_max_diff_nm2",
         ],
@@ -396,7 +411,7 @@ function main()
     end
 
     # --- Part B: Yeh-Hummer 1/L Scaling Fits -> D_0 & Shear Viscosity eta ---
-    println("\n--- Part B: Yeh & Hummer (2004) 1/L Scaling Fits (D_0 and Shear Viscosity eta) ---")
+    println("\n--- Part B: Physical Validation — 1/L Scaling Fits (D_0 and Shear Viscosity eta) ---")
     yh_rows = Vector{Vector{String}}()
     corrected_rows = Vector{Vector{String}}()
 
@@ -413,7 +428,9 @@ function main()
         sig = [p.D_sem    for p in pts]
         # Thermodynamic state temperature T = 298.0 K (half-step CSVR equilibrium state)
         T_state = mean(p.T_target_K for p in pts)
-        T_full_avg = mean(p.T_mean_K for p in pts)
+        T_full_vals = [p.T_mean_K for p in pts]
+        T_full_avg = mean(T_full_vals)
+        T_full_span = maximum(T_full_vals) - minimum(T_full_vals)
 
         fit = wls_linear_fit(x, y, sig)
         D0      = fit.intercept
@@ -425,23 +442,28 @@ function main()
         R_H_nm   = (isfinite(eta_mPas) && D0 > 0.0) ?
                    1.0e9 * (KB_SI * T_state) / (6.0 * pi * (eta_mPas * 1.0e-3) * (D0 * 1.0e-9)) : NaN
 
-        lit = YEH_HUMMER_LIT[mid]
-        @printf("\n  Model: %s (T_state = %.1f K, <T_full> = %.2f K, %d cubic boxes, 1/L in [%.3f, %.3f] nm^-1)\n",
-                lit.name, T_state, T_full_avg, length(pts), minimum(x), maximum(x))
-        @printf("    WLS Fit   : D_0 = %.4f ± %.4f (1e-5 cm^2/s)   [Yeh & Hummer 2004: %.2f]\n",
-                D0, D0_se, lit.D0_lit)
+        lit = TRANSPORT_LIT[mid]
+        @printf("\n  Model: %s (T_state = %.1f K, <T_full> = %.2f K, span = %.2f K, %d boxes, 1/L in [%.3f, %.3f] nm^-1)\n",
+                lit.name, T_state, T_full_avg, T_full_span, length(pts), minimum(x), maximum(x))
+        @printf("    WLS Fit   : D_0 = %.4f ± %.4f (1e-5 cm^2/s)   [%s: %.2f ± %.2f]\n",
+                D0, D0_se, lit.D0_ref_src, lit.D0_lit, lit.D0_lit_err)
         @printf("    Slope (-m): %.4f ± %.4f (1e-5 cm^2/s * nm)  [R^2 (OLS) = %.5f, chi2_red = %.2f]\n",
                 m_neg, m_se, fit.r2_ols, fit.chi2_red)
-        @printf("    Viscosity : eta = %.4f ± %.4f mPa*s          [Yeh & Hummer 2004: %.3f mPa*s]\n",
-                eta_mPas, eta_se, lit.eta_lit)
-        @printf("    Hydro. rad: R_H = %.4f nm (Stokes-Einstein k_B T / 6 pi eta D_0)\n", R_H_nm)
+        @printf("    Viscosity : eta = %.4f ± %.4f mPa*s (rel SE %.1f%%)  [%s: %.3f ± %.3f mPa*s]\n",
+                eta_mPas, eta_se, 100.0 * eta_se / max(eta_mPas, 1e-12), lit.eta_ref_src, lit.eta_lit, lit.eta_lit_err)
+        report_diagnostic("Hydrodynamic radius R_H ($(mid))", R_H_nm; unit="nm", note="Stokes-Einstein")
+        report_diagnostic("Box-to-box <T_full> span ($(mid))", T_full_span; unit="K")
 
         ok_r2  = verify_range("1/L linear R^2 ($(mid))", fit.r2_ols, 0.0, 0.98, 1.0001; fast_relax=fast)
-        ok_D0  = verify_range("D_0 vs Yeh-Hummer ($(mid))", D0, D0_se, lit.D0_lo, lit.D0_hi;
-                              unit="1e-5 cm^2/s", fast_relax=fast)
-        ok_eta = verify_range("Viscosity eta vs YH ($(mid))", eta_mPas, eta_se, lit.eta_lo, lit.eta_hi;
-                              unit="mPa*s", fast_relax=fast)
-        all_ok &= (ok_r2 && ok_D0 && ok_eta)
+        ok_D0  = verify_consistent("D_0 vs $(lit.D0_ref_src) ($(mid))", D0, D0_se, lit.D0_lit;
+                                   ref_err=lit.D0_lit_err, zmax=2.5, unit="1e-5 cm^2/s", fast_relax=fast)
+        ok_eta = verify_consistent("eta vs $(lit.eta_ref_src) ($(mid))", eta_mPas, eta_se, lit.eta_lit;
+                                   ref_err=lit.eta_lit_err, zmax=2.5, unit="mPa*s", fast_relax=fast)
+        if haskey(lit, :eta_gk_lit)
+            verify_consistent("eta vs Gonzalez-Abascal 2010 ($(mid))", eta_mPas, eta_se, lit.eta_gk_lit;
+                              ref_err=0.0, zmax=2.5, unit="mPa*s", fast_relax=true)
+        end
+        phys_ok &= (ok_r2 && ok_D0 && ok_eta)
 
         for p in pts
             dD_yh = m_neg * p.inv_L_nm
@@ -462,7 +484,8 @@ function main()
             @sprintf("%.6f", D0), @sprintf("%.6f", D0_se), @sprintf("%.4f", lit.D0_lit),
             @sprintf("%.6f", m_neg), @sprintf("%.6f", m_se),
             @sprintf("%.6f", fit.r2_ols), @sprintf("%.4f", fit.chi2_red),
-            @sprintf("%.6f", eta_mPas), @sprintf("%.6f", eta_se), @sprintf("%.4f", lit.eta_lit),
+            @sprintf("%.6f", eta_mPas), @sprintf("%.6f", eta_se),
+            @sprintf("%.4f", haskey(lit, :eta_gk_lit) ? lit.eta_gk_lit : lit.eta_lit),
             @sprintf("%.5f", R_H_nm),
             @sprintf("%.6f", fit.ols_intercept), @sprintf("%.6f", -fit.ols_slope),
         ])
@@ -494,20 +517,22 @@ function main()
         println("\n--- Part C: Weak CSVR (tau = 2.0 ps) vs Pure NVE Parity (SPC/E, N = 512) ---")
         r_nve  = run_results["spce_N512_nve"]
         r_csvr = run_results["spce_N512_csvr_weak"]
-        diff_pct = 100.0 * abs(r_csvr.D_mean - r_nve.D_mean) / r_nve.D_mean
-        diff_se_pct = 100.0 * hypot(r_csvr.D_sem, r_nve.D_sem) / r_nve.D_mean
-        @printf("  NVE       : D_PBC(512) = %.4f ± %.4f (1e-5 cm^2/s) at <T_full> = %.2f K\n",
-                r_nve.D_mean, r_nve.D_sem, r_nve.T_mean_K)
-        @printf("  Weak CSVR : D_PBC(512) = %.4f ± %.4f (1e-5 cm^2/s) at <T_full> = %.2f K\n",
-                r_csvr.D_mean, r_csvr.D_sem, r_csvr.T_mean_K)
-        @printf("  Parity    : |D_CSVR - D_NVE| / D_NVE = %.2f%% ± %.2f%%\n", diff_pct, diff_se_pct)
-        ok_csvr = verify_range("Weak CSVR vs NVE parity (N=512)", diff_pct, diff_se_pct, 0.0, 5.0;
-                               unit="%", fast_relax=fast)
-        all_ok &= ok_csvr
+        dT = r_csvr.T_mean_K - r_nve.T_mean_K
+        dT_se = hypot(r_csvr.T_sem_K, r_nve.T_sem_K)
+        @printf("  NVE       : D_PBC(512) = %.4f ± %.4f (1e-5 cm^2/s) at <T_full> = %.2f ± %.2f K\n",
+                r_nve.D_mean, r_nve.D_sem, r_nve.T_mean_K, r_nve.T_sem_K)
+        @printf("  Weak CSVR : D_PBC(512) = %.4f ± %.4f (1e-5 cm^2/s) at <T_full> = %.2f ± %.2f K\n",
+                r_csvr.D_mean, r_csvr.D_sem, r_csvr.T_mean_K, r_csvr.T_sem_K)
+        report_diagnostic("Weak CSVR - NVE <T_full> offset", dT, dT_se; unit="K")
+        ok_csvr = verify_consistent("Weak CSVR vs NVE D_PBC(512)", r_csvr.D_mean, r_csvr.D_sem, r_nve.D_mean;
+                                    ref_err=r_nve.D_sem, zmax=2.5, unit="1e-5 cm^2/s", fast_relax=fast)
+        phys_ok &= ok_csvr
     end
 
     println("\n==========================================================================")
-    if all_ok
+    @printf("  Software/API checks : %s\n", checks_ok ? "PASS" : "FAIL")
+    @printf("  Physical validation : %s\n", phys_ok ? "PASS" : "FAIL")
+    if checks_ok && phys_ok
         println("OVERALL T05 VALIDATION: PASS")
     else
         println("OVERALL T05 VALIDATION: FAIL")

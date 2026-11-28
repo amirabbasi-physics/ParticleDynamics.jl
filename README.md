@@ -8,24 +8,35 @@
 [![CI](https://github.com/amirabbasi-physics/ParticleDynamics.jl/actions/workflows/ci-cpu.yml/badge.svg)](https://github.com/amirabbasi-physics/ParticleDynamics.jl/actions/workflows/ci-cpu.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-`ParticleDynamics` is a GPU-native Julia package for particle-based simulations with CUDA, including native GPU long-range electrostatics (smooth PME, PPPM and Ewald summation with prolates, with native shared-memory 3D FFTs on compact meshes) and integrations for MACE and Orb machine-learned interatomic potentials. It provides a high-level workflow API for building a particle system, attaching forces and methods, sampling observables, writing outputs, and running simulations without hand-written timestep loops. Every step runs on a device-resident CUDA-graph engine with automatic K-step graph batching across un-sampled intervals (`step_many!` / `run!`).
+`ParticleDynamics` is a GPU-native Julia package for particle-based simulations with CUDA, including native GPU long-range electrostatics (smooth PME, PPPM and Ewald summation with prolates, with native shared-memory 3D FFTs on compact meshes up to 128³), opt-in symplectic reciprocal-space `BAOAB-RESPA`, analytical `verlet_buffer_skin` / `tune_pme_parameters` auto-tuners, and integrations for MACE and Orb machine-learned interatomic potentials. It provides a high-level workflow API for building a particle system, attaching forces and methods, sampling observables, writing outputs, and running simulations without hand-written timestep loops. Every step runs on a device-resident flat CUDA-graph engine with automatic K-step graph batching (`step_many!` / `run!`), molecule-anchored Newton-3 cluster pairs, and out-of-place energy-only NPT-MC.
 
 Beyond pair fluids and bead-spring polymers it covers typed bonded terms
 (bonds, angles, dihedrals, impropers), per-pair 1–4 LJ and Coulomb scaling,
-rigid three-site water (closed-form Miyamoto–Kollman SETTLE/RATTLE), general
-analytical holonomic H-bond constraints (`ConstraintClusters`, 4 fs HMR),
-long-range `1/r⁶` lattice dispersion (`DispersionESP`, `DispersionPME`, fused
-dual-mesh), deterministic `:fixed64` force accumulation, energy minimization
-(FIRE, steepest descent), and device-resident constant pressure (isotropic /
-semiisotropic / z Monte Carlo barostat and non-neutral stochastic cell rescaling).
+rigid three-site water (closed-form Miyamoto–Kollman `:df64` SETTLE/RATTLE), general
+analytical holonomic H-bond constraints (`ConstraintClusters`, 4 fs HMR with
+exact constrained-BAOAB velocity projections and uniform `friction_rate` / `tau`
+Langevin coupling), long-range `1/r⁶` lattice dispersion (`DispersionESP`,
+`DispersionPME`, fused dual-mesh), deterministic `:fixed64` force accumulation,
+energy minimization (FIRE, steepest descent), and device-resident constant
+pressure (isotropic / semiisotropic / z out-of-place Monte Carlo barostat with
+3-axis parallel Euler-tour molecular scaling and non-neutral stochastic cell
+rescaling).
 
-## Version
+## Version & Benchmarks
 
 The current version is **1.0.0**.
-For changes, see the [changelog](CHANGELOG.md),
+For details, see the [changelog](CHANGELOG.md),
 [architecture overview](ARCHITECTURE.md),
+[verification & benchmarking guide](docs/src/developer/testing_and_benchmarking.md),
 [integrator manual](docs/src/manual/integrators.md), and
 [force manual](docs/src/manual/forces.md).
+
+Verified single-GPU throughput on an NVIDIA GeForce RTX 3090 (`Float32`, deterministic `:fixed64` force accumulation, `M=1` zero-MTS unless noted):
+
+- **Truncated-LJ `PME 0.90 nm` biomolecular & `100k`-water (`4 fs` HMR):** Outperforms `OpenMM + NVIDIA cuPotential` on **5 / 5 NPT-MC** benchmarks (`1.04–1.09×` faster: `dhfr` `8,961`, `tyk2` `5,115`, `bace` `3,836`, `apoa1` `2,841`, `water_100k` `3,054 st/s`) and **5 / 5 NPT-CR** (`1.11–1.16×`), wins **NVT** on `dhfr` (`9,916 st/s`, `1.08×`), `apoa1` (`3,012`, `1.05×`), `water_100k` (`3,279`, `1.02×`), and `30k` SPC/E (`9,420`, `1.03×`), and reaches `99.9%` parity on `tyk2` (`5,494`) and `98.4%` on `bace` (`4,078`). With opt-in symplectic `BAOAB-RESPA M=2`, **5 / 5** biomolecular NVT systems beat `OpenMM + cuPotential` (`1.01–1.08×`).
+- **Full lattice dispersion `LJPME 0.70 nm`:** **`1.22–1.30×`** faster than `OpenMM + cuPotential` at `M=1` (`dhfr` `9,772`, `apoa1` `2,819`, `water_100k` `3,233 st/s`) and **`1.37–1.48×`** with `M=2` RESPA (`dhfr` `10,312`, `apoa1` `3,168`, `water_100k` `3,792 st/s`).
+- **General-purpose fluids & electrolytes vs. `GROMACS 2026.2 GPU`:** **`1.83–1.89×`** faster on `30k` rigid SPC/E water (`9,306` CSVR / `9,158` NPT-CR) and `31.8k` `5 M NaCl` (`8,439` CSVR / `8,361` NPT-CR) at `0.90 nm` PME, and **`1.20–2.13×`** faster across pure LJ Argon (`10k`/`100k`).
+- **Force accuracy:** **`#1` (`6 / 6`)** single-frame RMS force error against a converged `128³ Float64` Ewald reference (tighter than both `OpenMM + cuPotential` and `GROMACS 2026.2` on every system).
 
 ## GPU requirement
 
@@ -153,8 +164,10 @@ forces = [
 
 At matched measured force error on an RTX 3090 (64 000 ions, Δ = 1e-5), ESP
 needs a 63³ mesh and 1.6 ms per force call, against 375³ and 12.5 ms for
-PME. `tune_electrostatics` picks the cheapest setting that meets a measured
-accuracy target. See the
+PME. `tune_electrostatics`, `tune_pme_parameters`, and `verlet_buffer_skin`
+select measured or analytical accuracy-meeting settings, and opt-in symplectic
+`BAOAB-RESPA` (`respa_engine_config`, `check_respa_stability`) evaluates the
+reciprocal mesh every `M` steps with automated resonance checks. See the
 [electrostatics manual](docs/src/manual/electrostatics.md) for the
 conventions, accuracy tables, cross-checks against GROMACS and LAMMPS, and
 parameter guidance.
@@ -265,10 +278,13 @@ The docs are organized as:
 julia --project -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
 ```
 
-The CPU test suite runs in ~20 seconds without a GPU (`4,625` checks) and is
-enforced on every push via GitHub Actions alongside a hygiene gate and a strict
-`Documenter.jl` build. The full GPU suite runs on a CUDA device, including
-self-contained physics, unit-invariance (SI / nm / Å / reduced), NHC,
+The CPU test suite runs without a GPU (`41,620` checks covering host neighbor
+oracles, rigid-water/PBC math, reciprocal octant & smooth-mesh math, `P=5`
+stencils, `verlet_buffer_skin`/`tune_pme_parameters`, `BAOAB-RESPA` resonance
+& symplectic stability, uniform `friction_rate` APIs, and static source audits)
+and is enforced on every push via GitHub Actions alongside a hygiene gate and
+a strict `Documenter.jl` build. The full GPU suite runs on a CUDA device,
+including self-contained physics, unit-invariance (SI / nm / Å / reduced), NHC,
 polyelectrolyte, slab NPT, native-GPU MLIP/custom-pair, and 2D/3D GSD tests
 that require no external golden files. Optional historical golden comparisons
 run when `PD_GOLDEN_ROOT` is set; see [`test/README.md`](test/README.md) for

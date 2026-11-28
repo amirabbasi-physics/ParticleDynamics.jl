@@ -1,11 +1,17 @@
 # Tutorial T01: Quantitative Analysis & Literature Verification
 # ==============================================================
 # Pure-Julia analysis (stdlib only) comparing GPU simulation output against:
-#   1. Exact 33-parameter MBWR Equation of State of Johnson, Zollweg & Gubbins
-#      (1993), Mol. Phys. 78, 591-618 (Tables 5-7, gamma = 3).
-#   2. Self-diffusion benchmarks of Meier, Laesecke & Kabelac (2004),
+#   1. Empirical 33-parameter MBWR equation of state of Johnson, Zollweg & Gubbins
+#      (1993), Mol. Phys. 78, 591-618 (Tables 5-7, gamma = 3; ~0.5-1% pressure fit
+#      uncertainty at dense liquid states; see also Thol et al. 2016, J. Phys.
+#      Chem. Ref. Data 45, 023101).
+#   2. Truncated-and-shifted Lennard-Jones (LJTS, rc = 2.5) fluid reported as a
+#      distinct thermodynamic model (see Thol et al. 2015, Int. J. Thermophys.
+#      36, 25-43) rather than validated against the full-LJ correlation.
+#   3. Self-diffusion benchmarks of Meier, Laesecke & Kabelac (2004),
 #      J. Chem. Phys. 121, 9526-9535, with Einstein MSD vs Green-Kubo VACF
-#      parity and Yeh & Hummer (2004), J. Phys. Chem. B 108, 15873 finite-size shift.
+#      comparison and Yeh & Hummer (2004), J. Phys. Chem. B 108, 15873
+#      finite-size correction applied at a single box size N.
 #
 # Usage:
 #   TUTORIAL_FAST=1 julia --project tutorials/T01_lj_eos_transport/analyze.jl
@@ -17,7 +23,7 @@ using Printf
 include(joinpath(@__DIR__, "..", "_common.jl"))
 
 # ------------------------------------------------------------------
-# 1. Exact 33-parameter Johnson, Zollweg & Gubbins (1993) MBWR EOS
+# 1. Empirical 33-parameter Johnson, Zollweg & Gubbins (1993) MBWR EOS
 #    (32 linear coefficients x[1..32] + nonlinear gamma = 3.0)
 # ------------------------------------------------------------------
 
@@ -60,12 +66,13 @@ const JZG_X = (
 """
     johnson_mbwr_eos(T_star, rho_star) -> (; P, U_conf, A_res)
 
-Evaluate the exact 33-parameter MBWR equation of state of Johnson, Zollweg &
+Evaluate the empirical 33-parameter MBWR equation of state of Johnson, Zollweg &
 Gubbins (1993), Mol. Phys. 78, 591-618 for the full untruncated Lennard-Jones
 fluid in reduced units (`sigma = 1, epsilon = 1`).
 Returns reduced pressure `P`, residual (configurational) internal energy per
 particle `U_conf = U_pot / N`, and residual Helmholtz free energy per particle
-`A_res`.
+`A_res`. Note that the JZG MBWR fit carries ~0.5-1% pressure uncertainty at dense
+liquid states (see Thol et al. 2016, J. Phys. Chem. Ref. Data 45, 023101).
 """
 function johnson_mbwr_eos(T::Float64, rho::Float64)
     x = JZG_X
@@ -133,7 +140,6 @@ function johnson_mbwr_eos(T::Float64, rho::Float64)
     end
 
     # Residual internal energy per particle: U_conf = A_res - T * (dA_res/dT)_rho
-    # For T^p, (1 - p) * T^p gives the exact derivative factors.
     c = (
         0.5*x[2]*sT + x[3] + 2.0*x[4]*iT + 3.0*x[5]*iT2,
         x[7] + 2.0*x[8]*iT + 3.0*x[9]*iT2,
@@ -210,9 +216,9 @@ const YEH_HUMMER_XI = 2.837297
 
 # Shear viscosity eta* from Meier, Laesecke & Kabelac (2004), JCP 121, 3671 (Part I)
 # and thermodynamic-limit self-diffusion D*_inf from Meier, Laesecke & Kabelac (2004),
-# JCP 121, 9526 (Part II, N=1372 extrapolated to N -> inf via Yeh & Hummer 2004):
-#   - T*=0.90, rho*=0.80: D*_PBC(N=1372..2048) ≈ 0.059, eta* ≈ 2.14 => D*_inf ≈ 0.064
-#   - T*=1.00, rho*=0.85: D*_PBC(N=1372..2048) ≈ 0.051, eta* ≈ 2.76 => D*_inf ≈ 0.055
+# JCP 121, 9526 (Part II, N=1372 extrapolated to N -> inf via Yeh & Hummer 2004).
+# Note: in T01 the Yeh-Hummer correction is *applied* at a single box size N using
+# these literature viscosities; independent 1/L scaling verification is performed in T05.
 const MEIER_LITERATURE = Dict(
     "full_T090_r0800" => (D_inf_lo=0.060, D_inf_hi=0.068, D_pbc_ref=0.059, eta_lit=2.14, label="T*=0.90 | rho*=0.80"),
     "full_T100_r0850" => (D_inf_lo=0.051, D_inf_hi=0.060, D_pbc_ref=0.051, eta_lit=2.76, label="T*=1.00 | rho*=0.85"),
@@ -226,28 +232,53 @@ function main()
     fast = tutorial_fast()
     outdir = tutorial_out_dir(@__DIR__)
 
-    # Self-check MBWR thermodynamic consistency (critical point & exact derivatives)
+    println("==========================================================================")
+    println("Tutorial T01 Analysis: Lennard-Jones EOS (JZG 1993) & Transport (Meier 2004)")
+    println("  Mode: ", fast ? "TUTORIAL_FAST (relaxed statistical tolerances)" : "PRODUCTION")
+    println("==========================================================================")
+
+    phys_ok = true
+    checks_ok = true
+    n_phys = 0
+    n_phys_pass = 0
+    n_checks = 0
+    n_checks_pass = 0
+
+    function record_phys(ok::Bool)
+        n_phys += 1
+        ok && (n_phys_pass += 1)
+        phys_ok &= ok
+        return ok
+    end
+
+    function record_check(ok::Bool)
+        n_checks += 1
+        ok && (n_checks_pass += 1)
+        checks_ok &= ok
+        return ok
+    end
+
+    # Software/math self-check: MBWR thermodynamic derivative identity
+    println("\n--- Software & Mathematical Consistency Checks ---")
     cp = johnson_mbwr_eos(1.313, 0.310)
-    @assert isapprox(cp.P, 0.12994; atol=1e-4) "MBWR critical pressure self-check failed: $(cp.P)"
     eps_fd = 1e-6
     P_fd = 0.85 * 1.0 + 0.85^2 * (johnson_mbwr_eos(1.0, 0.85 + eps_fd).A_res - johnson_mbwr_eos(1.0, 0.85 - eps_fd).A_res) / (2 * eps_fd)
     U_fd = johnson_mbwr_eos(1.0, 0.85).A_res - 1.0 * (johnson_mbwr_eos(1.0 + eps_fd, 0.85).A_res - johnson_mbwr_eos(1.0 - eps_fd, 0.85).A_res) / (2 * eps_fd)
     ref_chk = johnson_mbwr_eos(1.0, 0.85)
-    @assert abs(ref_chk.P - P_fd) < 1e-6 && abs(ref_chk.U_conf - U_fd) < 1e-6 "MBWR derivative self-check failed"
-
-    println("==========================================================================")
-    println("Tutorial T01 Analysis: Lennard-Jones EOS (Johnson 1993) & Transport (Meier 2004)")
-    println("  Mode: ", fast ? "TUTORIAL_FAST (relaxed statistical tolerances)" : "PRODUCTION (strict validation)")
-    println("==========================================================================")
-
-    all_ok = true
+    record_check(verify_check("MBWR critical point self-check",
+                              isapprox(cp.P, 0.12994; atol=1e-4),
+                              @sprintf("P_c = %.5f", cp.P)))
+    record_check(verify_check("MBWR thermodynamic derivative identity",
+                              abs(ref_chk.P - P_fd) < 1e-6 && abs(ref_chk.U_conf - U_fd) < 1e-6,
+                              @sprintf("|dP|=%.2e, |dU|=%.2e", abs(ref_chk.P - P_fd), abs(ref_chk.U_conf - U_fd))))
 
     # --- Part A: Equation of State ---
     eos_man = read_csv_columns(joinpath(outdir, "eos_manifest.csv"))
     n_eos = length(eos_man["run_id"])
 
-    println("\n--- Part A: Equation of State & Virial/Pressure/Energy Conservation ---")
+    println("\n--- Part A: Equation of State (Full LJ + Tail vs JZG 1993; LJTS Diagnostics) ---")
     eos_summary_rows = Vector{Vector{String}}()
+    nve_records = Dict{String,NamedTuple}()
 
     for idx in 1:n_eos
         run_id   = eos_man["run_id"][idx]
@@ -269,10 +300,13 @@ function main()
         P_vec    = col_f64(cols, "press.pressure")
         V_vec    = col_f64(cols, "press.volume")
 
-        # Verify PressureObservable == (2 K + W) / (3 V) from ThermodynamicObservable + VirialObservable
+        # Software API consistency check: PressureObservable == (2 K + W) / (3 V)
+        # (Not a physics test: both read the same GPU kinetic energy and virial buffers.)
         P_from_W = (2.0 .* Ekin_vec .+ W_vec) ./ (3.0 .* V_vec)
         max_vp_diff = maximum(abs.(P_vec .- P_from_W))
-        @assert max_vp_diff < 1e-6 "Virial-Pressure identity mismatch: $(max_vp_diff)"
+        record_check(verify_check("PressureObservable API parity ($(run_id))",
+                                  max_vp_diff < 1e-6,
+                                  @sprintf("max|P - (2K+W)/3V| = %.2e", max_vp_diff)))
 
         T_st    = block_stats(T_vec; nblocks=8)
         U_sim   = block_stats(Epot_vec ./ N; nblocks=8)
@@ -280,48 +314,64 @@ function main()
         Etot_st = block_stats(Etot_vec ./ N; nblocks=8)
         rel_dE_rms   = Etot_st.std / abs(Etot_st.mean)
         rel_dE_drift = abs(Etot_vec[end] - Etot_vec[1]) / abs(Etot_vec[1])
+        nve_records[run_id] = (; rc, vdw_mod, rel_dE_rms, rel_dE_drift, U_mean=U_sim.mean, U_sem=U_sim.sem, P_mean=P_sim.mean, P_sem=P_sim.sem)
 
         tail = lj_tail_corrections(rho, rc)
-        is_full = (vdw_mod == "none")
-        U_corr = is_full ? (U_sim.mean + tail.dU) : U_sim.mean
-        P_corr = is_full ? (P_sim.mean + tail.dP) : P_sim.mean
+        is_full_eos = startswith(run_id, "full_")
+        is_ljts     = (vdw_mod == "potential_shift")
+        is_rc25_ctrl = startswith(run_id, "unshifted_rc25_")
+
+        U_corr = is_full_eos ? (U_sim.mean + tail.dU) : U_sim.mean
+        P_corr = is_full_eos ? (P_sim.mean + tail.dP) : P_sim.mean
 
         mbwr_at_Tmeas   = johnson_mbwr_eos(T_st.mean, rho)
         mbwr_at_Ttarget = johnson_mbwr_eos(T_target, rho)
 
-        U_rel_err_pct = 100.0 * (U_corr - mbwr_at_Tmeas.U_conf) / abs(mbwr_at_Tmeas.U_conf)
-        P_rel_err_pct = 100.0 * (P_corr - mbwr_at_Tmeas.P) / max(abs(mbwr_at_Tmeas.P), 1e-6)
+        U_abs_err     = U_corr - mbwr_at_Tmeas.U_conf
+        U_rel_err_pct = 100.0 * U_abs_err / abs(mbwr_at_Tmeas.U_conf)
+        U_z           = U_sim.sem > 0 ? U_abs_err / U_sim.sem : 0.0
         P_abs_err     = P_corr - mbwr_at_Tmeas.P
+        P_rel_err_pct = 100.0 * P_abs_err / max(abs(mbwr_at_Tmeas.P), 1e-6)
+        P_z           = P_sim.sem > 0 ? P_abs_err / P_sim.sem : 0.0
 
-        @printf("\n  State: %-30s (N=%d, rc=%.2f, modifier=:%s)\n", label, N, rc, vdw_mod)
+        @printf("\n  State: %-34s (N=%d, rc=%.2f, modifier=:%s)\n", label, N, rc, vdw_mod)
         @printf("    <T*>           = %.5f ± %.5f  (target: %.4f)\n", T_st.mean, T_st.sem, T_target)
-        @printf("    U*_sim / N     = %.5f ± %.5f  (tail: %+.5f -> U*_full = %.5f)\n",
-                U_sim.mean, U_sim.sem, is_full ? tail.dU : 0.0, U_corr)
-        @printf("    P*_sim         = %.5f ± %.5f  (tail: %+.5f -> P*_full = %.5f)\n",
-                P_sim.mean, P_sim.sem, is_full ? tail.dP : 0.0, P_corr)
-        @printf("    MBWR(<T*>)     : U* = %.5f, P* = %.5f  |  MBWR(T_tgt): U* = %.5f, P* = %.5f\n",
-                mbwr_at_Tmeas.U_conf, mbwr_at_Tmeas.P, mbwr_at_Ttarget.U_conf, mbwr_at_Ttarget.P)
-        @printf("    NVE |dE/E| rms = %.2e, drift = %.2e, max|P_obs - (2K+W)/3V| = %.2e\n",
-                rel_dE_rms, rel_dE_drift, max_vp_diff)
-
-        if is_full
-            # Quantitative validation against Johnson (1993) MBWR EOS (< 1.5% tolerance!)
-            u_tol = 0.015 * abs(mbwr_at_Tmeas.U_conf)
-            p_tol = max(0.015 * abs(mbwr_at_Tmeas.P), 0.025)
-            ok_u = verify_range("U*_full/N vs MBWR ($(run_id))", U_corr, U_sim.sem,
-                                mbwr_at_Tmeas.U_conf - u_tol, mbwr_at_Tmeas.U_conf + u_tol;
-                                fast_relax=fast)
-            ok_p = verify_range("P*_full vs MBWR ($(run_id))", P_corr, P_sim.sem,
-                                mbwr_at_Tmeas.P - p_tol, mbwr_at_Tmeas.P + p_tol;
-                                fast_relax=fast)
-            all_ok &= (ok_u && ok_p)
+        if is_full_eos
+            @printf("    U*_sim / N     = %.5f ± %.5f  (tail: %+.5f -> U*_full = %.5f)\n",
+                    U_sim.mean, U_sim.sem, tail.dU, U_corr)
+            @printf("    P*_sim         = %.5f ± %.5f  (tail: %+.5f -> P*_full = %.5f)\n",
+                    P_sim.mean, P_sim.sem, tail.dP, P_corr)
+            @printf("    JZG MBWR(<T*>) : U* = %.5f (Δ = %+.5f ± %.5f, %+.2f%%, %+.1fσ)\n",
+                    mbwr_at_Tmeas.U_conf, U_abs_err, U_sim.sem, U_rel_err_pct, U_z)
+            @printf("                     P* = %.5f (Δ = %+.5f ± %.5f, %+.2f%%, %+.1fσ)\n",
+                    mbwr_at_Tmeas.P, P_abs_err, P_sim.sem, P_rel_err_pct, P_z)
         else
-            # Verify shifted-potential expected upward shifts relative to full LJ MBWR
-            ok_sh_u = verify_range("U*_shift > U*_MBWR ($(run_id))", U_corr - mbwr_at_Tmeas.U_conf, U_sim.sem,
-                                   0.60, 1.20; fast_relax=fast)
-            ok_sh_p = verify_range("P*_shift > P*_MBWR ($(run_id))", P_corr - mbwr_at_Tmeas.P, P_sim.sem,
-                                   0.45, 1.00; fast_relax=fast)
-            all_ok &= (ok_sh_u && ok_sh_p)
+            @printf("    U*_sim / N     = %.5f ± %.5f  (no tail applied)\n", U_sim.mean, U_sim.sem)
+            @printf("    P*_sim         = %.5f ± %.5f  (no tail applied)\n", P_sim.mean, P_sim.sem)
+        end
+        @printf("    NVE |dE/E| rms = %.2e, drift = %.2e\n", rel_dE_rms, rel_dE_drift)
+
+        if is_full_eos
+            # Empirical correlation tolerance: JZG (1993) MBWR has ~0.5-1% pressure fit uncertainty
+            # at dense liquid states (plus finite-size N=2048 and isotropic tail approximations).
+            u_tol = 0.015 * abs(mbwr_at_Tmeas.U_conf)
+            p_tol = max(0.03 * abs(mbwr_at_Tmeas.P), 0.025)
+            record_phys(verify_range("U*_full/N vs JZG MBWR ($(run_id))", U_corr, U_sim.sem,
+                                     mbwr_at_Tmeas.U_conf - u_tol, mbwr_at_Tmeas.U_conf + u_tol;
+                                     fast_relax=fast))
+            record_phys(verify_range("P*_full vs JZG MBWR ($(run_id))", P_corr, P_sim.sem,
+                                     mbwr_at_Tmeas.P - p_tol, mbwr_at_Tmeas.P + p_tol;
+                                     fast_relax=fast))
+        elseif is_ljts
+            # Truncated-and-shifted LJ (LJTS, rc = 2.5) is a distinct fluid governed by the
+            # Thol et al. (2015) EOS, NOT the full-LJ MBWR correlation. Report as diagnostic only.
+            report_diagnostic("LJTS U*/N ($(run_id))", U_sim.mean, U_sim.sem;
+                              note=@sprintf("offset vs full-LJ MBWR: %+.3f (Thol 2015 LJTS fluid)", U_abs_err))
+            report_diagnostic("LJTS P*   ($(run_id))", P_sim.mean, P_sim.sem;
+                              note=@sprintf("offset vs full-LJ MBWR: %+.3f (Thol 2015 LJTS fluid)", P_abs_err))
+        elseif is_rc25_ctrl
+            report_diagnostic("Unshifted rc=2.5 NVE |dE/E| rms", rel_dE_rms;
+                              note=@sprintf("drift=%.2e (matched-rc control)", rel_dE_drift))
         end
 
         push!(eos_summary_rows, String[
@@ -330,16 +380,27 @@ function main()
             @sprintf("%.4f", T_target), @sprintf("%.4f", rho),
             @sprintf("%.6f", T_st.mean), @sprintf("%.6f", T_st.sem),
             @sprintf("%.6f", U_sim.mean), @sprintf("%.6f", U_sim.sem),
-            @sprintf("%.6f", is_full ? tail.dU : 0.0), @sprintf("%.6f", U_corr),
+            @sprintf("%.6f", is_full_eos ? tail.dU : 0.0), @sprintf("%.6f", U_corr),
             @sprintf("%.6f", mbwr_at_Tmeas.U_conf), @sprintf("%.6f", mbwr_at_Ttarget.U_conf),
             @sprintf("%.4f", U_rel_err_pct),
             @sprintf("%.6f", P_sim.mean), @sprintf("%.6f", P_sim.sem),
-            @sprintf("%.6f", is_full ? tail.dP : 0.0), @sprintf("%.6f", P_corr),
+            @sprintf("%.6f", is_full_eos ? tail.dP : 0.0), @sprintf("%.6f", P_corr),
             @sprintf("%.6f", mbwr_at_Tmeas.P), @sprintf("%.6f", mbwr_at_Ttarget.P),
             @sprintf("%.4f", P_rel_err_pct), @sprintf("%.6f", P_abs_err),
             @sprintf("%.4e", rel_dE_rms), @sprintf("%.4e", rel_dE_drift),
             @sprintf("%.4e", max_vp_diff),
         ])
+    end
+
+    # Matched-cutoff NVE energy-conservation diagnostic (unshifted vs shifted at identical rc = 2.5)
+    if haskey(nve_records, "unshifted_rc25_T090_r0800") && haskey(nve_records, "shift_T090_r0800")
+        r_un = nve_records["unshifted_rc25_T090_r0800"]
+        r_sh = nve_records["shift_T090_r0800"]
+        ratio_rms = r_un.rel_dE_rms / max(r_sh.rel_dE_rms, 1e-18)
+        println("\n--- Matched-Cutoff NVE Energy Conservation (rc = 2.5, T* = 0.90, rho* = 0.80) ---")
+        report_diagnostic("NVE |dE/E| rms ratio (:none/:shift)", ratio_rms;
+                          note=@sprintf("rc=2.5 matched: :none=%.2e vs :potential_shift=%.2e",
+                                        r_un.rel_dE_rms, r_sh.rel_dE_rms))
     end
 
     write_csv(
@@ -434,15 +495,21 @@ function main()
         gk_mean = [mean(@view gk_blk[k, :]) for k in eachindex(t_vacf)]
         gk_sem  = [nblocks > 1 ? std(@view gk_blk[k, :]) / sqrt(nblocks) : 0.0 for k in eachindex(t_vacf)]
 
-        # Plateau average over t in [1.5, 2.0] tau (after cage rebound decays)
-        plat_idx = findall(t -> 1.5 <= t <= 2.0, t_vacf)
+        # Adaptive plateau window: [3.0, 4.0] tau for 4.0 tau runs, [1.5, 2.0] tau for legacy 2.0 tau runs
+        t_vacf_max = t_vacf[end]
+        plat_lo = t_vacf_max >= 3.5 ? 3.0 : 0.75 * t_vacf_max
+        plat_hi = t_vacf_max
+        plat_idx = findall(t -> plat_lo <= t <= plat_hi, t_vacf)
         D_gk_blocks = [mean(@view gk_blk[plat_idx, b]) for b in 1:nblocks]
         D_gk_mean = mean(D_gk_blocks)
         D_gk_sem  = nblocks > 1 ? std(D_gk_blocks) / sqrt(nblocks) : 0.0
 
-        # Check Z(0) == 3 * T* equipartition
+        # Equipartition identity check: Z(0) == 3 * <T*>
         Z0_expected = 3.0 * T_mean
         Z0_err_pct  = 100.0 * abs(vacf_mean[1] - Z0_expected) / Z0_expected
+        record_check(verify_check("VACF equipartition Z(0) == 3<T*> ($(sid))",
+                                  Z0_err_pct < 1.0,
+                                  @sprintf("Z(0)=%.5f vs 3<T*>=%.5f (%.2f%%)", vacf_mean[1], Z0_expected, Z0_err_pct)))
 
         # Save VACF + running GK integral for plot.py
         write_csv(
@@ -452,30 +519,35 @@ function main()
               @sprintf("%.10e", gk_mean[k]), @sprintf("%.10e", gk_sem[k])] for k in eachindex(t_vacf)],
         )
 
-        # Einstein vs Green-Kubo parity
-        D_avg = 0.5 * (D_msd_mean + D_gk_mean)
-        parity_pct = 100.0 * abs(D_msd_mean - D_gk_mean) / D_avg
-        parity_sem_pct = 100.0 * hypot(D_msd_sem, D_gk_sem) / D_avg
+        # Einstein vs Green-Kubo difference, combined SE, and z-score
+        D_diff     = D_msd_mean - D_gk_mean
+        D_comb_sem = hypot(D_msd_sem, D_gk_sem)
+        D_z        = D_comb_sem > 0 ? D_diff / D_comb_sem : 0.0
+        D_avg      = 0.5 * (D_msd_mean + D_gk_mean)
+        parity_pct = 100.0 * abs(D_diff) / D_avg
+        parity_sem_pct = 100.0 * D_comb_sem / D_avg
 
-        # Yeh-Hummer (2004) finite-size shift: D_inf = D_PBC + xi * T* / (6 * pi * eta* * L)
+        # Yeh-Hummer (2004) finite-size correction applied at single box size N using
+        # Meier et al. (2004, Part I) viscosity eta* (1/L scaling itself is tested in T05).
         lit = MEIER_LITERATURE[sid]
         dD_yh = YEH_HUMMER_XI * T_mean / (6.0 * pi * lit.eta_lit * L)
         D_msd_inf = D_msd_mean + dD_yh
         D_gk_inf  = D_gk_mean + dD_yh
 
         @printf("\n  Transport State: %s  (N=%d, L=%.3f, <T*>=%.4f)\n", lit.label, N, L, T_mean)
-        @printf("    VACF Z(0)      = %.5f  (3<T*> = %.5f, diff = %.2f%%)\n", vacf_mean[1], Z0_expected, Z0_err_pct)
-        @printf("    Einstein D*_MSD= %.5f ± %.5f  (R^2 = %.6f over t in [%.1f, %.1f])\n",
+        @printf("    Einstein D*_MSD  = %.5f ± %.5f  (R^2 = %.6f over t in [%.1f, %.1f])\n",
                 D_msd_mean, D_msd_sem, mean_fit.r2, fit_t_lo, fit_t_hi)
-        @printf("    Green-Kubo D*_GK= %.5f ± %.5f  (plateau t in [1.5, 2.0])\n", D_gk_mean, D_gk_sem)
-        @printf("    MSD vs GK diff = %.2f%% ± %.2f%%\n", parity_pct, parity_sem_pct)
-        @printf("    Yeh-Hummer dD* = +%.5f (eta*=%.2f, L=%.2f) -> D*_inf(MSD)=%.5f, D*_inf(GK)=%.5f\n",
-                dD_yh, lit.eta_lit, L, D_msd_inf, D_gk_inf)
+        @printf("    Green-Kubo D*_GK = %.5f ± %.5f  (plateau t in [%.2f, %.2f] tau)\n",
+                D_gk_mean, D_gk_sem, plat_lo, plat_hi)
+        @printf("    D*_MSD - D*_GK   = %+.5f ± %.5f  (%+.2f%% ± %.2f%%, %+.2fσ)\n",
+                D_diff, D_comb_sem, 100.0 * D_diff / D_avg, parity_sem_pct, D_z)
+        @printf("    Yeh-Hummer shift = +%.5f (applied at single L=%.2f with Meier eta*=%.2f) -> D*_inf(MSD)=%.5f, D*_inf(GK)=%.5f\n",
+                dD_yh, L, lit.eta_lit, D_msd_inf, D_gk_inf)
 
-        ok_par = verify_range("Einstein/GK parity ($(sid))", parity_pct, 0.0, 0.0, 5.0; unit="%", fast_relax=fast)
-        ok_msd = verify_range("D*_inf(MSD) vs Meier ($(sid))", D_msd_inf, D_msd_sem, lit.D_inf_lo, lit.D_inf_hi; fast_relax=fast)
-        ok_gk  = verify_range("D*_inf(GK)  vs Meier ($(sid))", D_gk_inf,  D_gk_sem,  lit.D_inf_lo, lit.D_inf_hi; fast_relax=fast)
-        all_ok &= (ok_par && ok_msd && ok_gk)
+        record_phys(verify_consistent("D*_MSD vs D*_GK ($(sid))", D_msd_mean, D_msd_sem, D_gk_mean;
+                                      ref_err=D_gk_sem, zmax=3.0, fast_relax=fast))
+        record_phys(verify_range("D*_inf(MSD) vs Meier ($(sid))", D_msd_inf, D_msd_sem, lit.D_inf_lo, lit.D_inf_hi; fast_relax=fast))
+        record_phys(verify_range("D*_inf(GK)  vs Meier ($(sid))", D_gk_inf,  D_gk_sem,  lit.D_inf_lo, lit.D_inf_hi; fast_relax=fast))
 
         push!(tr_summary_rows, String[
             sid, lit.label, string(N), @sprintf("%.6f", L), @sprintf("%.4f", rc),
@@ -507,10 +579,12 @@ function main()
     )
 
     println("\n==========================================================================")
-    if all_ok
-        println("OVERALL T01 VALIDATION: PASS")
+    @printf("T01 Software/API Checks  : %d/%d CHECK_OK\n", n_checks_pass, n_checks)
+    @printf("T01 Physical Validations : %d/%d PASS\n", n_phys_pass, n_phys)
+    if phys_ok && checks_ok
+        println("OVERALL T01 STATUS: PASS")
     else
-        println("OVERALL T01 VALIDATION: FAIL")
+        println("OVERALL T01 STATUS: FAIL")
         exit(1)
     end
     println("==========================================================================")

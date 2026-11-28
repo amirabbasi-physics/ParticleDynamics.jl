@@ -151,6 +151,13 @@ function _recover_cluster!(e::StateEngine,st,status)
         CP.request_build!(L)
         control_valid!(ws)
         _recapture!(e)
+    elseif c[CP.CL_ERR]==CP.CL_ERR_SLOW_CAPACITY   # split-tile slow buffer overflowed
+        old=L.slow_cap; need=max(Int(status.required),Int(c[CP.CL_REQ]),Int(c[CP.CL_NSLOW]))
+        CP._alloc_entries!(L,L.necap;slow_cap=ceil(Int,1.5*need)+1024)
+        @info "Device engine: split slow-tile capacity $old → $(L.slow_cap); replaying $lost step(s)"
+        CP.request_build!(L)
+        control_valid!(ws)
+        _recapture!(e)
     else                                   # the ELL contact rows (collision counting)
         old=Int(ws.list.cap); cap=max(ceil(Int,1.3*status.required)+16,ceil(Int,1.25*old))
         @info "Device engine: contact-row capacity $old → $cap; replaying $lost step(s)"

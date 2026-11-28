@@ -1178,8 +1178,8 @@ end
             SC.step!(st_nve, spec_nve, st_nve.dt; compute_energy=true)
             @test !(st_nve.engine.plain isa DE.SplitStep) && !DE._host_forces(st_nve.engine.run)
             E0 = SC.collect_step_observables(st_nve, spec_nve).Etot
-            # Warm batch graph cache (K=20) before asserting ZERO host callbacks during step_many!
-            SC.step_many!(st_nve, spec_nve, st_nve.dt, 20; compute_energy=false)
+            # Warm batch graph cache (K=40 and tail K=20) before asserting ZERO host callbacks during step_many!
+            SC.step_many!(st_nve, spec_nve, st_nve.dt, 60; compute_energy=false)
             calls_before = mlip.calls[]
             SC.step_many!(st_nve, spec_nve, st_nve.dt, 140; compute_energy=false)
             @test mlip.calls[] == calls_before   # ZERO host callbacks during step_many!
@@ -1268,9 +1268,12 @@ end
 
             spec = SC.baoab(st; gamma=1.0, temperature=meta.kT)
             @test DE.engine_supported(st, spec)
-            SC.step_many!(st, spec, st.dt, 10; compute_energy=false)
+            # Warm engine, MeshTune (6*20 = 120 steps), and steady-state K=40 batch at phase pl=1
+            # before asserting ZERO host callbacks on subsequent step_many! replay.
+            SC.step!(st, spec, st.dt; compute_energy=false)
+            SC.step_many!(st, spec, st.dt, 160; compute_energy=false)
             c0 = trap.calls[]
-            SC.step_many!(st, spec, st.dt, 40; compute_energy=false)
+            SC.step_many!(st, spec, st.dt, 80; compute_energy=false)
             DE.synchronize_state!(st)
             @test trap.calls[] == c0   # captured on GPU: zero host callbacks during step_many!
             @test all(isfinite, Array(st.rx)) && all(isfinite, Array(st.fx))

@@ -230,14 +230,18 @@ def plot_bilayer_figure(data_dir: Path, out_path: Path) -> None:
 
     ax_bar.set_xticks(x)
     ax_bar.set_xticklabels(xlabels, fontsize=8.5)
-    ax_bar.set_title(r"(b) Cutoff Sensitivity: $A_L$ Expansion & $D_{HH}$ Thinning (Wennberg 2013)", pad=8)
+    ax_bar.set_title(r"(b) Cutoff Sensitivity: $A_L$ Expansion & Thickness $D_{HH}$ (Wennberg 2013)", pad=8)
 
     invar_pct = 100.0 * abs(al_m[2] - al_m[3]) / al_m[2]
+    d_tr_lp = al_m[0] - al_m[2]
+    e_tr_lp = float(np.hypot(al_e[0], al_e[2]))
+    d_lp_lp = al_m[2] - al_m[3]
+    e_lp_lp = float(np.hypot(al_e[2], al_e[3]))
     callout = (
         f"Trunc. 0.90 vs. LJPME:\n"
-        f"  ΔA_L = +{exp_pct:.1f}% ({exp_z:.1f}σ)\n"
+        f"  ΔA_L = {d_tr_lp:+.4f} ± {e_tr_lp:.4f} nm² (+{exp_pct:.1f}%)\n"
         f"LJPME 0.90 vs. 1.10 nm:\n"
-        f"  |ΔA_L| = {invar_pct:.1f}% (LB residual)"
+        f"  ΔA_L = {d_lp_lp:+.4f} ± {e_lp_lp:.4f} nm² ({invar_pct:.1f}%)"
     )
     ax_bar.text(
         0.97, 0.96, callout, transform=ax_bar.transAxes, ha="right", va="top",
@@ -293,7 +297,7 @@ def plot_bilayer_figure(data_dir: Path, out_path: Path) -> None:
     ax_prof.set_ylim(0.0, ytop_p)
     ax_prof.set_xlabel(r"Distance from Bilayer Midplane $z\ [\mathrm{nm}]$")
     ax_prof.set_ylabel(r"Number Density $\rho(z)\ [\mathrm{nm}^{-3}]$")
-    ax_prof.set_title(r"(c) Transmembrane Density Profile $\rho(z)$: Hydration & Thinning", pad=8)
+    ax_prof.set_title(r"(c) Transmembrane Density Profile $\rho(z)$: Hydration & Core Packing", pad=8)
     ax_prof.legend(loc="upper center", ncol=2, fontsize=6.4, columnspacing=0.9, handlelength=1.6)
 
     # ------------------------------------------------------------------
@@ -331,7 +335,7 @@ def plot_bilayer_figure(data_dir: Path, out_path: Path) -> None:
     ax_scd.set_xticks(range(2, max_ck + 1))
     ax_scd.set_xticklabels([f"C{k}" for k in range(2, max_ck + 1)], fontsize=8.0)
     ax_scd.set_ylim(max(0.0, ymin_s - 0.04), ymax_s * 1.24)
-    ax_scd.set_xlabel(r"Acyl Tail Carbon Index $k$ (OPLS/Berger UA-DMPC $\mathrm{C}_{14}$)")
+    ax_scd.set_xlabel(r"Acyl Tail Carbon Index $k$ (Hybrid UA-DMPC $\mathrm{C}_{14}$)")
     ax_scd.set_ylabel(r"Deuterium Order Parameter $-S_{\mathrm{CD}}(k)$")
     ax_scd.set_title(r"(d) Acyl Chain Order $-S_{\mathrm{CD}}(k)$ & Semiisotropic Box Breathing", pad=8)
     ax_scd.legend(loc="upper right", fontsize=7.5)
@@ -356,7 +360,7 @@ def plot_bilayer_figure(data_dir: Path, out_path: Path) -> None:
     ax_ins.legend(loc="upper right", fontsize=6.6, handlelength=1.2, ncol=2)
 
     fig.suptitle(
-        r"Part A: Hydrated OPLS/Berger UA-DMPC Lipid Bilayer under Semiisotropic MC NPT ($323\ \mathrm{K},\ 1\ \mathrm{bar}$) — Truncated LJ vs. Dual-Mesh DispersionESP",
+        r"Part A: Hydrated Hybrid UA-DMPC Lipid Bilayer under Semiisotropic MC NPT ($323\ \mathrm{K},\ 1\ \mathrm{bar}$) — Truncated LJ vs. Dual-Mesh DispersionESP",
         fontsize=11.4, fontweight="bold", color=NAVY, y=0.992,
     )
 
@@ -440,7 +444,7 @@ def plot_protein_figure(data_dir: Path, out_path: Path) -> None:
 
     ax_rms.set_xlabel(r"Production Time $t\ [\mathrm{ns}]$")
     ax_rms.set_ylabel(r"Backbone Heavy-Atom RMSD $[\mathrm{nm}]$")
-    ax_rms.set_title(r"(a) Folded $\alpha$-Helix Stability (Ace–Ala$_{12}$–Nme): 2 fs vs. 4 fs HMR", pad=8)
+    ax_rms.set_title(r"(a) $\alpha$-Helix Kinetic Persistence (Ace–Ala$_{12}$–Nme): 2 fs vs. 4 fs HMR", pad=8)
     ax_rms.legend(loc="upper left", fontsize=7.2)
 
     # ------------------------------------------------------------------
@@ -498,14 +502,14 @@ def plot_protein_figure(data_dir: Path, out_path: Path) -> None:
     # Panel (c): Thermodynamic Continuity (T, rho) & Holonomic Constraint Errors
     # ------------------------------------------------------------------
     style_axes(ax_th)
-    ax_th.plot(s4["t_ns"][m1], s4["T"][m1], color=NAVY, lw=0.95, alpha=0.82, label=r"$T$ (S1)")
-    ax_th.plot(s4["t_ns"][m2], s4["T"][m2], color=TEAL, lw=0.95, alpha=0.82, label=r"$T$ (S2)")
+    ax_th.plot(s4["t_ns"][m1], s4["T"][m1], color=NAVY, lw=0.95, alpha=0.82, label=r"$T_{\mathrm{full}}$ (S1)")
+    ax_th.plot(s4["t_ns"][m2], s4["T"][m2], color=TEAL, lw=0.95, alpha=0.82, label=r"$T_{\mathrm{full}}$ (S2)")
     ax_th.axhline(float(summary["helix_2fs_std"]["T_K_mean"]), color=SLATE, lw=1.0, ls=":", zorder=2)
     ax_th.axvline(t_ckpt_ns, color=CRIMSON, lw=1.35, ls="--", zorder=5)
-    ax_th.set_ylabel(r"$T\ [\mathrm{K}]$", color=NAVY, fontsize=9.2)
+    ax_th.set_ylabel(r"$T_{\mathrm{full}}\ [\mathrm{K}]$", color=NAVY, fontsize=9.2)
     ax_th.tick_params(axis="y", colors=NAVY, labelsize=8.3)
     ax_th.tick_params(labelbottom=False)
-    ax_th.set_ylim(282.0, 325.0)
+    ax_th.set_ylim(280.0, 320.0)
 
     ax_rho = ax_th.twinx()
     ax_rho.spines["top"].set_visible(False)
@@ -519,7 +523,7 @@ def plot_protein_figure(data_dir: Path, out_path: Path) -> None:
     ht1, lt1 = ax_th.get_legend_handles_labels()
     ht2, lt2 = ax_rho.get_legend_handles_labels()
     ax_th.legend(ht1 + ht2, lt1 + lt2, loc="upper center", ncol=4, fontsize=6.6, columnspacing=0.9, handlelength=1.2)
-    ax_th.set_title(r"(c) Zero-Drift Restart ($T, \rho$) & Holonomic Constraint Accuracy", pad=8)
+    ax_th.set_title(r"(c) GSD Checkpoint Continuity ($T, \rho$) & Holonomic Constraint Accuracy", pad=8)
 
     # Bottom sub-panel: semi-log max|dOH| (SETTLE) and max|dXH| (ConstraintClusters)
     style_axes(ax_con)
@@ -576,7 +580,7 @@ def plot_protein_figure(data_dir: Path, out_path: Path) -> None:
 
     scorecard = (
         f"2 fs vs. 4 fs HMR Parity:\n"
-        f"  T : {float(summary['helix_2fs_std']['T_K_mean']):.2f} vs. {float(summary['helix_4fs_hmr']['T_K_mean']):.2f} K\n"
+        f"  T_full : {float(summary['helix_2fs_std']['T_K_mean']):.2f} vs. {float(summary['helix_4fs_hmr']['T_K_mean']):.2f} K\n"
         f"  ρ : {float(summary['helix_2fs_std']['rho_mean_gcm3']):.4f} vs. {float(summary['helix_4fs_hmr']['rho_mean_gcm3']):.4f} g/cm³\n"
         f"  RMSD : {float(summary['helix_2fs_std']['rmsd_mean_nm']):.3f} vs. {float(summary['helix_4fs_hmr']['rmsd_mean_nm']):.3f} nm\n"
         f"  max|dXH| = {float(summary['helix_4fs_hmr']['max_dXH_nm']):.2e} nm\n"

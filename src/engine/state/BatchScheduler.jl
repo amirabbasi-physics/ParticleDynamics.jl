@@ -2,6 +2,32 @@
 # `step_graph!`, and `step_many!` hooks, single-step dispatch (`_engine_step!`),
 # split-step launcher, and K-step / NPT super-batch graph scheduler.
 
+@inline _engine_respa_interval(e::StateEngine)=
+    (e.run.cluster!==nothing && _respa_active(e.run.cluster)) ? e.run.cluster.mts_interval : 1
+@inline function _respa_role_for_phase(p::Int,M::Int)
+    M<=1 && return :none
+    p==0 && return :first
+    p==M-1 && return :last
+    return :mid
+end
+
+function _get_respa_single_graph!(e::StateEngine,kind::Int8,role::Symbol,fast::Bool,known::Symbol)
+    hi=_fast_high(e)
+    rs=e.respa_singles::Dict{Any,Any}
+    key=(kind,role,fast,known,hi)
+    return get!(rs,key) do
+        if kind==Int8(2)
+            capture_step(e.run;conditional=true,energy=false,warm=false,event=true,high=hi,respa_role=role)
+        elseif kind==Int8(3)
+            capture_step(e.run;conditional=true,energy=false,warm=false,virial=true,high=hi,respa_role=role)
+        elseif kind==Int8(1) || kind==Int8(6)
+            capture_step(e.run;conditional=true,energy=true,warm=false,high=hi,respa_role=role)
+        else
+            capture_step(e.run;conditional=true,energy=false,warm=false,fast,known,high=hi,respa_role=role)
+        end
+    end
+end
+
 SC.step!(st::SC.SimulationState{T},spec::SC.NVESpec{T},dt::Real;compute_energy::Bool=true) where {T<:AbstractFloat}=
     _engine_step!(st,spec,dt,compute_energy)
 SC.step!(st::SC.SimulationState{T},spec::Union{SC.BAOABSpec{T},SC.GSMSpec{T},SC.BAOASpec{T},SC.VVSpec{T},SC.CSVRSpec{T},SC.NHCSpec{T},SC.BrownianSpec{T},SC.EMSpec{T}},dt::Real;compute_energy::Bool=true) where {T<:AbstractFloat}=
@@ -45,23 +71,37 @@ function _engine_step!(st::SC.SimulationState{T},spec,dt::Real,compute_energy::B
     length(e.flags)>=BOUNDARY_LAUNCHES && SC._engine_boundary!(e,st)
     kind=_launch_kind(st,e,compute_energy)
     compute_energy && _has_barostat(e.run) && _refresh_baro_full_virial!(e.run)
-    g=kind==5 ? e.mc_step : kind==6 ? e.sampled : kind==3 ? e.virial : kind==2 ? e.event : kind==1 ? e.sampled : e.plain
-    # host-scheduled fixed intervals: plain steps between scheduled ones need no list decision
-    (kind==0 && !e.build_pending && e.fast!==nothing && !scheduled_step(e.run,e.device_step0+e.launched)) && (g=e.fast)
-    # host-scheduled known decisions: a scheduled plain step prunes, a build step also rebuilds
-    (kind==0 && !e.build_pending && g===e.plain && e.prune!==nothing) && (g=build_step(e.run,e.device_step0+e.launched) ? e.build : e.prune)
-    # host-scheduled sorting: a plain step at or past the due step is the sort step (flag 4)
-    if kind==0 && e.sort!==nothing && e.device_step0+e.launched>=e.sort_due
-        g=e.sort; kind=Int8(4); e.sort_due=e.device_step0+e.launched+e.run.ordering.interval
-        st.last_reorder_step=max(st.last_reorder_step,st.step)
-    end
-    if g===e.fast && e.tune!==nothing && !e.tune.decided
-        _tuned_launch!(e.tune,e)   # the first fast steps choose the mesh priority
+    M=_engine_respa_interval(e)
+    if M>1
+        b=e.run.cluster
+        role=_respa_role_for_phase(b.respa_phase,M)
+        use_fast=(kind==0 && !e.build_pending && e.fast!==nothing && !scheduled_step(e.run,e.device_step0+e.launched))
+        use_known=(kind==0 && !e.build_pending && !use_fast && e.prune!==nothing) ?
+            (build_step(e.run,e.device_step0+e.launched) ? :build : :prune) : :none
+        g=_get_respa_single_graph!(e,kind,role,use_fast,use_known)
+        CUDA.launch(g)
+        e.launched+=1; e.moved=false
+        b.respa_phase=(b.respa_phase+1)%M
+        e.build_pending && !use_fast && (e.build_pending=false)
     else
-        g isa SplitStep ? _launch_split!(g,e,st) : CUDA.launch(g)
+        g=kind==5 ? e.mc_step : kind==6 ? e.sampled : kind==3 ? e.virial : kind==2 ? e.event : kind==1 ? e.sampled : e.plain
+        # host-scheduled fixed intervals: plain steps between scheduled ones need no list decision
+        (kind==0 && !e.build_pending && e.fast!==nothing && !scheduled_step(e.run,e.device_step0+e.launched)) && (g=e.fast)
+        # host-scheduled known decisions: a scheduled plain step prunes, a build step also rebuilds
+        (kind==0 && !e.build_pending && g===e.plain && e.prune!==nothing) && (g=build_step(e.run,e.device_step0+e.launched) ? e.build : e.prune)
+        # host-scheduled sorting: a plain step at or past the due step is the sort step (flag 4)
+        if kind==0 && e.sort!==nothing && e.device_step0+e.launched>=e.sort_due
+            g=e.sort; kind=Int8(4); e.sort_due=e.device_step0+e.launched+e.run.ordering.interval
+            st.last_reorder_step=max(st.last_reorder_step,st.step)
+        end
+        if g===e.fast && e.tune!==nothing && !e.tune.decided
+            _tuned_launch!(e.tune,e)   # the first fast steps choose the mesh priority
+        else
+            g isa SplitStep ? _launch_split!(g,e,st) : CUDA.launch(g)
+        end
+        e.launched+=1; e.moved=false
+        e.build_pending && g!==e.fast && (e.build_pending=false)
     end
-    e.launched+=1; e.moved=false
-    e.build_pending && g!==e.fast && (e.build_pending=false)
     push!(e.flags,kind)
     # Device steps end with forces (and, when sampled, energies) at the new positions.
     st.force_valid=true
@@ -72,6 +112,7 @@ function _engine_step!(st::SC.SimulationState{T},spec,dt::Real,compute_energy::B
     # device Monte Carlo barostat: attempt one volume move at completed step boundaries
     if _is_mc_barostat(st.pressure_control) && (st.step+1)%st.pressure_control.interval==0
         device_mc_barostat_attempt!(e,st;use_fast=(kind==Int8(5)))
+        M>1 && _respa_sync_f_slow_after_mc!(e.run,e.run.cluster)
     end
     all_after_step!(st)
     st.step+=1
@@ -163,22 +204,27 @@ function _plain_schedule_kinds(pl::Integer,K::Integer,nl::Integer,np::Integer,kn
     return kinds
 end
 
-# Choose full-cycle barostat super-batch `(key, K, mode, kinds_or_nothing)` covering an entire
-# `iv`-step NPT-MC or NPT-CR cycle (`2 <= iv <= engine_config().max_super_batch_steps`) in one CUDA graph.
-function _select_super_batch_plan(st,e::StateEngine,rem::Int)
+# Choose full-cycle barostat super-batch `(key, K, mode, kinds_or_nothing, cached_g)` covering
+# `ncyc >= 1` full `iv`-step NPT-MC or NPT-CR cycles (`K = ncyc * iv <= max_super_batch_steps`)
+# in one CUDA graph.
+function _select_super_batch_plan(st,e::StateEngine,rem::Int;need_kinds::Bool=false)
     run=e.run
-    (run.cluster!==nothing && !e.build_pending) || return nothing
+    (run.cluster!==nothing && !e.build_pending && _engine_respa_interval(e)==1) || return nothing
     pc=st.pressure_control
     pc===nothing && return nothing
     cfg=engine_config()
     iv=pc.interval
     (2<=iv<=cfg.max_super_batch_steps && rem>=iv && (st.step%iv)==0) || return nothing
-    if st.freeze_mode!=SC.FREEZE_NONE && st.freeze_until>=0 && (st.freeze_until-st.step)<iv
-        return nothing
+    avail_ev=rem
+    if st.freeze_mode!=SC.FREEZE_NONE && st.freeze_until>=0
+        avail_ev=min(avail_ev,max(0,st.freeze_until-st.step))
     end
-    if e.sort!==nothing && (e.sort_due-(e.device_step0+e.launched))<iv
-        return nothing
+    if e.sort!==nothing
+        avail_ev=min(avail_ev,max(0,e.sort_due-(e.device_step0+e.launched)))
     end
+    avail_ev<iv && return nothing
+    ncyc=need_kinds ? 1 : min(cfg.max_super_batch_steps÷iv,avail_ev÷iv)
+    K=ncyc*iv
     is_mc=_is_mc_barostat(pc)
     if is_mc
         e.mc_step!==nothing || return nothing
@@ -191,44 +237,138 @@ function _select_super_batch_plan(st,e::StateEngine,rem::Int)
         nl=Int(CP.engine_nstlist(eng)); np=Int(CP.engine_nstprune(eng))
         dstep=e.device_step0+e.launched
         pl=dstep%nl; known=e.prune!==nothing
-        key=is_mc ? (:npt_mc_cycle,iv,pl,nl,np,known) : (:npt_cr_cycle,iv,pl,nl,np,known)
-        haskey(e.batches,key) && return (key,iv,mode,nothing)
-        length(e.batches)<cfg.max_cached_batches || return nothing
-        kinds=Vector{Symbol}(undef,iv)
-        if is_mc
-            @inbounds for k in 0:(iv-2)
-                p=(pl+k)%nl
-                kinds[k+1]=p==0 ? (known ? :build : :plain) :
-                           (p%np==0 ? (known ? :prune : :plain) : :fast)
-            end
-            pm=(pl+iv-1)%nl
-            @inbounds kinds[iv]=pm==0 ? (known ? :mc_build : :mc_step) :
-                                (pm%np==0 ? (known ? :mc_prune : :mc_step) : :mc_fast)
-        else
-            @inbounds for k in 0:(iv-3)
-                p=(pl+k)%nl
-                kinds[k+1]=p==0 ? (known ? :build : :plain) :
-                           (p%np==0 ? (known ? :prune : :plain) : :fast)
-            end
-            pv=(pl+iv-2)%nl
-            @inbounds kinds[iv-1]=pv==0 ? (known ? :virial_build : :virial) :
-                                  (pv%np==0 ? (known ? :virial_prune : :virial) : :virial_fast)
-            pe=(pl+iv-1)%nl
-            @inbounds kinds[iv]=pe==0 ? (known ? :event_build : :event) :
-                                (pe%np==0 ? (known ? :event_prune : :event) : :event_fast)
+        key=is_mc ? (:npt_mc_cycle,K,iv,pl,nl,np,known) : (:npt_cr_cycle,K,iv,pl,nl,np,known)
+        if !need_kinds
+            g=get(e.batches,key,nothing)
+            g!==nothing && return (key,K,mode,nothing,g)
         end
-        return (key,iv,mode,kinds)
+        (need_kinds || length(e.batches)<cfg.max_cached_batches) || return nothing
+        kinds=Vector{Symbol}(undef,K)
+        if is_mc
+            @inbounds for cyc in 0:(ncyc-1)
+                off=cyc*iv
+                for k in 0:(iv-2)
+                    p=(pl+off+k)%nl
+                    kinds[off+k+1]=p==0 ? (known ? :build : :plain) :
+                                   (p%np==0 ? (known ? :prune : :plain) : :fast)
+                end
+                pm=(pl+off+iv-1)%nl
+                kinds[off+iv]=pm==0 ? (known ? :mc_build : :mc_step) :
+                              (pm%np==0 ? (known ? :mc_prune : :mc_step) : :mc_fast)
+            end
+        else
+            @inbounds for cyc in 0:(ncyc-1)
+                off=cyc*iv
+                for k in 0:(iv-3)
+                    p=(pl+off+k)%nl
+                    kinds[off+k+1]=p==0 ? (known ? :build : :plain) :
+                                   (p%np==0 ? (known ? :prune : :plain) : :fast)
+                end
+                pv=(pl+off+iv-2)%nl
+                kinds[off+iv-1]=pv==0 ? (known ? :virial_build : :virial) :
+                                (pv%np==0 ? (known ? :virial_prune : :virial) : :virial_fast)
+                pe=(pl+off+iv-1)%nl
+                kinds[off+iv]=pe==0 ? (known ? :event_build : :event) :
+                              (pe%np==0 ? (known ? :event_prune : :event) : :event_fast)
+            end
+        end
+        return (key,K,mode,kinds,nothing)
     end
-    key=is_mc ? (:npt_mc_plain,iv) : (:npt_cr_plain,iv)
-    haskey(e.batches,key) && return (key,iv,mode,nothing)
-    length(e.batches)<cfg.max_cached_batches || return nothing
-    kinds=is_mc ? Symbol[fill(:plain,iv-1)...,:mc_step] : Symbol[fill(:plain,iv-2)...,:virial,:event]
-    return (key,iv,mode,kinds)
+    key=is_mc ? (:npt_mc_plain,K,iv) : (:npt_cr_plain,K,iv)
+    if !need_kinds
+        g=get(e.batches,key,nothing)
+        g!==nothing && return (key,K,mode,nothing,g)
+    end
+    (need_kinds || length(e.batches)<cfg.max_cached_batches) || return nothing
+    kinds=Vector{Symbol}(undef,K)
+    @inbounds for cyc in 0:(ncyc-1)
+        off=cyc*iv
+        if is_mc
+            for k in 1:(iv-1); kinds[off+k]=:plain; end
+            kinds[off+iv]=:mc_step
+        else
+            for k in 1:(iv-2); kinds[off+k]=:plain; end
+            kinds[off+iv-1]=:virial; kinds[off+iv]=:event
+        end
+    end
+    return (key,K,mode,kinds,nothing)
 end
 
-# Choose canonical plain batch `(key, kinds)` of length K in 2..avail for the current device step.
-# Supports arbitrary-phase full list cycles in NVT / partial cycles while keeping cache bounded.
-function _select_batch_plan(e::StateEngine,avail::Int)
+function _select_respa_batch_plan(e::StateEngine,avail::Int,M::Int;need_kinds::Bool=false)
+    run=e.run; b=run.cluster
+    (b.respa_phase==0 && avail>=M) || return nothing
+    cfg=engine_config()
+    maxb=max(M,cfg.max_batch_steps)
+    maxc=cfg.max_cached_batches
+    if e.fast!==nothing
+        nl=Int(CP.engine_nstlist(b.eng)); np=Int(CP.engine_nstprune(b.eng))
+        dstep=e.device_step0+e.launched
+        pl=dstep%nl; pp=dstep%np
+        known=e.prune!==nothing
+        pending=e.build_pending
+        step_u=lcm(nl,M)
+        if !pending && step_u<=maxb && avail>=step_u
+            ncyc=need_kinds ? 1 : min(maxb÷step_u,avail÷step_u)
+            K=ncyc*step_u
+            key=(:list_cycle,pl,K,nl,np,known,M)
+            if !need_kinds
+                g=get(e.batches,key,nothing)
+                g!==nothing && return (key,K,pl!=0 && pp!=0,nothing,g)
+            end
+            if pl==0 || need_kinds || length(e.batches)<maxc
+                kinds=_plain_schedule_kinds(pl,K,nl,np,known)
+                return (key,K,kinds[1]===:fast,kinds,nothing)
+            end
+        end
+        step_p=lcm(np,M)
+        if pp==0 && !pending && step_p<=maxb && avail>=step_p
+            K=step_p
+            key=(:respa_prune_cycle,pl,K,nl,np,known,M)
+            if !need_kinds
+                g=get(e.batches,key,nothing)
+                g!==nothing && return (key,K,false,nothing,g)
+            end
+            if need_kinds || length(e.batches)<maxc
+                kinds=_plain_schedule_kinds(pl,K,nl,np,known)
+                return (key,K,false,kinds,nothing)
+            end
+        end
+        K=(min(avail,maxb)÷M)*M
+        if K>=M
+            key=(:respa_sched,pl,K,nl,np,known,pending,M)
+            if !need_kinds
+                g=get(e.batches,key,nothing)
+                g!==nothing && return (key,K,!pending && pl!=0 && pp!=0,nothing,g)
+            end
+            if need_kinds || length(e.batches)<maxc
+                kinds=_plain_schedule_kinds(pl,K,nl,np,known)
+                pending && (kinds[1]=:plain)
+                return (key,K,kinds[1]===:fast,kinds,nothing)
+            end
+        end
+        return nothing
+    end
+    for k0 in (min(40,maxb),min(20,maxb),min(10,maxb),min(4,maxb),M)
+        K=(min(k0,avail)÷M)*M
+        if K>=M
+            key=(:plain_batch,K,M)
+            if !need_kinds
+                g=get(e.batches,key,nothing)
+                g!==nothing && return (key,K,false,nothing,g)
+            end
+            if need_kinds || length(e.batches)<maxc
+                return (key,K,false,fill(:plain,K),nothing)
+            end
+        end
+    end
+    return nothing
+end
+
+# Choose canonical plain batch `(key, K, first_is_fast, kinds_or_nothing, cached_g)` of length K in 2..avail.
+# Returns cached graph directly on hit with zero `Vector{Symbol}` allocation!
+function _select_batch_plan(e::StateEngine,avail::Int;need_kinds::Bool=false)
+    M=_engine_respa_interval(e)
+    M>1 && return _select_respa_batch_plan(e,avail,M;need_kinds)
     avail<2 && return nothing
     cfg=engine_config()
     maxb=max(2,cfg.max_batch_steps)
@@ -241,38 +381,55 @@ function _select_batch_plan(e::StateEngine,avail::Int)
         known=e.prune!==nothing
         pending=e.build_pending
         if !pending && nl<=maxb && avail>=nl
-            key=(:list_cycle,pl,nl,np,known)
-            if pl==0 || haskey(e.batches,key) || length(e.batches)<maxc
-                return key,_plain_schedule_kinds(pl,nl,nl,np,known)
+            ncyc=need_kinds ? 1 : min(maxb÷nl,avail÷nl)
+            K=ncyc*nl
+            key=(:list_cycle,pl,K,nl,np,known)
+            if !need_kinds
+                g=get(e.batches,key,nothing)
+                g!==nothing && return (key,K,pl!=0 && pp!=0,nothing,g)
+            end
+            if pl==0 || need_kinds || length(e.batches)<maxc
+                kinds=_plain_schedule_kinds(pl,K,nl,np,known)
+                return (key,K,kinds[1]===:fast,kinds,nothing)
             end
         end
         if pp==0 && np>=2 && np<=maxb && avail>=np
             first_k=pl==0 ? (known ? :build : :plain) : ((known && !pending) ? :prune : :plain)
             key=(:prune_cycle,first_k,np)
-            if haskey(e.batches,key) || length(e.batches)<maxc
+            if !need_kinds
+                g=get(e.batches,key,nothing)
+                g!==nothing && return (key,np,false,nothing,g)
+            end
+            if need_kinds || length(e.batches)<maxc
                 kinds=Symbol[first_k,fill(:fast,np-1)...]
-                return key,kinds
+                return (key,np,false,kinds,nothing)
             end
         end
         if pp>0
             kf=min(avail,np-pp,maxb)
             if kf>=2
                 key=pending ? (:pending_fast,kf) : (:fast_only,kf)
-                if haskey(e.batches,key) || length(e.batches)<maxc
-                    if pending
-                        return key,Symbol[:plain,fill(:fast,kf-1)...]
-                    end
-                    return key,fill(:fast,kf)
+                if !need_kinds
+                    g=get(e.batches,key,nothing)
+                    g!==nothing && return (key,kf,!pending,nothing,g)
+                end
+                if need_kinds || length(e.batches)<maxc
+                    kinds=pending ? Symbol[:plain,fill(:fast,kf-1)...] : fill(:fast,kf)
+                    return (key,kf,!pending,kinds,nothing)
                 end
             end
         end
         return nothing
     end
-    for K in (min(20,maxb),min(10,maxb),min(4,maxb))
+    for K in (min(40,maxb),min(20,maxb),min(10,maxb),min(4,maxb))
         if K>=2 && avail>=K
             key=(:plain_batch,K)
-            if haskey(e.batches,key) || length(e.batches)<maxc
-                return key,fill(:plain,K)
+            if !need_kinds
+                g=get(e.batches,key,nothing)
+                g!==nothing && return (key,K,false,nothing,g)
+            end
+            if need_kinds || length(e.batches)<maxc
+                return (key,K,false,fill(:plain,K),nothing)
             end
         end
     end
@@ -305,86 +462,112 @@ function _engine_step_many!(st::SC.SimulationState{T},spec,dt::Real,nsteps::Int,
         end
         return nothing
     end
+    integ_id=SC.integrator_id(spec)
+    fp_dirty=false
     while done<nsteps
-        all_before_step!(st)
+        has_host_hooks=(st.freeze_mode!=SC.FREEZE_NONE) || st.force_freeze_spring || (st.external_potential!==nothing)
+        has_host_hooks && all_before_step!(st)
         e=st.engine
         if !(e isa StateEngine) || !st.force_valid || e.stale ||
-           e.fingerprint!=_fingerprint(st,dtT,spec) ||
-           (e.tune!==nothing && !e.tune.decided)
+           ((fp_dirty || has_host_hooks) && e.fingerprint!=_fingerprint(st,dtT,spec))
             _engine_step!(st,spec,dt,false)
+            fp_dirty=true
             done+=1
             continue
         end
-        length(e.flags)>=BOUNDARY_LAUNCHES && SC._engine_boundary!(e,st)
+        fp_dirty=false
+        if length(e.flags)>=BOUNDARY_LAUNCHES
+            SC._engine_boundary!(e,st)
+            fp_dirty=true
+            continue
+        end
         rem=nsteps-done
-        splan=_select_super_batch_plan(st,e,rem)
+        tuning=e.tune!==nothing && !e.tune.decided
+        splan=_select_super_batch_plan(st,e,rem;need_kinds=tuning)
         if splan!==nothing
-            skey,K,smode,skinds=splan
+            skey,K,smode,skinds,sg=splan
             if !isempty(e.flags) && length(e.flags)+K>BOUNDARY_LAUNCHES
                 SC._engine_boundary!(e,st)
+                fp_dirty=true
                 (e.stale || e.build_pending) && continue
-                # Re-select in case recovery changed device_step0/launched or cleared batches
-                splan=_select_super_batch_plan(st,e,rem)
+                tuning=e.tune!==nothing && !e.tune.decided
+                splan=_select_super_batch_plan(st,e,rem;need_kinds=tuning)
                 splan===nothing && continue
-                skey,K,smode,skinds=splan
+                skey,K,smode,skinds,sg=splan
             end
-            g=get(e.batches,skey,nothing)
-            if g===nothing
-                g=capture_batch_steps(e.run,skinds;high=_fast_high(e),warm=false)
-                e.batches[skey]=g
+            if tuning
+                _tuned_batch_launch!(e.tune,e,skey,skinds;warm=false)
+            else
+                if sg===nothing
+                    sg=capture_batch_steps(e.run,skinds;high=_fast_high(e),warm=false)
+                    e.batches[skey]=sg
+                end
+                CUDA.launch(sg)
             end
-            CUDA.launch(g)
             e.launched+=K; e.moved=false
             nold=length(e.flags); resize!(e.flags,nold+K)
             @inbounds for j in (nold+1):(nold+K)
                 e.flags[j]=Int8(0)
             end
+            iv_sb=st.pressure_control.interval
+            ncyc_sb=K÷iv_sb
             if smode===:mc
-                @inbounds e.flags[nold+K]=Int8(5)
+                @inbounds for cyc in 1:ncyc_sb
+                    e.flags[nold+cyc*iv_sb]=Int8(5)
+                end
             else
-                @inbounds (e.flags[nold+K-1]=Int8(3); e.flags[nold+K]=Int8(2))
+                @inbounds for cyc in 1:ncyc_sb
+                    e.flags[nold+cyc*iv_sb-1]=Int8(3)
+                    e.flags[nold+cyc*iv_sb]=Int8(2)
+                end
             end
             st.force_valid=true
             st.energy_valid=false
-            all_after_step!(st)
+            has_host_hooks && all_after_step!(st)
             st.step+=K
-            st.last_integrator=SC.integrator_id(spec)
+            st.last_integrator=integ_id
             done+=K
             continue
         end
         if !isempty(e.flags) && e.fast!==nothing && !e.build_pending && e.run.cluster!==nothing
-            nl_p=Int(CP.engine_nstlist(e.run.cluster.eng))
+            M_p=_engine_respa_interval(e)
+            nl_p=lcm(Int(CP.engine_nstlist(e.run.cluster.eng)),M_p)
             if nl_p<=max(2,engine_config().max_batch_steps) && rem>=nl_p && length(e.flags)+nl_p>BOUNDARY_LAUNCHES
                 SC._engine_boundary!(e,st)
+                fp_dirty=true
                 (e.stale || e.build_pending) && continue
+                tuning=e.tune!==nothing && !e.tune.decided
             end
         end
         avail=_plain_batch_limit(st,e,rem)
-        plan=avail>=2 ? _select_batch_plan(e,avail) : nothing
+        plan=avail>=2 ? _select_batch_plan(e,avail;need_kinds=tuning) : nothing
         if plan===nothing
             _engine_step!(st,spec,dt,false)
+            fp_dirty=true
             done+=1
             continue
         end
-        key,kinds=plan
-        K=length(kinds)
-        g=get(e.batches,key,nothing)
-        if g===nothing
-            g=capture_batch_steps(e.run,kinds;high=_fast_high(e))
-            e.batches[key]=g
+        key,K,first_fast,kinds,g=plan
+        if tuning
+            _tuned_batch_launch!(e.tune,e,key,kinds;warm=true)
+        else
+            if g===nothing
+                g=capture_batch_steps(e.run,kinds;high=_fast_high(e))
+                e.batches[key]=g
+            end
+            CUDA.launch(g)
         end
-        CUDA.launch(g)
         e.launched+=K; e.moved=false
-        e.build_pending && kinds[1]!==:fast && (e.build_pending=false)
+        e.build_pending && !first_fast && (e.build_pending=false)
         nold=length(e.flags); resize!(e.flags,nold+K)
         @inbounds for j in (nold+1):(nold+K)
             e.flags[j]=Int8(0)
         end
         st.force_valid=true
         st.energy_valid=false
-        all_after_step!(st)
+        has_host_hooks && all_after_step!(st)
         st.step+=K
-        st.last_integrator=SC.integrator_id(spec)
+        st.last_integrator=integ_id
         done+=K
     end
     return nothing

@@ -20,19 +20,8 @@ end
                                      same_S::Bool, sorted::Bool)
     @inbounds begin
         if sorted
-            if same_S
-                hi_loc = min(hi, lo + (cj & Int32(7)))
-                for q in lo:hi_loc
-                    ent = cjo[q]
-                    v = ent >> Int32(9)
-                    if v == UInt32(cj)
-                        return (((ent >> k) & UInt32(1)) != UInt32(0)) ? q : Int32(-1)
-                    elseif v > UInt32(cj)
-                        return Int32(-1)
-                    end
-                end
-                return Int32(-1)
-            end
+            # Full binary search across lo..hi (with checkerboard half-shell ownership,
+            # S2 < S entries precede S in cjo so same_S entries need not sit at lo..lo+7).
             l = lo; h = hi
             while l <= h
                 mid = (l + h) >> Int32(1)
@@ -60,8 +49,10 @@ end
 end
 
 # Pass 1 (1 thread per CSR edge -> 100% load-balanced across all SMs even on solute+water!):
-# Claims unique `xid` per excluded outer entry via relaxed CAS + 1 warp-aggregated counter add.
-function _excl_pass1_edge_kernel!(xido, counts, exo, exj, slot_of, scio, cjo)
+# Claims unique `xid` per excluded outer entry via relaxed CAS + 1 warp-aggregated counter add,
+# and caches `(i, e)` into `(ex_i, ex_e)` (`-1` = non-owning edge, `0` = out-of-list, `> 0` = outer entry)
+# so Pass 2 avoids duplicate `_find_csr_row` and `_lookup_outer_entry` binary searches.
+function _excl_pass1_edge_kernel!(xido, ex_i, ex_e, counts, exo, exj, slot_of, scio, cjo)
     M = Int32(length(exj))
     N = Int32(length(slot_of))
     @inbounds (counts[CL_ERR] != Int32(0) || M <= Int32(0)) && return
@@ -88,15 +79,19 @@ function _excl_pass1_edge_kernel!(xido, counts, exo, exj, slot_of, scio, cjo)
         i = (i_lo == i_hi) ? i_lo : _find_csr_row(exo_c, p, i_lo, i_hi)
         j = exj_c[p]
         si = slot_c[i]; sj = slot_c[j]
-        ci = si >> Int32(3); cj = sj >> Int32(3)
-        if (ci < cj) | ((ci == cj) & ((si & Int32(7)) < (sj & Int32(7))))
+        if _owns_slot_pair(si, sj)
+            ci = si >> Int32(3); cj = sj >> Int32(3)
             S = ci >> Int32(3); k = ci & Int32(7)
             lo = scio_c[S + Int32(1)] + Int32(1)
             hi = scio_c[S + Int32(2)]
             e = _lookup_outer_entry(cjo_c, lo, hi, cj, k, (cj >> Int32(3)) == S, sorted)
+            ex_i[p] = i
+            ex_e[p] = e > Int32(0) ? e : Int32(0)
             if e > Int32(0) && xido[e] == Int32(0)
                 won = _atomic_cas_i32!(pointer(xido, e), Int32(0), Int32(-1)) == Int32(0)
             end
+        else
+            ex_e[p] = Int32(-1)
         end
     end
     wbal = vote_ballot_sync(0xffffffff, won)
@@ -124,51 +119,39 @@ function _zero_allocated_masks_kernel!(masks, counts)
     return
 end
 
-# Pass 2 (1 thread per CSR edge): sets mask bits via relaxed 64-bit atomic OR and collects
-# scaled/out-of-list pairs via warp-aggregated atomic allocation on `CL_NP` / `CL_NLJ`.
+# Pass 2 (1 thread per CSR edge, using cached `(ex_i, ex_e)` from Pass 1 — zero binary searches!):
+# sets mask bits via relaxed 64-bit atomic OR and collects scaled/out-of-list pairs via
+# warp-aggregated atomic allocation on `CL_NP` / `CL_NLJ`.
 function _excl_pass2_edge_kernel!(masks, xido, counts, pi, pj, pc, lji, ljj, ljs, ljin,
-                                  exo, exj, exs, exlj, slot_of, scio, cjo,
+                                  ex_i, ex_e, exj, exs, exlj, slot_of,
                                   ::Val{HASLJ}, ::Val{DISP}, ::Val{COUL}) where {HASLJ,DISP,COUL}
     M = Int32(length(exj))
-    N = Int32(length(slot_of))
     @inbounds (counts[CL_ERR] != Int32(0) || M <= Int32(0)) && return
 
     tid = threadIdx().x - Int32(1)
     lane = tid & Int32(31)
     warp_p0 = (blockIdx().x - Int32(1)) * blockDim().x + (tid & ~Int32(31)) + Int32(1)
     warp_p0 > M && return
-    warp_p1 = min(warp_p0 + Int32(31), M)
     p = warp_p0 + lane
 
-    exo_c = CUDA.Const(exo); exj_c = CUDA.Const(exj)
-    exs_c = CUDA.Const(exs); exlj_c = CUDA.Const(exlj)
-    slot_c = CUDA.Const(slot_of); scio_c = CUDA.Const(scio)
-    cjo_c = CUDA.Const(cjo); xido_c = CUDA.Const(xido)
+    ex_i_c = CUDA.Const(ex_i); ex_e_c = CUDA.Const(ex_e)
+    exj_c = CUDA.Const(exj); exs_c = CUDA.Const(exs); exlj_c = CUDA.Const(exlj)
+    slot_c = CUDA.Const(slot_of); xido_c = CUDA.Const(xido)
 
-    i_lo = lane == Int32(0) ? _find_csr_row(exo_c, warp_p0, Int32(1), N) : Int32(1)
-    i_hi = lane == Int32(1) ? _find_csr_row(exo_c, warp_p1, Int32(1), N) : Int32(1)
-    i_lo = shfl_sync(0xffffffff, i_lo, Int32(1))
-    i_hi = shfl_sync(0xffffffff, i_hi, Int32(2))
-
-    @inbounds sorted = counts[CL_UNSORTED] == Int32(0)
     T = eltype(pc)
     need_coul = false; need_lj = false
     i = Int32(0); j = Int32(0); c_val = zero(T); lj_val = zero(T); lj_in_flag = UInt8(0)
 
     @inbounds if p <= M
-        i = (i_lo == i_hi) ? i_lo : _find_csr_row(exo_c, p, i_lo, i_hi)
-        j = exj_c[p]
-        si = slot_c[i]; sj = slot_c[j]
-        ci = si >> Int32(3); cj = sj >> Int32(3)
-        si_loc = si & Int32(7); sj_loc = sj & Int32(7)
-        if (ci < cj) | ((ci == cj) & (si_loc < sj_loc))
-            S = ci >> Int32(3); k = ci & Int32(7)
-            lo = scio_c[S + Int32(1)] + Int32(1)
-            hi = scio_c[S + Int32(2)]
-            e = _lookup_outer_entry(cjo_c, lo, hi, cj, k, (cj >> Int32(3)) == S, sorted)
+        e = ex_e_c[p]
+        if e >= Int32(0)
+            i = ex_i_c[p]
+            j = exj_c[p]
             s = exs_c[p]
             if e > Int32(0)
-                bit = UInt64(1) << (si_loc * Int32(8) + sj_loc)
+                si = slot_c[i]; sj = slot_c[j]
+                k = (si >> Int32(3)) & Int32(7)
+                bit = UInt64(1) << ((si & Int32(7)) * Int32(8) + (sj & Int32(7)))
                 _atomic_or_u64!(pointer(masks, (xido_c[e] - Int32(1)) * Int32(8) + k + Int32(1)), bit)
                 if COUL && s != zero(T)
                     need_coul = true; c_val = s

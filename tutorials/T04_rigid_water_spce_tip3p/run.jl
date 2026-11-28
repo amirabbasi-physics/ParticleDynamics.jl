@@ -268,20 +268,22 @@ end
 # Force builders & C²-ESP tuning via `tune_electrostatics`
 # ------------------------------------------------------------------
 
-function make_water_lj(model::WaterModel, rc::Float64, skin::Float64)
+function make_water_lj(model::WaterModel, rc::Float64, skin::Float64; use_ljpme::Bool=false)
     tbl = PairTable(
         sigma=[model.sigma_o, 0.0],
         epsilon=[model.epsilon_o, 0.0],
         cutoff=[rc, 0.0],
         type_names=[:O, :H],
     )
-    # `vdw_modifier=:potential_shift` (GROMACS default) makes u_LJ(r) continuous at r_c
-    # without altering pair forces, eliminating the unshifted cutoff jump impulse (~58 bar)
-    # so virial C-rescale and energy-difference MonteCarloBarostat sample the exact same Hamiltonian.
+    # Truncated LJ uses `vdw_modifier=:potential_shift` (GROMACS default) so u_LJ(r) is
+    # continuous at r_c, eliminating the unshifted cutoff impulse (~ -58 bar) between virial
+    # C-rescale and energy-difference MonteCarloBarostat. When full long-range dispersion is
+    # included via DispersionESP (LJPME), use `vdw_modifier=:none` so the C^2 prolate split
+    # handles cutoff continuity without introducing a spurious +c6/r_c^6 shift.
     return LennardJones(
         pair_table=tbl,
         pairs=:neighborlist,
-        vdw_modifier=:potential_shift,
+        vdw_modifier=use_ljpme ? :none : :potential_shift,
         neighborlist=ClusterPairList(buffer=skin, force_accumulation=:fixed64),
     )
 end
@@ -350,6 +352,8 @@ function run_water_npt(;
     barostat_kind::Symbol,    # :crescale or :mc
     thermostat_kind::Symbol,  # :baoab or :csvr
     esp_force::ESP,
+    use_ljpme::Bool=false,
+    ljpme_tol::Float64=5e-4,
     nc::Int,
     rc::Float64,
     skin::Float64,
@@ -367,10 +371,14 @@ function run_water_npt(;
     seed::UInt64,
 )
     t0 = time()
-    rho_init = model.id == "spce" ? 0.992 : 0.980
+    rho_init = model.id == "spce" ? (use_ljpme ? 0.998 : 0.992) : 0.980
     built = build_water_system(model, nc; rho_init_gcm3=rho_init, seed=seed)
     all_grp = Group(:all, AllSelection())
-    lj = make_water_lj(model, rc, skin)
+    lj = make_water_lj(model, rc, skin; use_ljpme=use_ljpme)
+    forces = Force[lj, esp_force]
+    if use_ljpme
+        push!(forces, DispersionESP(real_cutoff=rc, tolerance=ljpme_tol))
+    end
     rw_constr = RigidWaterConstraint(built.triples; oh=model.oh, hh=model.hh, settle_mode=:df64)
 
     thermo_obs = ThermodynamicObservable(all_grp; name=:thermo)
@@ -393,7 +401,7 @@ function run_water_npt(;
         integrator=Integrator(
             dt=dt,
             scheme=scheme,
-            forces=[lj, esp_force],
+            forces=forces,
             methods=methods,
             constraints=[rw_constr],
         ),
@@ -436,7 +444,7 @@ function run_water_npt(;
     sim.integrator = Integrator(
         dt=dt,
         scheme=scheme,
-        forces=[lj, esp_force],
+        forces=forces,
         methods=methods,
         constraints=[rw_constr],
         barostat=baro_eq,
@@ -461,7 +469,7 @@ function run_water_npt(;
         sim.integrator = Integrator(
             dt=dt,
             scheme=scheme,
-            forces=[lj, esp_force],
+            forces=forces,
             methods=methods,
             constraints=[rw_constr],
             barostat=baro_prod,
@@ -627,6 +635,7 @@ function run_water_npt(;
         model_label=model.label,
         barostat=String(barostat_kind),
         thermostat=String(thermostat_kind),
+        use_ljpme,
         n_mol=built.n_mol,
         N=built.N,
         rc,
@@ -660,9 +669,11 @@ function main()
 
     nc            = fast ? 6 : 10          # N_mol = 216 (fast) or 1000 (production)
     dt            = 0.002                  # 2 fs in ps
-    # In production (L ≈ 3.11 nm), rc = 1.20 nm keeps the truncated LJ dispersion tail small
-    # (~ -118 bar) so truncated bulk densities sit cleanly at ~0.992-0.995 (SPC/E) and ~0.978-0.982 (TIP3P).
-    # In fast smoke mode (N_mol = 216, L ≈ 1.86 nm), rc = 0.78 nm respects minimum-image L > 2*(rc+skin).
+    # Truncating LJ at rc = 1.20 nm omits dP_tail ~ -116 bar (SPC/E) / -107 bar (TIP3P),
+    # lowering bulk density by ~0.0053 g/cm^3 (SPC/E) and ~0.0060 g/cm^3 (TIP3P) relative
+    # to full-dispersion water. We therefore also run an optional/standard DispersionESP
+    # (LJPME) SPC/E check alongside the truncated 2x2 barostat-parity matrix.
+    # In fast smoke mode (N_mol = 216, L ≈ 1.86 nm), rc = 0.78 nm respects L > 2*(rc+skin).
     rc            = fast ? 0.78 : 1.20
     skin          = fast ? 0.09 : 0.12
     esp_target    = 5e-4
@@ -670,7 +681,9 @@ function main()
     nvt_eq_steps  = fast ? 500 : 2_500     # 1 ps (fast) / 5 ps (production)
     npt_eq_steps  = fast ? 2_500 : 25_000  # 5 ps (fast) / 50 ps (production)
     prod_long     = fast ? 4_000 : 640_000 # 8 ps (fast) / 1.28 ns (production) for dielectric + RDF + kT
-    prod_parity   = fast ? 3_200 : 240_000 # 6.4 ps (fast) / 0.48 ns (production) for MC barostat parity
+    # Match MC barostat horizon to C-rescale (1.28 ns) so volume fluctuations (kappa_T) converge comparably
+    prod_parity   = fast ? 3_200 : 640_000 # 6.4 ps (fast) / 1.28 ns (production) for MC barostat parity
+    prod_ljpme    = fast ? 3_200 : 320_000 # 6.4 ps (fast) / 0.64 ns (production) for full-dispersion LJPME check
     nblocks       = 8
     sample_every  = fast ? 50 : 200        # 0.1 ps (fast) / 0.4 ps (production)
     rdf_stride    = fast ? 2 : 8           # 40 frames (fast) / 400 frames (production)
@@ -715,26 +728,29 @@ function main()
         ]],
     )
 
-    # Step 2: Execute 2x2 Matrix (SPC/E & TIP3P × StochasticCellRescaling & MonteCarloBarostat)
-    # Use identical thermostat within each model pair so barostat parity tests pure C-rescale vs MC
-    # equivalence on the exact same Hamiltonian, while showcasing BOTH CSVR (SPC/E) and BAOABFast (TIP3P).
+    # Step 2: Execute 2x2 Truncated Matrix (SPC/E & TIP3P × C-rescale & MC) + SPC/E DispersionESP (LJPME)
+    # Use identical thermostat within each model pair so barostat parity tests C-rescale vs MC
+    # equivalence on the same Hamiltonian, while showcasing CSVR (SPC/E), BAOABFast (TIP3P), and LJPME.
     specs = [
-        (id="spce_crescale",  model=SPCE_MODEL,  baro=:crescale, thermo=:csvr,  steps=prod_long,   dip_rdf=true,  seed=UInt64(401)),
-        (id="spce_mc",        model=SPCE_MODEL,  baro=:mc,       thermo=:csvr,  steps=prod_parity, dip_rdf=false, seed=UInt64(402)),
-        (id="tip3p_crescale", model=TIP3P_MODEL, baro=:crescale, thermo=:baoab, steps=prod_long,   dip_rdf=true,  seed=UInt64(403)),
-        (id="tip3p_mc",       model=TIP3P_MODEL, baro=:mc,       thermo=:baoab, steps=prod_parity, dip_rdf=false, seed=UInt64(404)),
+        (id="spce_crescale",       model=SPCE_MODEL,  baro=:crescale, thermo=:csvr,  ljpme=false, steps=prod_long,   dip_rdf=true,  seed=UInt64(401)),
+        (id="spce_mc",             model=SPCE_MODEL,  baro=:mc,       thermo=:csvr,  ljpme=false, steps=prod_parity, dip_rdf=false, seed=UInt64(402)),
+        (id="tip3p_crescale",      model=TIP3P_MODEL, baro=:crescale, thermo=:baoab, ljpme=false, steps=prod_long,   dip_rdf=true,  seed=UInt64(403)),
+        (id="tip3p_mc",            model=TIP3P_MODEL, baro=:mc,       thermo=:baoab, ljpme=false, steps=prod_parity, dip_rdf=false, seed=UInt64(404)),
+        (id="spce_ljpme_crescale", model=SPCE_MODEL,  baro=:crescale, thermo=:csvr,  ljpme=true,  steps=prod_ljpme,  dip_rdf=false, seed=UInt64(405)),
     ]
 
     manifest_rows = Vector{Vector{String}}()
     for sp in specs
-        @printf("\n[NPT] Running %-15s (%s | %s + %s | %.3f ns)...\n",
-                sp.id, sp.model.label, String(sp.baro), String(sp.thermo), sp.steps * dt * 1e-3)
+        @printf("\n[NPT] Running %-20s (%s | %s + %s | ljpme=%s | %.3f ns)...\n",
+                sp.id, sp.model.label, String(sp.baro), String(sp.thermo), string(sp.ljpme), sp.steps * dt * 1e-3)
         res = run_water_npt(;
             run_id=sp.id,
             model=sp.model,
             barostat_kind=sp.baro,
             thermostat_kind=sp.thermo,
             esp_force=esp_res.esp_pinned,
+            use_ljpme=sp.ljpme,
+            ljpme_tol=esp_target,
             nc=nc,
             rc=rc,
             skin=skin,
@@ -757,6 +773,7 @@ function main()
             res.model_label,
             res.barostat,
             res.thermostat,
+            string(res.use_ljpme),
             string(res.n_mol),
             string(res.N),
             @sprintf("%.4f", res.rc),
@@ -782,7 +799,7 @@ function main()
     write_csv(
         joinpath(outdir, "run_manifest.csv"),
         [
-            "run_id", "model_id", "model_label", "barostat", "thermostat",
+            "run_id", "model_id", "model_label", "barostat", "thermostat", "use_ljpme",
             "n_mol", "N", "rc_nm", "dt_ps", "prod_steps", "prod_ns", "sample_every",
             "has_dipole_rdf", "max_dOH_nm", "max_dHH_nm", "nan_count",
             "mc_attempts", "mc_accept", "mc_dv_step", "cr_events", "elapsed_s",

@@ -49,7 +49,7 @@ const U_NM3_TO_KGM3 = 1.0e24 / NA_MOL           # 1 u/nm^3 = 1.6605390666 kg/m^3
 @assert isapprox(KJ_NM2_TO_MNM, 1.6605390666; rtol=1e-7)
 
 const SPCE_SIGMA_NM = 0.316557
-const SPCE_EPS_KJ   = 0.650629
+const SPCE_EPS_KJ   = 0.650194                  # harmonized with T04/T05/T07/T14 (GROMACS spce.itp)
 const SPCE_MO_U     = 15.9994
 const SPCE_MH_U     = 1.008
 const SPCE_MW_U     = SPCE_MO_U + 2.0 * SPCE_MH_U

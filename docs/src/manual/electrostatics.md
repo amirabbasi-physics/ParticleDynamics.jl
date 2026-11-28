@@ -137,14 +137,18 @@ exact `P = 4` degree-7 `C²(ℝ)` partition-of-unity window (`W ≥ 0`, `Σ W �
 with specialized shared-memory spreading and gathering kernels (tighter
 tolerances retain `P = 5..16`).
 
-### Compact shared-memory 3D FFT
+### Compact shared-memory 3D FFT & `P = 4` / `P = 5` SMEM spreading
 
-On 2–3–5–7 smooth meshes with `4 ≤ K₁, K₂, K₃ ≤ 64`, the mesh engine
-automatically replaces cuFFT with a 3-kernel shared-memory 3D FFT and fused
-spectral solve (`CompactFFT`) for both single-field and fused dual-mesh
-`(q, √c6)` solvers, matching cuFFT to floating-point round-off while eliminating
-external FFT launch overhead. Larger or non-smooth grids continue to use cuFFT
-transparently.
+On 2–3–5–7 smooth meshes with `4 ≤ K₁, K₂, K₃ ≤ 128` (preferring even smooth
+dimensions when snapping), the mesh engine automatically replaces cuFFT with a
+3-kernel (or 5-kernel pencil on large grids) shared-memory 3D FFT and fused
+spectral solve (`CompactFFT`) using orthorhombic octant influence tables
+(`G_oct`/`Vc_oct`) and coalesced `posq` + slot `s6` loads for both single-field
+and fused dual-mesh `(q, √c6)` solvers, matching cuFFT to floating-point
+round-off while eliminating external FFT launch overhead. Both `P = 4` and
+`P = 5` use scaled-`Int32` shared-memory spreading, and out-of-place NPT-MC
+uses a dedicated `0 B`-spill energy-only spectral reduction. Larger or
+non-smooth grids continue to use cuFFT transparently.
 
 ## Lattice dispersion
 
@@ -163,7 +167,7 @@ Geometric `c6` tables are split exactly; Lorentz–Berthelot pair tables put
 When [`ESP`](@ref)`(continuity=:c2)` and [`DispersionESP`](@ref) share a mesh
 and window (automatic in the workflow when neither pins conflicting settings),
 the GPU cluster backend executes a single fused dual-mesh `(q, √c6)` pass: one
-spread, one batched 2-field 3D FFT (`CompactFFT` for `≤ 64³` smooth grids, or
+spread, one batched 2-field 3D FFT (`CompactFFT` for `≤ 128³` smooth grids, or
 cuFFT), one spectral solve, and one gather. GSD snapshots record dispersion
 settings in `log/dispersion/settings` and restore them via
 [`dispersion_from_gsd`](@ref).
@@ -225,7 +229,12 @@ Parameters are explicit; nothing is tuned silently behind the user's back.
   `(φ̂(π)/φ̂(0))² ≥ 0.02 eps(T)^(2/3)` (`4.8e-7` in `Float32`, `7.3e-13` in
   `Float64`). `Float32` forces reach roughly `2e-6` relative accuracy at best;
   tighter targets require `precision=Float64`.
-- **Measured accuracy and timing tuners.**
+- **Analytical and measured accuracy tuners.**
+  - [`verlet_buffer_skin`](@ref) computes a Páll–Hess (2013) analytical Verlet
+    buffer skin for a given timestep, temperature, mass, rebuild interval, and
+    pair energy-drift tolerance across any unit system.
+  - [`tune_pme_parameters`](@ref) analytically selects cutoff, Ewald splitting
+    parameter, and smooth mesh dimensions targeting a requested force error.
   - [`tune_electrostatics`](@ref)`(st, force; target)` finds the coarsest mesh
     (PME/PPPM) or tolerance (ESP) whose *measured* relative RMS force error
     meets `target`, returning an explicit descriptor (fixed `mesh`, no hidden
@@ -234,6 +243,27 @@ Parameters are explicit; nothing is tuned silently behind the user's back.
   - [`tune_dispersion`](@ref)`(st, force; target)` selects the coarsest
     `DispersionESP` tolerance meeting a measured relative RMS dispersion force
     error target.
+
+## Reciprocal-space multiple time stepping (BAOAB-RESPA)
+
+For systems where reciprocal-space FFTs account for a substantial fraction of
+step time (such as large `LJPME` dual meshes), opt-in symplectic
+**`BAOAB-RESPA` / `r-RESPA`** evaluates the smooth reciprocal mesh every
+`mts_mesh_interval = M` inner steps with exact outer impulse scaling (`f_scale`)
+inside `DeviceEngine` CUDA graphs:
+
+```julia
+report = check_respa_stability(; dt=0.004, mts_mesh_interval=2, time_unit=:ps, damped=true)
+cfg = respa_engine_config(; dt=0.004, mts_mesh_interval=2, time_unit=:ps, damped=true)
+DeviceEngine.with_engine_config(; mts_mesh_interval=cfg.mts_mesh_interval) do
+    run!(sim, Stage(:production, steps=50_000))
+end
+```
+
+[`check_respa_stability`](@ref) returns a [`RespaStabilityReport`](@ref)
+guarding against outer-step resonance; [`respa_engine_config`](@ref) validates
+stability before constructing an `EngineConfig`. Keep `mts_mesh_interval = 1`
+(the default) whenever zero-MTS single-step reciprocal evaluation is desired.
 
 Measured accuracy against an independent converged Ewald sum (`Float64`, 120
 random charges, `r_c = 4`):

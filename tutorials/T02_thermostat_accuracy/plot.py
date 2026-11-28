@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Tutorial T02: Publication-grade 300-DPI Matplotlib figures for
-Canonical Thermostat Accuracy — BAOAB Superconvergence & CSVR Effective Energy.
+Canonical Thermostat Accuracy — Configurational Timestep Bias & Conserved Effective Energy.
 
 Reads CSV outputs from `tutorials/T02_thermostat_accuracy/out/` (or `TUTORIAL_OUT`)
 and writes:
@@ -92,11 +92,20 @@ def plot_timestep_bias() -> Path:
     U_ref, U_ref_sem = u_vals[ref_i], u_sems[ref_i]
     W_ref, W_ref_sem = w_vals[ref_i], w_sems[ref_i]
 
-    # Fit effective Einstein frequency omega_E from BAOAB T_kin = 1 - 0.25 * omega_E^2 * dt^2
-    bao_mask = np.array([s == "BAOAB" for s in schemes])
-    x_fit = 0.25 * dts[bao_mask] ** 2
-    y_fit = 1.0 - t_vals[bao_mask]
-    omega_E = math.sqrt(max(float(np.dot(x_fit, y_fit) / np.dot(x_fit, x_fit)), 0.0))
+    # Use independent Einstein frequency omega_E from <|F|^2>/(3 N m kT) if available;
+    # fall back to fitted label only for legacy outputs without einstein_frequency.csv.
+    ef_path = OUT_DIR / "einstein_frequency.csv"
+    if ef_path.exists():
+        ef_cols = read_csv_cols(ef_path)
+        ef_map = dict(zip(ef_cols["metric"], ef_cols["value"]))
+        omega_E = float(ef_map["omega_E"])
+        shadow_lbl = rf"Shadow $1 - \omega_E^2 \Delta t^2 / 4$ ($\omega_E={omega_E:.1f}$ from $\langle|\mathbf{{F}}|^2\rangle$)"
+    else:
+        bao_mask = np.array([s == "BAOAB" for s in schemes])
+        x_fit = 0.25 * dts[bao_mask] ** 2
+        y_fit = 1.0 - t_vals[bao_mask]
+        omega_E = math.sqrt(max(float(np.dot(x_fit, y_fit) / np.dot(x_fit, x_fit)), 0.0))
+        shadow_lbl = rf"Shadow $1 - \omega_E^2 \Delta t^2 / 4$ (fitted $\omega_E={omega_E:.1f}$)"
 
     # Fit quadratic overheating curve for NHC_gromacs
     nhc_mask = np.array([s == "NHC_gromacs" for s in schemes])
@@ -137,7 +146,7 @@ def plot_timestep_bias() -> Path:
         ls="--",
         alpha=0.7,
         zorder=2,
-        label=rf"Shadow $1 - \omega_E^2 \Delta t^2 / 4$ ($\omega_E={omega_E:.1f}$)",
+        label=shadow_lbl,
     )
 
     handles_top = []
@@ -206,7 +215,7 @@ def plot_timestep_bias() -> Path:
     axes[2].grid(True, alpha=0.7)
     axes[2].legend(loc="lower left", frameon=True, facecolor="white", edgecolor=LIGHT_GRID, fontsize=8.3)
     axes[2].annotate(
-        r"BAOA: half-step $v$" + "\n" + r"($T_{\mathrm{kin}}=1$, exact $U$)",
+        r"BAOA: half-step $v$" + "\n" + r"($T_{\mathrm{kin}}\approx 1$, unbiased $U$)",
         xy=(0.014, 1.0032),
         xytext=(0.0042, 1.0078),
         fontsize=8.2, color=COBALT,
@@ -272,7 +281,7 @@ def plot_canonical_audit() -> Path:
 
     k_grid = np.linspace(1.30, 1.70, 400)
     ax.plot(k_grid, gamma_pdf_per_n(k_grid, dof, kT, N), color=NAVY, lw=2.2,
-            label=rf"Exact $\mathrm{{Gamma}}(d/2, k_B T)$ ($d={int(dof)}$)")
+            label=rf"Analytical $\mathrm{{Gamma}}(d/2, k_B T)$ ($d={int(dof)}$)")
 
     ax.axvline(K_can / N, color=SLATE, lw=0.9, ls=":", alpha=0.8)
     ax.set_title("(a) Canonical Kinetic Energy Distribution (Bussi et al. 2007)")
@@ -403,7 +412,7 @@ def plot_canonical_audit() -> Path:
             label=rf"$\Delta E_{{\mathrm{{tot}}}}(t)$ ($\sigma={np.std(e_fl, ddof=1):.1f}\,\varepsilon$)")
     ax.plot(t_fl, db_fl, color=NAVY, lw=2.0,
             label=rf"$\Delta(E_{{\mathrm{{tot}}}} + Q_{{\mathrm{{bath}}}})$ ({ratio_fl:.0f}$\times$ tighter)")
-    ax.set_title(r"(d) BAOAB First Law ($\mathrm{d}U/\mathrm{d}q$) & High-Friction Damping")
+    ax.set_title(r"(d) BAOAB First Law ($\mathrm{d}U/\mathrm{d}q$) & High-Friction Diagnostic")
     ax.set_xlabel(r"Time $t$ ($\tau_{\mathrm{LJ}}$)")
     ax.set_ylabel(r"Energy change from $t_1$ ($\varepsilon$)")
     ax.grid(True, alpha=0.65)

@@ -228,7 +228,7 @@ def make_layering_and_solvation_figure(out_dir: Path, assets_dir: Path):
     ax2.set_ylim(y_min, y_max)
     ax2.set_xlabel(r"Slit width $H / \sigma$")
     ax2.set_ylabel(r"Normal pressure $P_{zz}\,(\varepsilon / \sigma^3)$")
-    ax2.set_title("(b) Solvation Pressure & Mechanical–Virial Parity", pad=10)
+    ax2.set_title("(b) Solvation Pressure & Mechanical–Virial Check", pad=10)
     ax2.legend(loc="upper right", fontsize=8.0, framealpha=0.95)
 
     out_path = assets_dir / "t09_layering_solvation.png"
@@ -298,7 +298,7 @@ def make_anisotropic_transport_figure(out_dir: Path, assets_dir: Path):
     ax1.text(t_max * 0.99, 5.10, r"Unbounded $\propto 4 D_\parallel t$",
              ha="right", va="center", fontsize=8.2, color=NAVY, style="italic",
              bbox=dict(facecolor="white", edgecolor="none", alpha=0.88, pad=1.2))
-    ax1.text(t_max * 0.99, 1.88, r"Bounded $\langle\Delta z^2\rangle \leq (H-\sigma)^2/6$",
+    ax1.text(t_max * 0.99, 1.88, r"Bounded $\langle\Delta z^2(t)\rangle \to 2\,\mathrm{Var}(z)$",
              ha="right", va="center", fontsize=8.0, color=SLATE, style="italic",
              bbox=dict(facecolor="white", edgecolor="none", alpha=0.88, pad=1.2))
 
@@ -351,18 +351,18 @@ def make_anisotropic_transport_figure(out_dir: Path, assets_dir: Path):
             r5 = float(sm5[0]["D_par_mean"]) / D_bulk
             drop_pct = 100.0 * (1.0 - ra_ratio / r5)
             # Place annotation cleanly in open bottom-left whitespace to the LEFT of the star
-            ax2.annotate(rf"$-{drop_pct:.0f}\%$ atomistic" "\nwall corrugation",
+            ax2.annotate(rf"$-{drop_pct:.0f}\%$ FCC vs. smooth" "\n(corrugation + wall model)",
                          xy=(4.88, ra_ratio),
                          xytext=(3.20, ra_ratio - 0.02),
                          arrowprops=dict(arrowstyle="->", color=CRIMSON, lw=1.25),
-                         fontsize=8.3, color=CRIMSON, fontweight="bold",
+                         fontsize=8.0, color=CRIMSON, fontweight="bold",
                          ha="center", va="center")
 
     ax2.set_xlim(2.35, 8.35)
     ax2.set_ylim(0.36, 1.28)
     ax2.set_xlabel(r"Slit width $H / \sigma$")
     ax2.set_ylabel(r"Normalized lateral diffusivity $D_\parallel(H) / D_{\mathrm{bulk}}$")
-    ax2.set_title("(b) Confinement Suppression & Corrugation Drag", pad=10)
+    ax2.set_title("(b) Confinement Suppression: Smooth vs. FCC Wall", pad=10)
     ax2.legend(loc="upper left", fontsize=8.0, framealpha=0.95)
 
     # Clean inset in lower-right open quadrant (H > 5.4, y < 0.78)
@@ -373,7 +373,7 @@ def make_anisotropic_transport_figure(out_dir: Path, assets_dir: Path):
     ax_in.grid(True, linestyle=":", linewidth=0.5, color=LIGHT_GRAY)
     H_grid = np.linspace(2.5, 8.2, 100)
     ax_in.plot(H_grid, (H_grid - 1.0) ** 2 / 6.0, color=AMBER, lw=1.35, ls="--",
-               label=r"$(H-\sigma)^2/6$")
+               label=r"Uniform $(H-\sigma)^2/6$")
     ax_in.plot(H_sm, mz_2var, color=COBALT, lw=1.15, ls="-", alpha=0.85,
                label=r"$2\,\mathrm{Var}(z)$")
     ax_in.scatter(H_sm, mz_plat, color=NAVY, s=18, zorder=5, label=r"$\langle\Delta z^2\rangle_\infty$")

@@ -2,21 +2,22 @@
 # Tutorial T10: Quantitative 2D Melting & Hexatic Phase Analysis
 # ==============================================================================
 # Reads TableWriter CSVs & 2D GSD trajectories (via `read_gsd_frame!`) produced
-# by `tutorials/T10_2d_melting_hexatic/run.jl` and computes:
-#   1. 2D Equation of State P*(rho*), exact 2D Clausius virial identity
-#      P_2D = (2K + W)/(2A), and WCA collision rate per disk with block SEMs.
-#   2. Exact 2D Voronoi tessellation (Sutherland-Hodgman half-plane clipping)
-#      verifying Euler's formula <z> == 6.000000 and extracting 5-/7-fold
-#      topological disclination defect fraction f_def(rho*).
-#   3. Local 6-fold bond-orientational order psi_6(r_j), global |Psi_6|,
-#      orientational susceptibility chi_6, and spatial phase-angle snapshots.
-#   4. Orientational correlation function g_6(r) = Re<psi_6*(0) psi_6(r)>/g(r),
-#      pair distribution g(r), and Bragg positional correlation function g_G(r)
-#      distinguishing Liquid (exponential g_6 & g_G), Coexistence (Mayer-Wood
-#      loop), Hexatic (algebraic g_6 ~ r^-eta_6 with eta_6 <= 1/4, short-range
-#      g_G), and Solid (flat g_6 plateau, algebraic g_G ~ r^-eta_G, eta_G <= 1/3).
-#   5. Cross-check verification: Float64 CSVR/hex_random_2d parity, liquid-start
-#      coexistence hysteresis, and custom 2D GPU InversePower12Potential parity.
+# by `tutorials/T10_2d_melting_hexatic/run.jl` and separates software/identity
+# regression checks from finite-size physical validation and diagnostics:
+#   Software / API / Identity checks (`verify_check`):
+#     1. 2D Clausius virial identity P_2D = (2K + W)/(2A)
+#     2. 2D periodic Voronoi Euler topological identity <z> == 6 (V - E + F = 0)
+#     3. Custom 2D GPU InversePower12Potential force & energy parity vs O(N^2) CPU
+#   Physical validation & finite-size diagnostics (N = 4,096 is 256x smaller than
+#   Bernard & Krauth 2011's 1024^2 ~ 10^6):
+#     4. 2D Equation of State P*(rho*), coexistence compressibility collapse,
+#        and WCA collision rate per disk with block SEMs.
+#     5. Local 6-fold bond-orientational order psi_6(r_j), global |Psi_6|,
+#        susceptibility chi_6, and 5-/7-fold disclination defect fraction f_def.
+#     6. Orientational g_6(r) and Bragg positional g_G(r) correlations with
+#        contiguous-block jackknife SEMs for eta_6, eta_G, xi_6, and long-r tails.
+#     7. Cross-checks: Float64 CSVR/hex_random_2d parity and liquid-quench
+#        coexistence consistency via explicit difference ± combined SE.
 #
 # Usage:
 #   TUTORIAL_FAST=1 julia --project tutorials/T10_2d_melting_hexatic/analyze.jl
@@ -34,16 +35,17 @@ function read_kv_csv(path::AbstractString)
 end
 
 # ------------------------------------------------------------------------------
-# 1. Exact 2D Periodic Voronoi Tessellation & Local Bond-Orientational Order
+# 1. 2D Periodic Voronoi Tessellation & Local Bond-Orientational Order
 # ------------------------------------------------------------------------------
 
 """
     voronoi_psi6(rx, ry, Lx, Ly, a) -> (; psi6, coord)
 
-Compute exact 2D periodic Voronoi neighbors via O(N) cell-list candidate culling
-and Sutherland-Hodgman half-plane clipping, returning local 6-fold bond-orientational
+Compute 2D periodic Voronoi neighbors via O(N) cell-list candidate culling and
+Sutherland-Hodgman half-plane clipping, returning local 6-fold bond-orientational
 order `psi_6(j) = (1/N_j) sum_{k in Vor(j)} exp(6 i theta_jk)` and coordination `N_j`.
-By Euler's topological identity on a 2D periodic torus, `mean(coord) == 6.0` exactly.
+By Euler's topological identity on a 2D periodic torus (V - E + F = 0),
+`mean(coord) == 6.0` is a mathematical identity / mesh sanity check.
 """
 function voronoi_psi6(rx::Vector{Float64}, ry::Vector{Float64},
                       Lx::Float64, Ly::Float64, a::Float64)
@@ -201,7 +203,7 @@ function accumulate_correlations!(g_cnt::Vector{Float64}, g6_sum::Vector{Float64
 
     # Align first-shell Bragg vectors G_m (rotated by pi/6 from real-space bond axis phi0).
     # Note G2 = G1 + G3 since angles are phi0 + pi/6, phi0 + pi/2, phi0 + 5*pi/6,
-    # so cos(G2.dr) = cos(G1.dr)*cos(G3.dr) - sin(G1.dr)*sin(G3.dr) (saves 1/3 trig calls!).
+    # so cos(G2.dr) = cos(G1.dr)*cos(G3.dr) - sin(G1.dr)*sin(G3.dr).
     Psi6 = mean(psi6)
     phi0 = angle(Psi6) / 6.0
     G0 = 4.0 * pi / (sqrt(3.0) * a)
@@ -285,6 +287,53 @@ function peak_envelope(r::Vector{Float64}, y::Vector{Float64}; shell_width::Floa
     return rp, yp
 end
 
+"""Compute derived correlation curves and exponents from accumulated histograms."""
+function extract_corr_metrics(r_centers::Vector{Float64}, g_cnt::Vector{Float64},
+                              g6_sum::Vector{Float64}, gG_sum::Vector{Float64},
+                              n_frames_used::Int, N_out::Int, Lx::Float64, Ly::Float64, dr::Float64)
+    nbins = length(r_centers)
+    rho = N_out / (Lx * Ly)
+    g_r = zeros(Float64, nbins)
+    g6_r = zeros(Float64, nbins)
+    gG_r = zeros(Float64, nbins)
+    for b in 1:nbins
+        r_lo = (b - 1) * dr
+        r_hi = b * dr
+        shell_area = pi * (r_hi^2 - r_lo^2)
+        g_r[b] = g_cnt[b] / (n_frames_used * N_out * rho * shell_area)
+        if g_cnt[b] > 0.0
+            g6_r[b] = g6_sum[b] / g_cnt[b]
+            gG_r[b] = gG_sum[b] / g_cnt[b]
+        end
+    end
+
+    rmax_fit = min(22.0, 0.44 * min(Lx, Ly))
+    rmin_fit = min(3.0, 0.25 * rmax_fit)
+    eta6 = fit_powerlaw_eta(r_centers, g6_r, rmin_fit, rmax_fit)
+    xi6  = fit_exp_xi(r_centers, g6_r, 1.5, min(14.0, rmax_fit))
+
+    r_gG_pk, gG_pk = peak_envelope(r_centers, gG_r; shell_width=1.0, rmin=1.5)
+    etaG = fit_powerlaw_eta(r_gG_pk, gG_pk, rmin_fit, min(20.0, rmax_fit))
+
+    rl_lo = 0.65 * rmax_fit
+    rl_hi = 0.95 * rmax_fit
+    idx6 = findall(x -> rl_lo <= x <= rl_hi, r_centers)
+    g6_long = isempty(idx6) ? NaN : mean(g6_r[idx6])
+    idxG = findall(x -> rl_lo <= x <= rl_hi, r_gG_pk)
+    gG_long = isempty(idxG) ? NaN : mean(gG_pk[idxG])
+
+    return (; g_r, g6_r, gG_r, r_gG_pk, gG_pk, g6_long, eta6, xi6, gG_long, etaG)
+end
+
+"""Delete-one-block jackknife standard error over finite block replicates."""
+function jackknife_sem(vals::Vector{Float64})::Float64
+    fv = filter(isfinite, vals)
+    m = length(fv)
+    m >= 2 || return NaN
+    mu = mean(fv)
+    return sqrt(((m - 1.0) / m) * sum((x - mu)^2 for x in fv))
+end
+
 # ------------------------------------------------------------------------------
 # 3. Trajectory Analyzer for a Single GSD + Optional TableWriter CSV
 # ------------------------------------------------------------------------------
@@ -295,6 +344,11 @@ function analyze_gsd_trajectory(gsd_path::String, n_frames::Int, Lx::Float64, Ly
     g_cnt = zeros(Float64, nbins)
     g6_sum = zeros(Float64, nbins)
     gG_sum = zeros(Float64, nbins)
+
+    # Store per-sampled-frame histograms for contiguous-block jackknife SEMs of eta6, etaG, xi6
+    frame_g_cnt = Vector{Vector{Float64}}()
+    frame_g6_sum = Vector{Vector{Float64}}()
+    frame_gG_sum = Vector{Vector{Float64}}()
 
     psi6_abs_ts = Float64[]
     psi6_loc_ts = Float64[]
@@ -319,16 +373,23 @@ function analyze_gsd_trajectory(gsd_path::String, n_frames::Int, Lx::Float64, Ly
         push!(z_mean_ts, mean(vor.coord))
 
         if (f - 1) % corr_stride == 0
-            accumulate_correlations!(g_cnt, g6_sum, gG_sum, rx, ry, vor.psi6, Lx, Ly, a, dr)
+            fc = zeros(Float64, nbins)
+            f6 = zeros(Float64, nbins)
+            fG = zeros(Float64, nbins)
+            accumulate_correlations!(fc, f6, fG, rx, ry, vor.psi6, Lx, Ly, a, dr)
+            g_cnt .+= fc
+            g6_sum .+= f6
+            gG_sum .+= fG
+            push!(frame_g_cnt, fc)
+            push!(frame_g6_sum, f6)
+            push!(frame_gG_sum, fG)
             n_corr_frames += 1
         end
 
         if save_snapshot_path !== nothing && f == n_frames
-            # Align global phase angle so crystal domain centers cleanly at 0 radians
             global_phase = angle(Psi6)
             rows = Vector{Vector{String}}(undef, N_out)
             for i in 1:N_out
-                # Relative 6-fold orientation angle in (-pi, pi]
                 rel_phase = angle(vor.psi6[i] * cis(-global_phase))
                 rows[i] = String[
                     @sprintf("%.6f", rx[i]),
@@ -342,37 +403,48 @@ function analyze_gsd_trajectory(gsd_path::String, n_frames::Int, Lx::Float64, Ly
         end
     end
 
-    rho = N_out / (Lx * Ly)
     r_centers = [(b - 0.5) * dr for b in 1:nbins]
-    g_r = zeros(Float64, nbins)
-    g6_r = zeros(Float64, nbins)
-    gG_r = zeros(Float64, nbins)
-    for b in 1:nbins
-        r_lo = (b - 1) * dr
-        r_hi = b * dr
-        shell_area = pi * (r_hi^2 - r_lo^2)
-        g_r[b] = g_cnt[b] / (n_corr_frames * N_out * rho * shell_area)
-        if g_cnt[b] > 0.0
-            g6_r[b] = g6_sum[b] / g_cnt[b]
-            gG_r[b] = gG_sum[b] / g_cnt[b]
+    full_c = extract_corr_metrics(r_centers, g_cnt, g6_sum, gG_sum, n_corr_frames, N_out, Lx, Ly, dr)
+
+    # Contiguous-block delete-1 jackknife for genuine SEMs on eta6, etaG, xi6, g6_long, gG_long
+    B_jk = min(nb, n_corr_frames)
+    eta6_jk = Float64[]; etaG_jk = Float64[]; xi6_jk = Float64[]
+    g6_long_jk = Float64[]; gG_long_jk = Float64[]
+    if B_jk >= 2
+        blk_cnt = [zeros(Float64, nbins) for _ in 1:B_jk]
+        blk_g6  = [zeros(Float64, nbins) for _ in 1:B_jk]
+        blk_gG  = [zeros(Float64, nbins) for _ in 1:B_jk]
+        blk_nf  = zeros(Int, B_jk)
+        for m in 1:n_corr_frames
+            b = min(B_jk, fld((m - 1) * B_jk, n_corr_frames) + 1)
+            blk_cnt[b] .+= frame_g_cnt[m]
+            blk_g6[b]  .+= frame_g6_sum[m]
+            blk_gG[b]  .+= frame_gG_sum[m]
+            blk_nf[b]  += 1
+        end
+        for b in 1:B_jk
+            nf_rem = n_corr_frames - blk_nf[b]
+            nf_rem > 0 || continue
+            jc = extract_corr_metrics(
+                r_centers,
+                g_cnt .- blk_cnt[b],
+                g6_sum .- blk_g6[b],
+                gG_sum .- blk_gG[b],
+                nf_rem, N_out, Lx, Ly, dr,
+            )
+            push!(eta6_jk, jc.eta6)
+            push!(etaG_jk, jc.etaG)
+            push!(xi6_jk, jc.xi6)
+            push!(g6_long_jk, jc.g6_long)
+            push!(gG_long_jk, jc.gG_long)
         end
     end
 
-    rmax_fit = min(22.0, 0.44 * min(Lx, Ly))
-    rmin_fit = min(3.0, 0.25 * rmax_fit)
-    eta6 = fit_powerlaw_eta(r_centers, g6_r, rmin_fit, rmax_fit)
-    xi6  = fit_exp_xi(r_centers, g6_r, 1.5, min(14.0, rmax_fit))
-
-    r_gG_pk, gG_pk = peak_envelope(r_centers, gG_r; shell_width=1.0, rmin=1.5)
-    etaG = fit_powerlaw_eta(r_gG_pk, gG_pk, rmin_fit, min(20.0, rmax_fit))
-
-    # Long-distance averages over [0.65*rmax_fit, 0.95*rmax_fit]
-    rl_lo = 0.65 * rmax_fit
-    rl_hi = 0.95 * rmax_fit
-    idx6 = findall(x -> rl_lo <= x <= rl_hi, r_centers)
-    g6_long = isempty(idx6) ? NaN : mean(g6_r[idx6])
-    idxG = findall(x -> rl_lo <= x <= rl_hi, r_gG_pk)
-    gG_long = isempty(idxG) ? NaN : mean(gG_pk[idxG])
+    eta6_sem    = jackknife_sem(eta6_jk)
+    etaG_sem    = jackknife_sem(etaG_jk)
+    xi6_sem     = jackknife_sem(xi6_jk)
+    g6_long_sem = jackknife_sem(g6_long_jk)
+    gG_long_sem = jackknife_sem(gG_long_jk)
 
     psi6_st = block_stats(psi6_abs_ts; nblocks=nb)
     loc_st  = block_stats(psi6_loc_ts; nblocks=nb)
@@ -388,10 +460,14 @@ function analyze_gsd_trajectory(gsd_path::String, n_frames::Int, Lx::Float64, Ly
         f_def_sem=def_st.sem,
         z_mean=mean(z_mean_ts),
         z_max_dev=maximum(abs.(z_mean_ts .- 6.0)),
-        r_centers, g_r, g6_r, gG_r,
-        r_gG_pk, gG_pk,
-        g6_long, eta6, xi6,
-        gG_long, etaG,
+        r_centers,
+        g_r=full_c.g_r, g6_r=full_c.g6_r, gG_r=full_c.gG_r,
+        r_gG_pk=full_c.r_gG_pk, gG_pk=full_c.gG_pk,
+        g6_long=full_c.g6_long, g6_long_sem,
+        eta6=full_c.eta6, eta6_sem,
+        xi6=full_c.xi6, xi6_sem,
+        gG_long=full_c.gG_long, gG_long_sem,
+        etaG=full_c.etaG, etaG_sem,
     )
 end
 
@@ -407,7 +483,7 @@ function analyze_thermo_csv(csv_path::String, N::Int, A::Float64; nb::Int=8)
     nz = findall(>(0), steps)
     C_r = isempty(nz) ? C_r_all : C_r_all[nz]
 
-    # Exact 2D Clausius mechanical pressure identity: P_2D = (2K + W) / (2A)
+    # 2D Clausius mechanical pressure identity: P_2D = (2K + W) / (2A)
     P_vir = (2.0 .* K_v .+ W_v) ./ (2.0 * A)
     max_vir_diff = maximum(abs.(P_v .- P_vir))
 
@@ -426,18 +502,28 @@ function analyze_thermo_csv(csv_path::String, N::Int, A::Float64; nb::Int=8)
     )
 end
 
-function classify_phase(rho::Float64, psi6::Float64, eta6::Float64, etaG::Float64, fast::Bool)
+"""
+Observable-only finite-size regime classification (no hardcoded density overrides).
+Respects jackknife uncertainty `etaG_sem` around the KTHNY threshold `1/3`:
+if `|etaG - 1/3| <= etaG_sem`, labels the state `"hexatic/solid"` honestly.
+"""
+function classify_phase(psi6::Float64, f_def::Float64, etaG::Float64, etaG_sem::Float64, fast::Bool)
     if psi6 < 0.14
         return "liquid"
     elseif fast
         return psi6 > 0.65 ? "solid" : "coexistence/hexatic"
     else
-        if rho <= 0.913
+        if psi6 < 0.65 || f_def > 0.07
             return "coexistence"
-        elseif (!isnan(etaG) && etaG > 0.34) || rho < 0.921
-            return "hexatic"
         else
-            return "solid"
+            se = isfinite(etaG_sem) ? etaG_sem : 0.0
+            if isfinite(etaG) && etaG > (1.0 / 3.0) + se
+                return "hexatic"
+            elseif isfinite(etaG) && etaG < (1.0 / 3.0) - se
+                return "solid"
+            else
+                return "hexatic/solid"
+            end
         end
     end
 end
@@ -456,14 +542,13 @@ function main()
 
     println("==========================================================================")
     println("Tutorial T10 Quantitative Analysis: 2D Melting & Hexatic Transition")
-    println("  Mode: ", fast ? "TUTORIAL_FAST (N=$N_main, relaxed statistical bounds)" : "PRODUCTION (N=$N_main, strict validation)")
+    println("  Mode: ", fast ? "TUTORIAL_FAST (N=$N_main)" : "PRODUCTION (N=$N_main; 256x smaller than Bernard & Krauth 2011 1024^2)")
     println("==========================================================================")
 
     # --- Part A: Primary 2D WCA Melting Sweep ---
     wca_man = read_csv_columns(joinpath(outdir, "wca_manifest.csv"))
     n_wca = length(wca_man["run_id"])
 
-    # Choose representative densities for 2D spatial phase-angle snapshots & correlation curves
     rhos_all = col_f64(wca_man, "rho")
     snap_targets = fast ?
         Dict("liquid" => 0.820, "coex" => 0.900, "hexatic" => 0.918, "solid" => 0.945) :
@@ -479,7 +564,7 @@ function main()
     env_rows = Vector{Vector{String}}()
     results_wca = NamedTuple[]
 
-    println("\n| rho* | T* | P* (Virial) | Coll/(N*tau) | |Psi_6| | f_def | <z> | g_6(long) | eta_6 | eta_G | Phase |")
+    println("\n| rho* | T* | P* (Virial) | Coll/(N*tau) | |Psi_6| | f_def | <z> | g_6(long) | eta_6 ± SEM | eta_G ± SEM | Regime |")
     println("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
 
     for i in 1:n_wca
@@ -497,14 +582,14 @@ function main()
         snap_path = haskey(snap_ids, rid) ? joinpath(outdir, "snapshot_$(snap_ids[rid]).csv") : nothing
         tr = analyze_gsd_trajectory(gsdf, nfr, Lx, Ly, a; dr=0.20, nb=nb, save_snapshot_path=snap_path)
 
-        phase = classify_phase(rho, tr.psi6_mean, tr.eta6, tr.etaG, fast)
+        phase = classify_phase(tr.psi6_mean, tr.f_def_mean, tr.etaG, tr.etaG_sem, fast)
         rec = (; rid, rho, N, Lx, Ly, a, th, tr, phase)
         push!(results_wca, rec)
 
-        @printf("| %.4f | %.4f | %7.4f±%.4f | %6.3f±%.3f | %.4f±%.4f | %.4f | %.5f | %7.4f | %6.3f | %6.3f | %s |\n",
+        @printf("| %.4f | %.4f | %7.4f±%.4f | %6.3f±%.3f | %.4f±%.4f | %.4f | %.5f | %7.4f | %6.3f±%.3f | %6.3f±%.3f | %s |\n",
                 rho, th.T_mean, th.P_mean, th.P_sem, th.coll_per_N, th.coll_sem,
                 tr.psi6_mean, tr.psi6_sem, tr.f_def_mean, tr.z_mean,
-                tr.g6_long, tr.eta6, tr.etaG, phase)
+                tr.g6_long, tr.eta6, tr.eta6_sem, tr.etaG, tr.etaG_sem, phase)
 
         push!(eos_rows, String[
             rid,
@@ -529,14 +614,18 @@ function main()
             @sprintf("%.6f", tr.f_def_sem),
             @sprintf("%.6f", tr.z_mean),
             @sprintf("%.6f", tr.g6_long),
+            @sprintf("%.6f", tr.g6_long_sem),
             @sprintf("%.6f", tr.eta6),
+            @sprintf("%.6f", tr.eta6_sem),
             @sprintf("%.6f", isfinite(tr.xi6) ? tr.xi6 : -1.0),
+            @sprintf("%.6f", isfinite(tr.xi6_sem) ? tr.xi6_sem : -1.0),
             @sprintf("%.6f", tr.gG_long),
+            @sprintf("%.6f", tr.gG_long_sem),
             @sprintf("%.6f", tr.etaG),
+            @sprintf("%.6f", tr.etaG_sem),
             phase,
         ])
 
-        # Save full correlation curves for every density so plot.py can select regimes cleanly
         for b in eachindex(tr.r_centers)
             push!(corr_rows, String[
                 rid,
@@ -564,7 +653,8 @@ function main()
         ["run_id", "rho", "N", "Lx", "Ly", "T_mean", "T_sem", "P_mean", "P_sem",
          "P_vir_mean", "P_vir_max_diff", "U_per_N", "coll_per_N", "coll_sem",
          "Psi6_mean", "Psi6_sem", "psi6_local", "chi6", "f_def_mean", "f_def_sem",
-         "z_mean", "g6_long", "eta6", "xi6", "gG_long", "etaG", "phase"],
+         "z_mean", "g6_long", "g6_long_sem", "eta6", "eta6_sem", "xi6", "xi6_sem",
+         "gG_long", "gG_long_sem", "etaG", "etaG_sem", "phase"],
         eos_rows,
     )
     write_csv(
@@ -629,7 +719,7 @@ function main()
             @sprintf("%.6f", T_m), @sprintf("%.6f", P_m), @sprintf("%.6f", P_s),
             @sprintf("%.6f", tr.psi6_mean), @sprintf("%.6f", tr.psi6_sem),
             @sprintf("%.6f", tr.f_def_mean), @sprintf("%.6f", tr.z_mean),
-            @sprintf("%.6f", tr.g6_long), @sprintf("%.6f", tr.eta6),
+            @sprintf("%.6f", tr.g6_long), @sprintf("%.6f", tr.eta6), @sprintf("%.6f", tr.eta6_sem),
         ])
     end
 
@@ -642,47 +732,60 @@ function main()
     write_csv(
         joinpath(outdir, "summary_r12.csv"),
         ["run_id", "rho", "N", "T_mean", "P_mean", "P_sem", "Psi6_mean", "Psi6_sem",
-         "f_def_mean", "z_mean", "g6_long", "eta6"],
+         "f_def_mean", "z_mean", "g6_long", "eta6", "eta6_sem"],
         r12_rows,
     )
 
     # --------------------------------------------------------------------------
-    # 5. Quantitative Benchmark Verification Suite
+    # 5. Separated Verification Suite
     # --------------------------------------------------------------------------
-    println("\n--- Quantitative Validation Checks (Bernard & Krauth 2011; Kapfer & Krauth 2015; Khali et al. 2021) ---")
-    all_ok = true
+    println("\n--- Software, API & Topological-Identity Checks ---")
+    checks_ok = true
+    n_checks = 0; n_checks_pass = 0
+    record_check(ok::Bool) = (n_checks += 1; ok && (n_checks_pass += 1); checks_ok &= ok)
 
-    # 5.1 Exact 2D API, virial, thermostat, Voronoi Euler, and custom potential parity
     max_vir_diff = maximum(r.th.P_vir_max_diff for r in results_wca)
-    all_ok &= verify_range("2D Virial parity max|P_obs-P_vir|", max_vir_diff, 0.0, 0.0, 1.0e-4)
+    record_check(verify_check("2D Clausius virial identity", max_vir_diff <= 1.0e-4,
+                              @sprintf("max |P_obs - (2K+W)/(2A)| = %.3e (tol 1e-4)", max_vir_diff)))
 
-    max_T_dev = maximum(abs(r.th.T_mean - T_target) for r in results_wca)
-    all_ok &= verify_range("Canonical max|T* - 1.0| (BAOAB)", max_T_dev, 0.0, 0.0, 0.015; fast_relax=fast)
-
+    # Voronoi Euler identity V - E + F = 0 => <z> = 6 on a 2D periodic torus
+    # (topological theorem / mesh sanity check, NOT a physical validation metric)
     max_z_dev = maximum(r.tr.z_max_dev for r in results_wca)
-    all_ok &= verify_range("Voronoi Euler identity max|<z>-6|", max_z_dev, 0.0, 0.0, 1.0e-12)
+    record_check(verify_check("Voronoi Euler torus identity (<z>=6)", max_z_dev <= 1.0e-12,
+                              @sprintf("max |<z> - 6| = %.3e (mesh sanity)", max_z_dev)))
 
     r12_ferr = parse(Float64, meta["r12_force_rel_err"])
     r12_eerr = parse(Float64, meta["r12_energy_rel_err"])
-    all_ok &= verify_range("Custom r^-12 GPU force rel err", r12_ferr, 0.0, 0.0, 1.0e-12)
-    all_ok &= verify_range("Custom r^-12 GPU energy rel err", r12_eerr, 0.0, 0.0, 1.0e-12)
+    record_check(verify_check("Custom r^-12 GPU force parity", r12_ferr <= 1.0e-12,
+                              @sprintf("rel err = %.3e vs O(N^2) CPU", r12_ferr)))
+    record_check(verify_check("Custom r^-12 GPU energy parity", r12_eerr <= 1.0e-12,
+                              @sprintf("rel err = %.3e vs O(N^2) CPU", r12_eerr)))
 
-    # 5.2 Liquid vs Solid global order & defect separation
+    println("\n--- Physical Validation Checks (Finite-Size 2D Melting Signatures, N=$N_main) ---")
+    phys_ok = true
+    n_phys = 0; n_phys_pass = 0
+    record_phys(ok::Bool) = (n_phys += 1; ok && (n_phys_pass += 1); phys_ok &= ok)
+
+    max_T_dev = maximum(abs(r.th.T_mean - T_target) for r in results_wca)
+    record_phys(verify_range("Canonical max |T* - 1.0| (BAOAB)", max_T_dev,
+                             maximum(r.th.T_sem for r in results_wca), 0.0, 0.015; fast_relax=fast))
+
+    # Liquid vs Solid global order & defect separation
     liq = results_wca[1]
     sol = results_wca[end]
-    all_ok &= verify_range("Liquid |Psi_6| (rho=$(round(liq.rho, digits=3)))", liq.tr.psi6_mean, liq.tr.psi6_sem, 0.0, 0.12; fast_relax=fast)
-    all_ok &= verify_range("Solid  |Psi_6| (rho=$(round(sol.rho, digits=3)))", sol.tr.psi6_mean, sol.tr.psi6_sem, 0.72, 1.00; fast_relax=fast)
-    all_ok &= verify_range("Liquid defect fraction f_def", liq.tr.f_def_mean, liq.tr.f_def_sem, 0.20, 0.50; fast_relax=fast)
-    all_ok &= verify_range("Solid  defect fraction f_def", sol.tr.f_def_mean, sol.tr.f_def_sem, 0.0, 0.03; fast_relax=fast)
+    record_phys(verify_range("Liquid |Psi_6| (rho=$(round(liq.rho, digits=3)))", liq.tr.psi6_mean, liq.tr.psi6_sem, 0.0, 0.12; fast_relax=fast))
+    record_phys(verify_range("Solid  |Psi_6| (rho=$(round(sol.rho, digits=3)))", sol.tr.psi6_mean, sol.tr.psi6_sem, 0.72, 1.00; fast_relax=fast))
+    record_phys(verify_range("Liquid defect fraction f_def", liq.tr.f_def_mean, liq.tr.f_def_sem, 0.20, 0.50; fast_relax=fast))
+    record_phys(verify_range("Solid  defect fraction f_def", sol.tr.f_def_mean, sol.tr.f_def_sem, 0.0, 0.03; fast_relax=fast))
 
-    # 5.3 Orientational & positional correlations across regimes
-    all_ok &= verify_range("Liquid g_6(long) -> 0", liq.tr.g6_long, 0.01, -0.05, 0.05; fast_relax=fast)
-    all_ok &= verify_range("Liquid xi_6 correlation length", liq.tr.xi6, 0.2, 0.3, 4.0; unit="σ", fast_relax=fast)
-    all_ok &= verify_range("Solid  g_6(long) plateau > 0.50", sol.tr.g6_long, 0.02, 0.50, 1.00; fast_relax=fast)
-    all_ok &= verify_range("Solid  Bragg exponent eta_G <= 1/3", sol.tr.etaG, 0.03, 0.0, 0.333; fast_relax=fast)
+    # Orientational & positional correlations using computed block-jackknife SEMs
+    sf(x) = isfinite(x) ? x : 0.0
+    record_phys(verify_range("Liquid g_6(long) -> 0", liq.tr.g6_long, sf(liq.tr.g6_long_sem), -0.05, 0.05; fast_relax=fast))
+    record_phys(verify_range("Liquid xi_6 correlation length", liq.tr.xi6, sf(liq.tr.xi6_sem), 0.3, 4.0; unit="σ", fast_relax=fast))
+    record_phys(verify_range("Solid  g_6(long) plateau > 0.50", sol.tr.g6_long, sf(sol.tr.g6_long_sem), 0.50, 1.00; fast_relax=fast))
+    record_phys(verify_range("Solid  Bragg exponent eta_G <= 1/3", sol.tr.etaG, sf(sol.tr.etaG_sem), 0.0, 1.0 / 3.0; fast_relax=fast))
 
-    # 5.4 First-order coexistence EOS anomaly (Mayer-Wood loop / flat tie-line slope drop)
-    # Compare effective compressibility slope dP/drho across coexistence [0.898, 0.916] vs liquid [0.850, 0.880]
+    # Coexistence EOS compressibility collapse (with real propagated SEMs; no post-hoc min_dP cherry-picking)
     if !fast
         i_l1 = findfirst(r -> abs(r.rho - 0.850) < 1e-3, results_wca)
         i_l2 = findfirst(r -> abs(r.rho - 0.880) < 1e-3, results_wca)
@@ -691,64 +794,84 @@ function main()
         i_s1 = findfirst(r -> abs(r.rho - 0.924) < 1e-3, results_wca)
         i_s2 = findfirst(r -> abs(r.rho - 0.955) < 1e-3, results_wca)
 
-        slope_liq  = (results_wca[i_l2].th.P_mean - results_wca[i_l1].th.P_mean) / (results_wca[i_l2].rho - results_wca[i_l1].rho)
-        slope_coex = (results_wca[i_c2].th.P_mean - results_wca[i_c1].th.P_mean) / (results_wca[i_c2].rho - results_wca[i_c1].rho)
-        slope_sol  = (results_wca[i_s2].th.P_mean - results_wca[i_s1].th.P_mean) / (results_wca[i_s2].rho - results_wca[i_s1].rho)
-        coex_win   = [r for r in results_wca if 0.895 <= r.rho <= 0.918]
-        # Minimum local dP across consecutive densities in coexistence (negative => Mayer-Wood loop!)
-        min_dP = minimum(coex_win[k + 1].th.P_mean - coex_win[k].th.P_mean for k in 1:(length(coex_win) - 1))
-        min_dP_idx = argmin([coex_win[k + 1].th.P_mean - coex_win[k].th.P_mean for k in 1:(length(coex_win) - 1)])
-        min_dP_err = hypot(coex_win[min_dP_idx + 1].th.P_sem, coex_win[min_dP_idx].th.P_sem)
+        dr_liq  = results_wca[i_l2].rho - results_wca[i_l1].rho
+        dr_coex = results_wca[i_c2].rho - results_wca[i_c1].rho
+        dr_sol  = results_wca[i_s2].rho - results_wca[i_s1].rho
+        slope_liq = (results_wca[i_l2].th.P_mean - results_wca[i_l1].th.P_mean) / dr_liq
+        slope_liq_sem = hypot(results_wca[i_l2].th.P_sem, results_wca[i_l1].th.P_sem) / dr_liq
+        slope_coex = (results_wca[i_c2].th.P_mean - results_wca[i_c1].th.P_mean) / dr_coex
+        slope_coex_sem = hypot(results_wca[i_c2].th.P_sem, results_wca[i_c1].th.P_sem) / dr_coex
+        slope_sol = (results_wca[i_s2].th.P_mean - results_wca[i_s1].th.P_mean) / dr_sol
+        slope_sol_sem = hypot(results_wca[i_s2].th.P_sem, results_wca[i_s1].th.P_sem) / dr_sol
 
-        all_ok &= verify_range("Coexistence slope collapse (dP/drho)/(dP/drho)_liq", slope_coex / slope_liq, 0.05, -0.50, 0.25)
-        all_ok &= verify_range("Mayer-Wood local dP <= 0 in coexistence", min_dP, min_dP_err, -0.50, 0.02)
-        all_ok &= verify_range("Solid bulk modulus slope dP/drho > 35", slope_sol, 1.0, 35.0, 80.0)
+        slope_ratio = slope_coex / slope_liq
+        slope_ratio_sem = hypot(slope_coex_sem / slope_liq, slope_ratio * slope_liq_sem / slope_liq)
 
-        # Hexatic regime check (rho = 0.916 or 0.919): algebraic/high g_6 (eta_6 <= 1/4) while g_G decays faster than r^-1/3!
+        record_phys(verify_range("Coex/liq slope (dP/drho)_c/(dP/drho)_l", slope_ratio, slope_ratio_sem, -0.50, 0.25))
+        record_phys(verify_range("Solid bulk slope dP/drho > 35", slope_sol, slope_sol_sem, 35.0, 80.0))
+
+        # Putative hexatic candidate around rho = 0.916: validate orientational order with jackknife SEMs
         hex_cands = [r for r in results_wca if 0.910 <= r.rho <= 0.920]
-        # Pick best single-phase hexatic candidate (highest |Psi6| that still has eta_G > 1/3 or mid-coex/hexatic)
-        hex_best = argmin([abs(r.rho - 0.916) for r in hex_cands])
-        hrec = hex_cands[hex_best]
-        all_ok &= verify_range("Hexatic eta_6 <= 1/4 (KTHNY bound)", hrec.tr.eta6, 0.03, -0.05, 0.25)
-        all_ok &= verify_range("Hexatic g_6(long) > 0.30", hrec.tr.g6_long, 0.03, 0.30, 0.80)
-        all_ok &= verify_range("Hexatic short-range pos. eta_G > 1/3", hrec.tr.etaG, 0.05, 0.333, 2.50)
+        hrec = hex_cands[argmin([abs(r.rho - 0.916) for r in hex_cands])]
+        record_phys(verify_range("Putative hexatic eta_6 <= 1/4", hrec.tr.eta6, sf(hrec.tr.eta6_sem), -0.05, 0.25))
+        record_phys(verify_range("Putative hexatic g_6(long) > 0.30", hrec.tr.g6_long, sf(hrec.tr.g6_long_sem), 0.30, 0.80))
 
-        # Collision rate jumps cleanly across melting
-        all_ok &= verify_range("Collision rate solid/liquid ratio", sol.th.coll_per_N / liq.th.coll_per_N, 0.01, 1.30, 1.80)
+        coll_ratio = sol.th.coll_per_N / liq.th.coll_per_N
+        coll_ratio_sem = coll_ratio * hypot(sol.th.coll_sem / sol.th.coll_per_N, liq.th.coll_sem / liq.th.coll_per_N)
+        record_phys(verify_range("Collision rate solid/liquid ratio", coll_ratio, coll_ratio_sem, 1.30, 1.80))
     else
-        # Fast-mode relaxed checks
-        all_ok &= verify_range("Collision rate solid/liquid ratio", sol.th.coll_per_N / liq.th.coll_per_N, 0.05, 1.15, 2.00; fast_relax=true)
+        coll_ratio = sol.th.coll_per_N / liq.th.coll_per_N
+        coll_ratio_sem = coll_ratio * hypot(sol.th.coll_sem / sol.th.coll_per_N, liq.th.coll_sem / liq.th.coll_per_N)
+        record_phys(verify_range("Collision rate solid/liquid ratio", coll_ratio, coll_ratio_sem, 1.15, 2.00; fast_relax=true))
     end
 
-    # 5.5 Cross-checks: CSVR/Float64/hex_random_2d parity & Liquid-start coexistence hysteresis
+    # Cross-checks: CSVR/Float64/hex_random_2d & Liquid-start coexistence consistency
     csvr_key = fast ? "cc_csvr_f64_r0820" : "cc_csvr_f64_r0850"
     if haskey(cc_results, csvr_key)
         cc = cc_results[csvr_key]
         ref_wca = results_wca[argmin([abs(r.rho - cc.rho) for r in results_wca])]
-        dP_csvr = abs(cc.th.P_mean - ref_wca.th.P_mean)
-        dP_err  = hypot(cc.th.P_sem, ref_wca.th.P_sem)
-        all_ok &= verify_range("CSVR(f64)+hex_random vs BAOAB(f32) |dP|", dP_csvr, dP_err, 0.0, 0.08; fast_relax=fast)
+        record_phys(verify_consistent("CSVR(f64)+hex_random vs BAOAB(f32) P*", cc.th.P_mean, cc.th.P_sem,
+                                      ref_wca.th.P_mean; ref_err=ref_wca.th.P_sem, zmax=3.0, fast_relax=fast))
     end
     quench_key = fast ? "cc_quench_r0900" : "cc_quench_r0903"
     if haskey(cc_results, quench_key)
         qq = cc_results[quench_key]
         ref_wca = results_wca[argmin([abs(r.rho - qq.rho) for r in results_wca])]
-        dP_hyst = abs(qq.th.P_mean - ref_wca.th.P_mean)
-        dP_herr = hypot(qq.th.P_sem, ref_wca.th.P_sem)
-        all_ok &= verify_range("Coexistence hysteresis |P_liq - P_hex|", dP_hyst, dP_herr, 0.0, 0.12; fast_relax=fast)
+        record_phys(verify_consistent("Coex liquid-quench vs crystal P*", qq.th.P_mean, qq.th.P_sem,
+                                      ref_wca.th.P_mean; ref_err=ref_wca.th.P_sem, zmax=3.0, fast_relax=fast))
     end
 
-    # 5.6 Custom r^-12 liquid vs solid order separation
+    # Custom r^-12 liquid vs solid order separation
     r12_liq = r12_results["r12_liquid"]
     r12_sol = r12_results["r12_solid"]
-    all_ok &= verify_range("Custom r^-12 liquid |Psi_6| < 0.15", r12_liq.tr.psi6_mean, r12_liq.tr.psi6_sem, 0.0, 0.15; fast_relax=fast)
-    all_ok &= verify_range("Custom r^-12 solid  |Psi_6| > 0.70", r12_sol.tr.psi6_mean, r12_sol.tr.psi6_sem, 0.70, 1.00; fast_relax=fast)
+    record_phys(verify_range("Custom r^-12 liquid |Psi_6| < 0.15", r12_liq.tr.psi6_mean, r12_liq.tr.psi6_sem, 0.0, 0.15; fast_relax=fast))
+    record_phys(verify_range("Custom r^-12 solid  |Psi_6| > 0.70", r12_sol.tr.psi6_mean, r12_sol.tr.psi6_sem, 0.70, 1.00; fast_relax=fast))
+
+    # Non-gated diagnostics (finite-size coexistence pressure profile & putative hexatic eta_G)
+    println("\n--- Diagnostics (Non-Gated Finite-Size Observables) ---")
+    if !fast
+        coex_win = [r for r in results_wca if 0.895 <= r.rho <= 0.920]
+        p_str = join([@sprintf("%.2f", r.th.P_mean) for r in coex_win], ", ")
+        p_spread = maximum(r.th.P_mean for r in coex_win) - minimum(r.th.P_mean for r in coex_win)
+        report_diagnostic("Coex window P* spread (max-min)", p_spread;
+                          note="P*=[" * p_str * "]; post-hoc extrema are not a loop test at N=$N_main")
+
+        hex_cands = [r for r in results_wca if 0.910 <= r.rho <= 0.920]
+        hrec = hex_cands[argmin([abs(r.rho - 0.916) for r in hex_cands])]
+        d_etaG = hrec.tr.etaG - (1.0 / 3.0)
+        z_etaG = (isfinite(hrec.tr.etaG_sem) && hrec.tr.etaG_sem > 0) ? d_etaG / hrec.tr.etaG_sem : NaN
+        report_diagnostic("Putative hexatic eta_G - 1/3", d_etaG, sf(hrec.tr.etaG_sem);
+                          note=@sprintf("eta_G=%.3f±%.3f vs 1/3 (%+.2fσ; finite-size crossover at N=%d)",
+                                        hrec.tr.etaG, sf(hrec.tr.etaG_sem), z_etaG, N_main))
+    end
 
     println("==========================================================================")
-    if all_ok
-        println("OVERALL STATUS: PASS (all quantitative 2D melting benchmarks verified)")
+    @printf("Software/identity checks : %d/%d OK\n", n_checks_pass, n_checks)
+    @printf("Physical validation      : %d/%d PASS\n", n_phys_pass, n_phys)
+    if checks_ok && phys_ok
+        println("OVERALL STATUS: T10 software checks and finite-size physical validation passed.")
     else
-        println("OVERALL STATUS: FAIL (one or more benchmarks out of target range)")
+        println("OVERALL STATUS: T10 had one or more failed checks — inspect output above.")
         exit(1)
     end
 end

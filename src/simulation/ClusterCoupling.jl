@@ -142,7 +142,89 @@ function _cluster_source(st::SimulationState)
     return (st.electrostatics, st.dispersion, st.nb_kind, st.pair_lj, st.sigma_pair, st.epsilon_pair, st.rcut_pair,
             st.cluster_config, st.vdw_modifier, st.bonds, st.exclude_bonded, st.typeid, st.sigma_particle, st.rcut_factor,
             st.vdw_switch_distance, st.force_accumulation,
-            st.lj_exceptions, st.rigid_water === nothing ? nothing : objectid(st.rigid_water))
+            st.lj_exceptions,
+            st.rigid_water === nothing ? nothing : objectid(st.rigid_water),
+            st.constraint_clusters === nothing ? nothing : objectid(st.constraint_clusters),
+            st.bonded === nothing ? nothing : objectid(st.bonded),
+            st.last_reorder_step)
+end
+
+function _cluster_anchor_hints(st::SimulationState, rmax::Float64, has_excl::Bool)
+    N = length(st.rx)
+    (N <= 0 || rmax <= 0.0) && return nothing
+    slot_of_h = st.tag === nothing ? nothing : Array(_slot_of!(st))
+    @inline map_s(p::Integer) = slot_of_h === nothing ? Int32(p) : Int32(slot_of_h[p])
+    hints = Tuple{Int32,Int32}[]
+    if st.rigid_water !== nothing
+        for (o, h1, h2) in Array(st.rigid_water.workspace.atoms)
+            os = map_s(o)
+            push!(hints, (map_s(h1), os), (map_s(h2), os))
+        end
+    end
+    if st.constraint_clusters !== nothing
+        dmax2 = (0.25 * rmax)^2
+        for s in st.constraint_clusters.workspace.host_stars
+            cs = map_s(s.c)
+            for m in 1:Int(s.k)
+                s.d_sq[m] <= dmax2 && push!(hints, (map_s(s.h[m]), cs))
+            end
+        end
+    end
+    if has_excl && (st.bonds !== nothing || st.bonded !== nothing)
+        deg = zeros(Int32, N)
+        short_edges = Tuple{Int32,Int32}[]
+        rmax_b = 0.20 * rmax
+        if st.rigid_water !== nothing
+            for (o, h1, h2) in Array(st.rigid_water.workspace.atoms)
+                deg[o] += Int32(2); deg[h1] += Int32(1); deg[h2] += Int32(1)
+            end
+        end
+        if st.constraint_clusters !== nothing
+            for (u, v) in st.constraint_clusters.workspace.constrained_pairs
+                deg[u] += Int32(1); deg[v] += Int32(1)
+            end
+        end
+        if st.bonds !== nothing
+            idx = Array(st.bonds.index); flat = Array(st.bonds.flat); cnt = Array(st.bonds.counts)
+            short_u = st.bonding !== nothing && Float64(st.bonding.r0) <= rmax_b
+            @inbounds for i in eachindex(cnt)
+                for k in 1:cnt[i]
+                    j = Int(flat[idx[i] + k])
+                    if i < j
+                        deg[i] += Int32(1); deg[j] += Int32(1)
+                        short_u && push!(short_edges, (Int32(i), Int32(j)))
+                    end
+                end
+            end
+        end
+        if st.bonded !== nothing
+            for fam in st.bonded.families
+                length(fam.table.atoms) == 2 || continue
+                a1 = Array(fam.table.atoms[1]); a2 = Array(fam.table.atoms[2])
+                is_harm = fam.kind isa BondedForces.HarmonicBondKind
+                r0_h = is_harm ? Array(fam.coeffs[2]) : nothing
+                pt_h = is_harm ? Array(fam.table.ptype) : nothing
+                @inbounds for t in eachindex(a1, a2)
+                    u = Int(a1[t]); v = Int(a2[t])
+                    deg[u] += Int32(1); deg[v] += Int32(1)
+                    if is_harm && Float64(r0_h[pt_h[t]]) <= rmax_b
+                        push!(short_edges, (Int32(u), Int32(v)))
+                    end
+                end
+            end
+        end
+        @inbounds for (u, v) in short_edges
+            du = deg[u]; dv = deg[v]
+            if du == Int32(1) && dv >= Int32(2)
+                push!(hints, (map_s(u), map_s(v)))
+            elseif dv == Int32(1) && du >= Int32(2)
+                push!(hints, (map_s(v), map_s(u)))
+            elseif du == Int32(1) && dv == Int32(1)
+                push!(hints, (map_s(max(u, v)), map_s(min(u, v))))
+            end
+        end
+    end
+    return isempty(hints) ? nothing : hints
 end
 
 _same_source(a, b) = length(a) == length(b) && all(x -> x[1] === x[2] || (isbits(x[1]) && x[1] == x[2]), zip(a, b))
@@ -204,12 +286,14 @@ function _cluster_engine!(st::SimulationState{T}) where {T}
         lj_excluded = true
     end
     nl, np = get(cfg, :intervals, (0, 0))
+    anchor = _cluster_anchor_hints(st, rmax, exceptions !== nothing)
     st.cluster = ClusterPairs.ClusterPairEngine(T, length(st.rx), st.box3; lj=lj, coulomb=coulomb, selfc=selfc,
                                                 rmax=rmax, skin=cfg.skin, prune_buffer=cfg.prune_buffer,
                                                 exceptions=exceptions, lj_excluded=lj_excluded,
                                                 corrections=corrections, source=src,
                                                 dispersion=dispersion, dselfc=dselfc, ljsw=ljsw,
-                                                force_accumulation=st.force_accumulation)
+                                                force_accumulation=st.force_accumulation,
+                                                anchor=anchor)
     ClusterPairs.set_intervals!(st.cluster, nl, np)
     return st.cluster
 end

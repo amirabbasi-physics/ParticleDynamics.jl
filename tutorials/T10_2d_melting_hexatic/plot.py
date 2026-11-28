@@ -183,7 +183,7 @@ def plot_eos_order_correlations(data_dir: Path, out_path: Path) -> None:
 
     ax_eos.set_xlabel(r"2D Reduced Density $\rho^* = N\sigma^2 / A$")
     ax_eos.set_ylabel(r"2D Reduced Pressure $P^* = P\sigma^2 / \varepsilon$")
-    ax_eos.set_title(r"(a) 2D Equation of State $P^*(\rho^*)$ & Mayer–Wood Loop", pad=8)
+    ax_eos.set_title(r"(a) 2D Equation of State $P^*(\rho^*)$ & Coexistence Plateau", pad=8)
     ax_eos.legend(loc="upper left", fontsize=7.9)
 
     # Clean inset positioned in open lower-right area with zero overlap against main curve
@@ -235,7 +235,7 @@ def plot_eos_order_correlations(data_dir: Path, out_path: Path) -> None:
     ax_ins.set_ylim(9.90, 10.28)
     ax_ins.set_xticks([0.89, 0.90, 0.91, 0.92])
     ax_ins.set_yticks([9.9, 10.0, 10.1, 10.2])
-    ax_ins.set_title("Mayer–Wood Loop Zoom", fontsize=8.3, fontweight="bold", color=NAVY, pad=3)
+    ax_ins.set_title("Coexistence Region Zoom", fontsize=8.3, fontweight="bold", color=NAVY, pad=3)
     ax_ins.tick_params(labelsize=7.5)
 
     # ------------------------------------------------------------------
@@ -356,18 +356,22 @@ def plot_eos_order_correlations(data_dir: Path, out_path: Path) -> None:
         mask = (rv >= 1.0) & (g6 > 4e-4)
         erow = next(r for r in eos_rows if r["run_id"] == rid)
         eta6 = float(erow["eta6"])
+        eta6_sem = float(erow["eta6_sem"]) if "eta6_sem" in erow and erow["eta6_sem"] != "NaN" else float("nan")
         xi6 = float(erow["xi6"])
         if name == "Liquid":
             lbl = rf"{name} ($\rho^*={r_val:.3f},\ \xi_6={xi6:.1f}\sigma$)"
             lw = 1.9
         elif name == "Coexistence":
-            lbl = rf"{name} ($\rho^*={r_val:.3f},\ \eta_6={eta6:.2f}$)"
+            eta_txt = rf"{eta6:.2f}\pm{eta6_sem:.2f}" if np.isfinite(eta6_sem) and eta6_sem > 0 else rf"{eta6:.2f}"
+            lbl = rf"{name} ($\rho^*={r_val:.3f},\ \eta_6={eta_txt}$)"
             lw = 2.0
         elif name == "Hexatic":
-            lbl = rf"{name} ($\rho^*={r_val:.3f},\ \eta_6 \leq 0.01$)"
+            eta_txt = rf"{eta6:.3f}\pm{eta6_sem:.3f}" if np.isfinite(eta6_sem) and eta6_sem > 0 else rf"{eta6:.3f}"
+            lbl = rf"{name} ($\rho^*={r_val:.3f},\ \eta_6={eta_txt}$)"
             lw = 2.4
         elif name == "Solid":
-            lbl = rf"{name} ($\rho^*={r_val:.3f}$, plateau)"
+            eta_txt = rf"{eta6:.3f}\pm{eta6_sem:.3f}" if np.isfinite(eta6_sem) and eta6_sem > 0 else rf"{eta6:.3f}"
+            lbl = rf"{name} ($\rho^*={r_val:.3f},\ \eta_6={eta_txt}$)"
             lw = 2.3
         else:
             lbl = rf"{name} ($\rho^*={r_val:.3f},\ \xi_6={xi6:.1f}\sigma$)"
@@ -405,8 +409,10 @@ def plot_eos_order_correlations(data_dir: Path, out_path: Path) -> None:
         mask = (rv >= 1.5) & (gp > 8e-3)
         erow = next(r for r in eos_rows if r["run_id"] == rid)
         etaG = float(erow["etaG"])
+        etaG_sem = float(erow["etaG_sem"]) if "etaG_sem" in erow and erow["etaG_sem"] != "NaN" else float("nan")
         if name in ("Hexatic", "Solid"):
-            lbl = rf"{name} ($\rho^*={r_val:.3f},\ \eta_G={etaG:.2f}$)"
+            eG_txt = rf"{etaG:.2f}\pm{etaG_sem:.2f}" if np.isfinite(etaG_sem) and etaG_sem > 0 else rf"{etaG:.2f}"
+            lbl = rf"{name} ($\rho^*={r_val:.3f},\ \eta_G={eG_txt}$)"
             lw = 2.3
         else:
             lbl = rf"{name} ($\rho^*={r_val:.3f}$)"
@@ -463,7 +469,7 @@ def plot_eos_order_correlations(data_dir: Path, out_path: Path) -> None:
     ax_gr.legend(loc="upper right", fontsize=6.9, handlelength=1.4, frameon=True)
 
     fig.suptitle(
-        f"2D Melting & the Hexatic Phase Transition (2D WCA Disks, T* = 1.0, N = {n_part}): EOS, Order Parameters & KTHNY Scaling",
+        f"Finite-Size 2D Melting Signatures (2D WCA Disks, T* = 1.0, N = {n_part}): EOS, Order Parameters & Correlations",
         fontsize=12.1,
         fontweight="bold",
         color=NAVY,

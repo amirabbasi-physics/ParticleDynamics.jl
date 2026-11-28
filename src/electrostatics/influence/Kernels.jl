@@ -1,24 +1,28 @@
 # =========================
 #   Influence functions and virial coefficients (GPU kernels)
 # =========================
-# All coefficients live on the R2C half spectrum `(K₁÷2+1, K₂, K₃)`.
+# All coefficients live on the orthorhombic non-negative octant
+# `(K₁÷2+1, K₂÷2+1, K₃÷2+1)` (4× smaller than the half spectrum).
 # `G[m]` multiplies the transformed charge grid (it contains C/V) and
 # `Vc[ab, m] = −∂G/∂ε_ab` at fixed fractional coordinates, so the global
-# reciprocal virial is `W_ab = ½ Σ_m w_m |b̂_m|² Vc[ab, m]`.
+# reciprocal virial is `W_ab = ½ Σ_m w_m |b̂_m|² Vc[ab, m]` with exact sign parity
+# `(sgn(s₂), sgn(s₃), sgn(s₂ s₃))` applied to off-diagonal shear terms `Vc[4:6]`.
 #
 # Off-diagonal virial coefficients that involve a Nyquist index are set to zero
 # (the ±K/2 choices are equivalent modes, and their average carries no shear).
 
-@inline function _mode_indices(idx::Int32, K1h::Int32, K2::Int32)
+@inline _octant_modes(K1::Integer, K2::Integer, K3::Integer) =
+    (Int(K1) ÷ 2 + 1) * (Int(K2) ÷ 2 + 1) * (Int(K3) ÷ 2 + 1)
+
+@inline function _octant_mode_indices(idx::Int32, K1h::Int32, K2h::Int32)
     z = idx - Int32(1)
     m1 = z % K1h
     rest = z ÷ K1h
-    m2 = rest % K2
-    m3 = rest ÷ K2
+    m2 = rest % K2h
+    m3 = rest ÷ K2h
     return m1, m2, m3
 end
 
-@inline _signed(m::Int32, K::Int32) = m <= (K >> Int32(1)) ? m : m - K
 @inline _is_nyquist(m::Int32, K::Int32) = iseven(K) && m == (K >> Int32(1))
 
 # Unified zero-mode, trace-virial, and full-6-virial writers shared by all three influence kernels.
@@ -79,17 +83,18 @@ function _influence_ewald_kernel!(G, Vc, D1, D2, D3, K1::Int32, K2::Int32, K3::I
     CoverV = R(C) / (L1 * L2 * L3)
     idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     K1h = (K1 >> Int32(1)) + Int32(1)
-    idx > K1h * K2 * K3 && return
+    K2h = (K2 >> Int32(1)) + Int32(1)
+    K3h = (K3 >> Int32(1)) + Int32(1)
+    idx > K1h * K2h * K3h && return
     @inbounds begin
-        m1, m2, m3 = _mode_indices(idx, K1h, K2)
-        s1 = m1; s2 = _signed(m2, K2); s3 = _signed(m3, K3)
-        if (s1 == Int32(0)) & (s2 == Int32(0)) & (s3 == Int32(0))
+        m1, m2, m3 = _octant_mode_indices(idx, K1h, K2h)
+        if (m1 == Int32(0)) & (m2 == Int32(0)) & (m3 == Int32(0))
             _zero_influence_mode!(G, Vc, idx, Val(VMODE))
             return
         end
-        kx = (R(2pi) / L1) * R(s1)
-        ky = (R(2pi) / L2) * R(s2)
-        kz = (R(2pi) / L3) * R(s3)
+        kx = (R(2pi) / L1) * R(m1)
+        ky = (R(2pi) / L2) * R(m2)
+        kz = (R(2pi) / L3) * R(m3)
         k2 = muladd(kx, kx, muladd(ky, ky, kz * kz))
         k = sqrt(k2)
         D = R(D1[m1 + Int32(1)]) * R(D2[m2 + Int32(1)]) * R(D3[m3 + Int32(1)])
@@ -113,7 +118,7 @@ function _influence_ewald_kernel!(G, Vc, D1, D2, D3, K1::Int32, K2::Int32, K3::I
 end
 
 # Optimal influence functions (Hockney–Eastwood; Ballenegger, Cerdà & Holm 2012)
-# with alias sums |n_d| ≤ nmax, accumulated in R:
+# with alias sums |n_d| ≤ nmax, accumulated in R on the non-negative octant:
 #   AD: G = Σ U² g k_n² / (Σ U² · Σ U² k_n²)
 #   ik: G = Σ U² g (D̃·k_n) / (|D̃|² (Σ U²)²),  D̃ = k with Nyquist components zeroed
 # Virial modes (`VMODE`): :none (G only), :trace (G + Vc[1:3] = tr/3), :full (G + Vc[1:6]).
@@ -124,10 +129,12 @@ function _influence_alias_kernel!(G, Vc, U1t, U2t, U3t, K1::Int32, K2::Int32, K3
     CoverV = R(C) / (L1 * L2 * L3)
     idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     K1h = (K1 >> Int32(1)) + Int32(1)
-    idx > K1h * K2 * K3 && return
+    K2h = (K2 >> Int32(1)) + Int32(1)
+    K3h = (K3 >> Int32(1)) + Int32(1)
+    idx > K1h * K2h * K3h && return
     @inbounds begin
-        m1, m2, m3 = _mode_indices(idx, K1h, K2)
-        s1 = m1; s2 = _signed(m2, K2); s3 = _signed(m3, K3)
+        m1, m2, m3 = _octant_mode_indices(idx, K1h, K2h)
+        s1 = m1; s2 = m2; s3 = m3
         ny1 = _is_nyquist(m1, K1); ny2 = _is_nyquist(m2, K2); ny3 = _is_nyquist(m3, K3)
         inv1 = R(2pi) / L1; inv2 = R(2pi) / L2; inv3 = R(2pi) / L3
         kx = inv1 * R(s1); ky = inv2 * R(s2); kz = inv3 * R(s3)
@@ -280,29 +287,31 @@ end
     return st
 end
 
-# Fast Float32 C²-ESP AD alias kernel: preloaded U1/U2/U3 in registers, unrolled 27-term
-# {-1,0,+1}³ core + gated 12-term symmetric Nyquist-partner |n|=2 faces (zero divisions in
-# :none and :trace, < 5e-7 relative error vs exact Float64 alias_order = 2 on all meshes).
+# Fast Float32 C²-ESP AD alias kernel (non-negative octant): preloaded U1/U2/U3 in registers,
+# unrolled 27-term {-1,0,+1}³ core + gated 12-term symmetric Nyquist-partner |n|=2 faces (zero
+# divisions in :none and :trace, < 5e-7 relative error vs exact Float64 alias_order = 2 on all meshes).
 function _influence_alias_c2fast_kernel!(G, Vc, U1t, U2t, U3t, K1::Int32, K2::Int32, K3::Int32,
                                          box, C::Float64, spectral, ::Val{VMODE}) where {VMODE}
     L1, L2, L3 = map(Float32, Definitions.box_lengths(box, Val(3)))
     CoverV = Float32(C) / (L1 * L2 * L3)
     idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     K1h = (K1 >> Int32(1)) + Int32(1)
-    idx > K1h * K2 * K3 && return
+    K2h = (K2 >> Int32(1)) + Int32(1)
+    K3h = (K3 >> Int32(1)) + Int32(1)
+    idx > K1h * K2h * K3h && return
     @inbounds begin
-        m1, m2, m3 = _mode_indices(idx, K1h, K2)
-        s1 = m1; s2 = _signed(m2, K2); s3 = _signed(m3, K3)
-        if (s1 == Int32(0)) & (s2 == Int32(0)) & (s3 == Int32(0))
+        m1, m2, m3 = _octant_mode_indices(idx, K1h, K2h)
+        if (m1 == Int32(0)) & (m2 == Int32(0)) & (m3 == Int32(0))
             _zero_influence_mode!(G, Vc, idx, Val(VMODE))
             return
         end
 
         inv1 = Float32(2pi) / L1; inv2 = Float32(2pi) / L2; inv3 = Float32(2pi) / L3
         dk1 = inv1 * Float32(K1); dk2 = inv2 * Float32(K2); dk3 = inv3 * Float32(K3)
-        kx = inv1 * Float32(s1);  ky = inv2 * Float32(s2);  kz = inv3 * Float32(s3)
+        kx = inv1 * Float32(m1);  ky = inv2 * Float32(m2);  kz = inv3 * Float32(m3)
 
-        # U tables have nmax = 2: row 1->n=-2, 2->n=-1, 3->n=0, 4->n=+1, 5->n=+2
+        # U tables have nmax = 2: row 1->n=-2, 2->n=-1, 3->n=0, 4->n=+1, 5->n=+2.
+        # In the non-negative octant (m1,m2,m3 >= 0), the nearest |n|=2 partner is always n=-2 (row 1).
         c1i = m1 + Int32(1); c2i = m2 + Int32(1); c3i = m3 + Int32(1)
         u1_m = U1t[Int32(2), c1i]; u1_0 = U1t[Int32(3), c1i]; u1_p = U1t[Int32(4), c1i]
         u2_m = U2t[Int32(2), c2i]; u2_0 = U2t[Int32(3), c2i]; u2_p = U2t[Int32(4), c2i]
@@ -311,9 +320,7 @@ function _influence_alias_c2fast_kernel!(G, Vc, U1t, U2t, U3t, K1::Int32, K2::In
         u2_msq = u2_m * u2_m; u2_0sq = u2_0 * u2_0; u2_psq = u2_p * u2_p
         u3_msq = u3_m * u3_m; u3_0sq = u3_0 * u3_0; u3_psq = u3_p * u3_p
 
-        u1_ex = U1t[Int32(1), c1i]
-        u2_ex = s2 >= Int32(0) ? U2t[Int32(1), c2i] : U2t[Int32(5), c2i]
-        u3_ex = s3 >= Int32(0) ? U3t[Int32(1), c3i] : U3t[Int32(5), c3i]
+        u1_ex = U1t[Int32(1), c1i]; u2_ex = U2t[Int32(1), c2i]; u3_ex = U3t[Int32(1), c3i]
         u1_exsq = u1_ex * u1_ex; u2_exsq = u2_ex * u2_ex; u3_exsq = u3_ex * u3_ex
         B = (u1_msq + u1_0sq + u1_psq + u1_exsq) *
             (u2_msq + u2_0sq + u2_psq + u2_exsq) *
@@ -343,41 +350,30 @@ function _influence_alias_c2fast_kernel!(G, Vc, U1t, U2t, U3t, K1::Int32, K2::In
         end
 
         # Gated symmetric Nyquist-partner |n| = 2 faces (only active near Brillouin boundary)
+        q1n = kx - dk1; q2n = ky - dk2
         if u1_exsq > 1.0f-9
             q1e = kx - 2.0f0 * dk1; q1esq = q1e * q1e
-            u2nsq = s2 >= Int32(0) ? u2_msq : u2_psq
-            q2n   = s2 >= Int32(0) ? (ky - dk2) : (ky + dk2)
-            u3nsq = s3 >= Int32(0) ? u3_msq : u3_psq
-            q3n   = s3 >= Int32(0) ? q3m : q3p
             q20sq = muladd(ky, ky, q1esq); q2nsq = muladd(q2n, q2n, q1esq)
             st = _c2fast_term(st, u1_exsq * u2_0sq * u3_0sq, q1e, ky,  q30, muladd(q30, q30, q20sq), spectral, Val(VMODE))
-            st = _c2fast_term(st, u1_exsq * u2_0sq * u3nsq,  q1e, ky,  q3n, muladd(q3n, q3n, q20sq), spectral, Val(VMODE))
-            st = _c2fast_term(st, u1_exsq * u2nsq  * u3_0sq, q1e, q2n, q30, muladd(q30, q30, q2nsq), spectral, Val(VMODE))
-            st = _c2fast_term(st, u1_exsq * u2nsq  * u3nsq,  q1e, q2n, q3n, muladd(q3n, q3n, q2nsq), spectral, Val(VMODE))
+            st = _c2fast_term(st, u1_exsq * u2_0sq * u3_msq, q1e, ky,  q3m, muladd(q3m, q3m, q20sq), spectral, Val(VMODE))
+            st = _c2fast_term(st, u1_exsq * u2_msq * u3_0sq, q1e, q2n, q30, muladd(q30, q30, q2nsq), spectral, Val(VMODE))
+            st = _c2fast_term(st, u1_exsq * u2_msq * u3_msq, q1e, q2n, q3m, muladd(q3m, q3m, q2nsq), spectral, Val(VMODE))
         end
         if u2_exsq > 1.0f-9
-            q2e = s2 >= Int32(0) ? (ky - 2.0f0 * dk2) : (ky + 2.0f0 * dk2)
-            q2esq = q2e * q2e
-            q1n = kx - dk1
-            u3nsq = s3 >= Int32(0) ? u3_msq : u3_psq
-            q3n   = s3 >= Int32(0) ? q3m : q3p
+            q2e = ky - 2.0f0 * dk2; q2esq = q2e * q2e
             q10sq = muladd(kx, kx, q2esq); q1nsq = muladd(q1n, q1n, q2esq)
             st = _c2fast_term(st, u1_0sq * u2_exsq * u3_0sq, kx,  q2e, q30, muladd(q30, q30, q10sq), spectral, Val(VMODE))
-            st = _c2fast_term(st, u1_0sq * u2_exsq * u3nsq,  kx,  q2e, q3n, muladd(q3n, q3n, q10sq), spectral, Val(VMODE))
+            st = _c2fast_term(st, u1_0sq * u2_exsq * u3_msq, kx,  q2e, q3m, muladd(q3m, q3m, q10sq), spectral, Val(VMODE))
             st = _c2fast_term(st, u1_msq * u2_exsq * u3_0sq, q1n, q2e, q30, muladd(q30, q30, q1nsq), spectral, Val(VMODE))
-            st = _c2fast_term(st, u1_msq * u2_exsq * u3nsq,  q1n, q2e, q3n, muladd(q3n, q3n, q1nsq), spectral, Val(VMODE))
+            st = _c2fast_term(st, u1_msq * u2_exsq * u3_msq, q1n, q2e, q3m, muladd(q3m, q3m, q1nsq), spectral, Val(VMODE))
         end
         if u3_exsq > 1.0f-9
-            q3e = s3 >= Int32(0) ? (kz - 2.0f0 * dk3) : (kz + 2.0f0 * dk3)
-            q3esq = q3e * q3e
-            q1n = kx - dk1
-            u2nsq = s2 >= Int32(0) ? u2_msq : u2_psq
-            q2n   = s2 >= Int32(0) ? (ky - dk2) : (ky + dk2)
+            q3e = kz - 2.0f0 * dk3; q3esq = q3e * q3e
             q10sq = muladd(kx, kx, q3esq); q1nsq = muladd(q1n, q1n, q3esq)
             st = _c2fast_term(st, u1_0sq * u2_0sq * u3_exsq, kx,  ky,  q3e, muladd(ky,  ky,  q10sq), spectral, Val(VMODE))
-            st = _c2fast_term(st, u1_0sq * u2nsq  * u3_exsq, kx,  q2n, q3e, muladd(q2n, q2n, q10sq), spectral, Val(VMODE))
+            st = _c2fast_term(st, u1_0sq * u2_msq * u3_exsq, kx,  q2n, q3e, muladd(q2n, q2n, q10sq), spectral, Val(VMODE))
             st = _c2fast_term(st, u1_msq * u2_0sq * u3_exsq, q1n, ky,  q3e, muladd(ky,  ky,  q1nsq), spectral, Val(VMODE))
-            st = _c2fast_term(st, u1_msq * u2nsq  * u3_exsq, q1n, q2n, q3e, muladd(q2n, q2n, q1nsq), spectral, Val(VMODE))
+            st = _c2fast_term(st, u1_msq * u2_msq * u3_exsq, q1n, q2n, q3e, muladd(q2n, q2n, q1nsq), spectral, Val(VMODE))
         end
 
         if VMODE === :none

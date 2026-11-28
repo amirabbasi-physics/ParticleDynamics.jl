@@ -62,16 +62,34 @@ end
 ConstantVolume(group; thermostat=nothing) = ConstantVolume(group=group, thermostat=thermostat)
 
 """
-    Langevin(group; gamma, kT)
+    Langevin(group; gamma=nothing, friction_rate=nothing, tau=nothing, kT)
 
-Langevin method applied to a workflow group.
+Langevin method applied to a workflow group. Supply exactly one of `gamma`
+(uniform Stokes drag ``\\gamma``), `friction_rate` (uniform collision rate
+``\\xi = \\gamma_i / m_i``, recommended for heteronuclear/constrained molecules),
+or `tau` (relaxation time ``\\tau = 1 / \\xi``).
 """
-@kwdef struct Langevin <: Method
+struct Langevin <: Method
     group
     gamma
+    friction_rate
     kT
 end
-Langevin(group; gamma, kT) = Langevin(group=group, gamma=gamma, kT=kT)
+function Langevin(group; gamma=nothing, friction_rate=nothing, tau=nothing, kT)
+    ((gamma !== nothing) + (friction_rate !== nothing) + (tau !== nothing)) == 1 ||
+        throw(ArgumentError("Langevin requires exactly one of `gamma`, `friction_rate`, or `tau`."))
+    if tau !== nothing
+        t = float(tau)
+        (isfinite(t) && t > 0) || throw(ArgumentError("Langevin `tau` must be finite and positive; got $(tau)."))
+        friction_rate = inv(t)
+    elseif friction_rate !== nothing
+        fr = float(friction_rate)
+        (isfinite(fr) && fr >= 0) || throw(ArgumentError("Langevin `friction_rate` must be finite and nonnegative; got $(friction_rate)."))
+    end
+    return Langevin(group, gamma, friction_rate, kT)
+end
+Langevin(; group, gamma=nothing, friction_rate=nothing, tau=nothing, kT) =
+    Langevin(group; gamma=gamma, friction_rate=friction_rate, tau=tau, kT=kT)
 
 """
     Brownian(group; gamma, kT)
@@ -520,7 +538,11 @@ function _stochastic_builder(scheme::AbstractWorkflowScheme,
             # with Langevin, and method order never leaks noise across groups).
             for method in methods
                 filter = _materialized_group_filter(system, materialized_groups, method.group)
-                Filters.set_friction!(spec, st, method.gamma; filter=filter)
+                if method isa Langevin && method.friction_rate !== nothing
+                    Filters.set_friction_rate!(spec, st, method.friction_rate; filter=filter)
+                else
+                    Filters.set_friction!(spec, st, method.gamma; filter=filter)
+                end
             end
             for method in methods
                 method isa Langevin || continue

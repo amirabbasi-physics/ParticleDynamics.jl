@@ -51,8 +51,6 @@ function Run(r::NTuple{D,CuArray{T,1}},v::NTuple{D,CuArray{T,1}},box::NTuple{D,T
              cluster=nothing,allpairs::Bool=false,barostat=nothing,mesh=nothing,cell_sub::Integer=1) where {T,D}
     validate_traversal(force_lanes,force_layout)
     D in (2,3) || throw(ArgumentError("The device engine supports 2D and 3D"))
-    D==2 && (build_lanes==1 && !fused || throw(ArgumentError(
-        "2D runs use the serial row builder and unfused steps (cooperative builder and fusion are 3D)")))
     validate_builder(build_lanes)
     validate_policy(rebuild_policy)
     fused && !_thermostat_fusable(thermostat,D) &&
@@ -245,6 +243,10 @@ end
 
 function _enqueue_pair_force!(run::Run{T,G,L,D};energy::Bool=false) where {T,G,L,D}
     if run.model isa NoPairs   # bonded-only systems: the after-force features add every force
+        ext=_ext_feature(run)
+        if !energy && run.mesh===nothing && ext!==nothing && ext.capturable && ext.mode===:replace
+            return nothing   # capturable :replace external potential overwrites run.f directly
+        end
         N=length(run.r[1])
         @cuda threads=256 blocks=cld(N,256) NL._device_if_valid!(run.neighbors.state,_zero_pairs_kernel!,
             run.f,run.energy,run.virial,Val(energy))
@@ -281,9 +283,14 @@ function enqueue_drift!(run::Run{T,G,L,D};csvr::Bool=true,pack_posq::Bool=false,
     ws=run.neighbors; N=length(run.r[1]); c=(run.dt/T(2))/run.mass
     th=run.thermostat
     if rw_fast_path(run)
-        enqueue_rw_drift!(run;bath=csvr,pack_posq)   # fused rigid-water (+ optional solute) drift
         cc=_cc_feature(run)
-        cc!==nothing && after_position!(run,cc)
+        if cc!==nothing && th isa LangevinData && th.scheme==LANGEVIN_BAOAB
+            enqueue_rw_drift!(run;bath=csvr,solute=false,pack_posq)
+            enqueue_cc_baoab_drift!(run,cc;pack_posq)
+        else
+            enqueue_rw_drift!(run;bath=csvr,pack_posq)   # fused rigid-water (+ optional solute) drift
+            cc!==nothing && after_position!(run,cc)
+        end
         return nothing
     end
     th isa NHCData && _nhc_stage!(run,th) # NHC pre-stage (dt/2) before kick1
@@ -298,6 +305,11 @@ function enqueue_drift!(run::Run{T,G,L,D};csvr::Bool=true,pack_posq::Bool=false,
     elseif _nve_drift(th)
         @cuda threads=256 blocks=cld(N,256) NL._device_if_valid!(ws.state,
             _kick_drift_kernel(Val(D)),run.r...,run.v...,run.f...,c,run.dt,ws.geom)
+    elseif _dry_cluster_baoab_ok(run) && _cc_feature(run)!==nothing
+        enqueue_cc_baoab_drift!(run,_cc_feature(run);pack_posq)
+        return nothing
+    elseif _constrained_baoa(run,th)
+        enqueue_constrained_baoa_drift!(run,th)
     else
         @cuda threads=256 blocks=cld(N,256) NL._device_if_valid!(ws.state,_drift_kernel(th),_drift_args(run,th)...)
     end
@@ -347,6 +359,7 @@ function compile_integration!(run::Run{T,G,L,D}) where {T,G,L,D}
     features_after_kick!(run;energy=true,launch=false); features_after_kick!(run;energy=false,launch=false)
     features_after_rebuild!(run;launch=false); features_position_sample!(run;launch=false)
     @cuda launch=false NL._mark_section_kernel!(ws.state,Int64(1))   # section markers (capacity recovery)
+    run.cluster!==nothing && (@cuda launch=false _cluster_error_kernel!(ws.state,run.cluster.eng.list.counts,Int64(0)))
     if th isa LangevinData && _split_baoa(run,th)
         @cuda launch=false NL._device_if_valid!(ws.state,_ba_kernel!,_ba_args(run,th)...)
         @cuda launch=false NL._device_if_valid!(ws.state,_oa_kernel!,_oa_args(run,th)...)
@@ -366,6 +379,7 @@ function compile_integration!(run::Run{T,G,L,D}) where {T,G,L,D}
     else
         @cuda launch=false NL._device_if_valid!(ws.state,_drift_kernel(th),_drift_args(run,th)...)
         @cuda launch=false NL._device_if_valid!(ws.state,_b2_kernel(th),_kick_args(run,th)...)
+        _constrained_baoa(run,th) && enqueue_constrained_baoa_drift!(run,th;launch=false)
     end
     if rw_fast_path(run)
         enqueue_rw_drift!(run;launch=false)
@@ -380,8 +394,15 @@ function compile_integration!(run::Run{T,G,L,D}) where {T,G,L,D}
             enqueue_rw_solute_drift!(run;launch=false)
             enqueue_rw_kick!(run;launch=false,advance=true,solute=false,write_ekin=false)
             enqueue_rw_solute_kick!(run;launch=false,write_ekin=false)
+            if th isa LangevinData && th.scheme==LANGEVIN_BAOAB
+                enqueue_cc_baoab_drift!(run,_cc_feature(run);launch=false)
+                _can_fuse_posq(run,run.cluster) && enqueue_cc_baoab_drift!(run,_cc_feature(run);launch=false,pack_posq=true)
+            end
         end
         run.thermostat isa CSVRData && enqueue_rw_bath!(run;launch=false)
+    elseif _dry_cluster_baoab_ok(run) && _cc_feature(run)!==nothing
+        enqueue_cc_baoab_drift!(run,_cc_feature(run);launch=false)
+        _can_fuse_posq(run,run.cluster) && enqueue_cc_baoab_drift!(run,_cc_feature(run);launch=false,pack_posq=true)
     end
     return nothing
 end

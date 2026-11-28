@@ -46,13 +46,15 @@ const CL_NPRUNE = 11
 const CL_DSTEP = 12   # device decisions so far (the step of fixed list intervals)
 const CL_NLJ = 13     # scaled/restored/out-of-list LJ exception pairs
 const CL_NX = 14      # allocated exclusion mask blocks in `masks`
-const CL_LEN = 14
+const CL_NSLOW = 15   # split-tile slow (self/excluded/MIC) tile count in `slow_tiles`
+const CL_LEN = 15
 
 # CL_ERR codes
 const CL_ERR_CAPACITY = Int32(1)
 const CL_ERR_NONFINITE = Int32(2)
 const CL_ERR_FIXED64_OVERFLOW = Int32(4)
 const CL_ERR_FIXED64_NONFINITE = Int32(5)
+const CL_ERR_SLOW_CAPACITY = Int32(6)
 
 """Smallest box-length ratio (new/at setup) the cluster grid covers without a host setup."""
 const GEOMETRY_SHRINK = 0.98
@@ -123,6 +125,14 @@ mutable struct ClusterPairList{T}
     posq::CuVector{NTuple{4,T}}
     bcx_f::CuVector{T}; bcy_f::CuVector{T}; bcz_f::CuVector{T}
     bb_lo::CuVector{NTuple{4,T}}; bb_hi::CuVector{NTuple{4,T}}
+    # Pass-1 -> Pass-2 exclusion edge lookup cache (avoids duplicate binary searches in Pass 2)
+    ex_i::CuVector{Int32}; ex_e::CuVector{Int32}
+    # Tile-level fast/slow split buffers for F32-shift force-only kernels (`m8w` stays untouched)
+    m8w_fast::CuVector{UInt8}
+    slow_tiles::CuVector{NTuple{2,UInt64}}
+    slow_cap::Int
+    # Optional short-range cluster anchor map (storage index -> anchor storage index; empty = off)
+    anchor::CuVector{Int32}
 end
 
 # Host reads for diagnostics and tests (never in the step).
@@ -160,7 +170,8 @@ function ClusterPairList(N::Integer, box::NTuple{3,<:Real}, ::Type{T}) where {T}
                               CuVector{T}(undef, N), CuVector{T}(undef, N), CuVector{T}(undef, N),
                               CuVector{T}(undef, N), CuVector{T}(undef, N), CuVector{T}(undef, N),
                               CUDA.zeros(UInt32, 2), CUDA.pin(zeros(UInt32, 2)), false, 0, 0, Int32(0), Int32(0),
-                              e(NTuple{4,T}), e(T), e(T), e(T), e(NTuple{4,T}), e(NTuple{4,T}))
+                              e(NTuple{4,T}), e(T), e(T), e(T), e(NTuple{4,T}), e(NTuple{4,T}),
+                              e(Int32), e(Int32), e(UInt8), e(NTuple{2,UInt64}), 0, e(Int32))
 end
 
 """
@@ -228,6 +239,7 @@ function setup!(L::ClusterPairList{T}, box::NTuple{3,<:Real}, rlist::Real, npmax
     L.pi = CUDA.zeros(Int32, np1); L.pj = CUDA.zeros(Int32, np1); L.pc = CUDA.zeros(T, np1)
     L.lji = CUDA.zeros(Int32, np1); L.ljj = CUDA.zeros(Int32, np1)
     L.ljs = CUDA.zeros(T, np1); L.ljin = CUDA.zeros(UInt8, np1)
+    L.ex_i = CUDA.zeros(Int32, np1); L.ex_e = CUDA.zeros(Int32, np1)
     L.scan_bin = DeviceScan(nbin); L.scan_col = DeviceScan(ncol); L.scan_sc = DeviceScan(NSmax)
     L.scan_slot = DeviceScan(nslot)
     _alloc_entries!(L, max(L.necap, 1))
@@ -237,7 +249,7 @@ function setup!(L::ClusterPairList{T}, box::NTuple{3,<:Real}, rlist::Real, npmax
 end
 
 # Outer/working entry storage for capacity `necap`.
-function _alloc_entries!(L::ClusterPairList{T}, necap::Int) where {T}
+function _alloc_entries!(L::ClusterPairList{T}, necap::Int; slow_cap::Int=0) where {T}
     L.necap = necap
     L.nexcap = L.npmax > 0 ? min(necap, L.npmax) : 1
     L.cjo = CUDA.zeros(UInt32, necap); L.xido = CUDA.zeros(Int32, necap)
@@ -245,6 +257,16 @@ function _alloc_entries!(L::ClusterPairList{T}, necap::Int) where {T}
     L.m8o = CUDA.zeros(UInt8, 2necap)
     L.cjf = CUDA.zeros(UInt32, necap); L.m8f = CUDA.zeros(UInt8, 2necap)
     L.cjw = CUDA.zeros(UInt32, necap); L.m8w = CUDA.zeros(UInt8, 2necap); L.xidw = CUDA.zeros(Int32, necap)
+    if T === Float32
+        L.m8w_fast = CUDA.zeros(UInt8, 2necap)
+        sc_est = max(64 * L.NSmax, 16 * L.NSmax + min(L.npmax, 4 * L.nexcap), 4096)
+        L.slow_cap = max(slow_cap, sc_est)
+        L.slow_tiles = CuVector{NTuple{2,UInt64}}(undef, L.slow_cap)
+    else
+        L.m8w_fast = CUDA.zeros(UInt8, 1)
+        L.slow_cap = 1
+        L.slow_tiles = CuVector{NTuple{2,UInt64}}(undef, 1)
+    end
     return L
 end
 
@@ -257,8 +279,14 @@ caller rebuilds and recaptures anything that captured the old storage).
 """
 function ensure_capacity!(L::ClusterPairList)
     c = Array(getfield(L, :counts))
-    c[CL_ERR] == 0 && return false
+    (c[CL_ERR] == 0 || c[CL_ERR] == CL_ERR_FIXED64_OVERFLOW) && return false
     c[CL_ERR] == CL_ERR_NONFINITE && throw(ArgumentError("Cluster-pair list: non-finite coordinates"))
+    if c[CL_ERR] == CL_ERR_SLOW_CAPACITY
+        req_s = max(Int(c[CL_NSLOW]), Int(c[CL_REQ]), L.slow_cap)
+        _alloc_entries!(L, L.necap; slow_cap=ceil(Int, 1.5 * req_s) + 1024)
+        request_build!(L)
+        return true
+    end
     # The first sizing usually sees the most compact clusters a run will have (a lattice
     # or a minimized start), so the first allocation leaves 1.5× headroom; later growth 1.25×.
     growth = L.necap <= 1 ? 1.5 : 1.25

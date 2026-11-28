@@ -10,7 +10,7 @@ Everything listed below runs natively on GPU via `DeviceEngine` CUDA graphs (`st
 
 | Category | Supported in 2D (`v1.0.0`) | Key APIs / Implementation |
 | :--- | :--- | :--- |
-| **Neighbor Lists & Traversal** | 2D dense cell-list ELL (`NeighborMatrix`), typed `StencilNeighborMatrix` (mapped to single max-`rc` ELL), and small-box `AllPairsNeighborMatrix`; cooperative warp pair traversal (`force_lanes` auto-selected by `engine_settings`) and `spatial_reorder=true` (`OrderingWorkspace`). | `CellList`, `NeighborLists.DeviceNeighborWorkspace{T,2}`, `src/engine/PairTraversal.jl`, `src/engine/Ordering.jl` |
+| **Neighbor Lists & Traversal** | 2D dense cell-list ELL (`NeighborMatrix`), typed `StencilNeighborMatrix` (mapped to single max-`rc` ELL), and small-box `AllPairsNeighborMatrix`; cooperative warp pair traversal (`force_lanes` auto-selected by `engine_settings`), **2D ELL control-kernel fusion** (`Fusion.jl` for NVE, single-bath CSVR, and BAOAB/BAOABFast), and `spatial_reorder=true` (`OrderingWorkspace`). | `CellList`, `NeighborLists.DeviceNeighborWorkspace{T,2}`, `src/engine/PairTraversal.jl`, `src/engine/Fusion.jl`, `src/engine/Ordering.jl` |
 | **Built-In Short-Range Pairs** | Lennard-Jones (`:lj`, `:none` / `:potential_shift` / `:force_switch` / `:potential_switch`), WCA (`:wca`), uniform soft repulsion (`:soft_repulsive`), per-particle mixed `σ` (`MixedSigmaLJ` / `MixedSigmaWCA`), and per-type `PairTable` (`PairMatrixLJ` / `PairMatrixWCA` / `PairMatrixSwitchedLJ`). | `LennardJones`, `WCA`, `SoftRepulsive`, `PairTable`, `src/engine/PairModels.jl` |
 | **Custom Pair Potentials** | Full 2D `AbstractPairPotential` support including built-in `MorsePotential` and screened `YukawaPotential` (uniform or per-particle charges with `sorted_particle_arrays` spatial-reorder safety). | `attach_pair_potential!`, `MorsePotential`, `YukawaPotential`, `src/simulation/ExternalPotential.jl` |
 | **External Potentials & GPU MLIPs** | Both `:replace` and `:additive` `AbstractExternalPotential` modes in 2D, including zero-sync `is_device_capturable=true` GPU providers (with `step_many!` batching and `provides_virial=true`) and host-synced `SplitStep` providers. | `ExternalPotentialForce`, `attach_external_potential!`, `src/engine/ExternalPotential.jl` |
@@ -39,17 +39,16 @@ The five items below track every 3D-only subsystem that is intentionally deferre
   - `src/workflow/Barostats.jl` — Relax `length(sim.system.box) == 3` in `_validate_barostat_dynamics` and allow `:x`/`:y` in `_normalize_barostat_mode`.
 - **Estimated Effort**: **Medium** (1-2 weeks; ELL 2D path is clean since `DeviceCRescale` and `DeviceMonteCarloBarostat` already support 3D `:ell`).
 
-### Roadmap 2: 2D Control-Kernel Fusion, Cooperative Builder & Subdivided Cells (`sub > 1`)
-- **Goal**: Bring 3D `:ell` control-kernel fusion (`Fusion.jl`) and high-density ELL rebuild speedups to 2D simulations:
-  1. 2D fused prefix (kick-drift + displacement + decision + `cudaGraphSetConditional`) and fused suffix (cooperative pair force + final kick + `DN_STEP` advance) for 2D NVE, single-bath CSVR, and BAOAB/BAOABFast.
-  2. 2D cooperative ELL row builder (`build_lanes ∈ {2, 4, 8, 16}`) scanning the 9-cell (or `(2S+1)^2` subdivided) stencil in lockstep with group-masked ballots.
-  3. 2D subdivided cells (`cell_sub = 2`) for dense 2D colloidal/active-matter disks with long neighbor rows.
+### Roadmap 2: 2D Cooperative ELL Builder & Subdivided Cells (`sub > 1`)
+- **Status**: **2D ELL control-kernel fusion (`Fusion.jl`) is already complete in `v1.0.0`** (supporting 2D NVE, single-bath CSVR, and BAOAB/BAOABFast with fused prefix + suffix graphs, delivering `+25%` throughput on 2D WCA).
+- **Remaining Goal**: Bring the remaining 3D high-density ELL rebuild speedups to 2D simulations:
+  1. 2D cooperative ELL row builder (`build_lanes ∈ {2, 4, 8, 16}`) scanning the 9-cell (or `(2S+1)^2` subdivided) stencil in lockstep with group-masked ballots.
+  2. 2D subdivided cells (`cell_sub = 2`) for dense 2D colloidal/active-matter disks with long neighbor rows.
 - **Exact Touchpoints**:
-  - `src/engine/Fusion.jl` — Parameterize `_thermostat_fusable(th, D)`, `_fused_prefix_kernel!`, and fused suffix kernels over `Val{D}` (removing the `D == 3` gate on lines 11-12).
   - `src/engine/Builder.jl` — Add `_cooperative_rows2_kernel!` (9-cell unrolled `S1=true` and general `Sx, Sy` stencil for `sub > 1`) mirroring `_cooperative_rows3_kernel!`.
   - `src/neighbors/DeviceNeighborKernels.jl` & `DeviceNeighborTypes.jl` — Support `sub > 1` cell sizing and 2D stencil reach in `_device_finish_rebuild!`.
-  - `src/engine/run/RunTypes.jl` (lines 54-55) & `src/engine/state/EngineSupport.jl` (`engine_settings`, line 29) — Remove the `D == 2` guard forcing `build_lanes = 1`, `fused = false`, `cell_sub = 1`, and calibrate 2D `(size_class, density_class)` entries in `ENGINE_SETTINGS`.
-- **Estimated Effort**: **Medium** (1-2 weeks; straightforward mirror of the existing 3D implementations).
+  - `src/engine/state/EngineSupport.jl` (`engine_settings`) — Calibrate 2D `(size_class, density_class)` entries in `ENGINE_SETTINGS` once `_cooperative_rows2_kernel!` is active.
+- **Estimated Effort**: **Small–Medium** (3–5 days; straightforward mirror of the existing 3D cooperative builder).
 
 ### Roadmap 3: 2D Holonomic Constraints (Rigid Dimers, Polygons & Chains)
 - **Goal**: Extend `ConstraintClusters` so 2D active/passive rigid molecules (dumbbells/dimers `k=1`, rigid triangles/polygons, and constrained 2D chains) run with exact `Float64` SHAKE/RATTLE and instantaneous 2D constraint virials.

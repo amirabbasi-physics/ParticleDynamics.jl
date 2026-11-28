@@ -10,25 +10,190 @@
 # latches DN_CAPACITY_ERROR with the required entries, later integration kernels do
 # nothing, and the boundary grows the list and replays (`_recover_cluster!`).
 
-# Mesh transforms (Coulomb, then dispersion) and gathers. With both meshes the dispersion gather adds
-# to the Coulomb one (`set` applies to the first gather only) and adds its virial to the global one.
-function _mesh_transform!(b::ClusterBackend,r,e::Bool,order;geom=nothing,virial::Bool=e)
+const _DUAL_MESH_HAS_PART = any(m -> :part in Base.kwarg_decl(m), methods(ES.dual_mesh_transform!))
+_can_hidden_grid_clear(b::ClusterBackend) = _has_mesh(b) && (b.dual === nothing || _DUAL_MESH_HAS_PART)
+
+function _mesh_clear!(b::ClusterBackend,r;geom=nothing)
     perm=b.perm; nsup=b.nsup
-    b.dual===nothing || return ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom,perm,nsup,virial)
-    b.solver===nothing || ES.mesh_transform!(b.solver,r...,b.q,e,order;geom,perm,nsup,virial)
-    b.dsolver===nothing || ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom,perm,nsup,virial)
+    if b.dual!==nothing
+        _DUAL_MESH_HAS_PART && ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,false,b.spread_order;
+                                                       geom,perm,nsup,virial=false,part=:clear)
+        return nothing
+    end
+    b.solver===nothing || ES.mesh_transform!(b.solver,r...,b.q,false,b.spread_order;geom,perm,nsup,virial=false,part=:clear)
+    b.dsolver===nothing || ES.mesh_transform!(b.dsolver,r...,b.dw,false,b.spread_order;geom,perm,nsup,virial=false,part=:clear)
     return nothing
 end
-function _mesh_gather!(b::ClusterBackend,r,f,energy,e::Bool,order;geom=nothing,set::Bool=false)
+
+# Mesh transforms (Coulomb, then dispersion) and gathers. With both meshes the dispersion gather adds
+# to the Coulomb one (`set` applies to the first gather only) and adds its virial to the global one.
+function _mesh_transform!(b::ClusterBackend,r,e::Bool,order;geom=nothing,virial::Bool=e,
+                          precleared::Bool=false,part::Symbol=:all,posq=nothing,s6_slot=nothing)
+    perm=b.perm; nsup=b.nsup
+    if b.dual!==nothing
+        if part!==:all
+            _DUAL_MESH_HAS_PART || throw(ArgumentError("Dual mesh does not support part=:$part"))
+            return ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom,perm,nsup,virial,part,posq,s6_slot)
+        elseif precleared && _DUAL_MESH_HAS_PART
+            ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom,perm,nsup,virial,part=:spread_only,posq,s6_slot)
+            return ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom,perm,nsup,virial,part=:fft)
+        end
+        return ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom,perm,nsup,virial,posq,s6_slot)
+    end
+    if part!==:all
+        b.solver===nothing || ES.mesh_transform!(b.solver,r...,b.q,e,order;geom,perm,nsup,virial,part,posq)
+        b.dsolver===nothing || ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom,perm,nsup,virial,part,posq,s6_slot)
+        return nothing
+    elseif precleared
+        if b.solver!==nothing
+            ES.mesh_transform!(b.solver,r...,b.q,e,order;geom,perm,nsup,virial,part=:spread_only,posq)
+            ES.mesh_transform!(b.solver,r...,b.q,e,order;geom,perm,nsup,virial,part=:fft)
+        end
+        if b.dsolver!==nothing
+            ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom,perm,nsup,virial,part=:spread_only,posq,s6_slot)
+            ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom,perm,nsup,virial,part=:fft)
+        end
+        return nothing
+    end
+    b.solver===nothing || ES.mesh_transform!(b.solver,r...,b.q,e,order;geom,perm,nsup,virial,posq)
+    b.dsolver===nothing || ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom,perm,nsup,virial,posq,s6_slot)
+    return nothing
+end
+function _mesh_gather!(b::ClusterBackend,r,f,energy,e::Bool,order;geom=nothing,set::Bool=false,
+                       posq=nothing,s6_slot=nothing,f_scale::Real=1,launch::Bool=true)
     perm=b.perm; nsup=b.nsup
     b.dual===nothing || return ES.dual_mesh_gather!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,f...,energy,b.Vglobal,e,order;
-                                                    geom,set,perm,nsup)
-    b.solver===nothing || ES.mesh_gather!(b.solver,r...,b.q,f...,energy,b.Vglobal,e,order;geom,set,perm,nsup)
+                                                    geom,set,perm,nsup,posq,s6_slot,f_scale,launch)
+    b.solver===nothing || ES.mesh_gather!(b.solver,r...,b.q,f...,energy,b.Vglobal,e,order;geom,set,perm,nsup,posq,f_scale,launch)
     b.dsolver===nothing || ES.mesh_gather!(b.dsolver,r...,b.dw,f...,energy,b.Vglobal,e,order;geom,
-                                           set=set && b.solver===nothing,add_virial=b.solver!==nothing,perm,nsup)
+                                           set=set && b.solver===nothing,add_virial=b.solver!==nothing,perm,nsup,posq,s6_slot,f_scale,launch)
+    return nothing
+end
+
+function _respa_zero3_kernel!(ax,ay,az)
+    i=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    if i<=length(ax)
+        z=zero(eltype(ax))
+        @inbounds begin
+            ax[i]=z; ay[i]=z; az[i]=z
+        end
+    end
+    return nothing
+end
+
+function _respa_axpy3_kernel!(fx,fy,fz,sx,sy,sz,alpha::T) where {T}
+    i=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    if i<=length(fx)
+        @inbounds begin
+            fx[i]=muladd(alpha,sx[i],fx[i])
+            fy[i]=muladd(alpha,sy[i],fy[i])
+            fz[i]=muladd(alpha,sz[i],fz[i])
+        end
+    end
+    return nothing
+end
+
+function _enqueue_respa_zero3!(ws,fs::NTuple{3,CuVector{T}};launch::Bool=true,guarded::Bool=true) where {T}
+    N=length(fs[1]); N==0 && return nothing
+    bl=cld(N,256)
+    if guarded
+        k=@cuda launch=false NL._device_if_valid!(ws.state,_respa_zero3_kernel!,fs...)
+        launch && k(ws.state,_respa_zero3_kernel!,fs...;threads=256,blocks=bl)
+    else
+        k=@cuda launch=false _respa_zero3_kernel!(fs...)
+        launch && k(fs...;threads=256,blocks=bl)
+    end
+    return nothing
+end
+
+function _enqueue_respa_axpy3!(ws,f::NTuple{3,CuVector{T}},fs::NTuple{3,CuVector{T}},alpha::T;
+                               launch::Bool=true,guarded::Bool=true) where {T}
+    N=length(f[1]); N==0 && return nothing
+    bl=cld(N,256)
+    if guarded
+        k=@cuda launch=false NL._device_if_valid!(ws.state,_respa_axpy3_kernel!,f...,fs...,alpha)
+        launch && k(ws.state,_respa_axpy3_kernel!,f...,fs...,alpha;threads=256,blocks=bl)
+    else
+        k=@cuda launch=false _respa_axpy3_kernel!(f...,fs...,alpha)
+        launch && k(f...,fs...,alpha;threads=256,blocks=bl)
+    end
+    return nothing
+end
+
+function _compile_respa_kernels!(run,b::ClusterBackend)
+    _respa_active(b) || return nothing
+    T=eltype(run.f[1]); ws=run.neighbors; r=run.r; geom=ws.geom; M=b.mts_interval
+    _enqueue_respa_zero3!(ws,b.f_slow;launch=false,guarded=true)
+    _enqueue_respa_axpy3!(ws,run.f,b.f_slow,one(T);launch=false,guarded=true)
+    L=b.eng.list
+    pq_pairs=CP._use_f32_shift_active(b.eng) ?
+        ((nothing,nothing),(L.posq,b.eng.dispersion ? L.s6 : nothing)) : ((nothing,nothing),)
+    sets=_gather_sets(b) ? (false,true) : (false,)
+    for (pq,s6) in pq_pairs, sc in (1,M), st in sets, en in (false,true)
+        _mesh_gather!(b,r,run.f,run.energy,en,b.order;geom,set=st,posq=pq,s6_slot=s6,f_scale=sc,launch=false)
+    end
+    return nothing
+end
+
+function _respa_sync_f_slow_after_mc!(run,b::ClusterBackend)
+    _respa_active(b) || return nothing
+    r=run.r; geom=run.neighbors.geom
+    _mesh_transform!(b,r,false,b.spread_order;geom,virial=false)
+    if _gather_sets(b)
+        _mesh_gather!(b,r,b.f_slow,run.energy,false,b.order;geom,set=true)
+    else
+        _enqueue_respa_zero3!(run.neighbors,b.f_slow;guarded=false)
+        _mesh_gather!(b,r,b.f_slow,run.energy,false,b.order;geom,set=false)
+    end
+    b.respa_phase=0
     return nothing
 end
 _gather_sets(b::ClusterBackend)=b.solver===nothing || ES.gather_sets(b.solver)
+function _mesh_can_split_mc(b::ClusterBackend)
+    if b.dual !== nothing
+        return b.dual.use_compact_fft && b.dual.compact_fft !== nothing
+    end
+    ok_q = b.solver === nothing || (!ES.is_ik(b.solver) && b.solver.compact_fft && b.solver.ws.compact_fft !== nothing)
+    ok_d = b.dsolver === nothing || (b.dsolver.compact_fft && b.dsolver.ws.compact_fft !== nothing)
+    return ok_q && ok_d
+end
+function _mesh_z_fwd_energy!(b::ClusterBackend; Gq=nothing, Gd=nothing)
+    if b.dual !== nothing
+        g_q = Gq === nothing ? b.solver.ws.G : Gq
+        g_d = Gd === nothing ? b.dsolver.ws.G : Gd
+        ES._compact_fft_z_fwd_energy_dual!(b.dual.compact_fft, b.dual.spec2_flat,
+                                           g_q, b.solver.ws.Vc, g_d, b.dsolver.ws.Vc, b.dual.acc, true; virial=false)
+        return nothing
+    end
+    if b.solver !== nothing
+        g_q = Gq === nothing ? b.solver.ws.G : Gq
+        ES._compact_fft_z_fwd_energy!(b.solver.ws.compact_fft, b.solver.ws.spec_flat,
+                                      g_q, b.solver.ws.Vc, b.solver.ws.acc, true; virial=false)
+    end
+    if b.dsolver !== nothing
+        g_d = Gd === nothing ? b.dsolver.ws.G : Gd
+        ES._compact_fft_z_fwd_energy!(b.dsolver.ws.compact_fft, b.dsolver.ws.spec_flat,
+                                      g_d, b.dsolver.ws.Vc, b.dsolver.ws.acc, true; virial=false)
+    end
+    return nothing
+end
+function _mesh_bwd_from_spec!(b::ClusterBackend; Gq=nothing, Gd=nothing)
+    if b.dual !== nothing
+        g_q = Gq === nothing ? b.solver.ws.G : Gq
+        g_d = Gd === nothing ? b.dsolver.ws.G : Gd
+        ES._compact_fft_bwd_from_spec_dual!(b.dual.compact_fft, b.dual.grid2_flat, b.dual.spec2_flat, g_q, g_d)
+        return nothing
+    end
+    if b.solver !== nothing
+        g_q = Gq === nothing ? b.solver.ws.G : Gq
+        ES._compact_fft_bwd_from_spec!(b.solver.ws.compact_fft, b.solver.ws.grid_flat, b.solver.ws.spec_flat, g_q)
+    end
+    if b.dsolver !== nothing
+        g_d = Gd === nothing ? b.dsolver.ws.G : Gd
+        ES._compact_fft_bwd_from_spec!(b.dsolver.ws.compact_fft, b.dsolver.ws.grid_flat, b.dsolver.ws.spec_flat, g_d)
+    end
+    return nothing
+end
 # trace steps (barostat sampling without energies): the global virial from the solves' reductions
 function _store_trace_virial!(b::ClusterBackend;geom=nothing)
     b.dual===nothing || return ES._store_dual_global_virial!(b.Vglobal,b.dual,b.solver,b.dsolver,geom)
@@ -54,6 +219,15 @@ function cluster_forces!(run,b::ClusterBackend;energy::Bool=false)
     CP._pack!(eng,r...,b.q,b.typ)
     if c[CP.CL_PRUNE]!=0
         CP.enqueue_prune!(eng,r...;mark=true)   # the next eager decision measures from here
+        while CP.ensure_capacity!(L)
+            CP.enqueue_build!(eng,r...)
+            while CP.ensure_capacity!(L)
+                CP.enqueue_build!(eng,r...)
+            end
+            _validate_static_14!(b)
+            CP._pack!(eng,r...,b.q,b.typ)
+            CP.enqueue_prune!(eng,r...;mark=true)
+        end
     end
     # The prune updates the working list only; as in the graph suffix, the pair pass on that
     # list follows before the scatter.
@@ -66,8 +240,19 @@ function cluster_forces!(run,b::ClusterBackend;energy::Bool=false)
         _sync_mesh_perm!(b)
         copyto!(b.order,order)
         _mesh_transform!(b,r,energy,b.spread_order;geom=run.neighbors.geom)
-        _mesh_gather!(b,r,run.f,run.energy,energy,order;geom=run.neighbors.geom)
+        if _respa_active(b)
+            if !energy && _gather_sets(b)
+                _mesh_gather!(b,r,b.f_slow,run.energy,false,order;geom=run.neighbors.geom,set=true)
+            else
+                _enqueue_respa_zero3!(run.neighbors,b.f_slow;guarded=false)
+                _mesh_gather!(b,r,b.f_slow,run.energy,energy,order;geom=run.neighbors.geom,set=false)
+            end
+            _enqueue_respa_axpy3!(run.neighbors,run.f,b.f_slow,one(eltype(run.f[1]));guarded=false)
+        else
+            _mesh_gather!(b,r,run.f,run.energy,energy,order;geom=run.neighbors.geom)
+        end
     end
+    b.respa_phase=0
     return nothing
 end
 
@@ -81,12 +266,12 @@ final evaluation's mesh runs as a parallel node after the last move; the midpoin
 runs in sequence. With `resume = k` the step restarts at rebuild section `k` (capacity
 recovery: the moves before it already ran) — a cluster section from its decision, an
 ELL section from its re-armed request."""
-function _cluster_scatter_fuse_mode(run,b::ClusterBackend)
+function _cluster_scatter_fuse_mode(run,b::ClusterBackend;skip_mesh::Bool=false)
     eng=b.eng
     in_rlist=_exclusions_within_rlist(run,b)
     need_coul,need_lj=_has_active_exceptions(eng,b.q,in_rlist)
     has_exc=need_coul || need_lj
-    if _has_mesh(b)
+    if _has_mesh(b) && !skip_mesh
         (_gather_sets(b) && engine_config().mesh_parallel) ? 1 : 0
     else
         has_bonded=any(f->f isa Union{BondFeature,BondedTermsFeature},run.features)
@@ -97,9 +282,21 @@ end
 function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0,event::Bool=false,virial::Bool=false,
                             fast::Bool=false,known::Symbol=:none,allow_exc_post::Bool=false,
                             skip_pack::Bool=false,skip_drift::Bool=false,skip_scatter::Bool=false,
-                            hoist_kcopy::Bool=false,opts::StepCaptureOpts=DEFAULT_CAPTURE_OPTS)
+                            hoist_kcopy::Bool=false,precleared::Bool=false,split_mesh_post::Bool=false,
+                            split_crescale_infl::Bool=false,respa_role::Symbol=:none,
+                            opts::StepCaptureOpts=DEFAULT_CAPTURE_OPTS,prune_no_build::Bool=false)
     eng=b.eng; L=eng.list; ws=run.neighbors; r=run.r; th=run.thermostat
     heun=th isa BrownianData && th.midpoint
+    respa_role in (:none,:first,:mid,:internal_outer,:last) ||
+        throw(ArgumentError("Unknown respa_role: :$respa_role"))
+    is_respa=respa_role!==:none && _respa_active(b)
+    M=is_respa ? b.mts_interval : 1
+    inner_step=is_respa && (respa_role===:first || respa_role===:mid)
+    outer_int=is_respa && respa_role===:internal_outer
+    do_mesh=_has_mesh(b) && (!inner_step || energy || virial)
+    save_f_slow=is_respa && do_mesh && !outer_int
+    inner_mesh_only=inner_step && do_mesh
+    mesh_f_scale=outer_int ? M : 1
     # Collision counting keeps ELL contact rows in the control block: an ELL check
     # after every physical move (and after A1 when the BAOAB family samples there).
     keep=any(needs_neighbors,run.features)
@@ -114,6 +311,7 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     known in (:none,:prune,:build) || throw(ArgumentError("known must be :none, :prune or :build"))
     (known!==:none && !(hs && !fast && resume==0 && !heun && !keep)) &&
         throw(ArgumentError("known-schedule cluster steps need host-scheduled steps"))
+    no_build=fast || (prune_no_build && known===:prune)
     # Fused posq packing: on non-build Float32 cluster steps where the integrator already wrote L.posq,
     # omit the separate `_pack_posq_f32_kernel!` launch and repack only inside a conditional build.
     self_pack=!skip_drift && !skip_pack && rw_fast_path(run) && _can_fuse_posq(run,b) && _cc_feature(run)===nothing && !event && !heun && !keep && resume==0 && known!==:build
@@ -127,15 +325,16 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     fused_disp=(rw_fast_path(run) && (_cc_feature(run)===nothing || L.nstlist>0 || skip_drift)) ||
                (skip_drift && _dry_cluster_baoab_ok(run))
     d0=fused_disp && !event ? () -> CP.enqueue_decide_only!(eng;step=hstep) : decide
-    dstep=fast ? (() -> nothing) : d0
+    dstep=no_build ? (() -> nothing) : d0
     edecide=() -> decide_policy!(ws,r,Val(run.rebuild_policy))
     build(k)=() -> begin
         NL.mark_section!(ws,k)
         CP.enqueue_build!(eng,r...)
         CP._pack_static!(eng,b.q,b.typ)
         do_skip_pack && CP._pack_coords!(eng,r...,b.q)
+        !do_mesh && _has_mesh(b) && _kcopy_mesh_order_perm!(b,true)
         _validate_static_14!(b)
-        @cuda threads=1 blocks=1 _cluster_error_kernel!(ws.state,L.counts)
+        @cuda threads=1 blocks=1 _cluster_error_kernel!(ws.state,L.counts,Int64(0))
         features_after_rebuild!(run)
     end
     ebuild(k)=() -> (NL.mark_section!(ws,k); enqueue_rebuild!(run;reorder=false))
@@ -143,7 +342,7 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
         sample && features_position_sample!(run)   # physical positions only (not the Heun midpoint)
         do_skip_pack || CP._pack_coords!(eng,r...,b.q)
     end
-    prune=() -> CP.enqueue_prune!(eng,r...)
+    prune(sec::Int)=() -> (CP.enqueue_prune!(eng,r...); @cuda threads=1 blocks=1 _cluster_error_kernel!(ws.state,L.counts,Int64(sec)))
     # virial: a barostat sampling step accumulates only the virial trace Σ r·f of the
     # pairs (one register per thread) instead of energies and per-particle virial tensors.
     # Early gather: the final mesh gather writes the forces in the parallel node, beside the
@@ -151,15 +350,17 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     in_rlist=_exclusions_within_rlist(run,b)
     need_coul,need_lj=_has_active_exceptions(eng,b.q,in_rlist)
     has_exc=need_coul || need_lj
-    early=_has_mesh(b) && _gather_sets(b)
+    early=do_mesh && _gather_sets(b) && !save_f_slow
+    early_slow=save_f_slow && _gather_sets(b) && !energy
+    early_any=early || early_slow
     overlap_ok=early && !energy && !virial && !heun && !keep && resume==0 && engine_config().mesh_parallel
     overlap_bonded=overlap_ok
-    overlap_exc_inline=overlap_ok && fast && has_exc
-    overlap_exc_post_build=overlap_ok && !fast && has_exc && allow_exc_post
+    overlap_exc_inline=overlap_ok && no_build && has_exc
+    overlap_exc_post_build=overlap_ok && !no_build && has_exc && allow_exc_post
     has_bonded=any(f->f isa Union{BondFeature,BondedTermsFeature},run.features)
-    do_skip_scatter=skip_scatter && !energy && !virial && !heun && !keep && resume==0 &&
-                    (overlap_ok || (!_has_mesh(b) && !has_bonded && !has_exc))
-    do_hoist_kcopy=hoist_kcopy && _has_mesh(b) && !fast && early && !heun && !keep && resume==0 &&
+    do_skip_scatter=skip_scatter && !save_f_slow && !energy && !virial && !heun && !keep && resume==0 &&
+                    (overlap_ok || (!do_mesh && !has_bonded && !has_exc))
+    do_hoist_kcopy=hoist_kcopy && do_mesh && !no_build && early_any && !heun && !keep && resume==0 &&
                    engine_config().mesh_parallel
     exc_pass=() -> _enqueue_exceptions!(eng,r...,b.q,b.typ,run.f...,run.energy,run.virial,false;trace=false,in_rlist,static14=b.static14)
     scatter(e::Bool;add::Bool=false)=() -> begin
@@ -178,28 +379,54 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     # refreshed after the final gather. Spread uses `b.spread_order` (a fixed coprime
     # stride when the grid fits L2 to reduce warp-level atomic contention, else `b.order`).
     geom=run.neighbors.geom   # the device box
+    # Coalesced LDG.128 L.posq + LDG.32 L.s6 direct mesh input on race-free fast steps
+    # where L.posq is already freshly packed before Mesh forks and L.perm == b.perm is immutable.
+    use_posq_mesh=no_build && do_skip_pack && CP._use_f32_shift_active(eng) && !event && !heun && !keep && resume==0
+    m_posq=use_posq_mesh ? L.posq : nothing
+    m_s6=(use_posq_mesh && eng.dispersion) ? L.s6 : nothing
     # the mesh virial of a trace step: the solve's energy/virial reduction, stored as the global virial
-    gather(e::Bool;set::Bool=false)=() -> (_has_mesh(b) && begin
-        _mesh_gather!(b,r,run.f,run.energy,e,b.order;geom,set)
+    gather(e::Bool;set::Bool=false)=() -> (do_mesh && begin
+        if save_f_slow
+            set || _enqueue_respa_zero3!(ws,b.f_slow)
+            _mesh_gather!(b,r,b.f_slow,run.energy,e,b.order;geom,set,posq=m_posq,s6_slot=m_s6)
+        else
+            _mesh_gather!(b,r,run.f,run.energy,e,b.order;geom,set,posq=m_posq,s6_slot=m_s6,f_scale=mesh_f_scale)
+        end
         (virial && !e) && _store_trace_virial!(b;geom)
     end; nothing)
-    transform(e::Bool)=() -> _mesh_transform!(b,r,e || virial,b.spread_order;geom)
-    mesh(e::Bool;final::Bool=false)=!_has_mesh(b) ? nothing :
-        (final && early) ? () -> begin
+    transform(e::Bool)=() -> _mesh_transform!(b,r,e || virial,b.spread_order;geom,precleared,posq=m_posq,s6_slot=m_s6)
+    mesh_post_fn=(overlap_bonded || overlap_exc_inline) ? (() -> begin
+        overlap_bonded && features_after_force!(run;energy=false)
+        overlap_exc_inline && exc_pass()
+        nothing
+    end) : nothing
+    function mesh(e::Bool;final::Bool=false)
+        do_mesh || return nothing
+        (final && early_any) || return transform(e)
+        if split_crescale_infl && event && _can_hidden_grid_clear(b)
+            # Overlap Spread + XY_fwd (`:pre_solve`) with `device_influence!`; join at Z-solve (`:post_solve`).
+            sp_fn=() -> _mesh_transform!(b,r,e || virial,b.spread_order;geom,part=:pre_solve)
+            fg_fn=() -> (_mesh_transform!(b,r,e || virial,b.spread_order;geom,part=:post_solve); gather(e;set=true)(); nothing)
+            return (sp_fn,fg_fn,mesh_post_fn)
+        elseif split_mesh_post
+            tg_fn=() -> (transform(e)(); gather(e;set=true)(); nothing)
+            return (tg_fn,mesh_post_fn)
+        end
+        return () -> begin
             transform(e)()
             gather(e;set=true)()
-            overlap_bonded && features_after_force!(run;energy=false)
-            overlap_exc_inline && exc_pass()
+            mesh_post_fn===nothing || mesh_post_fn()
             nothing
-        end : transform(e)
+        end
+    end
     # Rebuild sections are numbered k = 1, 2, … in step order (marked on the device), so
     # capacity recovery resumes at the failed one: a cluster section from its decision,
     # an ELL section from its re-armed request.
     sections=Any[]; marks=Int[]; resumes=Any[]
     function rebuild!(prefix,kind)
         n=count(!iszero,marks)+1
-        if kind===:cluster   # fast steps: the prefix alone (no decision, no conditional body)
-            push!(sections,(prefix,known===:build ? nothing : L.counts,CP.CL_BUILD,fast ? nothing : build(n)))
+        if kind===:cluster   # fast / internal-prune steps: no decision, no conditional body
+            push!(sections,(prefix,known===:build ? nothing : L.counts,CP.CL_BUILD,no_build ? nothing : build(n)))
             push!(resumes,decide)
         else
             push!(sections,(prefix,ws.state,NL.DN_REQUEST,ebuild(n))); push!(resumes,() -> nothing)
@@ -207,7 +434,8 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
         push!(marks,n)
     end
     pruning!(prefix)=begin
-        push!(sections,(prefix,known===:none ? L.counts : nothing,CP.CL_PRUNE,fast ? nothing : prune))
+        sec=max(count(!iszero,marks),1)
+        push!(sections,(prefix,known===:none ? L.counts : nothing,CP.CL_PRUNE,fast ? nothing : prune(sec)))
         push!(marks,0); push!(resumes,nothing)
     end
     # Rigid-water CSVR bath as a side branch beside the step's force work (not on
@@ -227,7 +455,8 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
         # a pressure event scales the cell after the move and its constraints, before
         # the list decision (it requests a rebuild) and the forces of the step
         event && (heun && throw(ArgumentError("Device pressure control does not support Euler–Heun runs")))
-        rebuild!(() -> (enqueue_drift!(run;csvr=!sidebath,pack_posq=self_pack,opts); event && enqueue_crescale!(run,b); dstep()),:cluster)   # Heun: the midpoint move
+        cr_infl=!(split_crescale_infl && do_mesh && b.barostat isa DeviceCRescale)
+        rebuild!(() -> (enqueue_drift!(run;csvr=!sidebath,pack_posq=self_pack,opts); event && enqueue_crescale!(run,b;influence=cr_infl); dstep()),:cluster)   # Heun: the midpoint move
     end
     pruning!(pack(!heun))
     if heun
@@ -253,30 +482,65 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
         sections=[(resumes[i],sections[i][2],sections[i][3],sections[i][4]),sections[i+1:end]...]
         after-=i-1
     end
-    empty_join=do_skip_scatter && opts.cc_skip_kick && !energy && !virial &&
-               (!_has_mesh(b) || fast || do_hoist_kcopy) && (overlap_bonded || !has_bonded)
+    empty_join=do_skip_scatter && opts.cc_skip_kick && !save_f_slow && !energy && !virial &&
+               (!do_mesh || no_build || do_hoist_kcopy) && (overlap_bonded || !has_bonded)
+    T=eltype(run.f[1])
     join=empty_join ? nothing : () -> begin
         if early
             do_skip_scatter || scatter(energy;add=true)()
-        else
+        elseif do_mesh && !early_slow
             gather(energy)()
         end
-        # the mesh's copy of the cluster order/perm changes only at a build: skip on fast steps,
+        # the mesh's copy of the cluster order/perm changes only at a build: skip on fast/internal-prune steps,
         # hoist out of join when parallel early-gather is active, or guard on `counts[CL_BUILD] != 0`.
-        if _has_mesh(b) && !fast && !do_hoist_kcopy
+        if do_mesh && !no_build && !do_hoist_kcopy
             _kcopy_mesh_order_perm!(b,known===:build)
         end
         overlap_bonded || features_after_force!(run;energy)
-        energy && enqueue_virial_sample!(run,b)   # device pressure control: virial for the next event
-        virial && !energy && enqueue_virial_trace_sample!(run,b)
+        if save_f_slow
+            has_vir_obs=(energy || virial) && _has_barostat(run)
+            if inner_mesh_only
+                if has_vir_obs
+                    _enqueue_respa_axpy3!(ws,run.f,b.f_slow,one(T))
+                    energy && enqueue_virial_sample!(run,b)
+                    virial && !energy && enqueue_virial_trace_sample!(run,b)
+                    _enqueue_respa_axpy3!(ws,run.f,b.f_slow,-one(T))
+                end
+            else
+                if has_vir_obs
+                    _enqueue_respa_axpy3!(ws,run.f,b.f_slow,one(T))
+                    energy && enqueue_virial_sample!(run,b)
+                    virial && !energy && enqueue_virial_trace_sample!(run,b)
+                    _enqueue_respa_axpy3!(ws,run.f,b.f_slow,T(M-1))
+                else
+                    _enqueue_respa_axpy3!(ws,run.f,b.f_slow,T(M))
+                end
+            end
+        else
+            energy && enqueue_virial_sample!(run,b)   # device pressure control: virial for the next event
+            virial && !energy && enqueue_virial_trace_sample!(run,b)
+        end
         # Fold tail: the kick's last kernel advances the step counter when no after-kick work follows
         folded=enqueue_kick!(run;advance=quiet_after_kick(run,energy),
             report=energy || !csvr_lazy_report(run),opts)
         _features_after_kick!(run;energy,opts)
         folded || NL.advance_device_neighbor_step!(ws)
         if energy
-            enqueue_observables!(run)
-            run.sample_hook!==nothing && run.sample_hook()
+            if save_f_slow
+                if inner_mesh_only
+                    _enqueue_respa_axpy3!(ws,run.f,b.f_slow,one(T))
+                    enqueue_observables!(run)
+                    run.sample_hook!==nothing && run.sample_hook()
+                    _enqueue_respa_axpy3!(ws,run.f,b.f_slow,-one(T))
+                else
+                    _enqueue_respa_axpy3!(ws,run.f,b.f_slow,T(-(M-1)))
+                    enqueue_observables!(run)
+                    run.sample_hook!==nothing && run.sample_hook()
+                end
+            else
+                enqueue_observables!(run)
+                run.sample_hook!==nothing && run.sample_hook()
+            end
         end
     end
     side=sidebath ? (() -> enqueue_rw_bath!(run)) : nothing

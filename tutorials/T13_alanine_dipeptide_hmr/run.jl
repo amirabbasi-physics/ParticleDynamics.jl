@@ -20,16 +20,16 @@
 #     + `RigidWaterConstraint(settle_mode=:df64)`
 #   - `StochasticCellRescaling` (`DeviceCRescale`, 300 K, 1 bar NPT) density
 #     equilibration followed by long `BAOABFast` NVT production
-#   - Three quantitative GPU proofs:
+#   - Three quantitative GPU benchmarks:
 #       1. 2 fs Standard vs 4 fs HMR stability, NVE drift (vs 4 fs no-HMR),
-#          constraint precision, and ~2x wall-clock speedup
+#          constraint precision, and ~1.7-2x wall-clock speedup
 #       2. Solvated Ramachandran F(φ, ψ) free-energy landscape & basin
-#          equivalence between 2 fs Standard and 4 fs HMR
-#       3. Exact unit-system invariance audit: GROMACS (nm / kJ·mol⁻¹ / ps / u)
+#          consistency between 2 fs Standard and 4 fs HMR
+#       3. Unit-system invariance audit: GROMACS (nm / kJ·mol⁻¹ / ps / u)
 #          vs AMBER/AKMA (Å / kcal·mol⁻¹ / AKMA / u) for single-point energies,
 #          forces (Float64 & Float32), and matched NVE trajectory
 #
-# Landmark literature reproduced:
+# Reference literature:
 #   1. Hopkins, Le Grand, Walker & Roitberg (2015), JCTC 11, 1864–1874
 #   2. Hornak et al. (2006), Proteins 65, 712–725 (AMBER ff99SB)
 #   3. Prada-Gracia et al. (2009), PLoS Comput. Biol. 5, e1000415
@@ -986,7 +986,7 @@ function tune_peptide_esp(min_pos::Vector{SVector{3,Float64}},
             dt=0.002,
             scheme=BAOABFast(),
             forces=asm.forces,
-            methods=[Langevin(all_grp; gamma=2.0, kT=KT_GROMACS)],
+            methods=[Langevin(all_grp; friction_rate=2.0, kT=KT_GROMACS)],
             constraints=[rw, hb],
         ),
         precision=Float32,
@@ -1088,7 +1088,7 @@ function run_nve_stability_test(eq_pos::Vector{SVector{3,Float64}},
                 dt=0.002,
                 scheme=BAOABFast(),
                 forces=asm.forces,
-                methods=[Langevin(all_grp; gamma=2.0, kT=KT_GROMACS)],
+                methods=[Langevin(all_grp; friction_rate=2.0, kT=KT_GROMACS)],
                 constraints=[rw, cc],
             ),
             precision=Float32,
@@ -1248,7 +1248,7 @@ function run_ramachandran_protocol(;
             dt=dt,
             scheme=BAOABFast(),
             forces=asm.forces,
-            methods=[Langevin(all_grp; gamma=2.0, kT=KT_GROMACS)],
+            methods=[Langevin(all_grp; friction_rate=2.0, kT=KT_GROMACS)],
             constraints=[rw, xh_constr],
         ),
         observables=[thermo_obs, press_obs, box_obs],
@@ -1285,7 +1285,7 @@ function run_ramachandran_protocol(;
         dt=dt,
         scheme=BAOABFast(),
         forces=asm.forces,
-        methods=[Langevin(all_grp; gamma=1.0, kT=KT_GROMACS)],
+        methods=[Langevin(all_grp; friction_rate=1.0, kT=KT_GROMACS)],
         constraints=[rw, xh_constr],
         barostat=baro,
     )
@@ -1311,12 +1311,12 @@ function run_ramachandran_protocol(;
     eq_pos, eq_box = extract_positions_gm(state(sim))
     eq_vel = extract_velocities_gm(state(sim))
 
-    # Stage 3: Switch to BAOABFast NVT (gamma = 1.0 ps^-1) at equilibrated volume
+    # Stage 3: Switch to BAOABFast NVT (friction_rate = 1.0 ps^-1) at equilibrated volume
     sim.integrator = Integrator(
         dt=dt,
         scheme=BAOABFast(),
         forces=asm.forces,
-        methods=[Langevin(all_grp; gamma=1.0, kT=KT_GROMACS)],
+        methods=[Langevin(all_grp; friction_rate=1.0, kT=KT_GROMACS)],
         constraints=[rw, xh_constr],
         barostat=nothing,
     )

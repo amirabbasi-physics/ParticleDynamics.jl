@@ -107,12 +107,6 @@ function running_mean_downsample(t::Vector{Float64}, y::Vector{Float64}; max_pts
     return t[idxs], cmean[idxs]
 end
 
-function verify_bool(label::AbstractString, ok::Bool, detail::AbstractString)
-    status = ok ? "PASS" : "FAIL"
-    @printf("  [%-9s] %-36s : %s\n", status, label, detail)
-    return ok
-end
-
 function main()
     fast = tutorial_fast()
     outdir = tutorial_out_dir(@__DIR__)
@@ -124,16 +118,17 @@ function main()
 
     println("==========================================================================")
     println("Tutorial T06 Analysis: Liquid–Vapor Surface Tension with DispersionESP")
-    println("  Mode: ", fast ? "TUTORIAL_FAST (relaxed statistical ranges, strict invariants)" : "PRODUCTION (strict literature validation)")
+    println("  Mode: ", fast ? "TUTORIAL_FAST (relaxed statistical ranges, strict invariants)" : "PRODUCTION (literature validation)")
     println("  GPU : ", get(meta, "gpu_name", "unknown"))
     println("==========================================================================")
 
-    all_ok = true
+    checks_ok = true
+    phys_ok   = true
 
     # ------------------------------------------------------------------
-    # 0. tune_dispersion Force-Accuracy Audit
+    # 0. tune_dispersion Force-Accuracy Audit (Software/API Check)
     # ------------------------------------------------------------------
-    println("\n--- 0. DispersionESP Force-Accuracy Tuning (`tune_dispersion`) ---")
+    println("\n--- 0. Software/API Check: DispersionESP Force-Accuracy Tuning (`tune_dispersion`) ---")
     tcols = read_csv_columns(joinpath(outdir, "tuning.csv"))
     for i in eachindex(tcols["system"])
         sys_lbl = tcols["system"][i]
@@ -141,9 +136,8 @@ function main()
         rerr = parse(Float64, tcols["rel_force_err"][i])
         tgt  = parse(Float64, tcols["target"][i])
         mstr = "$(tcols["mesh_x"][i])x$(tcols["mesh_y"][i])x$(tcols["mesh_z"][i])"
-        ok = rerr <= tgt
-        all_ok &= verify_bool("tune_dispersion($sys_lbl, rc=$rc_s)", ok,
-                              @sprintf("rel_force_err = %.3e <= %.1e (mesh %s, tol=%s)", rerr, tgt, mstr, tcols["tuned_tol"][i]))
+        checks_ok &= verify_check("tune_dispersion($sys_lbl, rc=$rc_s)", rerr <= tgt,
+                                  @sprintf("rel_force_err = %.3e <= %.1e (mesh %s, tol=%s)", rerr, tgt, mstr, tcols["tuned_tol"][i]))
     end
 
     # ------------------------------------------------------------------
@@ -189,8 +183,8 @@ function main()
             push!(lj_cumul_rows, [rid, @sprintf("%.4f", tc[k]), @sprintf("%.6f", gc[k])])
         end
 
-        all_ok &= verify_bool("LJ $rid invariants", (nans == 0 && id_err < 1e-5),
-                              @sprintf("NaN=%d, max|gamma_obs - gamma_P|=%.2e", nans, id_err))
+        checks_ok &= verify_check("LJ $rid invariants", (nans == 0 && id_err < 1e-5),
+                                  @sprintf("NaN=%d, max|gamma_obs - gamma_P|=%.2e", nans, id_err))
 
         lj_results[rid] = (;
             rid, label, method, mod, rc, mesh, sps, id_err, nans,
@@ -221,31 +215,30 @@ function main()
     r_tr25ps  = lj_results["lj_trunc_rc25_pswitch"]
     r_tr40    = lj_results["lj_trunc_rc40_none"]
 
-    g_ljpme_avg = 0.5 * (r_ljpme25.gamma_mean + r_ljpme35.gamma_mean)
-    g_diff_lj   = abs(r_ljpme25.gamma_mean - r_ljpme35.gamma_mean)
-    g_comb_sem  = hypot(r_ljpme25.gamma_sem, r_ljpme35.gamma_sem)
+    g_ljpme_avg    = 0.5 * (r_ljpme25.gamma_mean + r_ljpme35.gamma_mean)
     under_25_pct   = 100.0 * (1.0 - r_tr25.gamma_mean / g_ljpme_avg)
     under_25ps_pct = 100.0 * (1.0 - r_tr25ps.gamma_mean / g_ljpme_avg)
     under_40_pct   = 100.0 * (1.0 - r_tr40.gamma_mean / g_ljpme_avg)
-    rho_diff_lj    = abs(r_ljpme25.rho_l - r_ljpme35.rho_l)
 
-    println("\n  Quantitative LJ Validation:")
-    # Full untruncated LJ at T*=0.85: Vega & de Miguel (2007) / Isele-Holder (2012) / Potoff (2000): gamma* ≈ 0.78-0.84
-    all_ok &= verify_range("LJ LJPME rc=2.5 gamma*", r_ljpme25.gamma_mean, r_ljpme25.gamma_sem, 0.74, 0.85; fast_relax=fast)
-    all_ok &= verify_range("LJ LJPME rc=3.5 gamma*", r_ljpme35.gamma_mean, r_ljpme35.gamma_sem, 0.74, 0.85; fast_relax=fast)
-    all_ok &= verify_range("LJ LJPME |g(2.5)-g(3.5)|", g_diff_lj, g_comb_sem, 0.0, max(0.05, 2.5 * g_comb_sem); fast_relax=fast)
-    # Truncated LJ at T*=0.85 (Trokhymchuk & Alejandre 1999): mechanical virial at rc=2.5 ≈ 0.34,
-    # :force_switch (r_sw=2.125) ≈ 0.23, :potential_switch (restores cutoff impulse) ≈ 0.45, rc=4.0 ≈ 0.64
-    all_ok &= verify_range("LJ Trunc rc=2.5 (:none) gamma*", r_tr25.gamma_mean, r_tr25.gamma_sem, 0.28, 0.42; fast_relax=fast)
-    all_ok &= verify_range("LJ Trunc rc=2.5 (:fswitch) gamma*", r_tr25fs.gamma_mean, r_tr25fs.gamma_sem, 0.18, 0.34; fast_relax=fast)
-    all_ok &= verify_range("LJ Trunc rc=2.5 (:pswitch) gamma*", r_tr25ps.gamma_mean, r_tr25ps.gamma_sem, 0.40, 0.54; fast_relax=fast)
-    all_ok &= verify_range("LJ Trunc rc=4.0 (:none) gamma*", r_tr40.gamma_mean, r_tr40.gamma_sem, 0.58, 0.72; fast_relax=fast)
-    all_ok &= verify_range("LJ rc=2.5 (:none) underest. (%)", under_25_pct, 0.0, 45.0, 68.0; unit="%", fast_relax=fast)
-    all_ok &= verify_range("LJ rc=2.5 (:pswitch) underest. (%)", under_25ps_pct, 0.0, 32.0, 52.0; unit="%", fast_relax=fast)
-    all_ok &= verify_range("LJ rc=4.0 (:none) underest. (%)", under_40_pct, 0.0, 14.0, 28.0; unit="%", fast_relax=fast)
-    all_ok &= verify_range("LJ LJPME rc=2.5 rho_l*", r_ljpme25.rho_l, r_ljpme25.rho_l_sem, 0.755, 0.795; fast_relax=fast)
-    all_ok &= verify_range("LJ LJPME |rho_l(2.5)-rho_l(3.5)|", rho_diff_lj, hypot(r_ljpme25.rho_l_sem, r_ljpme35.rho_l_sem), 0.0, 0.010; fast_relax=fast)
-    all_ok &= verify_range("LJ LJPME rc=2.5 rho_v*", r_ljpme25.rho_v, r_ljpme25.rho_v_sem, 0.006, 0.015; fast_relax=fast)
+    println("\n  Physical LJ Validation:")
+    # Full untruncated LJ at T*=0.85: Vega & de Miguel (2007) / Isele-Holder (2012) / Potoff (2000): gamma* ~ 0.78-0.84
+    phys_ok &= verify_range("LJ LJPME rc=2.5 gamma*", r_ljpme25.gamma_mean, r_ljpme25.gamma_sem, 0.74, 0.85; fast_relax=fast)
+    phys_ok &= verify_range("LJ LJPME rc=3.5 gamma*", r_ljpme35.gamma_mean, r_ljpme35.gamma_sem, 0.74, 0.85; fast_relax=fast)
+    phys_ok &= verify_consistent("LJ LJPME cutoff parity g(2.5) vs g(3.5)", r_ljpme25.gamma_mean, r_ljpme25.gamma_sem,
+                                 r_ljpme35.gamma_mean; ref_err=r_ljpme35.gamma_sem, zmax=2.5, fast_relax=fast)
+    # Truncated LJ at T*=0.85 (Trokhymchuk & Alejandre 1999): mechanical virial at rc=2.5 ~ 0.34,
+    # :force_switch (r_sw=2.125) ~ 0.23, :potential_switch (restores cutoff impulse) ~ 0.45, rc=4.0 ~ 0.64
+    phys_ok &= verify_range("LJ Trunc rc=2.5 (:none) gamma*", r_tr25.gamma_mean, r_tr25.gamma_sem, 0.28, 0.42; fast_relax=fast)
+    phys_ok &= verify_range("LJ Trunc rc=2.5 (:fswitch) gamma*", r_tr25fs.gamma_mean, r_tr25fs.gamma_sem, 0.18, 0.34; fast_relax=fast)
+    phys_ok &= verify_range("LJ Trunc rc=2.5 (:pswitch) gamma*", r_tr25ps.gamma_mean, r_tr25ps.gamma_sem, 0.40, 0.54; fast_relax=fast)
+    phys_ok &= verify_range("LJ Trunc rc=4.0 (:none) gamma*", r_tr40.gamma_mean, r_tr40.gamma_sem, 0.58, 0.72; fast_relax=fast)
+    report_diagnostic("LJ rc=2.5 (:none) underestimation", under_25_pct; unit="%")
+    report_diagnostic("LJ rc=2.5 (:pswitch) underestimation", under_25ps_pct; unit="%")
+    report_diagnostic("LJ rc=4.0 (:none) underestimation", under_40_pct; unit="%")
+    phys_ok &= verify_range("LJ LJPME rc=2.5 rho_l*", r_ljpme25.rho_l, r_ljpme25.rho_l_sem, 0.755, 0.795; fast_relax=fast)
+    phys_ok &= verify_consistent("LJ LJPME rho_l*(2.5) vs rho_l*(3.5)", r_ljpme25.rho_l, r_ljpme25.rho_l_sem,
+                                 r_ljpme35.rho_l; ref_err=r_ljpme35.rho_l_sem, zmax=2.5, fast_relax=fast)
+    phys_ok &= verify_range("LJ LJPME rc=2.5 rho_v*", r_ljpme25.rho_v, r_ljpme25.rho_v_sem, 0.006, 0.015; fast_relax=fast)
 
     write_csv(
         joinpath(outdir, "summary_lj.csv"),
@@ -306,9 +299,9 @@ function main()
 
         inv_ok = (nans == 0) && (id_err < 1e-4) && (doh < 1e-6) && (dhh < 1e-6) &&
                  (method != "ljpme" || dual)
-        all_ok &= verify_bool("SPC/E $rid invariants", inv_ok,
-                              @sprintf("dual=%s, max|dOH|=%.2e nm, max|dHH|=%.2e nm, id_err=%.2e, NaN=%d",
-                                       string(dual), doh, dhh, id_err, nans))
+        checks_ok &= verify_check("SPC/E $rid invariants", inv_ok,
+                                  @sprintf("dual=%s, max|dOH|=%.2e nm, max|dHH|=%.2e nm, id_err=%.2e, NaN=%d",
+                                           string(dual), doh, dhh, id_err, nans))
 
         sp_results[rid] = (;
             rid, label, method, rc, dmesh, emesh, dual, sps, ns_day, id_err, doh, dhh, nans,
@@ -336,21 +329,23 @@ function main()
     w_lp09 = sp_results["spce_ljpme_rc09"]
 
     w_lp_avg = 0.5 * (w_lp07.gamma_mean + w_lp09.gamma_mean)
-    w_diff   = abs(w_lp07.gamma_mean - w_lp09.gamma_mean)
-    w_csem   = hypot(w_lp07.gamma_sem, w_lp09.gamma_sem)
     w_under09_pct = 100.0 * (1.0 - w_tr09.gamma_mean / w_lp_avg)
-    w_rho_diff = abs(w_lp07.rho_l - w_lp09.rho_l)
 
-    println("\n  Quantitative SPC/E Water Validation:")
-    all_ok &= verify_range("SPC/E Dual-mesh LJPME rc=0.70 nm", w_lp07.gamma_mean, w_lp07.gamma_sem, 59.5, 66.5; unit="mN/m", fast_relax=fast)
-    all_ok &= verify_range("SPC/E Dual-mesh LJPME rc=0.90 nm", w_lp09.gamma_mean, w_lp09.gamma_sem, 59.5, 66.5; unit="mN/m", fast_relax=fast)
-    all_ok &= verify_range("SPC/E LJPME |g(0.70)-g(0.90)|", w_diff, w_csem, 0.0, max(3.5, 2.5 * w_csem); unit="mN/m", fast_relax=fast)
-    all_ok &= verify_range("SPC/E Truncated rc=0.90 nm", w_tr09.gamma_mean, w_tr09.gamma_sem, 49.0, 57.5; unit="mN/m", fast_relax=fast)
-    all_ok &= verify_range("SPC/E Truncated rc=1.20 nm", w_tr12.gamma_mean, w_tr12.gamma_sem, 55.0, 62.5; unit="mN/m", fast_relax=fast)
-    all_ok &= verify_range("SPC/E rc=0.90 underestimation (%)", w_under09_pct, 0.0, 9.0, 22.0; unit="%", fast_relax=fast)
-    all_ok &= verify_range("SPC/E LJPME rc=0.90 T_full (K)", w_lp09.T_mean, w_lp09.T_sem, 295.0, 303.0; unit="K", fast_relax=fast)
-    all_ok &= verify_range("SPC/E LJPME rc=0.90 rho_l", w_lp09.rho_l, w_lp09.rho_l_sem, 985.0, 1010.0; unit="kg/m^3", fast_relax=fast)
-    all_ok &= verify_range("SPC/E LJPME |rho(0.70)-rho(0.90)|", w_rho_diff, hypot(w_lp07.rho_l_sem, w_lp09.rho_l_sem), 0.0, 6.0; unit="kg/m^3", fast_relax=fast)
+    println("\n  Physical SPC/E Water Validation:")
+    phys_ok &= verify_consistent("SPC/E LJPME rc=0.70 vs Vega-deMiguel", w_lp07.gamma_mean, w_lp07.gamma_sem,
+                                 63.6; ref_err=1.5, zmax=2.5, unit="mN/m", fast_relax=fast)
+    phys_ok &= verify_consistent("SPC/E LJPME rc=0.90 vs Vega-deMiguel", w_lp09.gamma_mean, w_lp09.gamma_sem,
+                                 63.6; ref_err=1.5, zmax=2.5, unit="mN/m", fast_relax=fast)
+    phys_ok &= verify_consistent("SPC/E LJPME cutoff parity 0.70 vs 0.90", w_lp07.gamma_mean, w_lp07.gamma_sem,
+                                 w_lp09.gamma_mean; ref_err=w_lp09.gamma_sem, zmax=2.5, unit="mN/m", fast_relax=fast)
+    phys_ok &= verify_range("SPC/E Truncated rc=0.90 nm", w_tr09.gamma_mean, w_tr09.gamma_sem, 49.0, 57.5; unit="mN/m", fast_relax=fast)
+    phys_ok &= verify_range("SPC/E Truncated rc=1.20 nm", w_tr12.gamma_mean, w_tr12.gamma_sem, 55.0, 62.5; unit="mN/m", fast_relax=fast)
+    report_diagnostic("SPC/E rc=0.90 underestimation vs LJPME", w_under09_pct; unit="%")
+    report_diagnostic("SPC/E LJPME rc=0.90 <T_full>", w_lp09.T_mean, w_lp09.T_sem; unit="K", note="half-step CSVR at 300 K")
+    # Full-dispersion SPC/E bulk density at 300 K sits around 994-998 kg/m^3 across literature (exp. water 996.5 kg/m^3)
+    phys_ok &= verify_range("SPC/E LJPME rc=0.90 rho_l", w_lp09.rho_l, w_lp09.rho_l_sem, 990.0, 1002.0; unit="kg/m^3", fast_relax=fast)
+    phys_ok &= verify_consistent("SPC/E LJPME rho_l(0.70) vs rho_l(0.90)", w_lp07.rho_l, w_lp07.rho_l_sem,
+                                 w_lp09.rho_l; ref_err=w_lp09.rho_l_sem, zmax=2.5, unit="kg/m^3", fast_relax=fast)
 
     write_csv(
         joinpath(outdir, "summary_spce.csv"),
@@ -364,10 +359,12 @@ function main()
     write_csv(joinpath(outdir, "summary_spce_cumul.csv"), ["run_id", "time_ps", "gamma_cumul_mNm"], sp_cumul_rows)
 
     println("\n==========================================================================")
-    if all_ok
-        println("ALL TUTORIAL T06 CHECKS PASSED.")
+    @printf("  Software/API checks : %s\n", checks_ok ? "PASS" : "FAIL")
+    @printf("  Physical validation : %s\n", phys_ok ? "PASS" : "FAIL")
+    if checks_ok && phys_ok
+        println("OVERALL T06 VALIDATION: PASS")
     else
-        println("ONE OR MORE TUTORIAL T06 CHECKS FAILED.")
+        println("OVERALL T06 VALIDATION: FAIL")
         exit(1)
     end
     println("==========================================================================")

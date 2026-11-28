@@ -174,6 +174,7 @@ struct DeviceMonteCarloBarostat{T<:AbstractFloat}
     # Device-resident fast MC CUDA graph cache, working-list save buffers & status flags
     # ([1]=fast_ran, [2]=rejected, [3]=accepted)
     mc_flags::CuVector{Int32}
+    geom_trial::CuVector{T}
     mc_fast_graph::Base.RefValue{Any}
     wlist_save::Base.RefValue{Any}
 end
@@ -513,7 +514,7 @@ function DeviceMonteCarloBarostat(st::SC.SimulationState{T}, mc::SC.MonteCarloBa
         free_idx, waters, water_f23, mol_off, mol_atoms, mol_parent, mol_mass, mol_mass_T, wx, wy, wz,
         loff, llptr, lloff, latoms, lpar, lpatom, lin, lout, ltour_len, lmax_tour,
         lmass, lmass_T, linvm, lwx, lwy, lwz,
-        CUDA.zeros(Int32, 3), Ref{Any}(nothing), Ref{Any}(nothing),
+        CUDA.zeros(Int32, 3), CUDA.zeros(T, 3), Ref{Any}(nothing), Ref{Any}(nothing),
     )
 end
 
@@ -576,5 +577,6 @@ function _dispose_barostat!(bar::DeviceMonteCarloBarostat)
     _safe_free!(bar.lwhole_y)
     _safe_free!(bar.lwhole_z)
     _safe_free!(bar.mc_flags)
+    _safe_free!(bar.geom_trial)
     return nothing
 end

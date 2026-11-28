@@ -62,22 +62,33 @@ collecting production averages.
 
 ## Langevin baths
 
-For Langevin dynamics, specify friction `gamma` and bath temperature `kT`
-directly on the [`Langevin`](@ref) method and select a compatible splitting
-scheme ([`BAOAB`](@ref), [`BAOABFast`](@ref), [`VelocityVerlet`](@ref),
-[`BAOA`](@ref), or [`GSM`](@ref)):
+For Langevin dynamics, specify bath temperature `kT` and **exactly one** of:
+
+- `gamma`: uniform Stokes drag coefficient `γ` (same friction force constant on
+  every atom in the group),
+- `friction_rate`: uniform collision rate `ξ = γᵢ / mᵢ` (`time⁻¹`, setting
+  `γᵢ = friction_rate * mᵢ` — **recommended** for heteronuclear and HMR
+  biomolecular systems so light hydrogens and heavy atoms share the same
+  velocity relaxation time), or
+- `tau`: velocity relaxation time `τ = 1 / ξ` (`friction_rate = 1 / tau`),
+
+and select a compatible splitting scheme ([`BAOAB`](@ref), [`BAOABFast`](@ref),
+[`VelocityVerlet`](@ref), [`BAOA`](@ref), or [`GSM`](@ref)):
 
 ```julia
 integrator = Integrator(
     dt=0.002,
     scheme=BAOABFast(),
     forces=[LennardJones(epsilon=1.0, sigma=1.0, cutoff=2.5)],
-    methods=[Langevin(all; gamma=1.0, kT=1.0)],
+    methods=[Langevin(all; friction_rate=1.0, kT=1.0)],   # or gamma=..., or tau=...
 )
 ```
 
-Different [particle groups](groups_filters.md) can couple to different bath
-temperatures and friction coefficients; see the
+On low-level states, [`baoab`](@ref) / [`baoab_fast`](@ref) / [`velocityverlet`](@ref)
+accept `friction_rate` and `tau` directly, and `Filters.set_friction_rate!`
+updates collision rates per particle group. Different
+[particle groups](groups_filters.md) can couple to different bath temperatures
+and friction coefficients; see the
 [two-temperature mixture example](../examples.md#Driven-mixtures).
 
 ## Frozen particles and constraints

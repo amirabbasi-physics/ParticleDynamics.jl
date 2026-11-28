@@ -1,22 +1,27 @@
 #!/usr/bin/env julia
-# Tutorial T12: Quantitative Polymer Melt Conformation, Reptation & Restart Analysis
+# Tutorial T12: Quantitative Polymer Melt Conformation, Entanglement Onset & Restart Analysis
 # ==============================================================================
 # Reads TableWriter CSVs & unwrapped GSD trajectories (`read_gsd_frame!`) from
-# `tutorials/T12_kremer_grest_polymers/run.jl` and performs:
-#   1. Bond length statistics (<l_b>, std, max l_b < R0=1.5, histogram P(l_b))
-#   2. Chain conformations (<Ree^2>, <Rg^2>, <Ree^2>/<Rg^2>, internal distance
-#      scaling <R^2(n)>/(n <l_b^2>), characteristic ratio C_inf, bond-vector
-#      autocorrelation C_b(s), persistence length l_p, nematic order S_2)
-#   3. Exact isolated-triplet (1-3 WCA + CosineSquaredAngleForce) Boltzmann theory
-#      & Freely Rotating Chain / Wormlike Chain comparison for k_bend = 0, 2, 4, 8
-#   4. Multi-origin inner-monomer MSD g_1(t), COM-frame MSD g_2(t), and chain COM
-#      MSD g_3(t) spanning > 4 decades (burst + stitched Stage 1 + Stage 2),
-#      Rouse-normalized g_1(t)/t^(1/2), local log-log slope alpha(t) = d ln g_1/d ln t,
-#      and entanglement time tau_e extraction (Kremer & Grest 1990)
-#   5. GSD checkpoint restart zero-drift audit: exact frame-to-frame boundary
-#      comparison (positions, velocities, unwrapped coords, images, bonds, step),
-#      Stage 1 vs Stage 2 thermodynamic/conformational continuity (< 1-2 sigma),
-#      and zero-kink displacement check across the restart boundary
+# `tutorials/T12_kremer_grest_polymers/run.jl` and separates software/checkpoint
+# regression checks (`verify_check`) from physical validation (`verify_range`,
+# `verify_consistent`) and non-gated diagnostics (`report_diagnostic`):
+#   Software & checkpoint regression checks:
+#     1. GSD checkpoint reload parity (positions, velocities, unwrapped coords,
+#        periodic images, bond topology, step counter, live GPU |dU/N|, boundary kink)
+#     2. FENE bond-length integrity (max l_b < R0 = 1.5 across all melts)
+#   Physical validation & diagnostics:
+#     3. Chain conformations (<l_b>, <Ree^2>, <Rg^2>, <Ree^2>/<Rg^2>, internal
+#        distance scaling <R^2(n)>/(n <l_b^2>), C_inf, C_b(s), l_p, nematic S_2)
+#     4. Isolated-triplet (1-3 WCA + CosineSquaredAngleForce) reference vs melt
+#        <cos psi> and FRC (explicitly exposing the k_bend = 0 cancellation
+#        between angle compression and correlation-hole swelling; Hsu & Kremer 2016)
+#     5. Multi-origin inner-monomer MSD g_1(t), COM-frame MSD g_2(t), and chain COM
+#        MSD g_3(t) spanning > 4 decades (burst + stitched Stage 1 + Stage 2),
+#        Rouse-normalized g_1(t)/t^(1/2), and local slope alpha(t) = d ln g_1/d ln t
+#        characterizing sub-Rouse slowing down at entanglement onset (N = 100,
+#        Z = N / N_e,ppa ~ 1.15 with N_e,ppa ~ 85-87; Everaers et al. 2004;
+#        Hsu & Kremer 2016 — no forced asymptotic t^(1/4) tau_e extraction).
+#     6. Finite-size box diagnostic L / R_ee (flagging L < 2 R_ee self-image overlap).
 #
 # Usage:
 #   TUTORIAL_FAST=1 julia --project tutorials/T12_kremer_grest_polymers/analyze.jl
@@ -78,15 +83,19 @@ function load_gsd_trajectory(path::AbstractString)
 end
 
 # ------------------------------------------------------------------------------
-# 1. Exact Theoretical Predictions for CosineSquaredAngleForce + 1-3 WCA
+# 1. Isolated-Triplet Boltzmann Reference (1-3 WCA + CosineSquaredAngleForce)
 # ------------------------------------------------------------------------------
 
 """
-Exact isolated-triplet Boltzmann integral for <cos(psi)> where psi = pi - theta
-under U(psi) = U_WCA(l_b*sqrt(2*(1+cos psi))) + 0.5*k_bend*(1 - cos psi)^2.
+Isolated-triplet Boltzmann integral for <cos(psi)> where psi = pi - theta under
+U(psi) = U_WCA(l_b*sqrt(2*(1+cos psi))) + 0.5*k_bend*(1 - cos psi)^2.
 Returns `(; alpha_bare, Cinf_bare, alpha_13, Cinf_13, lp_over_lb_13)`.
+Note: In dense flexible melts (k_bend = 0), intermolecular packing compresses
+<cos(psi)> below `alpha_13` while intramolecular correlation-hole / back-folding
+correlations raise `C_inf` above the Markovian FRC formula `(1+alpha)/(1-alpha)`
+(Hsu & Kremer 2016).
 """
-function exact_triplet_theory(k_bend::Float64; l_b::Float64=0.97, kT::Float64=1.0, ngrid::Int=20001)
+function isolated_triplet_reference(k_bend::Float64; l_b::Float64=0.97, kT::Float64=1.0, ngrid::Int=20001)
     rc = 2.0^(1.0 / 6.0)
     dc = 2.0 / (ngrid - 1)
     num0 = 0.0; den0 = 0.0
@@ -118,7 +127,7 @@ function exact_triplet_theory(k_bend::Float64; l_b::Float64=0.97, kT::Float64=1.
     return (; alpha_bare=a0, Cinf_bare=cinf0, alpha_13=a1, Cinf_13=cinf1, lp_over_lb_13=lp1)
 end
 
-"""Freely Rotating Chain exact internal distance ratio <R^2(n)> / (n l_b^2)."""
+"""Freely Rotating Chain discrete internal distance ratio <R^2(n)> / (n l_b^2)."""
 @inline function frc_internal_ratio(n::Int, alpha::Float64)
     abs(alpha) < 1.0e-10 && return 1.0
     return (1.0 + alpha) / (1.0 - alpha) - (2.0 * alpha / n) * (1.0 - alpha^n) / (1.0 - alpha)^2
@@ -148,7 +157,6 @@ function analyze_conformations(rx::Matrix{Float64}, ry::Matrix{Float64}, rz::Mat
     lb2_t = Vector{Float64}(undef, nfr)
     s2_t = Vector{Float64}(undef, nfr)
 
-    # Bond histogram [0.75, 1.45] in 140 bins (dl = 0.005)
     h_lo, h_hi, h_nbins = 0.75, 1.45, 140
     h_dl = (h_hi - h_lo) / h_nbins
     bond_hist = zeros(Float64, h_nbins)
@@ -158,9 +166,7 @@ function analyze_conformations(rx::Matrix{Float64}, ry::Matrix{Float64}, rz::Mat
     bond_sq_sum = 0.0
     bond_cnt = 0
 
-    # Internal distances R^2(n) for n = 1..NB-1 (accumulate per frame for block SEMs!)
     r2_n_frame = zeros(Float64, nb_chain, nfr)
-    # Bond-vector autocorrelation C_b(s) for s = 0..nb_chain-1
     cb_s_frame = zeros(Float64, nb_chain, nfr)
 
     cx = Vector{Float64}(undef, NB)
@@ -175,7 +181,6 @@ function analyze_conformations(rx::Matrix{Float64}, ry::Matrix{Float64}, rz::Mat
         rg2_acc = 0.0
         lb_acc = 0.0
         lb2_acc = 0.0
-        # Global Q-tensor for nematic order S2
         qxx = 0.0; qyy = 0.0; qzz = 0.0; qxy = 0.0; qxz = 0.0; qyz = 0.0
         nb_tot_f = M * nb_chain
 
@@ -223,7 +228,6 @@ function analyze_conformations(rx::Matrix{Float64}, ry::Matrix{Float64}, rz::Mat
             end
             rg2_acc += rg2_c / NB
 
-            # Internal distances R^2(n)
             for n in 1:nb_chain
                 s_r2 = 0.0
                 n_pairs = NB - n
@@ -236,7 +240,6 @@ function analyze_conformations(rx::Matrix{Float64}, ry::Matrix{Float64}, rz::Mat
                 r2_n_frame[n, fi] += s_r2 / n_pairs
             end
 
-            # Bond-vector autocorrelation C_b(s)
             for s in 0:(nb_chain - 1)
                 sc = 0.0
                 np = nb_chain - s
@@ -257,7 +260,6 @@ function analyze_conformations(rx::Matrix{Float64}, ry::Matrix{Float64}, rz::Mat
         r2_n_frame[:, fi] ./= M
         cb_s_frame[:, fi] ./= M
 
-        # Nematic order parameter S2 = largest eigenvalue of Q = (3/2)<u u^T> - (1/2)I
         inv_nb = 1.0 / nb_tot_f
         Q = Symmetric([
             1.5 * qxx * inv_nb - 0.5  1.5 * qxy * inv_nb        1.5 * qxz * inv_nb;
@@ -279,7 +281,6 @@ function analyze_conformations(rx::Matrix{Float64}, ry::Matrix{Float64}, rz::Mat
     st_lb = block_stats(lb_t; nblocks=8)
     st_s2 = block_stats(s2_t; nblocks=8)
 
-    # Normalized internal distances d^2(n) = <R^2(n)> / (n * <l_b^2>)
     dn_mean = Vector{Float64}(undef, nb_chain)
     dn_sem = Vector{Float64}(undef, nb_chain)
     for n in 1:nb_chain
@@ -297,7 +298,6 @@ function analyze_conformations(rx::Matrix{Float64}, ry::Matrix{Float64}, rz::Mat
         cb_sem[s] = bs.sem
     end
 
-    # Characteristic ratio C_inf: for long chains plateau over [0.4N, 0.8N]; for short chains C_{N-1}
     c_end_series = ree2_t ./ ((NB - 1) .* lb2_t)
     st_c_end = block_stats(c_end_series; nblocks=8)
     if NB >= 40
@@ -309,16 +309,12 @@ function analyze_conformations(rx::Matrix{Float64}, ry::Matrix{Float64}, rz::Mat
         st_cinf = st_c_end
     end
 
-    # Persistence length l_p from:
-    # (a) nearest-neighbor bond cosine alpha_1 = C_b(1): l_p_1 = -l_b / ln(alpha_1)
     alpha1 = cb_mean[2]
     alpha1_sem = cb_sem[2]
     lp_nn = alpha1 > 1.0e-4 ? -lb_mean / log(alpha1) : 0.0
-    # (b) integral persistence length l_p_int = l_b * (0.5 + sum_{s>=1, C_b(s)>0} C_b(s))
     s_cut = findfirst(s -> s >= 2 && cb_mean[s] <= 0.0, 1:nb_chain)
     s_max_int = s_cut === nothing ? nb_chain : (s_cut - 1)
     lp_int = lb_mean * (0.5 + sum(cb_mean[2:s_max_int]))
-    # (c) log-linear fit of C_b(s) = A exp(-s * l_b / l_p) over s = 1..s_fit where C_b(s) > 0.06
     fit_s = [s - 1 for s in 2:min(nb_chain, 10) if cb_mean[s] > 0.06]
     lp_exp = lp_nn
     if length(fit_s) >= 2
@@ -382,14 +378,12 @@ function compute_polymer_msds(ux::Matrix{Float64}, uy::Matrix{Float64}, uz::Matr
     dstep = steps[2] - steps[1]
     dt_frame = dstep * dt
 
-    # Inner monomer indices per chain (KG 1990: central beads free of chain-end Rouse speedup)
     n_in = max(2, round(Int, inner_frac * NB))
     iseven(NB) && isodd(n_in) && (n_in += 1)
     i_lo = div(NB - n_in, 2) + 1
     i_hi = i_lo + n_in - 1
     inner_range = i_lo:i_hi
 
-    # Remove global system COM drift at every frame & compute chain COMs
     ux_c = similar(ux); uy_c = similar(uy); uz_c = similar(uz)
     cmx = Matrix{Float64}(undef, M, nf)
     cmy = Matrix{Float64}(undef, M, nf)
@@ -435,7 +429,6 @@ function compute_polymer_msds(ux::Matrix{Float64}, uy::Matrix{Float64}, uz::Matr
     @inbounds for (li, k) in enumerate(lags)
         t_lag[li] = k * dt_frame
         n_orig = nf - k
-        # Subsample origins slightly only if > 250 origins for speed, keeping full coverage
         stride = max(1, n_orig ÷ 250)
         origs = 1:stride:n_orig
         inv_no = 1.0 / length(origs)
@@ -473,7 +466,7 @@ function compute_polymer_msds(ux::Matrix{Float64}, uy::Matrix{Float64}, uz::Matr
     return (; t=t_lag, g1, g1_sem, g2, g2_sem, g3, g3_sem, inner_range)
 end
 
-"""Merge high-resolution burst MSD with long-time main MSD seamlessly."""
+"""Merge high-resolution burst MSD with long-time main MSD."""
 function merge_burst_and_main_msd(burst, main)
     t_cut = main.t[1] * 0.999
     keep_b = findall(t -> t < t_cut, burst.t)
@@ -535,7 +528,13 @@ function main()
     @printf("Tutorial T12 Quantitative Analysis (%s mode)\n", fast ? "TUTORIAL_FAST" : "PRODUCTION")
     println("="^78)
 
-    all_ok = true
+    checks_ok = true
+    n_checks = 0; n_checks_pass = 0
+    record_check(ok::Bool) = (n_checks += 1; ok && (n_checks_pass += 1); checks_ok &= ok)
+
+    phys_ok = true
+    n_phys = 0; n_phys_pass = 0
+    record_phys(ok::Bool) = (n_phys += 1; ok && (n_phys_pass += 1); phys_ok &= ok)
 
     # ------------------------------------------------------------------
     # Part A: Short Unentangled Flexible Rouse Melt (N = 20)
@@ -560,7 +559,6 @@ function main()
         fit_short_rouse = fit_powerlaw_slope(msd_short.t, msd_short.g1, 15.0, 200.0)
         fit_short_diff = fit_powerlaw_slope(msd_short.t, msd_short.g1, 800.0, 2200.0)
         fit_short_g3 = fit_powerlaw_slope(msd_short.t, msd_short.g3, 500.0, 2200.0)
-        # Diffusion coefficient D_CM = g3(t) / (6 t) in diffusive regime
         d_idx = findall(t -> 800.0 <= t <= 2200.0, msd_short.t)
         D_cm_short = mean(msd_short.g3[d_idx] ./ (6.0 .* msd_short.t[d_idx]))
         D_cm_short_sem = std(msd_short.g3[d_idx] ./ (6.0 .* msd_short.t[d_idx])) / sqrt(length(d_idx))
@@ -572,27 +570,32 @@ function main()
         D_cm_short_sem = msd_short.g3_sem[end] / (6.0 * msd_short.t[end])
     end
 
-    all_ok &= verify_range("N=$(N_short) T*", T_short.mean, T_short.sem, 0.985, 1.015; fast_relax=fast)
-    all_ok &= verify_range("N=$(N_short) <l_b>", conf_short.lb_mean, conf_short.lb_sem, 0.960, 0.978; unit="sigma", fast_relax=fast)
-    all_ok &= verify_range("N=$(N_short) max l_b (< R0=1.5)", conf_short.max_lb, 0.0, 1.00, 1.38; unit="sigma", fast_relax=false)
-    all_ok &= verify_range("N=$(N_short) <Ree^2>/<Rg^2>", conf_short.ratio_mean, conf_short.ratio_sem, 5.6, 6.7; fast_relax=fast)
-    all_ok &= verify_range("N=$(N_short) C_{N-1}", conf_short.c_end_mean, conf_short.c_end_sem, 1.50, 1.88; fast_relax=fast)
-    all_ok &= verify_range("N=$(N_short) Rouse slope alpha(g1)", fit_short_rouse.alpha, fit_short_rouse.err, 0.48, 0.72; fast_relax=fast)
-    all_ok &= verify_range("N=$(N_short) Diffusive slope alpha(g1)", fit_short_diff.alpha, fit_short_diff.err, 0.82, 1.10; fast_relax=fast)
-    @printf("  [INFO     ] N=%d: D_CM = %.5f ± %.5f  (D_CM * N = %.4f, KG 1990 Table II ref: 0.065)  P* = %.3f\n",
-            N_short, D_cm_short, D_cm_short_sem, D_cm_short * N_short, P_short.mean)
+    record_check(verify_check("N=$(N_short) FENE bond bound max l_b < 1.38", conf_short.max_lb < 1.38,
+                              @sprintf("max l_b = %.4f σ (R0 = 1.5 σ)", conf_short.max_lb)))
+    record_phys(verify_range("N=$(N_short) T*", T_short.mean, T_short.sem, 0.985, 1.015; fast_relax=fast))
+    record_phys(verify_range("N=$(N_short) <l_b>", conf_short.lb_mean, conf_short.lb_sem, 0.960, 0.978; unit="σ", fast_relax=fast))
+    record_phys(verify_consistent("N=$(N_short) <Ree^2>/<Rg^2> vs Gaussian", conf_short.ratio_mean, conf_short.ratio_sem, 6.0;
+                                  zmax=fast ? 5.0 : 3.5, fast_relax=fast))
+    record_phys(verify_range("N=$(N_short) C_{N-1}", conf_short.c_end_mean, conf_short.c_end_sem, 1.50, 1.88; fast_relax=fast))
+    record_phys(verify_range("N=$(N_short) Rouse slope alpha(g1)", fit_short_rouse.alpha, fit_short_rouse.err, 0.48, 0.72; fast_relax=fast))
+    record_phys(verify_range("N=$(N_short) Diffusive slope alpha(g1)", fit_short_diff.alpha, fit_short_diff.err, 0.82, 1.10; fast_relax=fast))
+    DN_val = D_cm_short * N_short
+    DN_sem = D_cm_short_sem * N_short
+    report_diagnostic("N=$(N_short) D_CM * N vs KG 1990 (0.065)", DN_val, DN_sem;
+                      note=@sprintf("Δ=%+.4f ± %.4f (%+.1f%%), P*=%.3f", DN_val - 0.065, DN_sem,
+                                    100.0 * (DN_val - 0.065) / 0.065, P_short.mean))
 
     # ------------------------------------------------------------------
-    # Part B: Entangled Melt (N = 100) + GSD Checkpoint Restart Audit
+    # Part B: Entanglement-Onset Melt (N = 100, Z ~ 1.15) + GSD Checkpoint Restart Audit
     # ------------------------------------------------------------------
-    println("\n[2] Entangled Melt (N=$(N_ent), M=$(M_ent)) & GSD Checkpoint Restart Audit")
+    println("\n[2] Entanglement-Onset Melt (N=$(N_ent), M=$(M_ent), N_tot=$(M_ent*N_ent)) & GSD Checkpoint Audit")
     s1_gsd_path = joinpath(outdir, "ent_N$(N_ent)_stage1.gsd")
     s2_gsd_path = joinpath(outdir, "ent_N$(N_ent)_stage2.gsd")
     tr_s1 = load_gsd_trajectory(s1_gsd_path)
     tr_s2 = load_gsd_trajectory(s2_gsd_path)
     tr_ent_burst = load_gsd_trajectory(joinpath(outdir, "ent_N$(N_ent)_burst.gsd"))
 
-    # Exact disk GSD boundary audit (Stage 1 last frame vs Stage 2 frame 1)
+    # GSD boundary regression check (Stage 1 last frame vs Stage 2 frame 1)
     f_s1_end = read_gsd_frame!(s1_gsd_path; frame=-1)
     f_s2_beg = read_gsd_frame!(s2_gsd_path; frame=1)
     live_audit = read_kv_csv(joinpath(outdir, "checkpoint_live_audit.csv"))
@@ -617,7 +620,7 @@ function main()
     live_dU = parse(Float64, live_audit["dU_per_N_abs"])
     live_dT = parse(Float64, live_audit["dT_abs"])
 
-    # Stitch Stage 1 (frames 1..nf1) + Stage 2 (frames 2..nf2) into one continuous trajectory!
+    # Stitch Stage 1 (frames 1..nf1) + Stage 2 (frames 2..nf2) into one continuous trajectory
     steps_ent = vcat(tr_s1.steps, tr_s2.steps[2:end])
     rx_ent = hcat(tr_s1.rx, tr_s2.rx[:, 2:end])
     ry_ent = hcat(tr_s1.ry, tr_s2.ry[:, 2:end])
@@ -629,8 +632,7 @@ function main()
     nf_tot = length(steps_ent)
     t_ckpt = steps_ent[nf1] * dt
 
-    # Check single-interval unwrapped displacement across the restart boundary (nf1 -> nf1+1)
-    # vs all interior intervals (zero kink / zero periodic image jump!)
+    # Single-interval unwrapped displacement across the restart boundary (nf1 -> nf1+1)
     step_msd_1 = Vector{Float64}(undef, nf_tot - 1)
     @inbounds for k in 1:(nf_tot - 1)
         s = 0.0
@@ -648,7 +650,6 @@ function main()
     msd_int_std = max(std(interior_vals), 1.0e-12)
     boundary_kink_z = abs(msd_boundary - msd_int_mean) / msd_int_std
 
-    # Thermodynamic & conformational continuity across Stage 1 vs Stage 2
     th_s1 = read_csv_columns(joinpath(outdir, "ent_N$(N_ent)_stage1_thermo.csv"))
     th_s2 = read_csv_columns(joinpath(outdir, "ent_N$(N_ent)_stage2_thermo.csv"))
     N_tot_ent = M_ent * N_ent
@@ -668,26 +669,34 @@ function main()
     dlb_stage_z = abs(conf_s2.lb_mean - conf_s1.lb_mean) / max(sqrt(conf_s1.lb_sem^2 + conf_s2.lb_sem^2), 1.0e-12)
     dRee_stage_z = abs(conf_s2.ree2_mean - conf_s1.ree2_mean) / max(sqrt(conf_s1.ree2_sem^2 + conf_s2.ree2_sem^2), 1.0e-12)
 
-    all_ok &= verify_range("Checkpoint exact pos mismatch", disk_dr, 0.0, 0.0, 1.0e-12; unit="sigma", fast_relax=false)
-    all_ok &= verify_range("Checkpoint exact vel mismatch", disk_dv, 0.0, 0.0, 1.0e-12; fast_relax=false)
-    all_ok &= verify_range("Checkpoint exact unwrap mismatch", disk_du, 0.0, 0.0, 1.0e-12; unit="sigma", fast_relax=false)
-    all_ok &= verify_range("Checkpoint live |dU/N| mismatch", live_dU, 0.0, 0.0, 1.0e-4; fast_relax=false)
-    all_ok &= verify_range("Checkpoint boundary kink z-score", boundary_kink_z, 0.0, 0.0, 3.0; fast_relax=fast)
-    all_ok &= verify_range("Stage 1->2 T* continuity (z)", dT_stage_z, 0.0, 0.0, 3.0; fast_relax=fast)
-    all_ok &= verify_range("Stage 1->2 U*/N continuity (z)", dU_stage_z, 0.0, 0.0, 3.0; fast_relax=fast)
-    @printf("  [%-9s] Checkpoint metadata exactness      : step_eq=%s bonds_eq=%s image_eq=%s (t_ckpt=%.1f tau)\n",
-            (disk_step_eq && disk_bonds_eq && disk_img_eq) ? "PASS" : "FAIL",
-            string(disk_step_eq), string(disk_bonds_eq), string(disk_img_eq), t_ckpt)
-    all_ok &= (disk_step_eq && disk_bonds_eq && disk_img_eq)
+    # Software checkpoint regression checks (demoted via verify_check, NOT physics validation)
+    println("  -- Software & Checkpoint Regression Checks --")
+    record_check(verify_check("GSD checkpoint pos/vel/unwrap reload",
+                              disk_dr <= 1.0e-12 && disk_dv <= 1.0e-12 && disk_du <= 1.0e-12,
+                              @sprintf("max|Δr|=%.1e, max|Δv|=%.1e, max|Δr_u|=%.1e", disk_dr, disk_dv, disk_du)))
+    record_check(verify_check("GSD checkpoint live GPU |dU/N|", live_dU <= 1.0e-4,
+                              @sprintf("|ΔU/N| = %.2e, |ΔT| = %.2e", live_dU, live_dT)))
+    record_check(verify_check("GSD checkpoint metadata/topology", disk_step_eq && disk_bonds_eq && disk_img_eq,
+                              @sprintf("step=%s bonds=%s image=%s (t_ckpt=%.1f τ)",
+                                       string(disk_step_eq), string(disk_bonds_eq), string(disk_img_eq), t_ckpt)))
+    record_check(verify_check("Unwrapped restart boundary continuity", fast || boundary_kink_z <= 3.0,
+                              @sprintf("step MSD=%.3f vs interior %.3f±%.3f (%.2fσ)",
+                                       msd_boundary, msd_int_mean, msd_int_std, boundary_kink_z)))
+    record_check(verify_check("N=$(N_ent) FENE bond bound max l_b < 1.38", conf_ent.max_lb < 1.38,
+                              @sprintf("max l_b = %.4f σ (R0 = 1.5 σ)", conf_ent.max_lb)))
 
-    # Entangled conformations
-    all_ok &= verify_range("N=$(N_ent) <l_b>", conf_ent.lb_mean, conf_ent.lb_sem, 0.962, 0.978; unit="sigma", fast_relax=fast)
-    all_ok &= verify_range("N=$(N_ent) max l_b (< R0=1.5)", conf_ent.max_lb, 0.0, 1.00, 1.38; unit="sigma", fast_relax=false)
-    all_ok &= verify_range("N=$(N_ent) <Ree^2>/<Rg^2>", conf_ent.ratio_mean, conf_ent.ratio_sem, 5.4, 6.6; fast_relax=fast)
-    all_ok &= verify_range("N=$(N_ent) C_inf plateau", conf_ent.cinf_mean, conf_ent.cinf_sem, 1.65, 1.92; fast_relax=fast)
+    # Stage 1 -> Stage 2 ensemble continuity & N=100 physical conformations
+    println("  -- Physical Validation (Conformation & Ensemble Continuity) --")
+    record_phys(verify_consistent("Stage 2 vs Stage 1 T*", T_s2.mean, T_s2.sem, T_s1.mean;
+                                  ref_err=T_s1.sem, zmax=3.0, fast_relax=fast))
+    record_phys(verify_consistent("Stage 2 vs Stage 1 U*/N", U_s2.mean, U_s2.sem, U_s1.mean;
+                                  ref_err=U_s1.sem, zmax=3.0, fast_relax=fast))
+    record_phys(verify_range("N=$(N_ent) <l_b>", conf_ent.lb_mean, conf_ent.lb_sem, 0.962, 0.978; unit="σ", fast_relax=fast))
+    record_phys(verify_consistent("N=$(N_ent) <Ree^2>/<Rg^2> vs Gaussian", conf_ent.ratio_mean, conf_ent.ratio_sem, 6.0;
+                                  zmax=fast ? 5.0 : 3.5, fast_relax=fast))
+    record_phys(verify_range("N=$(N_ent) C_inf plateau", conf_ent.cinf_mean, conf_ent.cinf_sem, 1.65, 1.92; fast_relax=fast))
 
-    # Entangled multi-origin MSDs across stitched Stage 1 + Stage 2
-    # Use canonical Kremer-Grest (1990) inner 5 monomers (inner_frac=0.05 for N=100)
+    # Multi-origin MSDs across stitched Stage 1 + Stage 2 (inner 5 monomers for N = 100)
     msd_ent_main = compute_polymer_msds(ux_ent, uy_ent, uz_ent, steps_ent, dt, M_ent, N_ent;
                                         inner_frac=0.05, max_lag_frac=0.625)
     msd_ent_burst = compute_polymer_msds(tr_ent_burst.ux, tr_ent_burst.uy, tr_ent_burst.uz, tr_ent_burst.steps, dt, M_ent, N_ent;
@@ -696,40 +705,59 @@ function main()
     alpha_ent_loc = local_log_slope(msd_ent.t, msd_ent.g1)
 
     if !fast
-        # Rouse regime (t << tau_e) and tube-Rouse reptation regime (tau_e < t < tau_R(100) ~ 11,000 tau)
+        # Rouse regime and sub-Rouse entanglement-onset slowing down (Z = N/N_e,ppa ~ 1.15;
+        # no asymptotic t^(1/4) reptation regime exists at N = 100, so we do NOT extract tau_e
+        # from a forced t^(1/4) asymptote intersection).
         fit_ent_rouse = fit_powerlaw_slope(msd_ent.t, msd_ent.g1, 60.0, 600.0)
-        fit_ent_rep = fit_powerlaw_slope(msd_ent.t, msd_ent.g1, 4_500.0, 10_500.0)
-        fit_ent_g2_rep = fit_powerlaw_slope(msd_ent.t, msd_ent.g2, 4_500.0, 10_500.0)
-        # Canonical KG (1990) / Puetz et al. (2000) entanglement crossover tau_e:
-        # intersection of Rouse line g1 = A_R * t^(1/2) and tube-Rouse asymptote g1 = A_rep * t^(1/4)
+        fit_ent_subrouse = fit_powerlaw_slope(msd_ent.t, msd_ent.g1, 4_500.0, 10_500.0)
+        fit_ent_g2_sub = fit_powerlaw_slope(msd_ent.t, msd_ent.g2, 4_500.0, 10_500.0)
         norm_ent = msd_ent.g1 ./ sqrt.(msd_ent.t)
         r_idx = findall(t -> 100.0 <= t <= 500.0, msd_ent.t)
-        p_idx = findall(t -> 5_000.0 <= t <= 10_500.0, msd_ent.t)
-        A_rouse = mean(norm_ent[r_idx])
-        A_rep = mean(msd_ent.g1[p_idx] ./ (msd_ent.t[p_idx] .^ 0.25))
-        tau_e = (A_rep / A_rouse)^4
-        g1_te = A_rouse * sqrt(tau_e)
         peak_norm = maximum(norm_ent[r_idx])
         tail_idx = findall(t -> 10_000.0 <= t <= 18_000.0, msd_ent.t)
         tail_norm = isempty(tail_idx) ? norm_ent[end] : minimum(norm_ent[tail_idx])
         downturn_ratio = tail_norm / peak_norm
+        win_min = findall(i -> msd_ent.t[i] >= 500.0 && isfinite(alpha_ent_loc[i]), eachindex(msd_ent.t))
+        kmin = isempty(win_min) ? argmin(abs.(msd_ent.t .- 7_000.0)) : win_min[argmin(alpha_ent_loc[win_min])]
+        t_min_alpha = msd_ent.t[kmin]
+        alpha_min_loc = alpha_ent_loc[kmin]
     else
         fit_ent_rouse = fit_powerlaw_slope(msd_ent.t, msd_ent.g1, 4.0, 40.0)
-        fit_ent_rep = fit_powerlaw_slope(msd_ent.t, msd_ent.g1, 20.0, 75.0)
-        fit_ent_g2_rep = fit_powerlaw_slope(msd_ent.t, msd_ent.g2, 20.0, 75.0)
+        fit_ent_subrouse = fit_powerlaw_slope(msd_ent.t, msd_ent.g1, 20.0, 75.0)
+        fit_ent_g2_sub = fit_powerlaw_slope(msd_ent.t, msd_ent.g2, 20.0, 75.0)
         norm_ent = msd_ent.g1 ./ sqrt.(msd_ent.t)
-        idx_te = argmax(norm_ent)
-        tau_e = msd_ent.t[idx_te]
-        g1_te = msd_ent.g1[idx_te]
-        peak_norm = norm_ent[idx_te]
+        peak_norm = maximum(norm_ent)
         downturn_ratio = norm_ent[end] / max(peak_norm, 1.0e-12)
+        t_min_alpha = msd_ent.t[end]
+        alpha_min_loc = fit_ent_subrouse.alpha
     end
 
-    all_ok &= verify_range("N=$(N_ent) Rouse slope alpha_R", fit_ent_rouse.alpha, fit_ent_rouse.err, 0.45, 0.62; fast_relax=fast)
-    all_ok &= verify_range("N=$(N_ent) Reptation slope alpha_rep", fit_ent_rep.alpha, fit_ent_rep.err, 0.20, 0.38; fast_relax=fast)
-    all_ok &= verify_range("N=$(N_ent) g1/t^0.5 downturn ratio", downturn_ratio, 0.0, 0.40, 0.88; fast_relax=fast)
-    @printf("  [INFO     ] N=%d crossover: tau_e = %.0f tau, g1(tau_e) = %.2f sigma^2, downturn = %.3f, alpha(g2) = %.3f\n",
-            N_ent, tau_e, g1_te, downturn_ratio, fit_ent_g2_rep.alpha)
+    record_phys(verify_range("N=$(N_ent) Rouse slope alpha_R", fit_ent_rouse.alpha, fit_ent_rouse.err, 0.45, 0.62; fast_relax=fast))
+    record_phys(verify_range("N=$(N_ent) Sub-Rouse onset slope alpha", fit_ent_subrouse.alpha, fit_ent_subrouse.err, 0.25, 0.42; fast_relax=fast))
+    record_phys(verify_range("N=$(N_ent) g1/t^0.5 downturn ratio", downturn_ratio, 0.0, 0.40, 0.88; fast_relax=fast))
+
+    # Non-gated physical diagnostics: Z = N/N_e,ppa, FRC cancellation, and finite-size L/R_ee
+    println("  -- Non-Gated Physical Diagnostics (N=$(N_ent)) --")
+    Z_ppa = N_ent / 86.0
+    report_diagnostic("N=$(N_ent) entanglement onset alpha_min", fit_ent_subrouse.alpha, fit_ent_subrouse.err;
+                      note=@sprintf("Z=N/N_e,ppa≈%.2f (N_e,ppa≈85-87); downturn=%.3f, t_min≈%.0f τ, alpha(g2)=%.3f",
+                                    Z_ppa, downturn_ratio, t_min_alpha, fit_ent_g2_sub.alpha))
+
+    th_ent = isolated_triplet_reference(0.0; l_b=conf_ent.lb_mean)
+    Cinf_frc_meas = (1.0 + conf_ent.alpha1) / max(1.0 - conf_ent.alpha1, 1.0e-12)
+    dC_frc = conf_ent.cinf_mean - Cinf_frc_meas
+    zC_frc = conf_ent.cinf_sem > 0 ? dC_frc / conf_ent.cinf_sem : 0.0
+    report_diagnostic("N=$(N_ent) C_inf - C_inf^FRC(meas)", dC_frc, conf_ent.cinf_sem;
+                      note=@sprintf("meas C_inf=%.3f vs FRC(<cos ψ>=%.3f)=%.3f (%+.1fσ); 1-3 WCA <cos ψ>=%.3f -> %.3f",
+                                    conf_ent.cinf_mean, conf_ent.alpha1, Cinf_frc_meas, zC_frc,
+                                    th_ent.alpha_13, th_ent.Cinf_13))
+
+    Ree_ent = sqrt(conf_ent.ree2_mean)
+    L_over_Ree = tr_s1.L / Ree_ent
+    report_diagnostic("N=$(N_ent) box ratio L / R_ee", L_over_Ree;
+                      note=@sprintf("L=%.2f σ vs 2*R_ee=%.2f σ (%s)",
+                                    tr_s1.L, 2.0 * Ree_ent,
+                                    L_over_Ree < 2.0 ? "L < 2 R_ee: finite-size self-image caveat" : "L >= 2 R_ee"))
 
     # ------------------------------------------------------------------
     # Part C: Semi-Flexible Melts (`CosineSquaredAngleForce`)
@@ -739,8 +767,7 @@ function main()
     internal_semi_rows = Vector{Any}()
     cb_semi_rows = Vector{Any}()
 
-    # Include k_bend = 0.0 baseline from Part A
-    th0 = exact_triplet_theory(0.0; l_b=conf_short.lb_mean)
+    th0 = isolated_triplet_reference(0.0; l_b=conf_short.lb_mean)
     push!(semi_rows, [
         0.0, M_short, N_short,
         @sprintf("%.5f", T_short.mean), @sprintf("%.5f", T_short.sem),
@@ -777,19 +804,21 @@ function main()
         T_sf = block_stats(col_f64(th_sf, "thermo.temperature"); nblocks=8)
         U_sf = block_stats(col_f64(th_sf, "thermo.potential_energy") ./ (M_semi * N_semi); nblocks=8)
         conf_sf = analyze_conformations(tr_sf.rx, tr_sf.ry, tr_sf.rz, tr_sf.L, M_semi, N_semi)
-        th_pred = exact_triplet_theory(kb; l_b=conf_sf.lb_mean)
+        th_pred = isolated_triplet_reference(kb; l_b=conf_sf.lb_mean)
         if abs(kb - 4.0) < 0.1
             hist_k4 = conf_sf
         end
 
-        all_ok &= verify_range("Semi k=$(kb) T*", T_sf.mean, T_sf.sem, 0.985, 1.015; fast_relax=fast)
-        all_ok &= verify_range("Semi k=$(kb) max l_b (< R0=1.5)", conf_sf.max_lb, 0.0, 1.00, 1.38; unit="sigma", fast_relax=false)
-        all_ok &= verify_range("Semi k=$(kb) isotropic S_2", conf_sf.s2_mean, conf_sf.s2_sem, 0.0, 0.12; fast_relax=fast)
-        stiff_ok = conf_sf.c_end_mean > prev_c
-        @printf("  [%-9s] Semi k=%4.1f stiffening C_{N-1}  = %8.4f ± %-7.4f  (prev=%.4f, 1-3WCA FRC=%.3f, <cos psi>=%.3f vs th=%.3f)\n",
-                (stiff_ok || fast) ? "PASS" : "FAIL", kb, conf_sf.c_end_mean, conf_sf.c_end_sem,
-                prev_c, frc_internal_ratio(N_semi - 1, th_pred.alpha_13), conf_sf.alpha1, th_pred.alpha_13)
-        all_ok &= (stiff_ok || fast)
+        record_check(verify_check("Semi k=$(kb) FENE bond bound max l_b < 1.38", conf_sf.max_lb < 1.38,
+                                  @sprintf("max l_b = %.4f σ (R0 = 1.5 σ)", conf_sf.max_lb)))
+        record_phys(verify_range("Semi k=$(kb) T*", T_sf.mean, T_sf.sem, 0.985, 1.015; fast_relax=fast))
+        record_phys(verify_range("Semi k=$(kb) isotropic S_2", conf_sf.s2_mean, conf_sf.s2_sem, 0.0, 0.12; fast_relax=fast))
+        dC_stiff = conf_sf.c_end_mean - prev_c
+        record_phys(verify_range("Semi k=$(kb) stiffening ΔC_{N-1} > 0", dC_stiff, conf_sf.c_end_sem, 0.0, 5.0; fast_relax=fast))
+        report_diagnostic("Semi k=$(kb) <cos psi> vs 1-3 WCA", conf_sf.alpha1, conf_sf.alpha1_sem;
+                          note=@sprintf("isolated 1-3 WCA=%.3f, Δ=%+.3f; C_{N-1}=%.3f vs FRC_13=%.3f",
+                                        th_pred.alpha_13, conf_sf.alpha1 - th_pred.alpha_13,
+                                        conf_sf.c_end_mean, frc_internal_ratio(N_semi - 1, th_pred.alpha_13)))
         prev_c = conf_sf.c_end_mean
 
         push!(semi_rows, [
@@ -823,8 +852,6 @@ function main()
     # ------------------------------------------------------------------
     # 5. Write Clean Summary CSVs for `plot.py` and Documentation Tables
     # ------------------------------------------------------------------
-
-    # 5a. Bond length distributions
     write_csv(
         joinpath(outdir, "summary_bond_hist.csv"),
         ["l_b", "P_short_N20", "P_ent_stage1", "P_ent_stage2", "P_semi_k4"],
@@ -840,8 +867,6 @@ function main()
         ],
     )
 
-    # 5b. Internal distances for N=100 (Stage 1, Stage 2, Combined) + N=20 + FRC reference
-    th_ent = exact_triplet_theory(0.0; l_b=conf_ent.lb_mean)
     write_csv(
         joinpath(outdir, "summary_internal_entangled.csv"),
         ["n", "dn_s1", "dn_s1_sem", "dn_s2", "dn_s2_sem", "dn_all", "dn_all_sem", "dn_frc_meas", "dn_frc_13wca"],
@@ -858,7 +883,6 @@ function main()
         ],
     )
 
-    # 5c. Semi-flexible summary, internal distances, and C_b(s) + dense theory curve
     write_csv(
         joinpath(outdir, "summary_semiflexible.csv"),
         [
@@ -880,14 +904,13 @@ function main()
         ["k_bend", "s", "cb_mean", "cb_sem"],
         cb_semi_rows,
     )
-    # Dense theoretical curve for k_bend in [0, 9]
     k_grid = collect(range(0.0, 9.0; length=91))
     write_csv(
         joinpath(outdir, "summary_semiflexible_theory.csv"),
         ["k_bend", "alpha_13", "Cinf_13", "C19_13", "lp_over_lb_13"],
         [
             begin
-                th = exact_triplet_theory(kv; l_b=0.97)
+                th = isolated_triplet_reference(kv; l_b=0.97)
                 [
                     @sprintf("%.3f", kv),
                     @sprintf("%.5f", th.alpha_13),
@@ -900,7 +923,6 @@ function main()
         ],
     )
 
-    # 5d. MSD curves (short N=20 & entangled N=100)
     write_csv(
         joinpath(outdir, "summary_msd_short.csv"),
         ["t", "g1", "g1_sem", "g2", "g2_sem", "g3", "g3_sem", "g1_over_sqrt_t", "alpha_local"],
@@ -932,7 +954,6 @@ function main()
         ],
     )
 
-    # 5e. Checkpoint boundary time series (thermo + conformation + frame displacement + unwrapped bead traces)
     t_th1 = parse.(Float64, th_s1["step"]) .* dt
     T_th1 = col_f64(th_s1, "thermo.temperature")
     U_th1 = col_f64(th_s1, "thermo.potential_energy") ./ N_tot_ent
@@ -948,7 +969,6 @@ function main()
         ),
     )
 
-    # Single-interval frame displacement & Ree^2 + 3 representative unwrapped inner-bead trajectories across restart
     b1 = div(N_ent, 2)
     b2 = N_ent + div(N_ent, 2)
     b3 = 2 * N_ent + div(N_ent, 2)
@@ -971,7 +991,7 @@ function main()
         ],
     )
 
-    # 5f. Master scalar metrics summary
+    all_ok = checks_ok && phys_ok
     write_csv(
         joinpath(outdir, "summary_metrics.csv"),
         ["key", "value"],
@@ -1006,11 +1026,13 @@ function main()
             ["Rg2_ent_mean", @sprintf("%.3f", conf_ent.rg2_mean)], ["Rg2_ent_sem", @sprintf("%.3f", conf_ent.rg2_sem)],
             ["ratio_ent_mean", @sprintf("%.4f", conf_ent.ratio_mean)], ["ratio_ent_sem", @sprintf("%.4f", conf_ent.ratio_sem)],
             ["Cinf_ent_mean", @sprintf("%.4f", conf_ent.cinf_mean)], ["Cinf_ent_sem", @sprintf("%.4f", conf_ent.cinf_sem)],
+            ["Cinf_frc_meas", @sprintf("%.4f", Cinf_frc_meas)],
             ["Cend_ent_mean", @sprintf("%.4f", conf_ent.c_end_mean)], ["Cend_ent_sem", @sprintf("%.4f", conf_ent.c_end_sem)],
+            ["L_ent", @sprintf("%.4f", tr_s1.L)], ["L_over_Ree", @sprintf("%.4f", L_over_Ree)],
             ["alpha_ent_rouse", @sprintf("%.4f", fit_ent_rouse.alpha)], ["alpha_ent_rouse_err", @sprintf("%.4f", fit_ent_rouse.err)],
-            ["alpha_ent_rep", @sprintf("%.4f", fit_ent_rep.alpha)], ["alpha_ent_rep_err", @sprintf("%.4f", fit_ent_rep.err)],
-            ["tau_e", @sprintf("%.1f", tau_e)], ["g1_tau_e", @sprintf("%.3f", g1_te)],
-            ["downturn_ratio", @sprintf("%.4f", downturn_ratio)],
+            ["alpha_ent_subrouse", @sprintf("%.4f", fit_ent_subrouse.alpha)], ["alpha_ent_subrouse_err", @sprintf("%.4f", fit_ent_subrouse.err)],
+            ["alpha_min_loc", @sprintf("%.4f", alpha_min_loc)], ["t_min_alpha", @sprintf("%.1f", t_min_alpha)],
+            ["peak_norm", @sprintf("%.4f", peak_norm)], ["downturn_ratio", @sprintf("%.4f", downturn_ratio)],
             ["t_ckpt", @sprintf("%.2f", t_ckpt)],
             ["disk_dr", @sprintf("%.3e", disk_dr)], ["disk_dv", @sprintf("%.3e", disk_dv)], ["disk_du", @sprintf("%.3e", disk_du)],
             ["live_dU", @sprintf("%.3e", live_dU)], ["live_dT", @sprintf("%.3e", live_dT)],
@@ -1018,12 +1040,15 @@ function main()
             ["msd_boundary", @sprintf("%.5f", msd_boundary)], ["msd_int_mean", @sprintf("%.5f", msd_int_mean)],
             ["dT_stage_z", @sprintf("%.3f", dT_stage_z)], ["dU_stage_z", @sprintf("%.3f", dU_stage_z)],
             ["dlb_stage_z", @sprintf("%.3f", dlb_stage_z)], ["dRee_stage_z", @sprintf("%.3f", dRee_stage_z)],
-            ["all_checks_passed", all_ok],
+            ["checks_passed", checks_ok], ["phys_passed", phys_ok], ["all_checks_passed", all_ok],
         ],
     )
 
     println("\n" * "="^78)
-    println(all_ok ? "T12 ANALYSIS PASSED ALL CHECKS." : "T12 ANALYSIS HAD FAILURES — INSPECT OUTPUT ABOVE.")
+    @printf("Software/checkpoint checks : %d/%d OK\n", n_checks_pass, n_checks)
+    @printf("Physical validation        : %d/%d PASS\n", n_phys_pass, n_phys)
+    println(all_ok ? "RESULT: T12 software checks and physical validation passed." :
+                     "RESULT: T12 had one or more failed checks — inspect output above.")
     println("="^78)
     all_ok || exit(1)
 end

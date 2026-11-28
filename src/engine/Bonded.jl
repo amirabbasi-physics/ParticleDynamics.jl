@@ -120,23 +120,39 @@ feature_signature(::Type{BondFeature},st,spec)=st.bonds===nothing || st.bonding=
     (typeof(st.bonding),st.bonding.params,map(pointer,(st.bonds.index,st.bonds.flat,st.bonds.counts)),_map_signature(st))
 device_part(f::BondFeature)=(vbond=f.virial,)
 
-_bond_kernel(fene::Bool,::Val{2},energy::Bool)=fene ? (energy ? BondedForces._fene2_EV! : BondedForces._fene2_noE!) :
-    (energy ? BondedForces._harmonic2_EV! : BondedForces._harmonic2_noE!)
-_bond_kernel(fene::Bool,::Val{3},energy::Bool)=fene ? (energy ? BondedForces._fene3_EV! : BondedForces._fene3_noE!) :
-    (energy ? BondedForces._harmonic3_EV! : BondedForces._harmonic3_noE!)
+_bond_kernel(fene::Bool,::Val{2},energy::Bool,virial::Bool)=fene ?
+    (energy ? (virial ? BondedForces._fene2_EV_checked! : BondedForces._fene2_E_checked!) : BondedForces._fene2_noE_checked!) :
+    (energy ? (virial ? BondedForces._harmonic2_EV! : BondedForces._harmonic2_E!) : BondedForces._harmonic2_noE!)
+_bond_kernel(fene::Bool,::Val{3},energy::Bool,virial::Bool)=fene ?
+    (energy ? (virial ? BondedForces._fene3_EV_checked! : BondedForces._fene3_E_checked!) : BondedForces._fene3_noE_checked!) :
+    (energy ? (virial ? BondedForces._harmonic3_EV! : BondedForces._harmonic3_E!) : BondedForces._harmonic3_noE!)
+_bond_kernel(fene::Bool,vd::Val,energy::Bool)=_bond_kernel(fene,vd,energy,energy)
 
-function after_force!(run,f::BondFeature;energy::Bool,launch::Bool=true)
+function after_force!(run,f::BondFeature;energy::Bool,virial::Bool=energy,launch::Bool=true)
     N=length(run.r[1]); D=length(run.r); geom=run.neighbors.geom
     b=f.bonds; threads=BondedForces._bond_threads(N)
-    if f.fene && !isempty(b.flat)   # staged `_require_fene_domain!`, before any bond force
-        _feature_launch!(run,_fill_kernel!,(f.invalid,typemax(Int32)),1;launch)
-        _feature_launch!(run,BondedForces._fene_domain_kernel!,(f.invalid,run.r,b.index,b.flat,b.counts,geom,f.r0*f.r0,
-            f.tag,f.slot_of),N;launch)
-        _feature_launch!(run,_latch_kernel!,(run.neighbors.state,f.invalid,typemax(Int32)),1;launch)
+    do_v=energy && virial
+    kernel=_bond_kernel(f.fene,Val(D),energy,do_v)
+    if f.fene
+        state=run.neighbors.state
+        err_idx=Int(NL.DN_ERROR); err_code=Int64(NL.DN_FEATURE_ERROR)
+        inv_arg=isempty(b.flat) ? nothing : f.invalid
+        args=if do_v
+            (run.r...,run.f...,run.energy,f.virial,b.index,b.flat,b.counts,geom,f.k,f.r0,f.tag,f.slot_of,inv_arg,state,err_idx,err_code)
+        elseif energy
+            (run.r...,run.f...,run.energy,b.index,b.flat,b.counts,geom,f.k,f.r0,f.tag,f.slot_of,inv_arg,state,err_idx,err_code)
+        else
+            (run.r...,run.f...,b.index,b.flat,b.counts,geom,f.k,f.r0,f.tag,f.slot_of,inv_arg,state,err_idx,err_code)
+        end
+    else
+        args=if do_v
+            (run.r...,run.f...,run.energy,f.virial,b.index,b.flat,b.counts,geom,f.k,f.r0,f.tag,f.slot_of)
+        elseif energy
+            (run.r...,run.f...,run.energy,b.index,b.flat,b.counts,geom,f.k,f.r0,f.tag,f.slot_of)
+        else
+            (run.r...,run.f...,b.index,b.flat,b.counts,geom,f.k,f.r0,f.tag,f.slot_of)
+        end
     end
-    kernel=_bond_kernel(f.fene,Val(D),energy)
-    args=energy ? (run.r...,run.f...,run.energy,f.virial,b.index,b.flat,b.counts,geom,f.k,f.r0,f.tag,f.slot_of) :
-                  (run.r...,run.f...,b.index,b.flat,b.counts,geom,f.k,f.r0,f.tag,f.slot_of)
     _feature_launch!(run,kernel,args,N;launch,threads)
     return nothing
 end
@@ -144,8 +160,11 @@ end
 function at_boundary!(f::BondFeature)
     f.fene || return nothing
     first_invalid=only(Array(f.invalid))
-    first_invalid==typemax(Int32) || throw(DomainError(first_invalid,
-        "FENE bond incident on particle $first_invalid has nonfinite length or r >= R0=$(f.r0). Reduce the timestep or correct the configuration; forces are not clamped."))
+    if first_invalid!=typemax(Int32)
+        fill!(f.invalid,typemax(Int32))
+        throw(DomainError(first_invalid,
+            "FENE bond incident on particle $first_invalid has nonfinite length or r >= R0=$(f.r0). Reduce the timestep or correct the configuration; forces are not clamped."))
+    end
     return nothing
 end
 
@@ -175,13 +194,15 @@ device_part(f::BondedTermsFeature)=f.zero_virial ? (vbond=f.virial,) : nothing  
 function _families_direct_launch!(run,f,terms,ev::Val{EV};launch::Bool) where {EV}
     D=length(run.r)
     rz=D==3 ? run.r[3] : run.r[1]; fz=D==3 ? run.f[3] : run.f[1]
-    E_arg=EV ? run.energy : nothing
-    V_arg=EV ? f.virial : nothing
+    do_e=BondedForces._bonded_do_e(ev)
+    do_v=BondedForces._bonded_do_v(ev)
+    E_arg=do_e ? run.energy : nothing
+    V_arg=do_v ? f.virial : nothing
     geom=run.neighbors.geom
     state=run.neighbors.state
     err_idx=Int(NL.DN_ERROR); err_code=Int64(NL.DN_FEATURE_ERROR)
     threads=BondedForces._BONDED_DIRECT_THREADS
-    for chunk in BondedForces._bonded_direct_chunks(terms.families,threads,EV)
+    for chunk in BondedForces._bonded_direct_chunks(terms.families,threads,do_e)
         if chunk[1]
             fams_t,ends_t,total_blocks=chunk[2],chunk[3],chunk[4]
             args=(fams_t,ends_t,run.r[1],run.r[2],rz,geom,run.f[1],run.f[2],fz,E_arg,V_arg,
@@ -198,11 +219,12 @@ function _families_direct_launch!(run,f,terms,ev::Val{EV};launch::Bool) where {E
     return nothing
 end
 
-function after_force!(run,f::BondedTermsFeature;energy::Bool,launch::Bool=true)
-    energy && f.zero_virial && _feature_launch!(run,_fill_kernel!,(f.virial,zero(eltype(f.virial))),length(f.virial);launch)
+function after_force!(run,f::BondedTermsFeature;energy::Bool,virial::Bool=energy,launch::Bool=true)
+    do_v=energy && virial
+    do_v && f.zero_virial && _feature_launch!(run,_fill_kernel!,(f.virial,zero(eltype(f.virial))),length(f.virial);launch)
     terms=f.terms
     isempty(terms) && return nothing
-    ev=energy ? Val(true) : Val(false)
+    ev=do_v ? Val(true) : (energy ? Val(:energy) : Val(false))
     return _families_direct_launch!(run,f,terms,ev;launch)
 end
 

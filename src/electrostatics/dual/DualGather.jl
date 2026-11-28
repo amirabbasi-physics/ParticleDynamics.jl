@@ -17,12 +17,12 @@ end
                                          fx_acc::T, fy_acc::T, fz_acc::T, em_acc::T,
                                          K1::Int32, K2::Int32, K3::Int32,
                                          Lx::T, Ly::T, Lz::T, inv_Lx::T, inv_Ly::T, inv_Lz::T,
-                                         bgq_v::Float64, bgd_v::Float64,
+                                         bgq_v::Float64, bgd_v::Float64, f_scale,
                                          ::Val{ENERGY}, ::Val{SET}) where {T,ENERGY,SET}
     @inbounds begin
-        fmx = -fx_acc * (T(K1) * inv_Lx)
-        fmy = -fy_acc * (T(K2) * inv_Ly)
-        fmz = -fz_acc * (T(K3) * inv_Lz)
+        fmx = -_apply_fscale(fx_acc, f_scale) * (T(K1) * inv_Lx)
+        fmy = -_apply_fscale(fy_acc, f_scale) * (T(K2) * inv_Ly)
+        fmz = -_apply_fscale(fz_acc, f_scale) * (T(K3) * inv_Lz)
         if SET
             fx[i] = fmx; fy[i] = fmy; fz[i] = fmz
         elseif active
@@ -37,10 +37,10 @@ end
     return nothing
 end
 
-function _gather_ad_dual_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6, order,
+@inline function _gather_ad_dual_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6, order,
                                        grid_q, grid_d, box, K1::Int32, K2::Int32, K3::Int32,
                                        stencil::S, bgq_v::Float64, bgd_v::Float64,
-                                       ::Val{ENERGY}, ::Val{SET}) where {S,ENERGY,SET}
+                                       ::Val{ENERGY}, ::Val{SET}, f_scale) where {S,ENERGY,SET}
     rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz)
     q = _const_ro(q); s6 = _const_ro(s6); order = _const_ro(order)
     grid_q = _const_ro(grid_q); grid_d = _const_ro(grid_d); box = _const_ro(box)
@@ -86,10 +86,13 @@ function _gather_ad_dual_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6, orde
         if lane == Int32(0) && active
             _write_dual_gather_out!(fx, fy, fz, Epot, i, qi, s6i, has_q | has_d,
                                     gx, gy, gz, em_acc, K1, K2, K3, Lx, Ly, Lz, inv_Lx, inv_Ly, inv_Lz,
-                                    bgq_v, bgd_v, Val(ENERGY), Val(SET))
+                                    bgq_v, bgd_v, f_scale, Val(ENERGY), Val(SET))
         end
     end
     return
+end
+function _gather_ad_dual_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6, order, grid_q, grid_d, box, K1::Int32, K2::Int32, K3::Int32, stencil::S, bgq_v::Float64, bgd_v::Float64, ::Val{ENERGY}, ::Val{SET}) where {S,ENERGY,SET}
+    _gather_ad_dual_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6, order, grid_q, grid_d, box, K1, K2, K3, stencil, bgq_v, bgd_v, Val(ENERGY), Val(SET), nothing); return
 end
 
 # Linearity-fused branchless 3D dual gather: forms c = q_i * tile_q[l] + s6_i * tile_d[l]
@@ -225,11 +228,11 @@ end
     return nothing
 end
 
-function _gather_dual_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6,
+@inline function _gather_dual_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6,
                                             perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
                                             grid_q, grid_d, box, K1::Int32, K2::Int32, K3::Int32,
                                             stencil::S, bgq_v::Float64, bgd_v::Float64,
-                                            ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}) where {S,CAP,ENERGY,SET}
+                                            ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}, f_scale) where {S,CAP,ENERGY,SET}
     rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz)
     q = _const_ro(q); s6 = _const_ro(s6); perm = _const_ro(perm); nsup = _const_ro(nsup)
     grid_q = _const_ro(grid_q); grid_d = _const_ro(grid_d); box = _const_ro(box)
@@ -318,9 +321,12 @@ function _gather_dual_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6,
     if i != Int32(0)
         _write_dual_gather_out!(fx, fy, fz, Epot, i, qi, s6i, active,
                                 fx_acc, fy_acc, fz_acc, em_acc, K1, K2, K3, Lx, Ly, Lz, inv_Lx, inv_Ly, inv_Lz,
-                                bgq_v, bgd_v, Val(ENERGY), Val(SET))
+                                bgq_v, bgd_v, f_scale, Val(ENERGY), Val(SET))
     end
     return
+end
+function _gather_dual_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32}, grid_q, grid_d, box, K1::Int32, K2::Int32, K3::Int32, stencil::S, bgq_v::Float64, bgd_v::Float64, ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}) where {S,CAP,ENERGY,SET}
+    _gather_dual_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup, grid_q, grid_d, box, K1, K2, K3, stencil, bgq_v, bgd_v, Val(CAP), Val(ENERGY), Val(SET), nothing); return
 end
 
 @inline function _xygather_dual_glob_p4(grid_q, grid_d, zj::Int32, b1::Int32, b2::Int32, K1::Int32, K2::Int32,
@@ -344,50 +350,49 @@ end
     return sy0, syx, syy
 end
 
-# Specialized P = 4 dual-mesh super-cluster SMEM gather (128 threads/block = tpa2, 2 z-planes/thread).
-# Uses 2-bit C_8 remap + separate (tile_q, tile_d) + warp-uniform `vote_any_sync(has_d)` fast path
-# so warps holding s6 == 0 atoms (e.g. water H) read only `tile_q` with zero `tile_d` traffic or FMAs.
-function _gather_dual_p4_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6,
-                                               perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
-                                               grid_q, grid_d, box, K1::Int32, K2::Int32, K3::Int32,
-                                               stencil::S, bgq_v::Float64, bgd_v::Float64,
-                                               ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}) where {S,CAP,ENERGY,SET}
-    rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz)
-    q = _const_ro(q); s6 = _const_ro(s6); perm = _const_ro(perm); nsup = _const_ro(nsup)
-    grid_q = _const_ro(grid_q); grid_d = _const_ro(grid_d); box = _const_ro(box)
-    @inbounds ns = nsup[1]
-    S_id = blockIdx().x
-    S_id > ns && return
+@inline function _gather_2z_single_p4(tile, bz::Int32, nx::Int32, nxy::Int32, scale::T,
+                                      w1::NTuple{4,T}, dw1::NTuple{4,T}, w2::NTuple{4,T}, dw2::NTuple{4,T},
+                                      w3_lo::T, w3_hi::T, dw3_lo::T, dw3_hi::T, ::Val{ENERGY}) where {T,ENERGY}
+    s0, sx, sy = _xygather_smem_p4(tile, bz, nx, w1, dw1, w2, dw2)
+    em = ENERGY ? w3_lo * s0 : zero(T)
+    fx = w3_lo * sx; fy = w3_lo * sy; fz = dw3_lo * s0
+    s0, sx, sy = _xygather_smem_p4(tile, bz + nxy, nx, w1, dw1, w2, dw2)
+    ENERGY && (em = muladd(w3_hi, s0, em) * scale)
+    return em, muladd(w3_hi, sx, fx) * scale, muladd(w3_hi, sy, fy) * scale, muladd(dw3_hi, s0, fz) * scale
+end
 
-    T = eltype(rx)
-    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
-    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
+@inline function _gather_2z_dual_p4(tile_q, tile_d, bz::Int32, nx::Int32, nxy::Int32,
+                                    qi::T, s6i::T,
+                                    w1::NTuple{4,T}, dw1::NTuple{4,T}, w2::NTuple{4,T}, dw2::NTuple{4,T},
+                                    w3_lo::T, w3_hi::T, dw3_lo::T, dw3_hi::T, ::Val{ENERGY}) where {T,ENERGY}
+    s0, sx, sy = _xygather_dual_smem(tile_q, tile_d, bz, nx, qi, s6i, w1, dw1, w2, dw2)
+    em = ENERGY ? w3_lo * s0 : zero(T)
+    fx = w3_lo * sx; fy = w3_lo * sy; fz = dw3_lo * s0
+    s0, sx, sy = _xygather_dual_smem(tile_q, tile_d, bz + nxy, nx, qi, s6i, w1, dw1, w2, dw2)
+    ENERGY && (em = muladd(w3_hi, s0, em))
+    return em, muladd(w3_hi, sx, fx), muladd(w3_hi, sy, fy), muladd(dw3_hi, s0, fz)
+end
 
-    tid0 = threadIdx().x - Int32(1)
-    atom = tid0 >> Int32(1)
-    sub = tid0 & Int32(1)
-    warp_id = tid0 >> Int32(5)
-    lane = tid0 & Int32(31)
-
+# Shared P = 4 dual-mesh super-cluster SMEM gather body (128 threads/block = tpa2, 2 z-planes/thread).
+# Uses single shared bbox + full skip when `!block_has_d` or `!block_has_q` + fused dual-tile load
+# + warp-uniform `vote_any_sync(has_d)` single-mesh fast path (<= 56 regs, 0 B local spill).
+@inline function _gather_dual_p4_body!(fx, fy, fz, Epot, i::Int32, xi::T, yi::T, zi::T, qi::T, s6i::T,
+                                       has_q::Bool, has_d::Bool, grid_q, grid_d,
+                                       Lx::T, Ly::T, Lz::T, inv_Lx::T, inv_Ly::T, inv_Lz::T,
+                                       K1::Int32, K2::Int32, K3::Int32, stencil::S,
+                                       bgq_v::Float64, bgd_v::Float64,
+                                       S_id::Int32, tid0::Int32, sub::Int32, warp_id::Int32, lane::Int32,
+                                       bc, f_scale, ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}) where {T,S,CAP,ENERGY,SET}
     tile_q = CuStaticSharedArray(T, CAP)
     tile_d = CuStaticSharedArray(T, CAP)
-
-    slot_off = _remap_c8(atom)
-    @inbounds i = perm[(S_id - Int32(1)) * Int32(64) + slot_off + Int32(1)]
-    xi = zero(T); yi = zero(T); zi = zero(T); qi = zero(T); s6i = zero(T)
-    if i != Int32(0)
-        @inbounds begin
-            xi = rx[i]; yi = ry[i]; zi = rz[i]; qi = q[i]; s6i = s6[i]
-        end
-    end
-    has_d = (i != Int32(0)) & (s6i != zero(T))
-    active = (i != Int32(0)) & ((qi != zero(T)) | has_d)
+    active = has_q | has_d
 
     b1, t1 = active ? _grid_cell_p4(stencil, xi, inv_Lx, K1) : (Int32(0), zero(T))
     b2, t2 = active ? _grid_cell_p4(stencil, yi, inv_Ly, K2) : (Int32(0), zero(T))
     b3, t3 = active ? _grid_cell_p4(stencil, zi, inv_Lz, K3) : (Int32(0), zero(T))
 
-    ref1, ref2, ref3 = _smem_pick_ref(b1, b2, b3, active & (sub == Int32(0)), lane, warp_id, Val(4))
+    ref1, ref2, ref3 = _smem_ref_or_pick(bc, b1, b2, b3, active & (sub == Int32(0)), inv_Lx, inv_Ly, inv_Lz,
+                                         K1, K2, K3, stencil, S_id, lane, warp_id, Val(4))
     if ref1 < Int32(0)
         if SET && sub == Int32(0) && i != Int32(0)
             @inbounds begin
@@ -395,52 +400,63 @@ function _gather_dual_p4_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, 
                 ENERGY && (Epot[i] = zero(T))
             end
         end
-        return
+        return nothing
     end
 
-    d1, d2, d3, dmin1, dmin2, dmin3, nx, ny, nz, nvox64, _, _ = _smem_tile_bbox(
-        b1, b2, b3, ref1, ref2, ref3, active, K1, K2, K3, Int32(4), lane, warp_id,
-        0.0f0, 0.0f0, Val(4), Val(2), Val(0))
+    d1, d2, d3, dmin1, dmin2, dmin3, nx, ny, nz, nvox64, block_has_q, block_has_d, _, _ = _smem_dual_tile_bbox(
+        b1, b2, b3, ref1, ref2, ref3, has_q, has_d, K1, K2, K3, Int32(4), lane, warp_id,
+        0.0f0, 0.0f0, Val(0))
+    if !(block_has_q | block_has_d)
+        if SET && sub == Int32(0) && i != Int32(0)
+            @inbounds begin
+                fx[i] = zero(T); fy[i] = zero(T); fz[i] = zero(T)
+                ENERGY && (Epot[i] = zero(T))
+            end
+        end
+        return nothing
+    end
 
     use_smem = (nx <= K1) & (ny <= K2) & (nz <= K3) & (nvox64 <= Int64(CAP))
     nxy = nx * ny
     k1k2 = K1 * K2
 
     if use_smem
-        _smem_load_dual_tile!(tile_q, tile_d, grid_q, grid_d, ref1, ref2, ref3,
-                              dmin1, dmin2, dmin3, nx, ny, nz, nxy, unsafe_trunc(Int32, nvox64),
-                              K1, K2, K3, k1k2, tid0, Val(GATHER_P4_SMEM_THREADS))
+        nvox = unsafe_trunc(Int32, nvox64)
+        if block_has_q & block_has_d
+            _smem_load_dual_tile!(tile_q, tile_d, grid_q, grid_d, ref1, ref2, ref3,
+                                  dmin1, dmin2, dmin3, nx, ny, nz, nxy, nvox,
+                                  K1, K2, K3, k1k2, tid0, Val(GATHER_P4_SMEM_THREADS))
+        elseif block_has_q
+            _smem_load_tile!(tile_q, grid_q, ref1, ref2, ref3, dmin1, dmin2, dmin3,
+                             nx, ny, nz, nxy, nvox, K1, K2, K3, k1k2, tid0, Val(GATHER_P4_SMEM_THREADS))
+        else
+            _smem_load_tile!(tile_d, grid_d, ref1, ref2, ref3, dmin1, dmin2, dmin3,
+                             nx, ny, nz, nxy, nvox, K1, K2, K3, k1k2, tid0, Val(GATHER_P4_SMEM_THREADS))
+        end
     end
 
     w1, dw1, w2, dw2, w3_lo, w3_hi, dw3_lo, dw3_hi = _gather_weights2_cell(stencil, t1, t2, t3, sub)
-
     fx_acc = zero(T); fy_acc = zero(T); fz_acc = zero(T); em_acc = zero(T)
 
     if use_smem
         sync_threads()
         zshift = sub << Int32(1)
-        bz0 = (d1 - dmin1) + nx * ((d2 - dmin2) + ny * ((d3 - dmin3) + zshift)) + Int32(1)
-        warp_has_d = vote_any_sync(0xffffffff, has_d)
+        bz = (d1 - dmin1) + nx * ((d2 - dmin2) + ny * ((d3 - dmin3) + zshift)) + Int32(1)
+        warp_has_d = block_has_d && vote_any_sync(0xffffffff, has_d)
         if !warp_has_d
             if active
-                s0, sx, sy = _xygather_smem_p4(tile_q, bz0, nx, w1, dw1, w2, dw2)
-                ENERGY && (em_acc = w3_lo * s0)
-                fx_acc = w3_lo * sx; fy_acc = w3_lo * sy; fz_acc = dw3_lo * s0
-                s0, sx, sy = _xygather_smem_p4(tile_q, bz0 + nxy, nx, w1, dw1, w2, dw2)
-                ENERGY && (em_acc = muladd(w3_hi, s0, em_acc))
-                fx_acc = muladd(w3_hi, sx, fx_acc); fy_acc = muladd(w3_hi, sy, fy_acc); fz_acc = muladd(dw3_hi, s0, fz_acc)
-                ENERGY && (em_acc *= qi)
-                fx_acc *= qi; fy_acc *= qi; fz_acc *= qi
+                em_acc, fx_acc, fy_acc, fz_acc = _gather_2z_single_p4(
+                    tile_q, bz, nx, nxy, qi, w1, dw1, w2, dw2, w3_lo, w3_hi, dw3_lo, dw3_hi, Val(ENERGY))
             end
-        else
-            if active
-                s0, sx, sy = _xygather_dual_smem(tile_q, tile_d, bz0, nx, qi, s6i, w1, dw1, w2, dw2)
-                ENERGY && (em_acc = w3_lo * s0)
-                fx_acc = w3_lo * sx; fy_acc = w3_lo * sy; fz_acc = dw3_lo * s0
-                s0, sx, sy = _xygather_dual_smem(tile_q, tile_d, bz0 + nxy, nx, qi, s6i, w1, dw1, w2, dw2)
-                ENERGY && (em_acc = muladd(w3_hi, s0, em_acc))
-                fx_acc = muladd(w3_hi, sx, fx_acc); fy_acc = muladd(w3_hi, sy, fy_acc); fz_acc = muladd(dw3_hi, s0, fz_acc)
+        elseif !block_has_q
+            if has_d
+                em_acc, fx_acc, fy_acc, fz_acc = _gather_2z_single_p4(
+                    tile_d, bz, nx, nxy, s6i, w1, dw1, w2, dw2, w3_lo, w3_hi, dw3_lo, dw3_hi, Val(ENERGY))
             end
+        elseif active
+            em_acc, fx_acc, fy_acc, fz_acc = _gather_2z_dual_p4(
+                tile_q, tile_d, bz, nx, nxy, qi, s6i,
+                w1, dw1, w2, dw2, w3_lo, w3_hi, dw3_lo, dw3_hi, Val(ENERGY))
         end
     else
         zshift = sub << Int32(1)
@@ -464,9 +480,82 @@ function _gather_dual_p4_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, 
     if sub == Int32(0) && i != Int32(0)
         _write_dual_gather_out!(fx, fy, fz, Epot, i, qi, s6i, active,
                                 fx_acc, fy_acc, fz_acc, em_acc, K1, K2, K3, Lx, Ly, Lz, inv_Lx, inv_Ly, inv_Lz,
-                                bgq_v, bgd_v, Val(ENERGY), Val(SET))
+                                bgq_v, bgd_v, f_scale, Val(ENERGY), Val(SET))
     end
+    return nothing
+end
+
+# Specialized P = 4 dual-mesh super-cluster SMEM gather (atom-ordered rx, ry, rz, q, s6 + perm).
+@inline function _gather_dual_p4_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6,
+                                               perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
+                                               grid_q, grid_d, box, K1::Int32, K2::Int32, K3::Int32,
+                                               stencil::S, bgq_v::Float64, bgd_v::Float64,
+                                               ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}, f_scale) where {S,CAP,ENERGY,SET}
+    rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz)
+    q = _const_ro(q); s6 = _const_ro(s6); perm = _const_ro(perm); nsup = _const_ro(nsup)
+    grid_q = _const_ro(grid_q); grid_d = _const_ro(grid_d); box = _const_ro(box)
+    @inbounds ns = nsup[1]
+    S_id = blockIdx().x
+    S_id > ns && return
+
+    T = eltype(rx)
+    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
+    tid0 = threadIdx().x - Int32(1)
+    atom = tid0 >> Int32(1); sub = tid0 & Int32(1)
+    warp_id = tid0 >> Int32(5); lane = tid0 & Int32(31)
+
+    @inbounds i = perm[(S_id - Int32(1)) * Int32(64) + _remap_c8(atom) + Int32(1)]
+    xi = zero(T); yi = zero(T); zi = zero(T); qi = zero(T); s6i = zero(T)
+    if i != Int32(0)
+        @inbounds begin
+            xi = rx[i]; yi = ry[i]; zi = rz[i]; qi = q[i]; s6i = s6[i]
+        end
+    end
+    has_q = (i != Int32(0)) & (qi != zero(T))
+    has_d = (i != Int32(0)) & (s6i != zero(T))
+    _gather_dual_p4_body!(fx, fy, fz, Epot, i, xi, yi, zi, qi, s6i, has_q, has_d, grid_q, grid_d,
+                          Lx, Ly, Lz, inv_Lx, inv_Ly, inv_Lz, K1, K2, K3, stencil, bgq_v, bgd_v,
+                          S_id, tid0, sub, warp_id, lane, nothing, f_scale, Val(CAP), Val(ENERGY), Val(SET))
     return
+end
+function _gather_dual_p4_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32}, grid_q, grid_d, box, K1::Int32, K2::Int32, K3::Int32, stencil::S, bgq_v::Float64, bgd_v::Float64, ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}) where {S,CAP,ENERGY,SET}
+    _gather_dual_p4_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup, grid_q, grid_d, box, K1, K2, K3, stencil, bgq_v, bgd_v, Val(CAP), Val(ENERGY), Val(SET), nothing); return
+end
+
+# Coalesced LDG.128 `posq` + LDG.32 `s6_slot` P = 4 dual-mesh SMEM gather (perm only for force writeback).
+@inline function _gather_dual_p4_posq_ad_lines_smem_kernel!(fx, fy, fz, Epot, posq, s6_slot,
+                                                    perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
+                                                    grid_q, grid_d, box, K1::Int32, K2::Int32, K3::Int32,
+                                                    stencil::S, bgq_v::Float64, bgd_v::Float64, bc,
+                                                    ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}, f_scale) where {S,CAP,ENERGY,SET}
+    s6_slot = _const_ro(s6_slot); perm = _const_ro(perm); nsup = _const_ro(nsup)
+    grid_q = _const_ro(grid_q); grid_d = _const_ro(grid_d); box = _const_ro(box)
+    @inbounds ns = nsup[1]
+    S_id = blockIdx().x
+    S_id > ns && return
+
+    tid0 = threadIdx().x - Int32(1)
+    atom = tid0 >> Int32(1); sub = tid0 & Int32(1)
+    warp_id = tid0 >> Int32(5); lane = tid0 & Int32(31)
+
+    slot = (S_id - Int32(1)) * Int32(64) + _remap_c8(atom) + Int32(1)
+    xi, yi, zi, qi = _ldg_posq(posq, slot)
+    @inbounds s6i = s6_slot[slot]
+    @inbounds i = perm[slot]
+    T = typeof(xi)
+    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
+    live = (i != Int32(0)) & isfinite(xi)
+    has_q = live & (qi != zero(T))
+    has_d = live & (s6i != zero(T))
+    _gather_dual_p4_body!(fx, fy, fz, Epot, i, xi, yi, zi, qi, s6i, has_q, has_d, grid_q, grid_d,
+                          Lx, Ly, Lz, inv_Lx, inv_Ly, inv_Lz, K1, K2, K3, stencil, bgq_v, bgd_v,
+                          S_id, tid0, sub, warp_id, lane, bc, f_scale, Val(CAP), Val(ENERGY), Val(SET))
+    return
+end
+function _gather_dual_p4_posq_ad_lines_smem_kernel!(fx, fy, fz, Epot, posq, s6_slot, perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32}, grid_q, grid_d, box, K1::Int32, K2::Int32, K3::Int32, stencil::S, bgq_v::Float64, bgd_v::Float64, bc, ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}) where {S,CAP,ENERGY,SET}
+    _gather_dual_p4_posq_ad_lines_smem_kernel!(fx, fy, fz, Epot, posq, s6_slot, perm, nsup, grid_q, grid_d, box, K1, K2, K3, stencil, bgq_v, bgd_v, bc, Val(CAP), Val(ENERGY), Val(SET), nothing); return
 end
 
 function _store_dual_global_virial_kernel!(Vg, acc, geom, ubg_v::Float64)
@@ -488,10 +577,41 @@ function _store_dual_global_virial!(Vglobal, dw::DualMeshWorkspace, sq::Electros
     return nothing
 end
 
+function _launch_gather_dual_p4_cap!(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup,
+                                     grid_q, grid_d, box, K1::Int32, K2::Int32, K3::Int32,
+                                     stencil, bgq_v::Float64, bgd_v::Float64, nsmax::Int,
+                                     ::Val{CAP}, ::Val{ENERGY}, ::Val{SET};
+                                     posq=nothing, s6_slot=nothing, bc=nothing,
+                                     f_scale=nothing, launch::Bool=true) where {CAP,ENERGY,SET}
+    bc_use = (bc !== nothing && length(bc[1]) >= nsmax) ? bc : nothing
+    fs_tail = f_scale === nothing ? () : (f_scale,)
+    if posq !== nothing && s6_slot !== nothing
+        k = @cuda launch=false _gather_dual_p4_posq_ad_lines_smem_kernel!(
+            fx, fy, fz, Epot, posq, s6_slot, perm, nsup, grid_q, grid_d, box,
+            K1, K2, K3, stencil, bgq_v, bgd_v, bc_use, Val(CAP), Val(ENERGY), Val(SET), fs_tail...)
+        _configure_mesh_smem!(k)
+        launch && k(fx, fy, fz, Epot, posq, s6_slot, perm, nsup, grid_q, grid_d, box,
+                    K1, K2, K3, stencil, bgq_v, bgd_v, bc_use, Val(CAP), Val(ENERGY), Val(SET), fs_tail...;
+                    threads=GATHER_P4_SMEM_THREADS, blocks=nsmax)
+    else
+        k = @cuda launch=false _gather_dual_p4_ad_lines_smem_kernel!(
+            fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup, grid_q, grid_d, box,
+            K1, K2, K3, stencil, bgq_v, bgd_v, Val(CAP), Val(ENERGY), Val(SET), fs_tail...)
+        _configure_mesh_smem!(k)
+        launch && k(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup, grid_q, grid_d, box,
+                    K1, K2, K3, stencil, bgq_v, bgd_v, Val(CAP), Val(ENERGY), Val(SET), fs_tail...;
+                    threads=GATHER_P4_SMEM_THREADS, blocks=nsmax)
+    end
+    return nothing
+end
+
 function dual_mesh_gather!(dw::DualMeshWorkspace{T}, sq::ElectrostaticsSolver{T}, sd::DispersionSolver{T},
                            rx, ry, rz, q, s6, fx, fy, fz, Epot, Vglobal,
                            compute_energy::Bool, order; geom=nothing, set::Bool=false,
-                           perm=nothing, nsup=nothing) where {T}
+                           perm=nothing, nsup=nothing, posq=nothing, s6_slot=nothing, bc=nothing,
+                           f_scale::Real=1, launch::Bool=true) where {T}
+    fs = f_scale == 1 ? nothing : T(f_scale)
+    fs_tail = fs === nothing ? () : (fs,)
     K1, K2, K3 = Int32.(dw.mesh)
     Lb = geom === nothing ? T.(sq.box) : geom
     bgq_v = sq.spec.net_charge === :background ? (-Float64(sq.C) * sq.bgcoef * sq.qtotal) : 0.0
@@ -501,34 +621,42 @@ function dual_mesh_gather!(dw::DualMeshWorkspace{T}, sq::ElectrostaticsSolver{T}
         nsmax = length(perm) ÷ 64
         if nsmax > 0
             if P == 4
-                cap = _gather_dual_tile_cap(T, Val(4))
-                k = @cuda launch=false _gather_dual_p4_ad_lines_smem_kernel!(
-                    fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup, dw.grid_q_flat, dw.grid_d_flat,
-                    Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v,
-                    cap, Val(compute_energy), Val(set))
-                _configure_mesh_smem!(k)
-                k(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup, dw.grid_q_flat, dw.grid_d_flat,
-                  Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v,
-                  cap, Val(compute_energy), Val(set);
-                  threads=GATHER_P4_SMEM_THREADS, blocks=nsmax)
+                use_posq = posq !== nothing && s6_slot !== nothing && eltype(posq) === NTuple{4,T} && eltype(s6_slot) === T &&
+                           length(posq) >= length(perm) && length(s6_slot) >= length(perm)
+                posq_u = use_posq ? posq : nothing
+                s6_u = use_posq ? s6_slot : nothing
+                if T === Float32
+                    tier = _p4_dual_tile_tier(length(rx), K1, K2, K3)
+                    cap_v = tier == 1 ? Val(GATHER_P4_DUAL_SMALL_TILE_CAP_F32) :
+                            (tier == 2 ? Val(GATHER_P4_DUAL_MED_TILE_CAP_F32) : Val(GATHER_P4_DUAL_TILE_CAP_F32))
+                    _launch_gather_dual_p4_cap!(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup,
+                        dw.grid_q_flat, dw.grid_d_flat, Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v, nsmax,
+                        cap_v, Val(compute_energy), Val(set); posq=posq_u, s6_slot=s6_u, bc=bc, f_scale=fs, launch)
+                else
+                    _launch_gather_dual_p4_cap!(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup,
+                        dw.grid_q_flat, dw.grid_d_flat, Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v, nsmax,
+                        _gather_dual_tile_cap(T, Val(4)), Val(compute_energy), Val(set);
+                        posq=posq_u, s6_slot=s6_u, bc=bc, f_scale=fs, launch)
+                end
             else
                 cap = _gather_dual_tile_cap(T)
                 k = @cuda launch=false _gather_dual_ad_lines_smem_kernel!(
                     fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup, dw.grid_q_flat, dw.grid_d_flat,
-                    Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v,
-                    cap, Val(compute_energy), Val(set))
+                    Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v, cap, Val(compute_energy), Val(set), fs_tail...)
                 _configure_mesh_smem!(k)
-                k(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup, dw.grid_q_flat, dw.grid_d_flat,
-                  Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v,
-                  cap, Val(compute_energy), Val(set);
-                  threads=GATHER_SMEM_THREADS, blocks=nsmax)
+                launch && k(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup, dw.grid_q_flat, dw.grid_d_flat,
+                            Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v, cap, Val(compute_energy), Val(set), fs_tail...;
+                            threads=GATHER_SMEM_THREADS, blocks=nsmax)
             end
         end
     else
-        @cuda threads=128 blocks=cld(length(rx) * MESH_LANES, 128) _gather_ad_dual_lines_kernel!(
+        k = @cuda launch=false _gather_ad_dual_lines_kernel!(
             fx, fy, fz, Epot, rx, ry, rz, q, s6, order, dw.grid_q_flat, dw.grid_d_flat,
-            Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v, Val(compute_energy), Val(set))
+            Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v, Val(compute_energy), Val(set), fs_tail...)
+        launch && k(fx, fy, fz, Epot, rx, ry, rz, q, s6, order, dw.grid_q_flat, dw.grid_d_flat,
+            Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v, Val(compute_energy), Val(set), fs_tail...;
+            threads=128, blocks=cld(length(rx) * MESH_LANES, 128))
     end
-    compute_energy && _store_dual_global_virial!(Vglobal, dw, sq, sd, geom)
+    compute_energy && launch && _store_dual_global_virial!(Vglobal, dw, sq, sd, geom)
     return nothing
 end

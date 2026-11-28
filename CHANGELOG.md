@@ -2,27 +2,29 @@
 
 All notable user-visible changes to this project will be documented in this file.
 
-## 1.0.0 — 2026-11-25
+## 1.0.0 — 2026-11-28
 
 ### Architecture consolidation, code hygiene & modularity
 
 - Decomposed all monolithic GPU modules into a strict acyclic include DAG with
-  every file under `src/` at `≤ 693` lines (down from `> 3,500`-line files):
-  - `src/engine/barostat/` (`7` files), `src/engine/water/` (`8` files),
+  every file under `src/` at `≤ 695` lines across `222` `.jl` files (down from
+  `> 3,500`-line files):
+  - `src/engine/barostat/` (`8` files), `src/engine/water/` (`9` files),
     `src/engine/state/` (`5` files), `src/engine/cluster/` (`3` files),
-    `src/engine/run/` (`3` files), `src/clusterpairs/` (`9` files),
-    `src/electrostatics/` & `src/electrostatics/fft/` (`14` files),
+    `src/engine/run/` (`3` files), `src/clusterpairs/` (`14` files),
+    `src/electrostatics/` & `src/electrostatics/fft/` (`15` files),
     `src/constraints/` (`7` files), `src/neighbors/` (`6` files),
-    `src/workflow/` (`13` files).
+    `src/workflow/` (`15` files).
 - Retired `~7,700` net lines of dead/legacy code (`CellMatrix*.jl`, legacy
   `Initialize.jl`, `Thermostats.jl`, broken `CSVWriter`/`XYZWriter`, unused
   scratch buffers and dead kernels) and collapsed `51` scattered global `Ref`
   configuration flags into a single typed `EngineConfig` (`DEFAULT_ENGINE_CONFIG`,
-  `engine_config`, `with_engine_config`) plus `StepCaptureOpts`.
+  `engine_config`, `with_engine_config`, including `mts_mesh_interval`) plus
+  `StepCaptureOpts`.
 - Enforced strict CUDA kernel hygiene across the entire `src/` tree: `0`
-  `CUDA.@atomic` calls, `0` `@noinline` device annotations, `0` method
-  ambiguities, and `0 B` PTX `.local` register spills on all hot `Float32`
-  kernels.
+  non-comment `CUDA.@atomic` calls outside `src/gpu/RelaxedAtomics.jl`, `0`
+  `@noinline` device annotations, `0` method ambiguities, and `0 B` PTX `.local`
+  register spills on all hot `Float32` kernels.
 - Converted `Workflow.Writer` and `Workflow.Observable` dispatch to open
   multiple-dispatch protocols (`WriterProtocol.jl`, `ObservableProtocol.jl`).
 
@@ -40,66 +42,97 @@ All notable user-visible changes to this project will be documented in this file
   isbits pair models (`pair_cutoff`, `pair_data`, `pair_context`, `pair_eval`,
   `pair_self_energy`, `sorted_particle_arrays`) with full `spatial_reorder=true`
   support.
-- **High-level `Workflow` feature parity:** Exposed GPU-resident
-  `StochasticCellRescaling` and `MonteCarloBarostat` (`:isotropic`,
+- **High-level `Workflow` feature parity & analytical auto-tuners:** Exposed
+  GPU-resident `StochasticCellRescaling` and `MonteCarloBarostat` (`:isotropic`,
   `:semiisotropic`, `:z`; `:atoms` / `:molecules`), `PressureObservable`
   (including `surface_tension`), `BoxObservable`, `InMemoryWriter(observables=...)`,
   `ExternalPotentialForce`, `RigidWaterConstraint`, `ConstraintClusterSpec`,
-  `HBondConstraints`, `FreezeGroup`, and opt-in `CellList(spatial_reorder=...)`.
+  `HBondConstraints`, `FreezeGroup`, opt-in `CellList(spatial_reorder=...)`,
+  uniform collision-rate Langevin coupling (`Langevin(...; friction_rate=...)` /
+  `tau=...`, `Filters.set_friction_rate!`), Páll–Hess `verlet_buffer_skin` and
+  `tune_pme_parameters` (`AutoTune.jl`), and opt-in symplectic reciprocal-space
+  **`BAOAB-RESPA` / `r-RESPA`** (`mts_mesh_interval`, `RespaStabilityReport`,
+  `check_respa_stability`, `respa_engine_config`).
 
 ### General-purpose performance & GPU engine advances
 
-- Unlocked fused inter-step BAOAB + `FUSED_POSQ` execution for both arbitrary
-  coupled solute constraint clusters (`cc.ws.general.n > 0`) and dry `:cluster`
-  systems (gaining `+8–18%` on pure-LJ `:cluster` workloads).
-- Rewrote general coupled constraint kernels (`GeneralKernels.jl`) with a
-  shared-memory zero-division fast path (`2.00×–2.45×` faster on coupled
-  polymers/biomolecular constraints, `0 B` spills).
-- Fused direct-space force scatter directly into inter-step fused BAOAB with
-  concurrent `DN_STEP` advance, unrolled exact AABB `Float32` pruning (`-22%`),
-  hoisted conditional mesh-order copy, and restored fused intra-`C₈` zero-LJ
-  segregation (`Val(SEG_ZLJ)`) where tile geometry benefits (`LJPME`,
-  `LJ_LB_SHARED`, `LJ_TABLE_GLOBAL`).
-- Added hybrid 64/128-thread interleaved `Float32`-shift pair kernels (64-thread
-  `LJ_UNIFORM`, non-power-of-two interleaved `LJ_TABLE_SHARED`), compacted
-  `n_act > 32` Lorentz–Berthelot pair tables, OPLS-AA separable LJ fast path,
-  lean single-branch `_to_fixed64_checked`, and branchless `ifelse` `UniformLJ`
-  / `UniformWCA` / `MixedSigma` ELL `pair_eval` preserving `G ≤ 4` dual-load
-  software pipelining.
+- **Flat CUDA graphs, super-batching & fusion:** Native flat CUDA graph capture
+  (`CUDA.capture!` + `cuStreamBeginCaptureToGraph`), multi-cycle `K=40`/`K=50`
+  batching with `CUDA.upload(exec)`, internal batch `:prune` fast-path
+  (`prune_no_build`), symmetric warm-both-sides `MeshTune`, fused inter-step
+  BAOAB + `FUSED_POSQ` + scatter-into-BAOAB execution (covering rigid water,
+  solute `ConstraintClusters` with `stars` and `general.n > 0`, and dry
+  `:cluster` systems), rigid-water `CSVR` & `NVE` inter-step fusion, 2D ELL
+  control-kernel fusion (`+25%` on 2D WCA), 1-kernel FENE (`+23%`), and
+  shared-memory zero-division general coupled constraints (`GeneralKernels.jl`,
+  `2.00×–2.45×` faster, `0 B` spills).
+- **Direct-space `ClusterPairs` engine:**
+  - **Short-range molecule-anchored clustering (`ListCluster.jl`, `ClusterCoupling.jl`):**
+    Anchors rigid waters, short `ConstraintClusters` stars, and terminal bonded
+    leaves during column/octant assignment while storing exact real coordinates
+    and AABBs, cutting off-diagonal exclusion tiles by **`43.6%–62.1%`** with
+    zero overhead on unbonded systems.
+  - **Tile-split `fast_clean` + bounded grid-stride `slow_flat` (`PairKernelsF32Split.jl`):**
+    Splits exclusion-free and exclusion-bearing tiles in `compact_split` /
+    `rebuild_split` with `CL_ERR_SLOW_CAPACITY` recovery, merges same-image
+    self-`C₈` triangles into unified `sh_id == 28` circular 28-pair tiles, skips
+    zero-LJ rows via `i_lj_bits` / SMEM `stb`, and uses direct-`r²` monomial
+    evaluation conditioned strictly at `≤ 2.5e-7`.
+  - **Deferred-check clamped `:fixed64` accumulation (`SlotPackScatter.jl`):**
+    4-instruction clamped `_f32_to_i64_clamped_rni` (`±2⁶⁰`) + 3-instruction
+    sticky NaN-preserving `_fmax_nan_abs_f32` checked once at CTA epilogue,
+    with 0-ULP `Float32` readback and non-fatal `CL_ERR_FIXED64_OVERFLOW`
+    handling.
+  - **Prune, build & `DualRC`:** `P5_128t_nosph_notr` AABB-only F32 list prune
+    (`0 B` spills), 1-kernel `L.order` compaction, `DualRC` fast path
+    (`PairKernelsF32DualRC.jl`), fused intra-`C₈` zero-LJ segregation (`Val(SEG_ZLJ)`),
+    and compacted Lorentz–Berthelot / OPLS-AA separable pair tables.
+- **Electrostatics & `CompactFFT`:** Orthorhombic octant `G_oct`/`Vc_oct`,
+  coalesced `posq` + slot `s6` mesh spread/gather, even-preferring smooth mesh
+  snapping, `P = 5` Int32-SMEM spread (`SpreadSmem.jl`), `CompactPencilFFTPlan`
+  up to `128³` with `0 B`-spill MC energy split (`PencilEnergyKernels.jl`), and
+  symplectic `f_scale` RESPA gather kernels.
+- **Out-of-place energy-only NPT-MC & 3-axis parallel Euler scaling:**
+  Zero-restore out-of-place trial graphs (`MCOutOfPlace.jl`, `PairKernelsF32MC.jl`)
+  paired with 3-axis parallel Euler-tour large-molecule COM scaling
+  (`MCScaleKernels.jl`: `40 KB` `Int16` SMEM up to `10,241` atoms + unlimited
+  zero-extra-VRAM global fallback, `0 B` spills).
 
-### Correctness, unit invariance & documentation
+### Correctness, unit invariance, tutorials & documentation
 
-- Fixed ~52 audited edge-case bugs across `NHC` (7 fixes incl. `cdof`, RATTLE
-  couplings, `:gromacs`/`:lammps` integrators, `bath_id == 0`), `Philox._open01`,
-  `CSVR`, `Freeze` expiry batching, adaptive power-of-two `:fixed64` scaling
-  (SI-safe down to `1e-20` forces), `DeviceCRescale` large-compression grid
-  re-centering, `DispersionESP` dimensionless splits, and `Workflow`/`GSD` IO.
-- Consolidated documentation into a single 25-page `Documenter.jl` site with
-  strict `checkdocs = :exports` (`0` errors, `0` warnings, `249/249` exports
-  documented), plus `ARCHITECTURE.md` and `5` developer guides under
-  `docs/src/developer/`.
-- Added self-contained synthetic biomolecular fixtures (`test/fixtures_biomolecular.jl`)
-  and a `583`-check generalization & unit-invariance GPU test suite
-  (`test/test_generalization_units_gpu.jl`, `100%` `compute-sanitizer` memcheck
-  clean), hardened CPU/GPU GitHub Actions workflows, and verified `6/6` `#1`
-  single-frame force accuracy parity (`0` NaNs) against an exact `128³ Float64`
+- Fixed exact Leimkuhler–Matthews constrained-BAOAB velocity projections
+  (`B2+RATTLE+B1+RATTLE+O+RATTLE+A12+SHAKE`), `ConstraintClusters` `Float32`
+  star-table & launch-config handling, exact `Float64` `sqrt` in harmonic bonds,
+  and ~52 audited edge-case bugs across `NHC`, `Philox._open01`, `CSVR`, `Freeze`,
+  adaptive power-of-two `:fixed64` scaling (SI-safe down to `1e-20`),
+  `DeviceCRescale` grid re-centering, `DispersionESP`, and `Workflow`/`GSD` IO.
+- Shipped **14 literature-backed GPU validation tutorials** (`tutorials/T01`–`T14`,
+  `docs/src/tutorials/`) with block-averaged error bars, Fresnel studio
+  snapshots, and live-observable dashboard movies, hosted on a `DocumenterVitepress`
+  site with strict `checkdocs = :exports` (`0` errors, `0` warnings),
+  `ARCHITECTURE.md`, and `5` developer guides under `docs/src/developer/`.
+- Added self-contained synthetic biomolecular fixtures (`test/fixtures_biomolecular.jl`),
+  `41,620` host CPU test checks, `583`-check generalization & unit-invariance GPU
+  tests, `0`-error `compute-sanitizer --tool memcheck` passes, and verified `6/6`
+  `#1` single-frame force accuracy parity (`0` NaNs) against an exact `128³ Float64`
   Ewald reference.
 
-### Measured GPU throughput (RTX 3090 `monty` & RTX A5000 `pepe`, `Float32`, `steps/s`)
+### Measured GPU throughput (RTX 3090 `monty`, `Float32`, `:fixed64`, `steps/s`)
 
-- **Full lattice dispersion `LJPME 0.70 nm` (`15 / 15` clean sweep over `OpenMM + cuPotential`, `1.07×–1.49×` faster):**
-  - `dhfr` (`23.6k`): NVT **`8,389`** (`1.12×`), NPT-MC **`7,718`** (`1.28×`), NPT-CR **`8,068`** (`1.34×`)
-  - `tyk2` (`48.9k`): NVT **`4,856`** (`1.14×`), NPT-MC **`4,143`** (`1.30×`), NPT-CR **`4,746`** (`1.49×`)
-  - `bace` (`70.0k`): NVT **`3,624`** (`1.07×`), NPT-MC **`3,159`** (`1.11×`), NPT-CR **`3,529`** (`1.24×`)
-  - `apoa1` (`92.2k`): NVT **`2,571`** (`1.11×`), NPT-MC **`2,372`** (`1.21×`), NPT-CR **`2,483`** (`1.27×`)
-  - `water_100k` (`100k`): NVT **`2,822`** (`1.10×`), NPT-MC **`2,614`** (`1.28×`), NPT-CR **`2,780`** (`1.36×`)
-- **Full lattice dispersion `LJPME 0.90 nm`:** `dhfr` NVT **`7,196`** (`1.02×` `OPcuPO`) / NPT-MC **`6,515`** (`1.05×`), `water_100k` NVT **`2,414`** (`1.00×`) / NPT-MC **`2,243`** (`1.05×`), `apoa1` NPT-MC **`1,984`** (`99.7%`).
-- **General-purpose suite (`12 / 12` clean sweep over `GROMACS 2026.2 GPU`, `1.20×–2.13×` faster):**
-  - Pure Argon (`:ell` fused): `10k` NVE **`44,905`** (`1.44×` `OPcuPO`, `1.31×` `GROMACS`), NVT CSVR **`34,534`** (`1.83×` `GROMACS`); `100k` NVE **`8,079`** (`1.52×` `OPcuPO`, `1.20×` `GROMACS`), NVT CSVR **`7,294`** (`2.13×` `GROMACS`), NVT BAOAB **`7,738`** (`8,023` `baoab_fast`, `1.34×–1.38×` `OPcuPO`); `:cluster` BAOAB **`31,834`** (`10k`) / **`7,010`** (`100k`, `1.21×` `OPcuPO`).
-  - SPC/E rigid water (`30k`, `1.00 nm`): NVT BAOAB **`6,992`** (`1.07×` `OPcuPO`), NPT-MC **`6,328`** (`1.07×` `OPcuPO`), NVT CSVR **`6,421`** (`1.35–1.45×` `GROMACS`), NPT-CR **`6,316`** (`1.39–1.51×` `GROMACS`); `0.90 nm`: NVT BAOAB **`7,787`**, NPT-MC **`7,161`**, NVT CSVR **`7,119`** (`1.40–1.72×` `GROMACS`).
-  - 5M NaCl (`31.8k`, `1.00 / 0.90 nm`): NVT BAOAB **`6,281 / 7,059`** (`98.3% / 79.8%` `OPcuPO`), NPT-MC **`5,778 / 6,513`** (`98.8% / 83.7%` `OPcuPO`), NVT CSVR **`5,836 / 6,480`** (`1.34–1.50×` `GROMACS`).
-- **Truncated-LJ `PME 0.90 nm` biomolecular & `water_100k` (`4 fs` HMR, `+8–16%` over `0.9.0`):** `dhfr` **`8,088`** NVT / **`7,883`** NPT-CR, `tyk2` **`4,694`** / **`4,664`**, `bace` **`3,444`** / **`3,433`**, `apoa1` **`2,621`** / **`2,554`**, `water_100k` **`2,815`** / **`2,809`** (`83.1–91.1%` NVT, `93.4–99.0%` NPT-CR vs `OPcuPO`).
-- **Cross-GPU RTX A5000 (`pepe`):** `dhfr` `6,796` (`PME 0.90`) / `6,863` (`LJPME 0.70`), `water_100k` `2,182` / `2,174` (`77–84%` of RTX 3090, tracking SM/bandwidth ratio with zero device hardcoding).
+- **Truncated-LJ `PME 0.90 nm` biomolecular & `100k`-water (`4 fs` HMR, `M=1` zero-MTS & opt-in `M=2` RESPA):**
+  - `dhfr` (`23.6k`): NVT **`9,916`** (`1.076×` `OPcuPO`), NPT-MC **`8,961`** (`1.074×`), NPT-CR **`9,308`** (`1.115×`), NVT `M=2` **`9,892`** (`1.073×`)
+  - `tyk2` (`48.9k`): NVT **`5,494`** (`99.9%` `OPcuPO`), NPT-MC **`5,115`** (`1.066×`), NPT-CR **`5,423`** (`1.130×`), NVT `M=2` **`5,608`** (`1.019×`)
+  - `bace` (`70.0k`): NVT **`4,078`** (`98.4%` `OPcuPO`), NPT-MC **`3,836`** (`1.043×`), NPT-CR **`4,093`** (`1.113×`), NVT `M=2` **`4,179`** (`1.009×`)
+  - `apoa1` (`92.2k`): NVT **`3,012`** (`1.047×` `OPcuPO`), NPT-MC **`2,841`** (`1.090×`), NPT-CR **`2,943`** (`1.129×`), NVT `M=2` **`3,115`** (`1.082×`)
+  - `water_100k` (`100k`): NVT **`3,279`** (`1.019×` `OPcuPO`), NPT-MC **`3,054`** (`1.077×`), NPT-CR **`3,278`** (`1.156×`), NVT `M=2` **`3,437`** (`1.068×`)
+- **Full lattice dispersion `LJPME 0.70 nm` (`1.22×–1.30×` `OPcuPO` at `M=1`; `1.37×–1.48×` at `M=2` RESPA):**
+  - `dhfr` (`23.6k`): NVT `M=1` **`9,772`** (`1.30×`) / `M=2` **`10,312`** (`1.37×`)
+  - `apoa1` (`92.2k`): NVT `M=1` **`2,819`** (`1.22×`) / `M=2` **`3,168`** (`1.37×`)
+  - `water_100k` (`100k`): NVT `M=1` **`3,233`** (`1.26×`) / `M=2` **`3,792`** (`1.48×`)
+- **General-purpose suite (`0.90 nm` PME & pure LJ; `1.83×–1.89×` faster than `GROMACS 2026.2 GPU` on aqueous/electrolyte systems):**
+  - SPC/E rigid water (`30k`, `0.90 nm`): NVT BAOAB **`9,420`** (`1.031×` `OPcuPO`), NPT-MC **`8,561`** (`1.080×` `OPcuPO`), NVT CSVR **`9,306`** (`1.83×` `GROMACS`), NPT-CR **`9,158`** (`1.155×` `OPcuPO`, `1.89×` `GROMACS`).
+  - 5M NaCl (`31.8k`, `0.90 nm`): NVT BAOAB **`8,482`** (`95.9%` `OPcuPO`), NPT-MC **`7,771`** (`99.8%` `OPcuPO`), NVT CSVR **`8,439`** (`1.83×` `GROMACS`), NPT-CR **`8,361`** (`1.074×` `OPcuPO`, `1.89×` `GROMACS`).
+  - Pure Argon (`:ell` fused): `10k` NVE **`44,905`** (`1.44×` `OPcuPO`, `1.31×` `GROMACS`), NVT CSVR **`34,534`** (`1.83×` `GROMACS`); `100k` NVE **`8,079`** (`1.52×` `OPcuPO`, `1.20×` `GROMACS`), NVT CSVR **`7,294`** (`2.13×` `GROMACS`), NVT BAOAB **`7,738`** (`1.34×` `OPcuPO`).
 
 ## 0.9.0 — 2026-11-22
 

@@ -179,18 +179,20 @@ def plot_thermodynamics_figure(data_dir: Path, out_path: Path) -> None:
     )
     ax_rho.axhline(0.997, color=CRIMSON, linestyle=":", linewidth=1.4, zorder=2, label="Experiment (0.997)")
 
-    # Parity & numeric callouts above each pair
+    # Parity & numeric callouts above each pair (with combined SEMs)
     for i, (m, _) in enumerate(models):
         drho = float(par_by_model[m]["drho_pct"])
+        drho_sem = float(par_by_model[m]["drho_sem_pct"])
         du = float(par_by_model[m]["dU_pct"])
+        du_sem = float(par_by_model[m]["dU_sem_pct"])
         y_top = max(cr_vals[i] + cr_errs[i], mc_vals[i] + mc_errs[i], lit_vals[i])
         ax_rho.text(
             x_pos[i],
             y_top + 0.0022,
-            f"$\\Delta\\rho = {drho:.2f}\\%$\n$\\Delta U = {du:.2f}\\%$",
+            f"$|\\Delta\\rho| = {drho:.3f} \\pm {drho_sem:.3f}\\%$\n$|\\Delta U| = {du:.3f} \\pm {du_sem:.3f}\\%$",
             ha="center",
             va="bottom",
-            fontsize=8.1,
+            fontsize=7.8,
             color=NAVY,
             bbox=dict(boxstyle="round,pad=0.22", facecolor="#F8FAFC", edgecolor="#CBD5E1", lw=0.7),
         )
@@ -405,7 +407,7 @@ def plot_structure_dielectric_figure(data_dir: Path, out_path: Path) -> None:
     style_axes(ax_eps)
     for mid, color, lbl_base, lit_val, ls_lit in [
         ("tip3p", AMBER, "TIP3P", 94.0, "--"),
-        ("spce", NAVY, "SPC/E", 70.7, "--"),
+        ("spce", NAVY, "SPC/E", 68.0, "--"),
     ]:
         sub = [r for r in drun_rows if r["model_id"] == mid]
         t_ns = np.array([float(r["time_ns"]) for r in sub])
@@ -419,7 +421,7 @@ def plot_structure_dielectric_figure(data_dir: Path, out_path: Path) -> None:
             eps_t,
             color=color,
             linewidth=2.1,
-            label=f"{lbl_base}: $\\varepsilon_0 = {e_fin:.1f} \\pm {e_sem:.1f}$ (Ref: {lit_val:.1f})",
+            label=f"{lbl_base}: $\\varepsilon_0 = {e_fin:.1f} \\pm {e_sem:.1f}$ (V&A 2011: {lit_val:.0f})",
             zorder=4,
         )
         # Final jackknife error bar at t_end
@@ -441,8 +443,8 @@ def plot_structure_dielectric_figure(data_dir: Path, out_path: Path) -> None:
     ax_eps.axhline(78.4, color=CRIMSON, linestyle=":", linewidth=1.5, zorder=2, label="Experiment (78.4)")
 
     # Clean non-overlapping labels for literature dashed lines in open whitespace
-    ax_eps.text(prod_ns * 0.04, 96.2, "TIP3P lit. (94.0)", fontsize=8.0, color="#B45309")
-    ax_eps.text(prod_ns * 0.50, 72.1, "SPC/E lit. (70.7)", fontsize=8.0, color=NAVY)
+    ax_eps.text(prod_ns * 0.04, 96.2, "TIP3P V&A (94)", fontsize=8.0, color="#B45309")
+    ax_eps.text(prod_ns * 0.45, 69.5, "SPC/E V&A (68; RB89: 70.7)", fontsize=7.8, color=NAVY)
     ax_eps.text(prod_ns * 0.04, 80.1, "Expt. (78.4)", fontsize=7.8, color=CRIMSON)
 
     ax_eps.set_xlabel("Cumulative sampling time $t$ (ns)")

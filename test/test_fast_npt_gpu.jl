@@ -164,10 +164,10 @@ end
             @test ES._use_c2fast_alias(dspec, Float32)
             @test !ES._use_c2fast_alias(dspec, Float64)
 
-            # Reference exact Float64 (alias_order = 2)
-            nmodes = (mesh[1] ÷ 2 + 1) * mesh[2] * mesh[3]
-            G64 = CUDA.zeros(Float64, nmodes)
-            V64 = CUDA.zeros(Float64, 6, nmodes)
+            # Reference exact Float64 (alias_order = 2, octant layout)
+            noct = ES._octant_modes(mesh...)
+            G64 = CUDA.zeros(Float64, noct)
+            V64 = CUDA.zeros(Float64, 6, noct)
             ES.compute_dispersion_influence!(G64, V64, dspec, mesh, box)
             Gref = Array(G64); Vref = Array(V64)
             tr_ref = vec(Vref[1, :] .+ Vref[2, :] .+ Vref[3, :])
@@ -210,8 +210,8 @@ end
             dspec = ES.DispersionSpec(; real_cutoff=rc,
                 split=ES.GaussianDispersionSplit(ES.dispersion_beta_from_tolerance(rc, 1e-5)),
                 window=ES.BSplineWindow(6), mesh=mesh, influence=infl, alias_order=2)
-            nmodes = (mesh[1] ÷ 2 + 1) * mesh[2] * mesh[3]
-            G64 = CUDA.zeros(Float64, nmodes); V64 = CUDA.zeros(Float64, 6, nmodes)
+            noct = ES._octant_modes(mesh...)
+            G64 = CUDA.zeros(Float64, noct); V64 = CUDA.zeros(Float64, 6, noct)
             ES.compute_dispersion_influence!(G64, V64, dspec, mesh, box)
             Gref = Array(G64); Vref = Array(V64)
             tr_ref = vec(Vref[1, :] .+ Vref[2, :] .+ Vref[3, :])
@@ -247,8 +247,8 @@ end
                 real_cutoff=espec0.real_cutoff, split=espec0.split, window=espec0.window, mesh=mesh,
                 influence=:c2_esp, alias_order=2)
             @test ES._use_c2fast_alias(espec, Float32)
-            nmodes = (mesh[1] ÷ 2 + 1) * mesh[2] * mesh[3]
-            G64 = CUDA.zeros(Float64, nmodes); V64 = CUDA.zeros(Float64, 6, nmodes)
+            noct = ES._octant_modes(mesh...)
+            G64 = CUDA.zeros(Float64, noct); V64 = CUDA.zeros(Float64, 6, noct)
             ES.compute_influence!(G64, V64, espec, mesh, box, _FNPT_KE)
             Gref = Array(G64); Vref = Array(V64)
             tr_ref = vec(Vref[1, :] .+ Vref[2, :] .+ Vref[3, :])
@@ -426,7 +426,7 @@ end
         SC.step_many!(st, spec, 0.002f0, 300; compute_energy=false)
         @test st.engine isa DE.StateEngine && st.engine.mc_step !== nothing
         bar = st.engine.run.cluster.barostat
-        @test bar.mc_fast_graph[] !== nothing
+        @test bar.mc_fast_graph[] !== nothing || any(k -> k isa Tuple && k[1] === :npt_mc_cycle, keys(st.engine.batches))
         @test bar.wlist_save[] !== nothing
         DE.synchronize_state!(st)
         @test mc.attempts == 12

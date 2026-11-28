@@ -9,10 +9,15 @@ This guide documents the test suite architecture, first-principles physics verif
 The test entrypoint is `test/runtests.jl`, which sets `CUDA.allowscalar(false)` globally so any accidental scalar GPU indexing fails immediately.
 
 ### Host-Only (CPU) Tests (`.github/workflows/ci-cpu.yml`)
-Without a CUDA device, `test/runtests.jl` still validates pure mathematics and reference algorithms:
+Without a CUDA device, `test/runtests.jl` still validates `41,620` checks across pure mathematics, configuration/API invariants, and static source audits:
 - `test/test_neighbor_reference.jl` (against `test/neighbor_reference.jl`)
 - `test/test_rigid_water_math.jl` (SETTLE/RATTLE algebra & double-float math)
 - `test/test_periodic_displacement_math.jl` (minimum-image displacement identities)
+- `test/test_w1_recip_octant_math.jl` (orthorhombic octant `G_oct`/`Vc_oct` & even-preferring smooth mesh snapping)
+- `test/test_w1_runtime_cpu.jl` (graph scheduling, runtime config & Philox MUFU math)
+- `test/test_w2_autotune_dualrc_cpu.jl` (`verlet_buffer_skin`, `tune_pme_parameters`, `P = 5` stencil math & static LOC/hygiene audit)
+- `test/test_w3_respa_cpu.jl` (`check_respa_stability`, `respa_engine_config`, symplectic impulse-RESPA algebra & static audit)
+- `test/test_friction_rate_cpu.jl` (uniform `friction_rate` / `tau` Langevin & barostat API validation)
 
 When `gpu_required()` is false, the GPU `@testset` skips cleanly so hosted CPU CI validates package loading, host algebra, and documentation builds (`docs/make.jl`).
 
@@ -131,3 +136,56 @@ nsys stats --report cuda_gpu_kern_sum pd_profile.nsys-rep
 ```
 
 Use NVTX ranges around the timed window (`CUDA.@profile` or `NVTX.@range "production"`) and set `DeviceEngine.with_engine_config(batch_graph=...)` to compare single-step vs K-step super-batch launch overhead directly in the timeline.
+
+---
+
+## 4. Verified `v1.0.0` Benchmarks & Exact-Ewald Accuracy (`NVIDIA GeForce RTX 3090`)
+
+All throughput results below were measured on an isolated NVIDIA GeForce RTX 3090 (`Float32`, deterministic `:fixed64` force accumulation, median of 3 repeats, `steps/s`, higher is faster) following the exact `NVIDIA/cuPotential` (`nv-openmm-plugin 0.3.5`, denoted `OPcuPO`) biomolecular protocol (`4 fs` HMR `1.5 amu`, rigid TIP3P `SETTLE`, `HBonds` `ConstraintClusters`, AMBER 1–4 scaling, barostat `interval = 25`) and the general-purpose `2 fs` SPC/E water & `5 M NaCl` protocol (`298 K`).
+
+### A. Truncated-LJ `PME 0.90 nm` — Biomolecular & `100k`-Water Suite (`M=1` Zero-MTS & `M=2` RESPA)
+
+| System (Atoms, Mesh) | Mode | `ParticleDynamics` | `OPcuPO` (`M=1`) | **Ratio vs `OPcuPO`** |
+|---|---|---:|---:|---:|
+| **`dhfr`** (`23,558`, `36³`) | NVT (`M=1`) / NPT-MC (`M=1`) / NPT-CR (`M=1`) | **`9,916`** / **`8,961`** / **`9,308`** | `9,219` / `8,346` / `8,346` *(MC)* | **`1.076×`** / **`1.074×`** / **`1.115×`** |
+| | NVT (`M=2` RESPA) | **`9,892`** | `9,219` | **`1.073×`** |
+| **`tyk2`** (`48,940`, `45³`) | NVT (`M=1`) / NPT-MC (`M=1`) / NPT-CR (`M=1`) | **`5,494`** / **`5,115`** / **`5,423`** | `5,502` / `4,800` / `4,800` *(MC)* | `0.999×` / **`1.066×`** / **`1.130×`** |
+| | NVT (`M=2` RESPA) | **`5,608`** | `5,502` | **`1.019×`** |
+| **`bace`** (`69,983`, `54³`) | NVT (`M=1`) / NPT-MC (`M=1`) / NPT-CR (`M=1`) | **`4,078`** / **`3,836`** / **`4,093`** | `4,143` / `3,677` / `3,677` *(MC)* | `0.984×` / **`1.043×`** / **`1.113×`** |
+| | NVT (`M=2` RESPA) | **`4,179`** | `4,143` | **`1.009×`** |
+| **`apoa1`** (`92,224`, `63³`) | NVT (`M=1`) / NPT-MC (`M=1`) / NPT-CR (`M=1`) | **`3,012`** / **`2,841`** / **`2,943`** | `2,878` / `2,607` / `2,607` *(MC)* | **`1.047×`** / **`1.090×`** / **`1.129×`** |
+| | NVT (`M=2` RESPA) | **`3,115`** | `2,878` | **`1.082×`** |
+| **`water_100k`** (`100,002`, `60³`) | NVT (`M=1`) / NPT-MC (`M=1`) / NPT-CR (`M=1`) | **`3,279`** / **`3,054`** / **`3,278`** | `3,219` / `2,837` / `2,837` *(MC)* | **`1.019×`** / **`1.077×`** / **`1.156×`** |
+| | NVT (`M=2` RESPA) | **`3,437`** | `3,219` | **`1.068×`** |
+
+### B. Full Lattice Dispersion `LJPME 0.70 nm` Suite
+
+| System (Atoms, Mesh) | `ParticleDynamics` `M=1` | `ParticleDynamics` `M=2` RESPA | `OPcuPO` NVT | **Speedup (`M=1` / `M=2`)** |
+|---|---:|---:|---:|---:|
+| **`dhfr`** (`23,558`, `48³`) | **`9,772`** | **`10,312`** | `7,519` | **`1.300×`** / **`1.371×`** |
+| **`apoa1`** (`92,224`, `80³`) | **`2,819`** | **`3,168`** | `2,313` | **`1.219×`** / **`1.370×`** |
+| **`water_100k`** (`100,002`, `80³`) | **`3,233`** | **`3,792`** | `2,567` | **`1.259×`** / **`1.477×`** |
+
+### C. General-Purpose `0.90 nm` Water, Electrolyte & Pure LJ Suite (`M=1`)
+
+| System & Mode | `ParticleDynamics` | `OPcuPO` | `GROMACS 2026.2 GPU` | **Speedup vs `OPcuPO` / `GROMACS`** |
+|---|---:|---:|---:|---:|
+| **`spce_water` (`30k`, `0.90 nm`) NVT `BAOAB`** | **`9,420`** | `9,134` | — | **`1.031×`** / — |
+| **`spce_water` (`30k`, `0.90 nm`) NVT `CSVR`** | **`9,306`** | — | `5,080` | — / **`1.83×`** |
+| **`spce_water` (`30k`, `0.90 nm`) NPT-MC / NPT-CR** | **`8,561`** / **`9,158`** | `7,930` | — / `4,834` | **`1.080×`** / **`1.89×`** |
+| **`nacl_5m` (`31.8k`, `0.90 nm`) NVT `BAOAB`** | **`8,482`** | `8,841` | — | `0.959×` / — |
+| **`nacl_5m` (`31.8k`, `0.90 nm`) NVT `CSVR`** | **`8,439`** | — | `4,617` | — / **`1.83×`** |
+| **`nacl_5m` (`31.8k`, `0.90 nm`) NPT-MC / NPT-CR** | **`7,771`** / **`8,361`** | `7,785` | — / `4,416` | `0.998×` / **`1.89×`** |
+| **`argon_10k` NVE / NVT `CSVR`** (`:ell` fused) | **`44,905`** / **`34,534`** | `31,283` / — | `34,387` / `18,885` | **`1.44×`** / **`1.31–1.83×`** |
+| **`argon_100k` NVE / NVT `CSVR`** (`:ell` fused) | **`8,079`** / **`7,294`** | `5,302` / — | `6,752` / `3,420` | **`1.52×`** / **`1.20–2.13×`** |
+
+### D. Single-Frame Force Accuracy vs. Exact `128³ Float64` Ewald (`#1` on `6 / 6`)
+
+| System | `ParticleDynamics` `rel_dF` | `rel_dE` | `OPcuPO` `rel_dF` | `GROMACS 2026.2` `rel_dF` | Rank |
+|---|---:|---:|---:|---:|---|
+| `argon_10k` | **`5.08e-6`** | — | `1.22e-5` | `9.84e-6` | **#1** |
+| `argon_100k` | **`1.34e-5`** | — | `2.61e-5` | `2.31e-5` | **#1** |
+| `spce_090` | **`3.00e-4`** | `1.39e-6` | `3.23e-4` | `6.08e-4` | **#1** |
+| `spce_100` | **`2.53e-4`** | `1.51e-6` | `3.52e-4` | `4.17e-4` | **#1** |
+| `nacl_090` | **`3.87e-4`** | `2.51e-6` | `4.38e-4` | `6.74e-4` | **#1** |
+| `nacl_100` | **`3.48e-4`** | `4.38e-7` | `4.18e-4` | `4.91e-4` | **#1** |

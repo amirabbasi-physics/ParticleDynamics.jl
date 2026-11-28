@@ -9,7 +9,7 @@ optional [`Constraint`](@ref)s (including [`FreezeGroup`](@ref)), optional
 |:--|:--|:--|
 | Microcanonical MD (NVE) | `ConstantVolume(all)` | `VelocityVerlet()` |
 | Thermostatted MD (NVT) | `ConstantVolume(all; thermostat=CSVR(...))` or `NoseHooverChain(...)` | `VelocityVerlet()` |
-| Langevin dynamics | `Langevin(all; gamma=1.0, kT=1.0)` | `BAOAB()`, `BAOABFast()`, `VelocityVerlet()`, `BAOA()`, or `GSM()` |
+| Langevin dynamics | `Langevin(all; gamma=1.0, kT=1.0)` (or `friction_rate=` / `tau=`) | `BAOAB()`, `BAOABFast()`, `VelocityVerlet()`, `BAOA()`, or `GSM()` |
 | Overdamped Brownian dynamics | `Brownian(all; gamma=1.0, kT=1.0)` | `EulerMaruyama()` or `EulerHeun()` |
 | Active Ornstein–Uhlenbeck | `ActiveOrnsteinUhlenbeck(all; gamma=..., tau=..., noise_scale=...)` | `EulerMaruyama()` or `EulerHeun()` (or paired with `Langevin`) |
 
@@ -46,13 +46,18 @@ For constrained biomolecular systems (rigid TIP3P/SPC water via
 [`RigidWaterConstraint`](@ref) + solute X–Hₙ [`ConstraintClusters`](@ref) via
 [`HBondConstraints`](@ref) or [`ConstraintClusterSpec`](@ref)), [`BAOAB`](@ref),
 [`BAOABFast`](@ref), [`CSVR`](@ref), and NVE run inside the fused GPU
-rigid-water integrator with closed-form Miyamoto–Kollman SETTLE/RATTLE,
-overlapping rigid-water and solute constraint branches inside CUDA graphs and
-supporting `4 fs` timesteps with hydrogen mass repartitioning (HMR). Across
-plain un-sampled intervals, [`run!`](@ref) (and low-level [`step_many!`](@ref))
-automatically launches K-step batched CUDA graphs with bit-exact parity relative
-to single-step execution. See
-[Holonomic constraints and HMR](bonded_minimization_npt.md#Holonomic-constraints-and-HMR).
+rigid-water integrator with closed-form Miyamoto–Kollman `:df64` SETTLE/RATTLE
+and exact Leimkuhler–Matthews constrained-BAOAB velocity projections
+(`B2 + RATTLE → B1 + RATTLE → O + RATTLE → A1 + A2 + SHAKE`), overlapping
+rigid-water and solute constraint branches inside flat CUDA graphs and
+supporting `4 fs` timesteps with hydrogen mass repartitioning (HMR) and uniform
+`friction_rate` / `tau` coupling. Across plain un-sampled intervals,
+[`run!`](@ref) (and low-level [`step_many!`](@ref)) automatically launches
+K-step batched CUDA graphs with parity relative to single-step execution. For
+charged/LJPME runs, opt-in symplectic reciprocal-space `BAOAB-RESPA` is also
+available via [`respa_engine_config`](@ref) and [`check_respa_stability`](@ref)
+(see [Electrostatics](electrostatics.md#Reciprocal-space-multiple-time-stepping-(BAOAB-RESPA))).
+See [Holonomic constraints and HMR](bonded_minimization_npt.md#Holonomic-constraints-and-HMR).
 
 For NVT thermostats, see [Temperature control](thermostats.md). For NPT, see
 [Constant-pressure NPT](bonded_minimization_npt.md#Constant-pressure-NPT).

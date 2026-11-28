@@ -167,8 +167,10 @@ end
 @inline function pair_eval(m::UniformSoftRepulsive{T},data,ctx,j,r2::T) where {T}
     inside=(r2>zero(T)) & (r2<m.rc2)
     inside || return false,zero(T),zero(T)
-    r=sqrt(r2); x=one(T)-r/m.σ
-    return true,(m.ε/m.σ)*x/r,T(0.5)*m.ε*x*x
+    inv_r=BondedForces._gpu_rsqrt(r2)
+    inv_σ=inv(m.σ)
+    x=muladd(-(r2*inv_r),inv_σ,one(T))
+    return true,(m.ε*inv_σ)*x*inv_r,T(0.5)*m.ε*x*x
 end
 @inline function pair_eval(m::MixedSigmaLJ{T},data,σi,j,r2::T) where {T}
     σij=T(0.5)*(σi+(@inbounds data[1][j])); rc=m.rcut_factor*σij

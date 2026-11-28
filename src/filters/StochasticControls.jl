@@ -87,6 +87,53 @@ function set_friction!(spec::IntegratorSpec, st::SimulationState, pairs::Pair{<:
 end
 
 """
+    set_friction_rate!(spec, st, rate; filter=All())
+    set_friction_rate!(st, spec, rate; filter=All())
+
+Assign a uniform collision rate `rate` (``\\xi = \\gamma_i / m_i = 1 / \\tau``) on the
+selected particles, writing per-particle friction ``\\gamma_i = \\xi m_i`` into the
+integrator's friction buffer. Using a uniform collision rate ensures identical
+damping factors ``c = e^{-\\xi \\Delta t}`` across atoms of different masses in
+holonomically constrained molecules.
+"""
+function set_friction_rate!(spec::IntegratorSpec{T}, st::SimulationState, rate::Real; filter::Filter=All()) where {T<:AbstractFloat}
+    gamma = _gamma_view(spec)
+    r64 = Float64(rate)
+    (isfinite(r64) && r64 >= 0.0) ||
+        throw(ArgumentError("set_friction_rate! requires a finite nonnegative collision rate; got $(rate)."))
+    if st.mass_particle === nothing
+        return set_friction!(spec, st, r64 * Float64(st.mass); filter=filter)
+    end
+    idx = resolve_gpu(filter, st)
+    _set_friction_rate_from_mass!(gamma, st.mass_particle, idx, convert(T, rate))
+    SimulationCore._bump_param_version!(spec)
+    return idx
+end
+
+function set_friction_rate!(st::SimulationState, spec::IntegratorSpec, rate::Real; filter::Filter=All())
+    return set_friction_rate!(spec, st, rate; filter=filter)
+end
+
+set_friction_rate!(st::SimulationState, spec::IntegratorSpec, mapping::AbstractDict{<:Filter,<:Real}) =
+    set_friction_rate!(spec, st, mapping)
+set_friction_rate!(st::SimulationState, spec::IntegratorSpec, pairs::Pair{<:Filter,<:Real}...) =
+    set_friction_rate!(spec, st, pairs...)
+
+function set_friction_rate!(spec::IntegratorSpec, st::SimulationState, mapping::AbstractDict{<:Filter,<:Real})
+    for (f, val) in mapping
+        set_friction_rate!(spec, st, val; filter=f)
+    end
+    return spec
+end
+
+function set_friction_rate!(spec::IntegratorSpec, st::SimulationState, pairs::Pair{<:Filter,<:Real}...)
+    for (f, val) in pairs
+        set_friction_rate!(spec, st, val; filter=f)
+    end
+    return spec
+end
+
+"""
     set_temperature!(spec, dt, T)
     set_temperature!(spec, st, dt, T; filter=All())
     set_temperature!(st, spec, dt, T; filter=All())

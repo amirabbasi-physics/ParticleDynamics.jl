@@ -338,12 +338,12 @@ const _SAN_PART = get(ENV, "PD_P1DE_SAN_PART", "all")
         @test DE.engine_supported(st_ext, spec)
         SC.step!(st_ext, spec, st_ext.dt; compute_energy=false)
         @test st_ext.engine isa DE.StateEngine && !(st_ext.engine.plain isa DE.SplitStep) && !DE._host_forces(st_ext.engine.run)
-        SC.step_many!(st_ext, spec, st_ext.dt, 40; compute_energy=false)
+        SC.step_many!(st_ext, spec, st_ext.dt, 60; compute_energy=false)
         calls_before = wall.calls[]; x_before = copy(Array(st_ext.rx))
         SC.step_many!(st_ext, spec, st_ext.dt, 100; compute_energy=false)
         @test wall.calls[] == calls_before && Array(st_ext.rx) != x_before
         @test all(isfinite, Array(st_ext.rx)) && all(isfinite, Array(st_ext.fx))
-        DE.synchronize_state!(st_ext); @test st_ext.step == 141
+        DE.synchronize_state!(st_ext); @test st_ext.step == 161
 
         res = SC.minimize!(st_ext; method=SC.FIRE(dt_initial=0.005, dt_max=0.05),
                            force_tolerance=1e-5, max_displacement=0.05, max_iterations=20_000, max_evaluations=40_000)

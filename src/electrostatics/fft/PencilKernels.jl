@@ -9,56 +9,100 @@
 # final forward stage (or a flat SMEM pass with virials) so the spectrum is
 # read/written only once across Z.
 
-function _gen_solve_tuple_expr(R::Int, ENERGY::Bool, VIRIAL::Bool, DUAL::Bool, store_dst::Bool)
+function _emit_vc_acc!(ex::Expr, DUAL::Bool, asym::Symbol, as3sym::Symbol)
+    if DUAL
+        push!(ex.args, :(@inbounds if ch == Int32(1)
+            vt1 = muladd($asym, Vcd[1, mr], vt1); vt2 = muladd($asym, Vcd[2, mr], vt2); vt3 = muladd($asym, Vcd[3, mr], vt3)
+            vt4 = muladd($asym, Vcd[4, mr], vt4); vt5 = muladd($as3sym, Vcd[5, mr], vt5); vt6 = muladd($as3sym, Vcd[6, mr], vt6)
+        else
+            vt1 = muladd($asym, Vcq[1, mr], vt1); vt2 = muladd($asym, Vcq[2, mr], vt2); vt3 = muladd($asym, Vcq[3, mr], vt3)
+            vt4 = muladd($asym, Vcq[4, mr], vt4); vt5 = muladd($as3sym, Vcq[5, mr], vt5); vt6 = muladd($as3sym, Vcq[6, mr], vt6)
+        end))
+    else
+        push!(ex.args, :(@inbounds begin
+            vt1 = muladd($asym, Vcq[1, mr], vt1); vt2 = muladd($asym, Vcq[2, mr], vt2); vt3 = muladd($asym, Vcq[3, mr], vt3)
+            vt4 = muladd($asym, Vcq[4, mr], vt4); vt5 = muladd($as3sym, Vcq[5, mr], vt5); vt6 = muladd($as3sym, Vcq[6, mr], vt6)
+        end))
+    end
+end
+
+function _gen_solve_store_expr(R::Int, N::Int, M::Int, ENERGY::Bool, VIRIAL::Bool, DUAL::Bool)
     ex = Expr(:block, Expr(:meta, :inline))
-    outs = Symbol[]
+    rh = R ÷ 2; nh = N >> 1
     for r in 0:(R - 1)
-        push!(ex.args, :(mr = m0 + Int32($r) * mstep))
-        push!(ex.args, :(yr = y[$(r + 1)]))
+        if r < rh
+            push!(ex.args, :(kz_o = j + Int32($(r * M))))
+            neg_expr = false
+        elseif iseven(R) || r > rh
+            push!(ex.args, :(kz_o = Int32($(N - r * M)) - j))
+            neg_expr = (iseven(R) && r == rh) ? :(j != Int32(0)) : true
+        else
+            push!(ex.args, :(kz_r = j + Int32($(r * M))), :(neg_zr = kz_r > Int32($nh)), :(kz_o = neg_zr ? (Int32($N) - kz_r) : kz_r))
+            neg_expr = :neg_zr
+        end
+        push!(ex.args, :(mr = m_lx + kz_o * g_stride_oct), :(yr = y[$(r + 1)]))
         push!(ex.args, DUAL ? :(Gm = @inbounds (ch == Int32(1) ? Gd[mr] : Gq[mr])) : :(Gm = @inbounds Gq[mr]))
         if ENERGY
-            push!(ex.args, :(a = abs2(yr)))
-            push!(ex.args, :(et = muladd(a, Gm, et)))
+            push!(ex.args, :(a = abs2(yr)), :(et = muladd(a, Gm, et)))
             if VIRIAL
-                if DUAL
-                    push!(ex.args, :(@inbounds if ch == Int32(1)
-                        vt1 = muladd(a, Vcd[1, mr], vt1); vt2 = muladd(a, Vcd[2, mr], vt2); vt3 = muladd(a, Vcd[3, mr], vt3)
-                        vt4 = muladd(a, Vcd[4, mr], vt4); vt5 = muladd(a, Vcd[5, mr], vt5); vt6 = muladd(a, Vcd[6, mr], vt6)
-                    else
-                        vt1 = muladd(a, Vcq[1, mr], vt1); vt2 = muladd(a, Vcq[2, mr], vt2); vt3 = muladd(a, Vcq[3, mr], vt3)
-                        vt4 = muladd(a, Vcq[4, mr], vt4); vt5 = muladd(a, Vcq[5, mr], vt5); vt6 = muladd(a, Vcq[6, mr], vt6)
-                    end))
-                else
-                    push!(ex.args, :(@inbounds begin
-                        vt1 = muladd(a, Vcq[1, mr], vt1); vt2 = muladd(a, Vcq[2, mr], vt2); vt3 = muladd(a, Vcq[3, mr], vt3)
-                        vt4 = muladd(a, Vcq[4, mr], vt4); vt5 = muladd(a, Vcq[5, mr], vt5); vt6 = muladd(a, Vcq[6, mr], vt6)
-                    end))
-                end
+                as3_ex = neg_expr === false ? :a : (neg_expr === true ? :(-a) : :($neg_expr ? -a : a))
+                push!(ex.args, :(as3 = $as3_ex))
+                _emit_vc_acc!(ex, DUAL, :a, :as3)
             end
         end
-        if store_dst
-            push!(ex.args, :(@inbounds dst[out0 + Int32($r) * ostep] = yr * Gm))
-        else
-            sym = Symbol(:ys_, r)
-            push!(outs, sym)
-            push!(ex.args, :($sym = yr * Gm))
+        push!(ex.args, :(@inbounds dst[out0 + Int32($r) * ostep] = yr * Gm))
+    end
+    push!(ex.args, :(return et, vt1, vt2, vt3, vt4, vt5, vt6))
+    return ex
+end
+
+# Single-stage Z (N == R): pairs conjugate modes (r, R - r) so G_oct and Vc_oct are loaded ONCE per pair.
+function _gen_solve_reg_pair_expr(R::Int, ENERGY::Bool, VIRIAL::Bool, DUAL::Bool)
+    ex = Expr(:block, Expr(:meta, :inline))
+    outs = Vector{Symbol}(undef, R)
+    function emit_single(r::Int)
+        mr_ex = r == 0 ? :m0 : :(m0 + Int32($r) * g_stride_oct)
+        sym = Symbol(:ys_, r); outs[r + 1] = sym
+        push!(ex.args, :(mr = $mr_ex), :(yr = y[$(r + 1)]))
+        push!(ex.args, DUAL ? :(Gm = @inbounds (ch == Int32(1) ? Gd[mr] : Gq[mr])) : :(Gm = @inbounds Gq[mr]))
+        push!(ex.args, :($sym = yr * Gm))
+        if ENERGY
+            push!(ex.args, :(a = abs2(yr)), :(et = muladd(a, Gm, et)))
+            VIRIAL && _emit_vc_acc!(ex, DUAL, :a, :a)
         end
     end
-    push!(ex.args, store_dst ? :(return et, vt1, vt2, vt3, vt4, vt5, vt6) :
-                               :(return $(Expr(:tuple, outs...)), et, vt1, vt2, vt3, vt4, vt5, vt6))
+    emit_single(0)
+    for r in 1:((R - 1) ÷ 2)
+        rc = R - r
+        sr = Symbol(:ys_, r); src = Symbol(:ys_, rc)
+        outs[r + 1] = sr; outs[rc + 1] = src
+        push!(ex.args, :(mr = m0 + Int32($r) * g_stride_oct), :(yp = y[$(r + 1)]), :(yn = y[$(rc + 1)]))
+        push!(ex.args, DUAL ? :(Gm = @inbounds (ch == Int32(1) ? Gd[mr] : Gq[mr])) : :(Gm = @inbounds Gq[mr]))
+        push!(ex.args, :($sr = yp * Gm), :($src = yn * Gm))
+        if ENERGY
+            push!(ex.args, :(ap = abs2(yp)), :(an = abs2(yn)), :(asum = ap + an), :(et = muladd(asum, Gm, et)))
+            if VIRIAL
+                push!(ex.args, :(adif = ap - an))
+                _emit_vc_acc!(ex, DUAL, :asum, :adif)
+            end
+        end
+    end
+    iseven(R) && emit_single(R ÷ 2)
+    push!(ex.args, :(return $(Expr(:tuple, outs...)), et, vt1, vt2, vt3, vt4, vt5, vt6))
     return ex
 end
 
 @generated _solve_store_tuple!(dst, out0::Int32, ostep::Int32, y::NTuple{R,Complex{T}},
-                               m0::Int32, mstep::Int32, Gq, Vcq, Gd, Vcd, ch::Int32,
+                               m_lx::Int32, g_stride_oct::Int32, j::Int32,
+                               Gq, Vcq, Gd, Vcd, ch::Int32,
                                et::T, vt1::T, vt2::T, vt3::T, vt4::T, vt5::T, vt6::T,
-                               ::Val{ENERGY}, ::Val{VIRIAL}, ::Val{DUAL}) where {R,T,ENERGY,VIRIAL,DUAL} =
-    _gen_solve_tuple_expr(R, ENERGY, VIRIAL, DUAL, true)
+                               ::Val{N}, ::Val{M}, ::Val{ENERGY}, ::Val{VIRIAL}, ::Val{DUAL}) where {R,T,N,M,ENERGY,VIRIAL,DUAL} =
+    _gen_solve_store_expr(R, N, M, ENERGY, VIRIAL, DUAL)
 
-@generated _solve_tuple_reg(y::NTuple{R,Complex{T}}, m0::Int32, mstep::Int32, Gq, Vcq, Gd, Vcd, ch::Int32,
+@generated _solve_tuple_reg(y::NTuple{R,Complex{T}}, m0::Int32, g_stride_oct::Int32, Gq, Vcq, Gd, Vcd, ch::Int32,
                             et::T, vt1::T, vt2::T, vt3::T, vt4::T, vt5::T, vt6::T,
                             ::Val{ENERGY}, ::Val{VIRIAL}, ::Val{DUAL}) where {R,T,ENERGY,VIRIAL,DUAL} =
-    _gen_solve_tuple_expr(R, ENERGY, VIRIAL, DUAL, false)
+    _gen_solve_reg_pair_expr(R, ENERGY, VIRIAL, DUAL)
 
 @generated function _pencil_dims(::Val{EVENX}, ::Val{FX}, ::Val{FY}, ::Val{FZ}, ::Val{TX}) where {EVENX,FX,FY,FZ,TX}
     k1f = prod(FX)
@@ -168,9 +212,9 @@ end
     return nothing
 end
 
-# Fused forward final Z stage (Q == 1) + G/Vc spectral solve -> SMEM write.
-@inline function _pencil_stage_solve!(dst::CuDeviceVector{Complex{T}}, src, m_base::Int32, g_stride::Int32,
-                                      kx_start::Int32, chunk_len::Int32, k1half::Int32, even1::Bool,
+# Fused forward final Z stage (Q == 1) + octant G/Vc spectral solve -> SMEM write.
+@inline function _pencil_stage_solve!(dst::CuDeviceVector{Complex{T}}, src, m_base_oct::Int32, g_stride_oct::Int32,
+                                      neg_y::Bool, kx_start::Int32, chunk_len::Int32, k1half::Int32, even1::Bool,
                                       ch::Int32, Gq, Vcq, Gd, Vcd, tw,
                                       ::Val{TX}, ::Val{N}, ::Val{M}, ::Val{R},
                                       ::Val{ENERGY}, ::Val{VIRIAL}, ::Val{DUAL}) where {T,TX,N,M,R,ENERGY,VIRIAL,DUAL}
@@ -182,7 +226,6 @@ end
     shift_x = Int32(trailing_zeros(TX))
     istep = Int32(M * TX)
     ostep = Int32(M * TX)
-    mstep = nbf * g_stride
     et = zero(T); vt1 = zero(T); vt2 = zero(T); vt3 = zero(T); vt4 = zero(T); vt5 = zero(T); vt6 = zero(T)
     b = tid
     @inbounds while b < total
@@ -190,11 +233,11 @@ end
         if lx < chunk_len
             j = b >> shift_x
             in0 = j * Int32(TX) + lx + Int32(1)
-            m0 = m_base + j * g_stride + lx + Int32(1)
+            m_lx = m_base_oct + lx + Int32(1)
             y = _bf_eval(src, in0, istep, j, tw, Val(R), Val(M), Val(-1))
             et, vt1, vt2, vt3, vt4, vt5, vt6 = _solve_store_tuple!(
-                dst, in0, ostep, y, m0, mstep, Gq, Vcq, Gd, Vcd, ch,
-                et, vt1, vt2, vt3, vt4, vt5, vt6, Val(ENERGY), Val(VIRIAL), Val(DUAL))
+                dst, in0, ostep, y, m_lx, g_stride_oct, j, Gq, Vcq, Gd, Vcd, ch,
+                et, vt1, vt2, vt3, vt4, vt5, vt6, Val(N), Val(M), Val(ENERGY), Val(VIRIAL), Val(DUAL))
         end
         b += nthreads
     end
@@ -206,36 +249,52 @@ end
         w = (kx == Int32(0)) | (even1 & (kx == k1half)) ? 0.5 : 1.0
         e = w * Float64(et)
         if VIRIAL
-            return e, w * Float64(vt1), w * Float64(vt2), w * Float64(vt3), w * Float64(vt4), w * Float64(vt5), w * Float64(vt6)
+            ws2 = neg_y ? -w : w
+            return e, w * Float64(vt1), w * Float64(vt2), w * Float64(vt3), ws2 * Float64(vt4), w * Float64(vt5), ws2 * Float64(vt6)
         end
         return e, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
     end
     return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
 end
 
-# Flat SMEM G/Vc solve pass for ENERGY && VIRIAL (hoisted lx/w, native inner accumulators, 0 B spill).
-@inline function _pencil_z_virial_pass!(sbuf::CuDeviceVector{Complex{T}}, m_base::Int32, g_stride::Int32,
-                                        lx_s::Int32, tid_s::Int32, kx_start::Int32, k1half::Int32, even1::Bool,
+# Flat SMEM octant G/Vc solve pass for ENERGY && VIRIAL: pairs conjugate modes (kz, N - kz)
+# to halve G and Vc loads, applies exact sign parity (sgn2, sgn3, sgn2*sgn3) on Vc[4:6] (0 B spill).
+@inline function _pencil_z_virial_pass!(sbuf::CuDeviceVector{Complex{T}}, m_base_oct::Int32, g_stride_oct::Int32,
+                                        neg_y::Bool, lx_s::Int32, tid_s::Int32, kx_start::Int32, k1half::Int32, even1::Bool,
                                         G, Vc, ::Val{TX}, ::Val{N}) where {T,TX,N}
     shift_x = Int32(trailing_zeros(TX))
+    K3h = Int32((N >> 1) + 1)
     et = zero(T); vt1 = zero(T); vt2 = zero(T); vt3 = zero(T); vt4 = zero(T); vt5 = zero(T); vt6 = zero(T)
     kz = tid_s >> shift_x
     kz_step = blockDim().x >> shift_x
-    @inbounds while kz < Int32(N)
-        m_idx = m_base + kz * g_stride + lx_s + Int32(1)
-        p_idx = (kz << shift_x) + lx_s + Int32(1)
-        val = sbuf[p_idx]; Gm = G[m_idx]; a = abs2(val)
-        et = muladd(a, Gm, et)
-        vt1 = muladd(a, Vc[1, m_idx], vt1); vt2 = muladd(a, Vc[2, m_idx], vt2); vt3 = muladd(a, Vc[3, m_idx], vt3)
-        vt4 = muladd(a, Vc[4, m_idx], vt4); vt5 = muladd(a, Vc[5, m_idx], vt5); vt6 = muladd(a, Vc[6, m_idx], vt6)
-        sbuf[p_idx] = val * Gm
+    @inbounds while kz < K3h
+        m_idx = m_base_oct + kz * g_stride_oct + lx_s + Int32(1)
+        p_pos = (kz << shift_x) + lx_s + Int32(1)
+        Gm = G[m_idx]
+        v_pos = sbuf[p_pos]
+        sbuf[p_pos] = v_pos * Gm
+        a_sum = abs2(v_pos)
+        a_dif = a_sum
+        kz_c = Int32(N) - kz
+        if (kz > Int32(0)) & (kz_c != kz)
+            p_neg = (kz_c << shift_x) + lx_s + Int32(1)
+            v_neg = sbuf[p_neg]
+            sbuf[p_neg] = v_neg * Gm
+            a_neg = abs2(v_neg)
+            a_sum += a_neg
+            a_dif -= a_neg
+        end
+        et = muladd(a_sum, Gm, et)
+        vt1 = muladd(a_sum, Vc[1, m_idx], vt1); vt2 = muladd(a_sum, Vc[2, m_idx], vt2); vt3 = muladd(a_sum, Vc[3, m_idx], vt3)
+        vt4 = muladd(a_sum, Vc[4, m_idx], vt4); vt5 = muladd(a_dif, Vc[5, m_idx], vt5); vt6 = muladd(a_dif, Vc[6, m_idx], vt6)
         kz += kz_step
     end
     kx = kx_start + lx_s
     w = (kx == Int32(0)) | (even1 & (kx == k1half)) ? 0.5 : 1.0
+    ws2 = neg_y ? -w : w
     return (w * Float64(et),
             w * Float64(vt1), w * Float64(vt2), w * Float64(vt3),
-            w * Float64(vt4), w * Float64(vt5), w * Float64(vt6))
+            ws2 * Float64(vt4), w * Float64(vt5), ws2 * Float64(vt6))
 end
 
 @generated function _pencil_stockham_smem_run!(buf0, buf1, active_lines::Int32, tw,
@@ -284,7 +343,8 @@ end
     return Expr(:block, Expr(:meta, :inline), exs...)
 end
 
-@generated function _pencil_z_run!(spec::CuDeviceVector{Complex{T}}, g_base::Int32, m_base::Int32, g_stride::Int32,
+@generated function _pencil_z_run!(spec::CuDeviceVector{Complex{T}}, g_base::Int32, g_stride::Int32,
+                                   m_base_oct::Int32, g_stride_oct::Int32, neg_y::Bool,
                                    kx_start::Int32, chunk_len::Int32, k1half::Int32, even1::Bool, ch::Int32,
                                    Gq, Vcq, Gd, Vcd, acc, tw,
                                    ::Val{TX}, ::Val{N}, ::Val{F},
@@ -297,19 +357,20 @@ end
         push!(exs, :(tid = threadIdx().x - Int32(1)))
         push!(exs, :(if tid < chunk_len
             in0 = g_base + tid + Int32(1)
-            m0 = m_base + tid + Int32(1)
+            m0 = m_base_oct + tid + Int32(1)
             y = _bf_eval(spec, in0, g_stride, Int32(0), tw, Val($R1), Val(1), Val(-1))
             et = zero($T); vt1 = zero($T); vt2 = zero($T); vt3 = zero($T); vt4 = zero($T); vt5 = zero($T); vt6 = zero($T)
             (ys, et, vt1, vt2, vt3, vt4, vt5, vt6) = _solve_tuple_reg(
-                y, m0, g_stride, Gq, Vcq, Gd, Vcd, ch,
+                y, m0, g_stride_oct, Gq, Vcq, Gd, Vcd, ch,
                 et, vt1, vt2, vt3, vt4, vt5, vt6, Val($ENERGY), Val($VIRIAL), Val($DUAL))
             if $ENERGY
                 kx = kx_start + tid
                 w = (kx == Int32(0)) | (even1 & (kx == k1half)) ? 0.5 : 1.0
                 e = w * Float64(et)
                 if $VIRIAL
+                    ws2 = neg_y ? -w : w
                     v1 = w * Float64(vt1); v2 = w * Float64(vt2); v3 = w * Float64(vt3)
-                    v4 = w * Float64(vt4); v5 = w * Float64(vt5); v6 = w * Float64(vt6)
+                    v4 = ws2 * Float64(vt4); v5 = w * Float64(vt5); v6 = ws2 * Float64(vt6)
                 end
             end
             yb = _butterfly_tuple(ys, Val(1))
@@ -340,20 +401,20 @@ end
             if DUAL
                 push!(exs, :(if lx_s < chunk_len
                     if ch == Int32(1)
-                        e, v1, v2, v3, v4, v5, v6 = _pencil_z_virial_pass!($sbuf, m_base, g_stride, lx_s, tid_s, kx_start, k1half, even1, Gd, Vcd, Val($TX), Val($N))
+                        e, v1, v2, v3, v4, v5, v6 = _pencil_z_virial_pass!($sbuf, m_base_oct, g_stride_oct, neg_y, lx_s, tid_s, kx_start, k1half, even1, Gd, Vcd, Val($TX), Val($N))
                     else
-                        e, v1, v2, v3, v4, v5, v6 = _pencil_z_virial_pass!($sbuf, m_base, g_stride, lx_s, tid_s, kx_start, k1half, even1, Gq, Vcq, Val($TX), Val($N))
+                        e, v1, v2, v3, v4, v5, v6 = _pencil_z_virial_pass!($sbuf, m_base_oct, g_stride_oct, neg_y, lx_s, tid_s, kx_start, k1half, even1, Gq, Vcq, Val($TX), Val($N))
                     end
                 end))
             else
                 push!(exs, :(if lx_s < chunk_len
-                    e, v1, v2, v3, v4, v5, v6 = _pencil_z_virial_pass!($sbuf, m_base, g_stride, lx_s, tid_s, kx_start, k1half, even1, Gq, Vcq, Val($TX), Val($N))
+                    e, v1, v2, v3, v4, v5, v6 = _pencil_z_virial_pass!($sbuf, m_base_oct, g_stride_oct, neg_y, lx_s, tid_s, kx_start, k1half, even1, Gq, Vcq, Val($TX), Val($N))
                 end))
             end
             push!(exs, :(sync_threads()))
         else
             push!(exs, :((e, v1, v2, v3, v4, v5, v6) = _pencil_stage_solve!(
-                $dst, $src, m_base, g_stride, kx_start, chunk_len, k1half, even1, ch,
+                $dst, $src, m_base_oct, g_stride_oct, neg_y, kx_start, chunk_len, k1half, even1, ch,
                 Gq, Vcq, Gd, Vcd, tw, Val($TX), Val($N), Val($m), Val($Rs), Val($ENERGY), Val($VIRIAL), Val($DUAL))))
             ping = !ping
         end
@@ -513,12 +574,16 @@ end
     cx = rem_b - y * Int32(NTXV)
     kx_start = cx * Int32(TX)
     chunk_len = min(Int32(TX), K1h - kx_start)
+    K2h = (K2 >> Int32(1)) + Int32(1)
+    neg_y = y > (K2 >> Int32(1))
+    ky_o = neg_y ? (K2 - y) : y
     g_stride = K1h * K2
-    m_base = y * K1h + kx_start
-    g_base = ch * g_stride * K3 + m_base
+    g_base = ch * g_stride * K3 + y * K1h + kx_start
+    g_stride_oct = K1h * K2h
+    m_base_oct = ky_o * K1h + kx_start
     k1half = K1 ÷ Int32(2)
     even1 = iseven(K1)
-    _pencil_z_run!(spec, g_base, m_base, g_stride, kx_start, chunk_len, k1half, even1, ch,
+    _pencil_z_run!(spec, g_base, g_stride, m_base_oct, g_stride_oct, neg_y, kx_start, chunk_len, k1half, even1, ch,
                    Gq, Vcq, Gd, Vcd, acc, tw_z, Val(TX), Val(K3V), Val(FZ),
                    Val(ENERGY), Val(VIRIAL), Val(DUAL))
     return nothing

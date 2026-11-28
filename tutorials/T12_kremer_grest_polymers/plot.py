@@ -112,8 +112,8 @@ def plot_conformation_stiffness(data_dir: Path, out_path: Path) -> None:
     p_e2 = np.array([float(r["P_ent_stage2"]) for r in bhist])
     p_k4 = np.array([float(r["P_semi_k4"]) for r in bhist])
 
-    ax_b.plot(lb, p_e1, color=NAVY, lw=2.3, label=rf"Entangled $N={N_ent}$ (Stage 1)", zorder=4)
-    ax_b.plot(lb, p_e2, color=TEAL, lw=2.0, ls="--", label=rf"Entangled $N={N_ent}$ (Stage 2 restart)", zorder=5)
+    ax_b.plot(lb, p_e1, color=NAVY, lw=2.3, label=rf"$N={N_ent}$ (Stage 1)", zorder=4)
+    ax_b.plot(lb, p_e2, color=TEAL, lw=2.0, ls="--", label=rf"$N={N_ent}$ (Stage 2 restart)", zorder=5)
     ax_b.plot(lb, p_s, color=COBALT, lw=1.6, ls=":", label=rf"Flexible $N={N_short}$ (Rouse)", zorder=3)
     ax_b.plot(lb, p_k4, color=AMBER, lw=1.6, ls="-.", label=rf"Semi-flexible $k_{{\mathrm{{bend}}}}=4$", zorder=3)
 
@@ -133,7 +133,7 @@ def plot_conformation_stiffness(data_dir: Path, out_path: Path) -> None:
         arrowprops=dict(arrowstyle="->", color=SLATE, lw=0.9),
     )
     ax_b.annotate(
-        rf"Global $\max l_b = {max_lb_ent:.2f}\,\sigma$" + "\n(zero bond crossings)",
+        rf"Global $\max l_b = {max_lb_ent:.2f}\,\sigma$" + "\n(well below $R_0 = 1.5\\,\\sigma$)",
         xy=(max_lb_ent, ymax_b * 0.14),
         xytext=(1.22, ymax_b * 0.25),
         fontsize=7.9,
@@ -169,6 +169,7 @@ def plot_conformation_stiffness(data_dir: Path, out_path: Path) -> None:
     dn_s1_e = np.array([float(r["dn_s1_sem"]) for r in int_ent])
     dn_s2 = np.array([float(r["dn_s2"]) for r in int_ent])
     dn_s2_e = np.array([float(r["dn_s2_sem"]) for r in int_ent])
+    dn_frc_meas = np.array([float(r["dn_frc_meas"]) for r in int_ent])
     dn_frc = np.array([float(r["dn_frc_13wca"]) for r in int_ent])
 
     semi_k0 = [r for r in int_semi if abs(float(r["k_bend"])) < 1e-6]
@@ -180,15 +181,16 @@ def plot_conformation_stiffness(data_dir: Path, out_path: Path) -> None:
     ax_int.axhspan(1.74, 1.82, color="#CCFBF1", alpha=0.65, zorder=1, label=r"KG (1990) / Auhl (2003) $C_\infty = 1.74$–$1.82$")
 
     ax_int.fill_between(n_e, dn_s1 - 2 * dn_s1_e, dn_s1 + 2 * dn_s1_e, color=NAVY, alpha=0.14, zorder=2)
-    ax_int.plot(n_e, dn_s1, color=NAVY, lw=2.2, label=rf"Entangled $N={N_ent}$ Stage 1 ($M={M_ent}$)", zorder=4)
+    ax_int.plot(n_e, dn_s1, color=NAVY, lw=2.2, label=rf"$N={N_ent}$ Stage 1 ($M={M_ent}$)", zorder=4)
     ax_int.fill_between(n_e, dn_s2 - 2 * dn_s2_e, dn_s2 + 2 * dn_s2_e, color=TEAL, alpha=0.14, zorder=2)
-    ax_int.plot(n_e, dn_s2, color=TEAL, lw=2.0, ls="--", label=rf"Entangled $N={N_ent}$ Stage 2 (restart)", zorder=5)
+    ax_int.plot(n_e, dn_s2, color=TEAL, lw=2.0, ls="--", label=rf"$N={N_ent}$ Stage 2 (restart)", zorder=5)
     ax_int.errorbar(
         n_s, dn_short, yerr=2 * dn_short_e, fmt="o", color=COBALT,
         markersize=4.0, capsize=2.0, elinewidth=0.9,
         label=rf"Flexible $N={N_short}$ ($M={M_short}$)", zorder=6,
     )
-    ax_int.plot(n_e, dn_frc, color=SLATE, lw=1.5, ls=":", label=r"1–3 WCA Freely Rotating Chain ($C_\infty = 1.75$)", zorder=3)
+    ax_int.plot(n_e, dn_frc_meas, color=CRIMSON, lw=1.5, ls="-.", label=r"FRC (meas. $\langle\cos\psi\rangle \approx 0.223,\ C_\infty=1.57$)", zorder=3)
+    ax_int.plot(n_e, dn_frc, color=SLATE, lw=1.4, ls=":", label=r"Isolated 1–3 WCA FRC ($C_\infty = 1.77$)", zorder=3)
 
     ax_int.text(
         0.97, 0.06,
@@ -242,7 +244,7 @@ def plot_conformation_stiffness(data_dir: Path, out_path: Path) -> None:
         ax_sf.plot(nv, d_wlc, color=col, lw=1.15, ls="--", alpha=0.65, zorder=3)
 
     # Legend guide entries for FRC solid vs WLC dashed
-    ax_sf.plot([], [], color=SLATE, lw=1.6, ls="-", label=r"Freely Rotating Chain (exact discrete)")
+    ax_sf.plot([], [], color=SLATE, lw=1.6, ls="-", label=r"Freely Rotating Chain (meas. $\langle\cos\psi\rangle$)")
     ax_sf.plot([], [], color=SLATE, lw=1.2, ls="--", label=r"Wormlike Chain (Kratky–Porod)")
 
     ax_sf.set_xlim(0.5, N_short - 0.3)
@@ -285,7 +287,7 @@ def plot_conformation_stiffness(data_dir: Path, out_path: Path) -> None:
     ax_cb.set_title(r"(d) Tangent-Vector Decay $C_b(s)$ & Stiffness Scaling", pad=8)
     ax_cb.legend(loc="lower left", fontsize=7.6)
 
-    # Clean upper-right inset: C_19 and l_p/l_b vs k_bend against exact isolated-triplet Boltzmann theory
+    # Clean upper-right inset: C_19 and l_p/l_b vs k_bend against isolated-triplet 1-3 WCA reference
     ax_ins = inset_axes(
         ax_cb,
         width="100%",
@@ -305,9 +307,9 @@ def plot_conformation_stiffness(data_dir: Path, out_path: Path) -> None:
     ce_m = np.array([float(r["C_end_sem"]) for r in semi_sum])
     lpm = np.array([float(r["lp_int"]) / float(r["lb_mean"]) for r in semi_sum])
 
-    ax_ins.plot(kt, c19_th, color=NAVY, lw=1.35, ls="-", label=r"$C_{19}$ (1–3 WCA theory)")
+    ax_ins.plot(kt, c19_th, color=NAVY, lw=1.35, ls="-", label=r"$C_{19}$ (isolated 1–3 WCA)")
     ax_ins.errorbar(km, cm, yerr=2 * ce_m, fmt="o", color=NAVY, markersize=4.2, capsize=2.0, zorder=5)
-    ax_ins.plot(kt, lp_th, color=TEAL, lw=1.35, ls="--", label=r"$l_p / l_b$ (theory)")
+    ax_ins.plot(kt, lp_th, color=TEAL, lw=1.35, ls="--", label=r"$l_p / l_b$ (isolated 1–3 WCA)")
     ax_ins.plot(km, lpm, "s", color=TEAL, markersize=4.0, zorder=5)
     ax_ins.set_xlim(-0.4, 8.6)
     ax_ins.set_ylim(0.5, max(float(np.max(c19_th)), float(np.max(cm))) * 1.12)
@@ -335,10 +337,10 @@ def plot_reptation_checkpoint(data_dir: Path, out_path: Path) -> None:
 
     N_short = int(metrics["N_short"])
     N_ent = int(metrics["N_ent"])
-    tau_e = float(metrics["tau_e"])
-    g1_te = float(metrics["g1_tau_e"])
     alpha_e_r = float(metrics["alpha_ent_rouse"])
-    alpha_e_rep = float(metrics["alpha_ent_rep"])
+    alpha_e_sub = float(metrics.get("alpha_ent_subrouse", metrics.get("alpha_ent_rep", "nan")))
+    downturn_ratio = float(metrics.get("downturn_ratio", "nan"))
+    peak_norm = float(metrics.get("peak_norm", "nan"))
     alpha_s_r = float(metrics["alpha_short_rouse"])
     alpha_s_d = float(metrics["alpha_short_diff"])
     t_ckpt = float(metrics["t_ckpt"])
@@ -394,15 +396,12 @@ def plot_reptation_checkpoint(data_dir: Path, out_path: Path) -> None:
     t_rep_ref = np.geomspace(3000.0, max(18000.0, float(te[-1])), 40)
     idx_p = int(np.argmin(np.abs(te - 7000.0)))
     ax_msd.plot(t_rep_ref, 1.55 * g1e[idx_p] * (t_rep_ref / te[idx_p]) ** 0.25, color=CRIMSON, lw=1.45, ls="--", zorder=2)
-    ax_msd.text(7800.0, 1.92 * g1e[idx_p], r"$\propto t^{1/4}$ (reptation)", fontsize=8.1, fontweight="bold", color=CRIMSON, ha="center")
+    ax_msd.text(7800.0, 1.92 * g1e[idx_p], r"$\propto t^{1/4}$ ($Z \gg 1$ ref.)", fontsize=8.0, fontweight="bold", color=CRIMSON, ha="center")
 
     t_d_ref = np.geomspace(500.0, 2200.0, 30)
     idx_d = int(np.argmin(np.abs(ts - 1100.0)))
     ax_msd.plot(t_d_ref, 2.2 * g1s[idx_d] * (t_d_ref / ts[idx_d]) ** 1.0, color=AMBER, lw=1.3, ls="--", zorder=2)
     ax_msd.text(720.0, 3.0 * g1s[idx_d] * (720.0 / ts[idx_d]), r"$\propto t^{1}$", fontsize=8.3, fontweight="bold", color="#B45309", ha="right")
-
-    ax_msd.axvline(tau_e, color=CRIMSON, lw=1.0, ls=":", alpha=0.8, zorder=2)
-    ax_msd.text(tau_e * 1.14, 0.042, rf"$\tau_e \approx {tau_e:.0f}\,\tau$", fontsize=7.9, color=CRIMSON, fontweight="bold")
 
     ax_msd.set_xscale("log")
     ax_msd.set_yscale("log")
@@ -433,27 +432,22 @@ def plot_reptation_checkpoint(data_dir: Path, out_path: Path) -> None:
         (g1e[me_mask] + g1e_e[me_mask]) / np.sqrt(te[me_mask]),
         color=NAVY, alpha=0.20, zorder=3,
     )
-    ax_norm.plot(te[me_mask], ns_e[me_mask], color=NAVY, lw=2.4, label=rf"Entangled $N={N_ent}$ (Rouse $\to t^{{-1/4}}$ downturn)", zorder=5)
+    ax_norm.plot(te[me_mask], ns_e[me_mask], color=NAVY, lw=2.4, label=rf"Entanglement onset $N={N_ent}$ ($Z \approx 1.15$, sub-Rouse dip)", zorder=5)
 
-    # Show canonical KG Rouse asymptote A_R intersecting tube-Rouse asymptote A_rep * t^(-1/4) at tau_e
-    a_r = g1_te / np.sqrt(tau_e)
-    ax_norm.plot([60.0, tau_e * 1.15], [a_r, a_r], color=SLATE, lw=1.25, ls=":", zorder=3)
-    t_dn = np.geomspace(max(tau_e * 0.75, 1500.0), float(te[-1]), 35)
-    ax_norm.plot(t_dn, a_r * (t_dn / tau_e) ** (-0.25), color=TEAL, lw=1.45, ls="--", zorder=3)
-    t_lbl = min(float(te[-1]) * 0.65, max(tau_e * 2.6, 8000.0))
-    ax_norm.text(t_lbl, a_r * (t_lbl / tau_e) ** (-0.25) * 1.12,
-                 r"$\propto t^{-1/4}$", fontsize=8.4, fontweight="bold", color=TEAL, ha="center")
+    r_shelf_mask = (te >= 100.0) & (te <= 500.0)
+    a_r = float(np.mean(ns_e[r_shelf_mask])) if np.any(r_shelf_mask) else (peak_norm if np.isfinite(peak_norm) else float(np.max(ns_e[me_mask])))
+    ax_norm.axhline(a_r, color=SLATE, lw=1.2, ls=":", zorder=2, label=r"Rouse shelf $g_1/t^{1/2} \approx \mathrm{const}$")
 
-    ax_norm.axvline(tau_e, color=CRIMSON, lw=1.2, ls="--", alpha=0.85, zorder=2)
-    ax_norm.scatter([tau_e], [a_r], color=CRIMSON, s=40, zorder=6, edgecolor="white", linewidth=0.8)
-    ax_norm.annotate(
-        rf"Crossover $\tau_e \approx {tau_e:.0f}\,\tau$" + "\n" + rf"$g_1(\tau_e) \approx {g1_te:.1f}\,\sigma^2$",
-        xy=(tau_e, a_r),
-        xytext=(tau_e * 1.18, a_r * 1.56),
-        ha="left",
-        fontsize=7.9, color=CRIMSON, fontweight="bold",
-        arrowprops=dict(arrowstyle="->", color=CRIMSON, lw=1.0),
-    )
+    if np.isfinite(downturn_ratio):
+        drop_pct = 100.0 * (1.0 - downturn_ratio)
+        ax_norm.text(
+            0.97, 0.08,
+            rf"Sub-Rouse downturn: $-{drop_pct:.1f}\%$" + "\n"
+            + rf"($Z = N / N_{{e,\mathrm{{ppa}}}} \approx 1.15$; no $t^{{1/4}}$ asymptote)",
+            transform=ax_norm.transAxes,
+            ha="right", va="bottom", fontsize=7.8, color=NAVY,
+            bbox=dict(boxstyle="round,pad=0.32", facecolor="#F8FAFC", edgecolor="#CBD5E1", lw=0.8),
+        )
 
     ax_norm.set_xscale("log")
     ax_norm.set_xlim(2.0, float(te[-1]) * 1.35)
@@ -461,30 +455,28 @@ def plot_reptation_checkpoint(data_dir: Path, out_path: Path) -> None:
     ax_norm.set_ylim(0.0, max(ymax_n, a_r * 1.95))
     ax_norm.set_xlabel(r"Lag Time $t / \tau_{\mathrm{LJ}}$")
     ax_norm.set_ylabel(r"Rouse-Normalized $g_1(t) / t^{1/2}\ [\sigma^2 \tau^{-1/2}]$")
-    ax_norm.set_title(r"(b) Rouse-to-Reptation Crossover Diagnostic $g_1(t)/t^{1/2}$", pad=8)
-    ax_norm.legend(loc="upper left", fontsize=7.8)
+    ax_norm.set_title(r"(b) Rouse-Normalized Sub-Rouse Slowing Diagnostic $g_1(t)/t^{1/2}$", pad=8)
+    ax_norm.legend(loc="upper left", fontsize=7.6)
 
     # ------------------------------------------------------------------
     # Panel (c): Local Logarithmic Slope alpha(t) = d ln g_1 / d ln t
     # ------------------------------------------------------------------
     style_axes(ax_alp)
-    ax_alp.axhspan(0.22, 0.38, color="#FEE2E2", alpha=0.55, zorder=1, label=r"Reptation sub-diffusion ($\alpha \approx 0.25$–$0.36$)")
+    ax_alp.axhspan(0.25, 0.50, color="#FEE2E2", alpha=0.45, zorder=1, label=r"Sub-Rouse slowing band ($0.25 < \alpha < 0.50$)")
     ax_alp.axhline(1.00, color=SLATE, lw=1.1, ls=":", zorder=2)
     ax_alp.axhline(0.50, color=TEAL, lw=1.25, ls="--", zorder=2)
     ax_alp.axhline(0.25, color=CRIMSON, lw=1.25, ls="--", zorder=2)
-    ax_alp.axvline(tau_e, color=CRIMSON, lw=1.0, ls=":", alpha=0.8, zorder=2)
 
     ok_s = np.isfinite(als_s) & (ts >= 3.0)
     ok_e = np.isfinite(als_e) & (te >= 3.0)
     ax_alp.plot(ts[ok_s], als_s[ok_s], "-o", color=AMBER, lw=2.0, markersize=3.2,
                 label=rf"$N={N_short}$ ($\alpha_R={alpha_s_r:.2f} \to \alpha_D={alpha_s_d:.2f}$)", zorder=4)
     ax_alp.plot(te[ok_e], als_e[ok_e], "-s", color=NAVY, lw=2.2, markersize=3.2,
-                label=rf"$N={N_ent}$ ($\alpha_R={alpha_e_r:.2f} \to \alpha_{{\mathrm{{rep}}}}={alpha_e_rep:.2f}$)", zorder=5)
+                label=rf"$N={N_ent}$ ($\alpha_R={alpha_e_r:.2f} \to \alpha_{{\min}}={alpha_e_sub:.2f}$)", zorder=5)
 
     ax_alp.text(4.0, 1.025, r"Fickian $\alpha = 1$", fontsize=7.9, color=SLATE, fontweight="bold")
     ax_alp.text(4.0, 0.525, r"Rouse $\alpha = 1/2$", fontsize=7.9, color=TEAL, fontweight="bold")
-    ax_alp.text(float(te[-1]) * 1.05, 0.268, r"Reptation $\alpha = 1/4$", fontsize=7.9, color=CRIMSON, fontweight="bold", ha="right")
-    ax_alp.text(tau_e * 1.12, 1.055, rf"$\tau_e \approx {tau_e:.0f}\,\tau$", fontsize=7.9, color=CRIMSON, fontweight="bold")
+    ax_alp.text(float(te[-1]) * 1.05, 0.268, r"Asymptotic reptation $\alpha = 1/4$ ($Z \gg 1$)", fontsize=7.7, color=CRIMSON, fontweight="bold", ha="right")
 
     ax_alp.set_xscale("log")
     ax_alp.set_xlim(3.0, float(te[-1]) * 1.20)
@@ -575,7 +567,7 @@ def plot_reptation_checkpoint(data_dir: Path, out_path: Path) -> None:
     )
 
     fig.suptitle(
-        rf"Rouse-to-Reptation Dynamical Crossover ($N={N_short}$ vs. $N={N_ent}$) & Zero-Drift GSD Checkpoint Restart Continuity",
+        rf"Rouse Dynamics & Entanglement Onset ($N={N_short}$ vs. $N={N_ent},\ Z\approx 1.15$) & GSD Checkpoint Restart Continuity",
         fontsize=12.0, fontweight="bold", color=NAVY, y=0.992,
     )
 

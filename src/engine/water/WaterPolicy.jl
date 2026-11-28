@@ -77,17 +77,17 @@ _rw_use_df64(::Type{T},w) where {T}=(T===Float32) && (_rw_settle_mode(T,w)===:df
 _rw_df64_blocks(nw::Int,nsol::Int,sol::Bool)=cld(cld(nw,10)+(sol ? cld(nsol,32) : 0),4)
 
 # Dynamic occupancy-aware `(threads, blocks)` for 3-lane warp-cooperative rigid-water kernels
-# (queries `CUDA.attribute` on the active GPU; zero hardcoded device constants).
-function _rw_df64_launch_cfg(nw::Int,nsol::Int,sol::Bool)
+# (queries `CUDA.attribute` and compiled `CUDA.registers(k)` on the active GPU; zero hardcoded device constants).
+function _rw_df64_launch_cfg(nw::Int,nsol::Int,sol::Bool,reg_est::Int=48)
     dev=CUDA.device()
     warp_sz=CUDA.attribute(dev,CUDA.DEVICE_ATTRIBUTE_WARP_SIZE)
     max_regs_sm=CUDA.attribute(dev,CUDA.DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR)
     max_blks_sm=CUDA.attribute(dev,CUDA.DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR)
     max_thr_sm=CUDA.attribute(dev,CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR)
-    reg_est=48
+    regs=max(reg_est,1)
     best_thr=4*warp_sz; best_occ=0
     for thr in (2*warp_sz,3*warp_sz,4*warp_sz)
-        blks_reg=max_regs_sm÷(reg_est*thr)
+        blks_reg=max_regs_sm÷(regs*thr)
         blks=min(max_blks_sm,max_thr_sm÷thr,blks_reg)
         occ=blks*thr
         if occ>best_occ
@@ -98,17 +98,19 @@ function _rw_df64_launch_cfg(nw::Int,nsol::Int,sol::Bool)
     bl=cld(total_warps,best_thr÷warp_sz)
     return best_thr,bl
 end
+_rw_df64_launch_cfg(k::CUDA.HostKernel,nw::Int,nsol::Int,sol::Bool)=
+    _rw_df64_launch_cfg(nw,nsol,sol,Int(CUDA.registers(k)))
 
-function _cc_warp_launch_cfg(total_warps::Int)
+function _cc_warp_launch_cfg(total_warps::Int,reg_est::Int=64)
     dev=CUDA.device()
     warp_sz=CUDA.attribute(dev,CUDA.DEVICE_ATTRIBUTE_WARP_SIZE)
     max_regs_sm=CUDA.attribute(dev,CUDA.DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR)
     max_blks_sm=CUDA.attribute(dev,CUDA.DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR)
     max_thr_sm=CUDA.attribute(dev,CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR)
-    reg_est=64
+    regs=max(reg_est,1)
     best_thr=2*warp_sz; best_occ=0
     for thr in (2*warp_sz,4*warp_sz)
-        blks_reg=max_regs_sm÷(reg_est*thr)
+        blks_reg=max_regs_sm÷(regs*thr)
         blks=min(max_blks_sm,max_thr_sm÷thr,blks_reg)
         occ=blks*thr
         if occ>best_occ
@@ -117,6 +119,8 @@ function _cc_warp_launch_cfg(total_warps::Int)
     end
     return best_thr,cld(max(total_warps,1),best_thr÷warp_sz)
 end
+_cc_warp_launch_cfg(k::CUDA.HostKernel,total_warps::Int)=
+    _cc_warp_launch_cfg(total_warps,Int(CUDA.registers(k)))
 
 function _dry_cluster_baoab_ok(run)
     run.cluster===nothing && return false
@@ -146,6 +150,18 @@ function _baoab_interstep_fusable(run)
     return rw_fast_path(run) || _dry_cluster_baoab_ok(run)
 end
 
+function _vv_interstep_fusable(run)
+    run.cluster===nothing && return false
+    th=run.thermostat
+    vv_th=(th===nothing) || (th isa CSVRData && nbaths(th)==1 && th.all_bath1)
+    vv_th || return false
+    any(needs_neighbors,run.features) && return false
+    return rw_fast_path(run) && _cc_feature(run)===nothing
+end
+
+@inline _rw_init_slot(::NTuple{3,Any})=nothing
+@inline _rw_init_slot(::Tuple{Any,Any,Any,Any,Any,Val{M}}) where {M}=Int32(0)
+
 @inline function _rw_list_args(::Type{T},eng::ClusterPairs.ClusterPairEngine) where {T}
     L=eng.list
     return L.flags,(L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),T(eng.skin/2)^2,T(eng.prune_buffer/2)^2,L.nstlist>0
@@ -166,16 +182,17 @@ _rw_bath_args(run)=(th=run.thermostat; (th.kacc,th.nacc,th.target,th.tau,th.kine
 @inline _rw_force_rw(f::Tuple{Any,Any,Any,Any,Any,Val{M}}) where {M}=
     (f[1],f[2],f[3],f[4],CUDA.Const(f[5]),f[6])
 
-@inline function _rw_load_force!(::Type{T},f::NTuple{3,Any},j::Int32,::Val{WRITE_BACK}) where {T,WRITE_BACK}
-    @inbounds return f[1][j],f[2][j],f[3][j]
+@inline function _rw_load_force_slot!(::Type{T},f::NTuple{3,Any},j::Int32,::Val{WRITE_BACK}) where {T,WRITE_BACK}
+    @inbounds return f[1][j],f[2][j],f[3][j],nothing
 end
 
-@inline function _rw_load_force!(::Type{T},f::Tuple{Any,Any,Any,Any,Any,Val{M}},j::Int32,
-                                 ::Val{WRITE_BACK}) where {T,M,WRITE_BACK}
+@inline function _rw_load_force_slot!(::Type{T},f::Tuple{Any,Any,Any,Any,Any,Val{M}},j::Int32,
+                                      ::Val{WRITE_BACK}) where {T,M,WRITE_BACK}
     fx,fy,fz,fc,slot_of,_=f
     Z=eltype(fc)
     @inbounds begin
-        s=slot_of[j]+Int32(1)
+        s0=slot_of[j]
+        s=s0+Int32(1)
         if ClusterPairs._fixed64_error(fc)
             fxs=T(NaN); fys=T(NaN); fzs=T(NaN)
         else
@@ -192,8 +209,13 @@ end
         if WRITE_BACK
             fx[j]=fxj; fy[j]=fyj; fz[j]=fzj
         end
-        return fxj,fyj,fzj
+        return fxj,fyj,fzj,s0
     end
+end
+
+@inline function _rw_load_force!(::Type{T},f,j::Int32,wb::Val{WRITE_BACK}) where {T,WRITE_BACK}
+    fxj,fyj,fzj,_=_rw_load_force_slot!(T,f,j,wb)
+    return fxj,fyj,fzj
 end
 
 @inline function _rw_load_water_force!(::Type{T},f,ids) where {T}

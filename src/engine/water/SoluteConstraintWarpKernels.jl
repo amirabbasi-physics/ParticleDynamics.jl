@@ -1,11 +1,12 @@
 # Included in ParticleDynamics.DeviceEngine. 1-atom-per-lane warp-cooperative
-# Float32 star-cluster + free solute fused inter-step BAOAB kernel (zero
-# dependency on `RigidWaterConstraints` / `RigidWaterFeature`):
+# Float32 star-cluster + free solute constrained-BAOAB kernels (zero dependency
+# on `RigidWaterConstraints` / `RigidWaterFeature`):
 #   - k=1: 2 lanes/star (16 stars/warp, 100% lane utilization)
 #   - k=2: 3 lanes/star (10 stars/warp, lane < 30)
 #   - k=3: 4 lanes/star ( 8 stars/warp, 100% lane utilization)
 #   - free: 1 lane/atom (32 atoms/warp, 100% lane utilization)
-# Each lane owns 1 atom (1 Philox call/thread instead of 4x sequential), ~56 regs, 0 B spills.
+# Projects velocities onto the cotangent space at r_n after B2 (when DO_B2),
+# after B1, and after O before A1+A2+SHAKE. ~56-64 regs, 0 B spills.
 
 @inline function _cc_warp_solve3(m1::Float32,m2::Float32,m3::Float32,rhs::Float32,
                                  L1::Int32,L2::Int32,L3::Int32,sub::Int32)
@@ -43,17 +44,63 @@
     return (ok_all ? lam : 0.0f0),ok_all
 end
 
-@inline function _cc_warp_baoab_atom(rx_j::Float32,ry_j::Float32,rz_j::Float32,
-                                     ohx::Float32,ohy::Float32,ohz::Float32,
-                                     ux::Float32,uy::Float32,uz::Float32,
-                                     fx_j::Float32,fy_j::Float32,fz_j::Float32,
-                                     du_b2::Float32,ci::Float32,hT::Float32,inv_dt::Float32,
-                                     Lx::Float32,Ly::Float32,Lz::Float32,iLx::Float32,iLy::Float32,iLz::Float32,
-                                     gamma_c,noise_c,cT_c,rrT_c,dq,dU,tags,seed::UInt64,step::UInt64,
-                                     j::Int32,valid::Bool,ok_r::Bool,unwrap,
-                                     ::Val{UNWRAP},::Val{TRACK}) where {UNWRAP,TRACK}
-    v1x=fma(ci,fx_j,ux); v1y=fma(ci,fy_j,uy); v1z=fma(ci,fz_j,uz)
-    du_b1=TRACK ? fma(v1x,fx_j,fma(v1y,fy_j,v1z*fz_j)) : 0.0f0
+@inline function _cc_warp_rattle1(ux0::Float32,uy0::Float32,uz0::Float32,
+                                  bx::Float32,by::Float32,bz::Float32,
+                                  b1x::Float32,b1y::Float32,b1z::Float32,
+                                  wc::Float32,w_my::Float32,denom::Float32,ok1::Bool,
+                                  sub::Int32,L0::Int32,L1::Int32)
+    ucx=CUDA.shfl_sync(0xffffffff,ux0,L0); ucy=CUDA.shfl_sync(0xffffffff,uy0,L0); ucz=CUDA.shfl_sync(0xffffffff,uz0,L0)
+    rhs1=-fma(bx,ucx-ux0,fma(by,ucy-uy0,bz*(ucz-uz0)))
+    mu1=ok1 ? (rhs1/denom) : 0.0f0
+    ok_r=CUDA.shfl_sync(0xffffffff,Int32(ok1 & isfinite(mu1)),L1)!=Int32(0)
+    mu1_c=CUDA.shfl_sync(0xffffffff,mu1,L1)
+    ux=sub==Int32(0) ? fma(wc*mu1_c,b1x,ux0) : fma(-(w_my*mu1),bx,ux0)
+    uy=sub==Int32(0) ? fma(wc*mu1_c,b1y,uy0) : fma(-(w_my*mu1),by,uy0)
+    uz=sub==Int32(0) ? fma(wc*mu1_c,b1z,uz0) : fma(-(w_my*mu1),bz,uz0)
+    return ux,uy,uz,ok_r
+end
+
+@inline function _cc_warp_rattle2(ux0::Float32,uy0::Float32,uz0::Float32,
+                                  bx::Float32,by::Float32,bz::Float32,
+                                  b1x::Float32,b1y::Float32,b1z::Float32,
+                                  b2x::Float32,b2y::Float32,b2z::Float32,
+                                  wc::Float32,w_my::Float32,
+                                  a11::Float32,a12::Float32,a22::Float32,
+                                  sub::Int32,L0::Int32,L1::Int32,L2::Int32)
+    ucx=CUDA.shfl_sync(0xffffffff,ux0,L0); ucy=CUDA.shfl_sync(0xffffffff,uy0,L0); ucz=CUDA.shfl_sync(0xffffffff,uz0,L0)
+    rhs_r=-fma(bx,ucx-ux0,fma(by,ucy-uy0,bz*(ucz-uz0)))
+    r1=CUDA.shfl_sync(0xffffffff,rhs_r,L1); r2=CUDA.shfl_sync(0xffffffff,rhs_r,L2)
+    mu1,mu2,ok_r=CC._solve2(a11,a12,a12,a22,r1,r2)
+    mu_my=sub==Int32(1) ? mu1 : mu2
+    ux=sub==Int32(0) ? fma(wc,fma(mu2,b2x,mu1*b1x),ux0) : fma(-(w_my*mu_my),bx,ux0)
+    uy=sub==Int32(0) ? fma(wc,fma(mu2,b2y,mu1*b1y),uy0) : fma(-(w_my*mu_my),by,uy0)
+    uz=sub==Int32(0) ? fma(wc,fma(mu2,b2z,mu1*b1z),uz0) : fma(-(w_my*mu_my),bz,uz0)
+    return ux,uy,uz,ok_r
+end
+
+@inline function _cc_warp_rattle3(ux0::Float32,uy0::Float32,uz0::Float32,
+                                  bx::Float32,by::Float32,bz::Float32,
+                                  b1x::Float32,b1y::Float32,b1z::Float32,
+                                  b2x::Float32,b2y::Float32,b2z::Float32,
+                                  b3x::Float32,b3y::Float32,b3z::Float32,
+                                  wc::Float32,w_my::Float32,
+                                  mr1::Float32,mr2::Float32,mr3::Float32,
+                                  sub::Int32,L0::Int32,L1::Int32,L2::Int32,L3::Int32)
+    ucx=CUDA.shfl_sync(0xffffffff,ux0,L0); ucy=CUDA.shfl_sync(0xffffffff,uy0,L0); ucz=CUDA.shfl_sync(0xffffffff,uz0,L0)
+    rhs_r=-fma(bx,ucx-ux0,fma(by,ucy-uy0,bz*(ucz-uz0)))
+    mu_my,ok_r=_cc_warp_solve3(mr1,mr2,mr3,rhs_r,L1,L2,L3,sub)
+    mu1_c=CUDA.shfl_sync(0xffffffff,mu_my,L1)
+    mu2_c=CUDA.shfl_sync(0xffffffff,mu_my,L2)
+    mu3_c=CUDA.shfl_sync(0xffffffff,mu_my,L3)
+    ux=sub==Int32(0) ? fma(wc,fma(mu3_c,b3x,fma(mu2_c,b2x,mu1_c*b1x)),ux0) : fma(-(w_my*mu_my),bx,ux0)
+    uy=sub==Int32(0) ? fma(wc,fma(mu3_c,b3y,fma(mu2_c,b2y,mu1_c*b1y)),uy0) : fma(-(w_my*mu_my),by,uy0)
+    uz=sub==Int32(0) ? fma(wc,fma(mu3_c,b3z,fma(mu2_c,b2z,mu1_c*b1z)),uz0) : fma(-(w_my*mu_my),bz,uz0)
+    return ux,uy,uz,ok_r
+end
+
+@inline function _cc_warp_o_raw(v1x::Float32,v1y::Float32,v1z::Float32,
+                                noise_c,cT_c,rrT_c,tags,seed::UInt64,step::UInt64,
+                                j::Int32,valid::Bool)
     id=valid ? _noise_id(tags,j) : Int32(1)
     xi=philox_normals(Float32,Val(3),seed,step,id,UInt32(0))
     @inbounds begin
@@ -62,10 +109,24 @@ end
         rr_j=valid ? rrT_c[j] : 0.0f0
     end
     bt1=s_j*xi[1]; bt2=s_j*xi[2]; bt3=s_j*xi[3]
-    v2x=fma(c_j,v1x,rr_j*bt1); v2y=fma(c_j,v1y,rr_j*bt2); v2z=fma(c_j,v1z,rr_j*bt3)
+    return fma(c_j,v1x,rr_j*bt1),fma(c_j,v1y,rr_j*bt2),fma(c_j,v1z,rr_j*bt3),bt1,bt2,bt3
+end
+
+@inline function _cc_warp_thermo_drift!(rx_j::Float32,ry_j::Float32,rz_j::Float32,
+                                        ohx::Float32,ohy::Float32,ohz::Float32,
+                                        v1x::Float32,v1y::Float32,v1z::Float32,
+                                        v2x::Float32,v2y::Float32,v2z::Float32,
+                                        fx_j::Float32,fy_j::Float32,fz_j::Float32,
+                                        bt1::Float32,bt2::Float32,bt3::Float32,
+                                        du_b2::Float32,hT::Float32,inv_dt::Float32,
+                                        Lx::Float32,Ly::Float32,Lz::Float32,
+                                        iLx::Float32,iLy::Float32,iLz::Float32,
+                                        gamma_c,dq,dU,j::Int32,valid::Bool,ok_r::Bool,unwrap,
+                                        ::Val{DO_B2},::Val{UNWRAP},::Val{TRACK}) where {DO_B2,UNWRAP,TRACK}
     if TRACK && valid && ok_r
         @inbounds begin
-            dU[j]=(dU[j]+du_b2)+du_b1
+            du_b1=fma(v1x,fx_j,fma(v1y,fy_j,v1z*fz_j))
+            dU[j]=DO_B2 ? ((dU[j]+du_b2)+du_b1) : (dU[j]+du_b1)
             vb1=0.5f0*(v1x+v2x); vb2=0.5f0*(v1y+v2y); vb3=0.5f0*(v1z+v2z)
             vb2n=fma(vb1,vb1,fma(vb2,vb2,vb3*vb3))
             vbb=fma(vb1,bt1,fma(vb2,bt2,vb3*bt3))
@@ -88,12 +149,12 @@ end
     trx=ohx+CC._mic_inv(px0-rx_j,Lx,iLx)
     try_=ohy+CC._mic_inv(py0-ry_j,Ly,iLy)
     trz=ohz+CC._mic_inv(pz0-rz_j,Lz,iLz)
-    return v2x,v2y,v2z,trx,try_,trz
+    return trx,try_,trz
 end
 
 @inline function _cc_warp_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,posq_cfg,
                                       Lx::Float32,Ly::Float32,Lz::Float32,iLx::Float32,iLy::Float32,iLz::Float32,
-                                      tb2::Float32,tp2::Float32,j::Int32,
+                                      tb2::Float32,tp2::Float32,j::Int32,s0_j,
                                       ocx::Float32,ocy::Float32,ocz::Float32,
                                       xnx::Float32,xny::Float32,xnz::Float32,
                                       trx::Float32,try_::Float32,trz::Float32,
@@ -107,7 +168,7 @@ end
     @inbounds begin
         rx[j]=p1; ry[j]=p2; rz[j]=p3
         vx[j]=fma(dx,inv_dt,v2x); vy[j]=fma(dy,inv_dt,v2y); vz[j]=fma(dz,inv_dt,v2z)
-        _rw_pack_posq!(posq_cfg,j,p1,p2,p3,Lx,Ly,Lz,iLx,iLy,iLz,Val(PACK_POSQ),Val(CHARGED))
+        _rw_pack_posq_s0!(posq_cfg,j,s0_j,p1,p2,p3,Lx,Ly,Lz,iLx,iLy,iLz,Val(PACK_POSQ),Val(CHARGED))
         if UNWRAP
             unwrap[1][j]+=dx; unwrap[2][j]+=dy; unwrap[3][j]+=dz
         end
@@ -124,11 +185,11 @@ end
     return rb,rp,bad
 end
 
-function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,free_imass,im_arr,scalar_im::Float32,
-                                           r,v,f,unwrap,geom,ctrl,lcfg_cc,flags,ref0,pref0,posq_cfg,
-                                           tb2::Float32,tp2::Float32,counts_w::NTuple{9,Int32},
-                                           ::Val{PER_MASS},::Val{UNWRAP},::Val{FIXED},::Val{TRACK},
-                                           ::Val{PACK_POSQ},::Val{CHARGED}) where {PER_MASS,UNWRAP,FIXED,TRACK,PACK_POSQ,CHARGED}
+@inline function _cc_baoab_warp_body!(state,topo,dsqs,invm,status,free_ids,free_imass,im_arr,scalar_im::Float32,
+                                      r,v,f,unwrap,geom,ctrl,lcfg_cc,flags,ref0,pref0,posq_cfg,
+                                      tb2::Float32,tp2::Float32,counts_w::NTuple{9,Int32},
+                                      ::Val{DO_B2},::Val{PER_MASS},::Val{UNWRAP},::Val{FIXED},::Val{TRACK},
+                                      ::Val{PACK_POSQ},::Val{CHARGED}) where {DO_B2,PER_MASS,UNWRAP,FIXED,TRACK,PACK_POSQ,CHARGED}
     c_idx=CUDA.Const(topo[1]); h1=CUDA.Const(topo[2]); h2=CUDA.Const(topo[3]); h3=CUDA.Const(topo[4])
     d1_sq=CUDA.Const(dsqs[1]); d2_sq=CUDA.Const(dsqs[2]); d3_sq=CUDA.Const(dsqs[3])
     inv_mc=CUDA.Const(invm[1]); inv_mh1=CUDA.Const(invm[2]); inv_mh2=CUDA.Const(invm[3]); inv_mh3=CUDA.Const(invm[4])
@@ -161,7 +222,7 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
             idx=warp_global*Int32(16)+g
             valid=idx<n1
             i=valid ? (s1+idx) : Int32(1)
-            j=Int32(1); w_my=1.0f0; dsq_my=0.01f0; im_my=scalar_im
+            j=Int32(1); s0_j=_rw_init_slot(f_ro); w_my=1.0f0; dsq_my=0.01f0; im_my=scalar_im
             rx_j=0.0f0; ry_j=0.0f0; rz_j=0.0f0
             vx_j=0.0f0; vy_j=0.0f0; vz_j=0.0f0
             fx_j=0.0f0; fy_j=0.0f0; fz_j=0.0f0
@@ -172,7 +233,7 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
                 im_my=PER_MASS ? im_c[j] : scalar_im
                 rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
                 vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
-                fx_j,fy_j,fz_j=_rw_load_force!(Float32,f_ro,j,Val(false))
+                fx_j,fy_j,fz_j,s0_j=_rw_load_force_slot!(Float32,f_ro,j,Val(false))
             end
             ocx=CUDA.shfl_sync(0xffffffff,rx_j,L0); ocy=CUDA.shfl_sync(0xffffffff,ry_j,L0); ocz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
             wc=CUDA.shfl_sync(0xffffffff,w_my,L0)
@@ -180,25 +241,29 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
             ohy=sub==Int32(0) ? 0.0f0 : CC._mic_inv(ry_j-ocy,Ly,iLy)
             ohz=sub==Int32(0) ? 0.0f0 : CC._mic_inv(rz_j-ocz,Lz,iLz)
             bx=-ohx; by=-ohy; bz=-ohz
-            ci=hT*im_my
-            ux0=fma(ci,fx_j,vx_j); uy0=fma(ci,fy_j,vy_j); uz0=fma(ci,fz_j,vz_j)
-            du_b2=TRACK ? fma(ux0,fx_j,fma(uy0,fy_j,uz0*fz_j)) : 0.0f0
-            # RATTLE k=1
-            ucx=CUDA.shfl_sync(0xffffffff,ux0,L0); ucy=CUDA.shfl_sync(0xffffffff,uy0,L0); ucz=CUDA.shfl_sync(0xffffffff,uz0,L0)
             b2_my=fma(bx,bx,fma(by,by,bz*bz))
             denom=(wc+w_my)*b2_my
             ok1=isfinite(denom) & (denom>0.0f0)
-            rhs1=-fma(bx,ucx-ux0,fma(by,ucy-uy0,bz*(ucz-uz0)))
-            mu1=ok1 ? (rhs1/denom) : 0.0f0
-            ok_r=CUDA.shfl_sync(0xffffffff,Int32(ok1 & isfinite(mu1)),L1)!=Int32(0)
             b1x=CUDA.shfl_sync(0xffffffff,bx,L1); b1y=CUDA.shfl_sync(0xffffffff,by,L1); b1z=CUDA.shfl_sync(0xffffffff,bz,L1)
-            mu1_c=CUDA.shfl_sync(0xffffffff,mu1,L1)
-            ux=sub==Int32(0) ? fma(wc*mu1_c,b1x,ux0) : fma(-(w_my*mu1),bx,ux0)
-            uy=sub==Int32(0) ? fma(wc*mu1_c,b1y,uy0) : fma(-(w_my*mu1),by,uy0)
-            uz=sub==Int32(0) ? fma(wc*mu1_c,b1z,uz0) : fma(-(w_my*mu1),bz,uz0)
-            # BAOAB B1+O+A1+A2
-            v2x,v2y,v2z,trx,try_,trz=_cc_warp_baoab_atom(rx_j,ry_j,rz_j,ohx,ohy,ohz,ux,uy,uz,fx_j,fy_j,fz_j,
-                du_b2,ci,hT,inv_dt,Lx,Ly,Lz,iLx,iLy,iLz,gamma_c,noise_c,cT_c,rrT_c,dq,dU,tags,seed,step,j,valid,ok_r,unwrap,Val(UNWRAP),Val(TRACK))
+            ci=hT*im_my
+            if DO_B2
+                ux0=fma(ci,fx_j,vx_j); uy0=fma(ci,fy_j,vy_j); uz0=fma(ci,fz_j,vz_j)
+                du_b2=TRACK ? fma(ux0,fx_j,fma(uy0,fy_j,uz0*fz_j)) : 0.0f0
+                ux,uy,uz,ok_r0=_cc_warp_rattle1(ux0,uy0,uz0,bx,by,bz,b1x,b1y,b1z,wc,w_my,denom,ok1,sub,L0,L1)
+            else
+                ux=vx_j; uy=vy_j; uz=vz_j; du_b2=0.0f0; ok_r0=true
+            end
+            # B1 + RATTLE(r_n)
+            v1x0=fma(ci,fx_j,ux); v1y0=fma(ci,fy_j,uy); v1z0=fma(ci,fz_j,uz)
+            v1x,v1y,v1z,ok_r1=_cc_warp_rattle1(v1x0,v1y0,v1z0,bx,by,bz,b1x,b1y,b1z,wc,w_my,denom,ok1,sub,L0,L1)
+            # O + RATTLE(r_n)
+            v2x0,v2y0,v2z0,bt1,bt2,bt3=_cc_warp_o_raw(v1x,v1y,v1z,noise_c,cT_c,rrT_c,tags,seed,step,j,valid)
+            v2x,v2y,v2z,ok_r2=_cc_warp_rattle1(v2x0,v2y0,v2z0,bx,by,bz,b1x,b1y,b1z,wc,w_my,denom,ok1,sub,L0,L1)
+            ok_r=ok_r0 & ok_r1 & ok_r2
+            # dU/dq + A1 + A2
+            trx,try_,trz=_cc_warp_thermo_drift!(rx_j,ry_j,rz_j,ohx,ohy,ohz,v1x,v1y,v1z,v2x,v2y,v2z,
+                fx_j,fy_j,fz_j,bt1,bt2,bt3,du_b2,hT,inv_dt,Lx,Ly,Lz,iLx,iLy,iLz,gamma_c,dq,dU,
+                j,valid,ok_r,unwrap,Val(DO_B2),Val(UNWRAP),Val(TRACK))
             # Exact analytical SHAKE k=1 (0 iterations)
             tcx=CUDA.shfl_sync(0xffffffff,trx,L0); tcy=CUDA.shfl_sync(0xffffffff,try_,L0); tcz=CUDA.shfl_sync(0xffffffff,trz,L0)
             d0x=tcx-trx; d0y=tcy-try_; d0z=tcz-trz
@@ -220,7 +285,7 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
                 end
                 if ok
                     rb,rp,bad=_cc_warp_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,posq_cfg,
-                        Lx,Ly,Lz,iLx,iLy,iLz,tb2,tp2,j,ocx,ocy,ocz,xnx,xny,xnz,trx,try_,trz,v2x,v2y,v2z,inv_dt,
+                        Lx,Ly,Lz,iLx,iLy,iLz,tb2,tp2,j,s0_j,ocx,ocy,ocz,xnx,xny,xnz,trx,try_,trz,v2x,v2y,v2z,inv_dt,
                         rb,rp,bad,Val(UNWRAP),Val(FIXED),Val(PACK_POSQ),Val(CHARGED))
                 end
             end
@@ -236,7 +301,7 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
             idx=(warp_global-w1)*Int32(10)+g
             valid=active & (idx<n2)
             i=valid ? (s2+idx) : Int32(1)
-            j=Int32(1); w_my=1.0f0; dsq_my=0.01f0; im_my=scalar_im
+            j=Int32(1); s0_j=_rw_init_slot(f_ro); w_my=1.0f0; dsq_my=0.01f0; im_my=scalar_im
             rx_j=0.0f0; ry_j=0.0f0; rz_j=0.0f0
             vx_j=0.0f0; vy_j=0.0f0; vz_j=0.0f0
             fx_j=0.0f0; fy_j=0.0f0; fz_j=0.0f0
@@ -247,7 +312,7 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
                 im_my=PER_MASS ? im_c[j] : scalar_im
                 rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
                 vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
-                fx_j,fy_j,fz_j=_rw_load_force!(Float32,f_ro,j,Val(false))
+                fx_j,fy_j,fz_j,s0_j=_rw_load_force_slot!(Float32,f_ro,j,Val(false))
             end
             ocx=CUDA.shfl_sync(0xffffffff,rx_j,L0); ocy=CUDA.shfl_sync(0xffffffff,ry_j,L0); ocz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
             wc=CUDA.shfl_sync(0xffffffff,w_my,L0)
@@ -255,28 +320,32 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
             ohy=sub==Int32(0) ? 0.0f0 : CC._mic_inv(ry_j-ocy,Ly,iLy)
             ohz=sub==Int32(0) ? 0.0f0 : CC._mic_inv(rz_j-ocz,Lz,iLz)
             bx=-ohx; by=-ohy; bz=-ohz
-            ci=hT*im_my
-            ux0=fma(ci,fx_j,vx_j); uy0=fma(ci,fy_j,vy_j); uz0=fma(ci,fz_j,vz_j)
-            du_b2=TRACK ? fma(ux0,fx_j,fma(uy0,fy_j,uz0*fz_j)) : 0.0f0
-            # RATTLE k=2
-            ucx=CUDA.shfl_sync(0xffffffff,ux0,L0); ucy=CUDA.shfl_sync(0xffffffff,uy0,L0); ucz=CUDA.shfl_sync(0xffffffff,uz0,L0)
-            rhs_r=-fma(bx,ucx-ux0,fma(by,ucy-uy0,bz*(ucz-uz0)))
             b2_my=fma(bx,bx,fma(by,by,bz*bz))
             b1x=CUDA.shfl_sync(0xffffffff,bx,L1); b1y=CUDA.shfl_sync(0xffffffff,by,L1); b1z=CUDA.shfl_sync(0xffffffff,bz,L1)
             b2x=CUDA.shfl_sync(0xffffffff,bx,L2); b2y=CUDA.shfl_sync(0xffffffff,by,L2); b2z=CUDA.shfl_sync(0xffffffff,bz,L2)
             a11=(wc+CUDA.shfl_sync(0xffffffff,w_my,L1))*CUDA.shfl_sync(0xffffffff,b2_my,L1)
             a22=(wc+CUDA.shfl_sync(0xffffffff,w_my,L2))*CUDA.shfl_sync(0xffffffff,b2_my,L2)
             a12=wc*fma(b1x,b2x,fma(b1y,b2y,b1z*b2z))
-            r1=CUDA.shfl_sync(0xffffffff,rhs_r,L1); r2=CUDA.shfl_sync(0xffffffff,rhs_r,L2)
-            mu1,mu2,ok_r=CC._solve2(a11,a12,a12,a22,r1,r2)
-            mu_my=sub==Int32(1) ? mu1 : mu2
-            ux=sub==Int32(0) ? fma(wc,fma(mu2,b2x,mu1*b1x),ux0) : fma(-(w_my*mu_my),bx,ux0)
-            uy=sub==Int32(0) ? fma(wc,fma(mu2,b2y,mu1*b1y),uy0) : fma(-(w_my*mu_my),by,uy0)
-            uz=sub==Int32(0) ? fma(wc,fma(mu2,b2z,mu1*b1z),uz0) : fma(-(w_my*mu_my),bz,uz0)
-            # BAOAB B1+O+A1+A2
-            v2x,v2y,v2z,trx,try_,trz=_cc_warp_baoab_atom(rx_j,ry_j,rz_j,ohx,ohy,ohz,ux,uy,uz,fx_j,fy_j,fz_j,
-                du_b2,ci,hT,inv_dt,Lx,Ly,Lz,iLx,iLy,iLz,gamma_c,noise_c,cT_c,rrT_c,dq,dU,tags,seed,step,j,valid,ok_r,unwrap,Val(UNWRAP),Val(TRACK))
-            # Coupled 2x2 Newton-SHAKE (warp-converged loop)
+            ci=hT*im_my
+            if DO_B2
+                ux0=fma(ci,fx_j,vx_j); uy0=fma(ci,fy_j,vy_j); uz0=fma(ci,fz_j,vz_j)
+                du_b2=TRACK ? fma(ux0,fx_j,fma(uy0,fy_j,uz0*fz_j)) : 0.0f0
+                ux,uy,uz,ok_r0=_cc_warp_rattle2(ux0,uy0,uz0,bx,by,bz,b1x,b1y,b1z,b2x,b2y,b2z,wc,w_my,a11,a12,a22,sub,L0,L1,L2)
+            else
+                ux=vx_j; uy=vy_j; uz=vz_j; du_b2=0.0f0; ok_r0=true
+            end
+            # B1 + RATTLE(r_n)
+            v1x0=fma(ci,fx_j,ux); v1y0=fma(ci,fy_j,uy); v1z0=fma(ci,fz_j,uz)
+            v1x,v1y,v1z,ok_r1=_cc_warp_rattle2(v1x0,v1y0,v1z0,bx,by,bz,b1x,b1y,b1z,b2x,b2y,b2z,wc,w_my,a11,a12,a22,sub,L0,L1,L2)
+            # O + RATTLE(r_n)
+            v2x0,v2y0,v2z0,bt1,bt2,bt3=_cc_warp_o_raw(v1x,v1y,v1z,noise_c,cT_c,rrT_c,tags,seed,step,j,valid)
+            v2x,v2y,v2z,ok_r2=_cc_warp_rattle2(v2x0,v2y0,v2z0,bx,by,bz,b1x,b1y,b1z,b2x,b2y,b2z,wc,w_my,a11,a12,a22,sub,L0,L1,L2)
+            ok_r=ok_r0 & ok_r1 & ok_r2
+            # dU/dq + A1 + A2
+            trx,try_,trz=_cc_warp_thermo_drift!(rx_j,ry_j,rz_j,ohx,ohy,ohz,v1x,v1y,v1z,v2x,v2y,v2z,
+                fx_j,fy_j,fz_j,bt1,bt2,bt3,du_b2,hT,inv_dt,Lx,Ly,Lz,iLx,iLy,iLz,gamma_c,dq,dU,
+                j,valid,ok_r,unwrap,Val(DO_B2),Val(UNWRAP),Val(TRACK))
+            # Coupled 2x2 Newton-SHAKE
             xnx=trx; xny=try_; xnz=trz
             done=!(valid & ok_r)
             ok_s=false
@@ -288,10 +357,10 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
                 dm_x=xcx-xnx; dm_y=xcy-xny; dm_z=xcz-xnz
                 r2_m=fma(dm_x,dm_x,fma(dm_y,dm_y,dm_z*dm_z))
                 e_m=abs(r2_m-dsq_my)
-                fin_all=(CUDA.shfl_sync(0xffffffff,Int32(isfinite(e_m)),L1) &
-                         CUDA.shfl_sync(0xffffffff,Int32(isfinite(e_m)),L2))!=Int32(0)
-                conv_all=(CUDA.shfl_sync(0xffffffff,Int32(e_m<=tol_d),L1) &
-                          CUDA.shfl_sync(0xffffffff,Int32(e_m<=tol_d),L2))!=Int32(0)
+                st_m=(Int32(isfinite(e_m))<<Int32(1)) | Int32(e_m<=tol_d)
+                st_all=CUDA.shfl_sync(0xffffffff,st_m,L1) & CUDA.shfl_sync(0xffffffff,st_m,L2)
+                fin_all=(st_all & Int32(2))!=Int32(0)
+                conv_all=(st_all & Int32(1))!=Int32(0)
                 if !done
                     if !fin_all
                         done=true; ok_s=false
@@ -303,8 +372,6 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
                 end
                 CUDA.vote_any_sync(0xffffffff,!done) || break
                 rhs_m=0.5f0*(dsq_my-r2_m)
-                b1x=CUDA.shfl_sync(0xffffffff,bx,L1); b1y=CUDA.shfl_sync(0xffffffff,by,L1); b1z=CUDA.shfl_sync(0xffffffff,bz,L1)
-                b2x=CUDA.shfl_sync(0xffffffff,bx,L2); b2y=CUDA.shfl_sync(0xffffffff,by,L2); b2z=CUDA.shfl_sync(0xffffffff,bz,L2)
                 rc1=(sub==Int32(1) ? (wc+w_my) : wc)*fma(dm_x,b1x,fma(dm_y,b1y,dm_z*b1z))
                 rc2=(sub==Int32(2) ? (wc+w_my) : wc)*fma(dm_x,b2x,fma(dm_y,b2y,dm_z*b2z))
                 m11=CUDA.shfl_sync(0xffffffff,rc1,L1); m12=CUDA.shfl_sync(0xffffffff,rc2,L1)
@@ -333,7 +400,7 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
                 end
                 if ok
                     rb,rp,bad=_cc_warp_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,posq_cfg,
-                        Lx,Ly,Lz,iLx,iLy,iLz,tb2,tp2,j,ocx,ocy,ocz,xnx,xny,xnz,trx,try_,trz,v2x,v2y,v2z,inv_dt,
+                        Lx,Ly,Lz,iLx,iLy,iLz,tb2,tp2,j,s0_j,ocx,ocy,ocz,xnx,xny,xnz,trx,try_,trz,v2x,v2y,v2z,inv_dt,
                         rb,rp,bad,Val(UNWRAP),Val(FIXED),Val(PACK_POSQ),Val(CHARGED))
                 end
             end
@@ -348,7 +415,7 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
             idx=(warp_global-w1-w2)*Int32(8)+g
             valid=idx<n3
             i=valid ? (s3+idx) : Int32(1)
-            j=Int32(1); w_my=1.0f0; dsq_my=0.01f0; im_my=scalar_im
+            j=Int32(1); s0_j=_rw_init_slot(f_ro); w_my=1.0f0; dsq_my=0.01f0; im_my=scalar_im
             rx_j=0.0f0; ry_j=0.0f0; rz_j=0.0f0
             vx_j=0.0f0; vy_j=0.0f0; vz_j=0.0f0
             fx_j=0.0f0; fy_j=0.0f0; fz_j=0.0f0
@@ -359,7 +426,7 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
                 im_my=PER_MASS ? im_c[j] : scalar_im
                 rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
                 vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
-                fx_j,fy_j,fz_j=_rw_load_force!(Float32,f_ro,j,Val(false))
+                fx_j,fy_j,fz_j,s0_j=_rw_load_force_slot!(Float32,f_ro,j,Val(false))
             end
             ocx=CUDA.shfl_sync(0xffffffff,rx_j,L0); ocy=CUDA.shfl_sync(0xffffffff,ry_j,L0); ocz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
             wc=CUDA.shfl_sync(0xffffffff,w_my,L0)
@@ -367,29 +434,32 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
             ohy=sub==Int32(0) ? 0.0f0 : CC._mic_inv(ry_j-ocy,Ly,iLy)
             ohz=sub==Int32(0) ? 0.0f0 : CC._mic_inv(rz_j-ocz,Lz,iLz)
             bx=-ohx; by=-ohy; bz=-ohz
-            ci=hT*im_my
-            ux0=fma(ci,fx_j,vx_j); uy0=fma(ci,fy_j,vy_j); uz0=fma(ci,fz_j,vz_j)
-            du_b2=TRACK ? fma(ux0,fx_j,fma(uy0,fy_j,uz0*fz_j)) : 0.0f0
-            # RATTLE k=3
-            ucx=CUDA.shfl_sync(0xffffffff,ux0,L0); ucy=CUDA.shfl_sync(0xffffffff,uy0,L0); ucz=CUDA.shfl_sync(0xffffffff,uz0,L0)
-            rhs_r=-fma(bx,ucx-ux0,fma(by,ucy-uy0,bz*(ucz-uz0)))
             b1x=CUDA.shfl_sync(0xffffffff,bx,L1); b1y=CUDA.shfl_sync(0xffffffff,by,L1); b1z=CUDA.shfl_sync(0xffffffff,bz,L1)
             b2x=CUDA.shfl_sync(0xffffffff,bx,L2); b2y=CUDA.shfl_sync(0xffffffff,by,L2); b2z=CUDA.shfl_sync(0xffffffff,bz,L2)
             b3x=CUDA.shfl_sync(0xffffffff,bx,L3); b3y=CUDA.shfl_sync(0xffffffff,by,L3); b3z=CUDA.shfl_sync(0xffffffff,bz,L3)
             mr1=(sub==Int32(1) ? (wc+w_my) : wc)*fma(bx,b1x,fma(by,b1y,bz*b1z))
             mr2=(sub==Int32(2) ? (wc+w_my) : wc)*fma(bx,b2x,fma(by,b2y,bz*b2z))
             mr3=(sub==Int32(3) ? (wc+w_my) : wc)*fma(bx,b3x,fma(by,b3y,bz*b3z))
-            mu_my,ok_r=_cc_warp_solve3(mr1,mr2,mr3,rhs_r,L1,L2,L3,sub)
-            mu1_c=CUDA.shfl_sync(0xffffffff,mu_my,L1)
-            mu2_c=CUDA.shfl_sync(0xffffffff,mu_my,L2)
-            mu3_c=CUDA.shfl_sync(0xffffffff,mu_my,L3)
-            ux=sub==Int32(0) ? fma(wc,fma(mu3_c,b3x,fma(mu2_c,b2x,mu1_c*b1x)),ux0) : fma(-(w_my*mu_my),bx,ux0)
-            uy=sub==Int32(0) ? fma(wc,fma(mu3_c,b3y,fma(mu2_c,b2y,mu1_c*b1y)),uy0) : fma(-(w_my*mu_my),by,uy0)
-            uz=sub==Int32(0) ? fma(wc,fma(mu3_c,b3z,fma(mu2_c,b2z,mu1_c*b1z)),uz0) : fma(-(w_my*mu_my),bz,uz0)
-            # BAOAB B1+O+A1+A2
-            v2x,v2y,v2z,trx,try_,trz=_cc_warp_baoab_atom(rx_j,ry_j,rz_j,ohx,ohy,ohz,ux,uy,uz,fx_j,fy_j,fz_j,
-                du_b2,ci,hT,inv_dt,Lx,Ly,Lz,iLx,iLy,iLz,gamma_c,noise_c,cT_c,rrT_c,dq,dU,tags,seed,step,j,valid,ok_r,unwrap,Val(UNWRAP),Val(TRACK))
-            # Coupled 3x3 Newton-SHAKE (warp-converged loop)
+            ci=hT*im_my
+            if DO_B2
+                ux0=fma(ci,fx_j,vx_j); uy0=fma(ci,fy_j,vy_j); uz0=fma(ci,fz_j,vz_j)
+                du_b2=TRACK ? fma(ux0,fx_j,fma(uy0,fy_j,uz0*fz_j)) : 0.0f0
+                ux,uy,uz,ok_r0=_cc_warp_rattle3(ux0,uy0,uz0,bx,by,bz,b1x,b1y,b1z,b2x,b2y,b2z,b3x,b3y,b3z,wc,w_my,mr1,mr2,mr3,sub,L0,L1,L2,L3)
+            else
+                ux=vx_j; uy=vy_j; uz=vz_j; du_b2=0.0f0; ok_r0=true
+            end
+            # B1 + RATTLE(r_n)
+            v1x0=fma(ci,fx_j,ux); v1y0=fma(ci,fy_j,uy); v1z0=fma(ci,fz_j,uz)
+            v1x,v1y,v1z,ok_r1=_cc_warp_rattle3(v1x0,v1y0,v1z0,bx,by,bz,b1x,b1y,b1z,b2x,b2y,b2z,b3x,b3y,b3z,wc,w_my,mr1,mr2,mr3,sub,L0,L1,L2,L3)
+            # O + RATTLE(r_n)
+            v2x0,v2y0,v2z0,bt1,bt2,bt3=_cc_warp_o_raw(v1x,v1y,v1z,noise_c,cT_c,rrT_c,tags,seed,step,j,valid)
+            v2x,v2y,v2z,ok_r2=_cc_warp_rattle3(v2x0,v2y0,v2z0,bx,by,bz,b1x,b1y,b1z,b2x,b2y,b2z,b3x,b3y,b3z,wc,w_my,mr1,mr2,mr3,sub,L0,L1,L2,L3)
+            ok_r=ok_r0 & ok_r1 & ok_r2
+            # dU/dq + A1 + A2
+            trx,try_,trz=_cc_warp_thermo_drift!(rx_j,ry_j,rz_j,ohx,ohy,ohz,v1x,v1y,v1z,v2x,v2y,v2z,
+                fx_j,fy_j,fz_j,bt1,bt2,bt3,du_b2,hT,inv_dt,Lx,Ly,Lz,iLx,iLy,iLz,gamma_c,dq,dU,
+                j,valid,ok_r,unwrap,Val(DO_B2),Val(UNWRAP),Val(TRACK))
+            # Coupled 3x3 Newton-SHAKE
             xnx=trx; xny=try_; xnz=trz
             done=!(valid & ok_r)
             ok_s=false
@@ -401,12 +471,10 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
                 dm_x=xcx-xnx; dm_y=xcy-xny; dm_z=xcz-xnz
                 r2_m=fma(dm_x,dm_x,fma(dm_y,dm_y,dm_z*dm_z))
                 e_m=abs(r2_m-dsq_my)
-                fin_all=(CUDA.shfl_sync(0xffffffff,Int32(isfinite(e_m)),L1) &
-                         CUDA.shfl_sync(0xffffffff,Int32(isfinite(e_m)),L2) &
-                         CUDA.shfl_sync(0xffffffff,Int32(isfinite(e_m)),L3))!=Int32(0)
-                conv_all=(CUDA.shfl_sync(0xffffffff,Int32(e_m<=tol_d),L1) &
-                          CUDA.shfl_sync(0xffffffff,Int32(e_m<=tol_d),L2) &
-                          CUDA.shfl_sync(0xffffffff,Int32(e_m<=tol_d),L3))!=Int32(0)
+                st_m=(Int32(isfinite(e_m))<<Int32(1)) | Int32(e_m<=tol_d)
+                st_all=CUDA.shfl_sync(0xffffffff,st_m,L1) & CUDA.shfl_sync(0xffffffff,st_m,L2) & CUDA.shfl_sync(0xffffffff,st_m,L3)
+                fin_all=(st_all & Int32(2))!=Int32(0)
+                conv_all=(st_all & Int32(1))!=Int32(0)
                 if !done
                     if !fin_all
                         done=true; ok_s=false
@@ -418,9 +486,6 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
                 end
                 CUDA.vote_any_sync(0xffffffff,!done) || break
                 rhs_m=0.5f0*(dsq_my-r2_m)
-                b1x=CUDA.shfl_sync(0xffffffff,bx,L1); b1y=CUDA.shfl_sync(0xffffffff,by,L1); b1z=CUDA.shfl_sync(0xffffffff,bz,L1)
-                b2x=CUDA.shfl_sync(0xffffffff,bx,L2); b2y=CUDA.shfl_sync(0xffffffff,by,L2); b2z=CUDA.shfl_sync(0xffffffff,bz,L2)
-                b3x=CUDA.shfl_sync(0xffffffff,bx,L3); b3y=CUDA.shfl_sync(0xffffffff,by,L3); b3z=CUDA.shfl_sync(0xffffffff,bz,L3)
                 ms1=(sub==Int32(1) ? (wc+w_my) : wc)*fma(dm_x,b1x,fma(dm_y,b1y,dm_z*b1z))
                 ms2=(sub==Int32(2) ? (wc+w_my) : wc)*fma(dm_x,b2x,fma(dm_y,b2y,dm_z*b2z))
                 ms3=(sub==Int32(3) ? (wc+w_my) : wc)*fma(dm_x,b3x,fma(dm_y,b3y,dm_z*b3z))
@@ -449,7 +514,7 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
                 end
                 if ok
                     rb,rp,bad=_cc_warp_store_atom!(rx,ry,rz,vx,vy,vz,unwrap,ref0,pref0,posq_cfg,
-                        Lx,Ly,Lz,iLx,iLy,iLz,tb2,tp2,j,ocx,ocy,ocz,xnx,xny,xnz,trx,try_,trz,v2x,v2y,v2z,inv_dt,
+                        Lx,Ly,Lz,iLx,iLy,iLz,tb2,tp2,j,s0_j,ocx,ocy,ocz,xnx,xny,xnz,trx,try_,trz,v2x,v2y,v2z,inv_dt,
                         rb,rp,bad,Val(UNWRAP),Val(FIXED),Val(PACK_POSQ),Val(CHARGED))
                 end
             end
@@ -463,9 +528,13 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
                 imj=free_im_c[idx]
                 ci=hT*imj
                 rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
-                fx_j,fy_j,fz_j=_rw_load_force!(Float32,f_ro,j,Val(false))
-                ux=fma(ci,fx_j,vx[j]); uy=fma(ci,fy_j,vy[j]); uz=fma(ci,fz_j,vz[j])
-                du_b2=TRACK ? fma(ux,fx_j,fma(uy,fy_j,uz*fz_j)) : 0.0f0
+                fx_j,fy_j,fz_j,s0_j=_rw_load_force_slot!(Float32,f_ro,j,Val(false))
+                if DO_B2
+                    ux=fma(ci,fx_j,vx[j]); uy=fma(ci,fy_j,vy[j]); uz=fma(ci,fz_j,vz[j])
+                    du_b2=TRACK ? fma(ux,fx_j,fma(uy,fy_j,uz*fz_j)) : 0.0f0
+                else
+                    ux=vx[j]; uy=vy[j]; uz=vz[j]; du_b2=0.0f0
+                end
                 v1x=fma(ci,fx_j,ux); v1y=fma(ci,fy_j,uy); v1z=fma(ci,fz_j,uz)
                 du_b1=TRACK ? fma(v1x,fx_j,fma(v1y,fy_j,v1z*fz_j)) : 0.0f0
                 xi=philox_normals(Float32,Val(3),seed,step,_noise_id(tags,j),UInt32(0))
@@ -473,7 +542,7 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
                 bt1=s_j*xi[1]; bt2=s_j*xi[2]; bt3=s_j*xi[3]
                 v2x=fma(c_j,v1x,rr_j*bt1); v2y=fma(c_j,v1y,rr_j*bt2); v2z=fma(c_j,v1z,rr_j*bt3)
                 if TRACK
-                    dU[j]=(dU[j]+du_b2)+du_b1
+                    dU[j]=DO_B2 ? ((dU[j]+du_b2)+du_b1) : (dU[j]+du_b1)
                     vb1=0.5f0*(v1x+v2x); vb2=0.5f0*(v1y+v2y); vb3=0.5f0*(v1z+v2z)
                     vb2n=fma(vb1,vb1,fma(vb2,vb2,vb3*vb3))
                     vbb=fma(vb1,bt1,fma(vb2,bt2,vb3*bt3))
@@ -487,7 +556,7 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
                 p3=_rw_wrap_box(tz_abs,Lz,iLz)
                 rx[j]=p1; ry[j]=p2; rz[j]=p3
                 vx[j]=v2x; vy[j]=v2y; vz[j]=v2z
-                _rw_pack_posq!(posq_cfg,j,p1,p2,p3,Lx,Ly,Lz,iLx,iLy,iLz,Val(PACK_POSQ),Val(CHARGED))
+                _rw_pack_posq_s0!(posq_cfg,j,s0_j,p1,p2,p3,Lx,Ly,Lz,iLx,iLy,iLz,Val(PACK_POSQ),Val(CHARGED))
                 if UNWRAP
                     unwrap[1][j]+=tx_abs-rx_j; unwrap[2][j]+=ty_abs-ry_j; unwrap[3][j]+=tz_abs-rz_j
                 end
@@ -520,4 +589,24 @@ function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,
         end
     end
     return nothing
+end
+
+function _cc_baoab_fused_step_warp_kernel!(state,topo,dsqs,invm,status,free_ids,free_imass,im_arr,scalar_im::Float32,
+                                           r,v,f,unwrap,geom,ctrl,lcfg_cc,flags,ref0,pref0,posq_cfg,
+                                           tb2::Float32,tp2::Float32,counts_w::NTuple{9,Int32},
+                                           ::Val{PER_MASS},::Val{UNWRAP},::Val{FIXED},::Val{TRACK},
+                                           ::Val{PACK_POSQ},::Val{CHARGED}) where {PER_MASS,UNWRAP,FIXED,TRACK,PACK_POSQ,CHARGED}
+    return _cc_baoab_warp_body!(state,topo,dsqs,invm,status,free_ids,free_imass,im_arr,scalar_im,
+        r,v,f,unwrap,geom,ctrl,lcfg_cc,flags,ref0,pref0,posq_cfg,tb2,tp2,counts_w,
+        Val(true),Val(PER_MASS),Val(UNWRAP),Val(FIXED),Val(TRACK),Val(PACK_POSQ),Val(CHARGED))
+end
+
+function _cc_baoab_drift_warp_kernel!(state,topo,dsqs,invm,status,free_ids,free_imass,im_arr,scalar_im::Float32,
+                                      r,v,f,unwrap,geom,ctrl,lcfg_cc,flags,ref0,pref0,posq_cfg,
+                                      tb2::Float32,tp2::Float32,counts_w::NTuple{9,Int32},
+                                      ::Val{PER_MASS},::Val{UNWRAP},::Val{FIXED},::Val{TRACK},
+                                      ::Val{PACK_POSQ},::Val{CHARGED}) where {PER_MASS,UNWRAP,FIXED,TRACK,PACK_POSQ,CHARGED}
+    return _cc_baoab_warp_body!(state,topo,dsqs,invm,status,free_ids,free_imass,im_arr,scalar_im,
+        r,v,f,unwrap,geom,ctrl,lcfg_cc,flags,ref0,pref0,posq_cfg,tb2,tp2,counts_w,
+        Val(false),Val(PER_MASS),Val(UNWRAP),Val(FIXED),Val(TRACK),Val(PACK_POSQ),Val(CHARGED))
 end

@@ -144,9 +144,10 @@ function _validate_barostat_dynamics(sim, b::Barostat)
         _barostat_covers_all(sim, methods) ||
             throw(ArgumentError("$(name) requires the Langevin method(s) to cover all particles (partial-system pressure control is not supported)."))
         for m in methods
-            (m.kT isa Real && m.gamma isa Real) ||
-                throw(ArgumentError("$(name) requires scalar Langevin friction and bath temperature."))
-            gamma_ok = scheme isa VelocityVerlet ? (m.gamma >= 0) : (m.gamma > 0)
+            fval = m.friction_rate !== nothing ? m.friction_rate : m.gamma
+            (m.kT isa Real && fval isa Real) ||
+                throw(ArgumentError("$(name) requires scalar Langevin friction/friction_rate and bath temperature."))
+            gamma_ok = scheme isa VelocityVerlet ? (fval >= 0) : (fval > 0)
             gamma_ok || throw(ArgumentError("$(name) requires a valid positive Langevin friction."))
             isapprox(Float64(m.kT), Float64(b.kT); rtol=kT_rtol) ||
                 throw(ArgumentError("$(name) kT=$(b.kT) must equal the Langevin bath kT=$(m.kT)."))

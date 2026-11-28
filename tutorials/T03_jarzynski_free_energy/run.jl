@@ -11,8 +11,8 @@
 # - Massive GPU parallelization: M independent non-interacting trajectories run
 #   simultaneously in a single ParticleDynamics Simulation
 # - BAOAB Langevin dynamics (Float64) with on-the-fly work (W) and bath heat (dq)
-#   tracking for exact 1st-law verification, Jarzynski equality (1997), and
-#   Hummer–Szabo (2001) equilibrium PMF reconstruction.
+#   tracking for discrete-time shadow-work auditing (Sivak, Chodera & Crooks 2013),
+#   Jarzynski equality (1997), and Hummer–Szabo (2001) equilibrium PMF reconstruction.
 #
 # Usage:
 #   TUTORIAL_FAST=1 julia --project tutorials/T03_jarzynski_free_energy/run.jl
@@ -124,7 +124,7 @@ function _moving_trap_dw_kernel!(
             energy[i] = Eb * u2m1 * u2m1 - c * u + T(0.5) * k_trap * dx_trap * dx_trap
         end
 
-        # Exact 2nd-order trapezoidal Jarzynski work increment (matches BAOAB B1/B2 symmetry):
+        # Time-centered trapezoidal Jarzynski work increment (matches BAOAB B1/B2 symmetry):
         #   dW_n = 0.5 * [dV/dlam(x_{n-1}, lam_{n-1}) + dV/dlam(x_n, lam_n)] * (lam_n - lam_{n-1})
         #        = -k_trap * (0.5*(x_{n-1} + x_n) - 0.5*(lam_{n-1} + lam_n)) * (lam_n - lam_{n-1})
         if s <= step_start
@@ -449,7 +449,8 @@ function run_pulling_speed(;
     obs_end = collect_step_observables(st, spec)
     bath_heat_per_particle = obs_end.bath_heat_total / M
 
-    # 1st Law of Stochastic Thermodynamics: dE = W + Q_sys = W - Q_bath
+    # Discrete-time stochastic 1st-law residual / O(dt^2) shadow work (Sivak, Chodera & Crooks 2013):
+    #   shadow_res = dE - (W + Q_sys)
     res_1st = dE .- (W_final .+ Q_sys)
     first_law_mean_err = abs(mean(res_1st))
     first_law_rms_err = sqrt(mean(res_1st .^ 2))
@@ -458,7 +459,7 @@ function run_pulling_speed(;
     steps_per_s = (n_pull + 1) / max(t_pull_s, 1e-9)
 
     dF_je = -log_mean_exp_neg(W_final, beta) / beta
-    @printf("  [%-8s] tau=%5.1f v=%6.4f n=%5d | <W>=%7.4f dF_JE=%8.4f | 1stLaw err=%.2e (rms=%.2e) | calls=%d | prep=%.2fs eq=%.2fs pull=%.2fs (%.0f st/s)\n",
+    @printf("  [%-8s] tau=%5.1f v=%6.4f n=%5d | <W>=%7.4f dF_JE=%8.4f | shadow |<dE-W-Q>|=%.2e (rms=%.2e) | calls=%d | prep=%.2fs eq=%.2fs pull=%.2fs (%.0f st/s)\n",
             name, tau_eff, velocity, n_pull, mean(W_final), dF_je,
             first_law_mean_err, first_law_rms_err, calls_delta, t_prep_s, t_eq_s, t_pull_s, steps_per_s)
 

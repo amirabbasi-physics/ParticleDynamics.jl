@@ -238,28 +238,24 @@ function _mc_scale_large_mol_kernel!(rx, ry, rz, lmol_atom_off, lmol_lvl_ptr, lm
     return nothing
 end
 
-const _MC_EULER_SMEM_CAP = 8192   # handles molecules up to 4,097 atoms in 16 KB Int16 SMEM
+const _MC_EULER_SMEM_CAP = 20480  # handles molecules up to 10,241 atoms in 40 KB Int16 SMEM (fits 48 KB on all GPUs)
 
-# Fast 3-axis parallel native-T Euler-tour molecular COM scaling:
-# blocks = (nlarge, 3), threads = 1024 — runs X, Y, Z concurrently on 3 SMs in native T
-# with shared uniform constants, zero-crossing PBC fast path (skips prefix sum when whole),
-# precomputed lmol_invM, root-relative COM, and full-precision delta shifts (< 2e-7 nm vs Float64).
-function _mc_scale_large_euler_fast_kernel!(rx, ry, rz, lmol_atom_off, lmol_atoms, lmol_patom,
-                                            lmol_in, lmol_out, lmol_tour_len, lmol_mass_T, lmol_invM,
-                                            buf, geom, ::Val{WRAP}) where {WRAP}
+@inline function _mc_euler_scale_body!(rx, ry, rz, tptr, tbase::Int32,
+                                       lmol_atom_off, lmol_atoms, lmol_patom,
+                                       lmol_in, lmol_out, lmol_tour_len, lmol_mass_T, lmol_invM,
+                                       buf, geom, ::Val{WRAP}) where {WRAP}
     T = eltype(rx)
     m = blockIdx().x
     ax = blockIdx().y
     tid = threadIdx().x
     lane = ((tid - Int32(1)) & Int32(31)) + Int32(1)
     warp = ((tid - Int32(1)) >> Int32(5)) + Int32(1)
-    s_tour  = CuStaticSharedArray(Int16, _MC_EULER_SMEM_CAP)
     s_warp  = CuStaticSharedArray(Int32, 32)
     s_c     = CuStaticSharedArray(T, 6)
     s_sh    = CuStaticSharedArray(T, 1)
     s_cross = CuStaticSharedArray(Int32, 1)
     @inbounds begin
-        coord = ax == Int32(1) ? rx : (ax == Int32(2) ? ry : rz)
+        cptr = ax == Int32(1) ? pointer(rx) : (ax == Int32(2) ? pointer(ry) : pointer(rz))
         if tid == Int32(1)
             L = Definitions.box_lengths(geom, Val(3))
             L_new = ax == Int32(1) ? L[1] : (ax == Int32(2) ? L[2] : L[3])
@@ -280,7 +276,7 @@ function _mc_scale_large_euler_fast_kernel!(rx, ry, rz, lmol_atom_off, lmol_atom
 
         s0 = lmol_atom_off[m]; s1 = lmol_atom_off[m + Int32(1)] - Int32(1)
         tour_len = lmol_tour_len[m]
-        r_root = coord[lmol_atoms[s0]]
+        r_root = unsafe_load(cptr, lmol_atoms[s0])
 
         any_cross = false
         if WRAP && tour_len > Int32(0)
@@ -290,9 +286,9 @@ function _mc_scale_large_euler_fast_kernel!(rx, ry, rz, lmol_atom_off, lmol_atom
                 pa = lmol_patom[k]
                 if pa > Int32(0)
                     a = lmol_atoms[k]
-                    e = unsafe_trunc(Int16, round((coord[pa] - coord[a]) * inv_old))
-                    s_tour[lmol_in[k]] = e
-                    s_tour[lmol_out[k]] = -e
+                    e = unsafe_trunc(Int16, round((unsafe_load(cptr, pa) - unsafe_load(cptr, a)) * inv_old))
+                    unsafe_store!(tptr, e, tbase + lmol_in[k])
+                    unsafe_store!(tptr, -e, tbase + lmol_out[k])
                     local_cross |= (e != Int16(0))
                 end
                 k += blockDim().x
@@ -302,14 +298,15 @@ function _mc_scale_large_euler_fast_kernel!(rx, ry, rz, lmol_atom_off, lmol_atom
             any_cross = s_cross[1] != Int32(0)
 
             if any_cross
-                chunk = cld(tour_len, blockDim().x)
+                bd = blockDim().x
+                chunk = (tour_len + bd - Int32(1)) >> unsafe_trunc(Int32, trailing_zeros(bd))
                 c0 = (tid - Int32(1)) * chunk + Int32(1)
                 c1 = min(tid * chunk, tour_len)
                 acc = Int32(0)
                 p = c0
                 while p <= c1
-                    acc += Int32(s_tour[p])
-                    s_tour[p] = Int16(acc)
+                    acc += Int32(unsafe_load(tptr, tbase + p))
+                    unsafe_store!(tptr, acc % Int16, tbase + p)
                     p += Int32(1)
                 end
                 val = acc
@@ -334,7 +331,7 @@ function _mc_scale_large_euler_fast_kernel!(rx, ry, rz, lmol_atom_off, lmol_atom
                 if pref != Int32(0)
                     p = c0
                     while p <= c1
-                        s_tour[p] = Int16(Int32(s_tour[p]) + pref)
+                        unsafe_store!(tptr, (Int32(unsafe_load(tptr, tbase + p)) + pref) % Int16, tbase + p)
                         p += Int32(1)
                     end
                 end
@@ -347,15 +344,15 @@ function _mc_scale_large_euler_fast_kernel!(rx, ry, rz, lmol_atom_off, lmol_atom
         if any_cross
             while k <= s1
                 a = lmol_atoms[k]
-                img = lmol_in[k] > Int32(0) ? Int32(s_tour[lmol_in[k]]) : Int32(0)
-                uk_rel = muladd(L_old, T(img), coord[a]) - r_root
+                img = lmol_in[k] > Int32(0) ? Int32(unsafe_load(tptr, tbase + lmol_in[k])) : Int32(0)
+                uk_rel = muladd(L_old, T(img), unsafe_load(cptr, a)) - r_root
                 c_acc = muladd(lmol_mass_T[k], uk_rel, c_acc)
                 k += blockDim().x
             end
         else
             while k <= s1
                 a = lmol_atoms[k]
-                c_acc = muladd(lmol_mass_T[k], coord[a] - r_root, c_acc)
+                c_acc = muladd(lmol_mass_T[k], unsafe_load(cptr, a) - r_root, c_acc)
                 k += blockDim().x
             end
         end
@@ -371,24 +368,83 @@ function _mc_scale_large_euler_fast_kernel!(rx, ry, rz, lmol_atom_off, lmol_atom
             if any_cross
                 while k <= s1
                     a = lmol_atoms[k]
-                    img = lmol_in[k] > Int32(0) ? Int32(s_tour[lmol_in[k]]) : Int32(0)
-                    pk = coord[a] + muladd(-T(img), dL, sh)
-                    coord[a] = _mc_wrap_T_fast(pk, L_new, inv_new)
+                    img = lmol_in[k] > Int32(0) ? Int32(unsafe_load(tptr, tbase + lmol_in[k])) : Int32(0)
+                    pk = unsafe_load(cptr, a) + muladd(-T(img), dL, sh)
+                    unsafe_store!(cptr, _mc_wrap_T_fast(pk, L_new, inv_new), a)
                     k += blockDim().x
                 end
             else
                 while k <= s1
                     a = lmol_atoms[k]
-                    coord[a] = _mc_wrap_T_fast(coord[a] + sh, L_new, inv_new)
+                    unsafe_store!(cptr, _mc_wrap_T_fast(unsafe_load(cptr, a) + sh, L_new, inv_new), a)
                     k += blockDim().x
                 end
             end
         else
             while k <= s1
                 a = lmol_atoms[k]
-                coord[a] = coord[a] + sh
+                unsafe_store!(cptr, unsafe_load(cptr, a) + sh, a)
                 k += blockDim().x
             end
+        end
+    end
+    return nothing
+end
+
+# Fast 3-axis parallel native-T Euler-tour molecular COM scaling (SMEM <= 10,241 atoms).
+function _mc_scale_large_euler_fast_kernel!(rx, ry, rz, lmol_atom_off, lmol_atoms, lmol_patom,
+                                            lmol_in, lmol_out, lmol_tour_len, lmol_mass_T, lmol_invM,
+                                            buf, geom, ::Val{WRAP}) where {WRAP}
+    s_tour = CuStaticSharedArray(Int16, _MC_EULER_SMEM_CAP)
+    return _mc_euler_scale_body!(rx, ry, rz, pointer(s_tour), Int32(0),
+                                 lmol_atom_off, lmol_atoms, lmol_patom,
+                                 lmol_in, lmol_out, lmol_tour_len, lmol_mass_T, lmol_invM,
+                                 buf, geom, Val(WRAP))
+end
+
+# Unlimited-size 3-axis parallel Euler-tour fallback (>10,241 atoms), reusing `lwhole_x/y/z`
+# reinterpreted as `Int16` (`4 * total_large_atoms >= 2 * total_large_atoms`, zero extra VRAM).
+function _mc_scale_large_euler_global_kernel!(rx, ry, rz, lmol_atom_off, lmol_atoms, lmol_patom,
+                                              lmol_in, lmol_out, lmol_tour_len, lmol_mass_T, lmol_invM,
+                                              tour_x, tour_y, tour_z, buf, geom, ::Val{WRAP}) where {WRAP}
+    ax = blockIdx().y
+    tptr = ax == Int32(1) ? pointer(tour_x) : (ax == Int32(2) ? pointer(tour_y) : pointer(tour_z))
+    tbase = @inbounds (lmol_atom_off[blockIdx().x] - Int32(1)) << Int32(1)
+    return _mc_euler_scale_body!(rx, ry, rz, tptr, tbase,
+                                 lmol_atom_off, lmol_atoms, lmol_patom,
+                                 lmol_in, lmol_out, lmol_tour_len, lmol_mass_T, lmol_invM,
+                                 buf, geom, Val(WRAP))
+end
+
+function _launch_mc_scale_large!(coords, bar::DeviceMonteCarloBarostat, gbox, wrap; launch::Bool=true)
+    nlarge = length(bar.lmol_atom_off) - 1
+    nlarge > 0 || return nothing
+    if bar.lmol_max_tour <= _MC_EULER_SMEM_CAP
+        if launch
+            @cuda threads=1024 blocks=(nlarge, 3) _mc_scale_large_euler_fast_kernel!(
+                coords..., bar.lmol_atom_off, bar.lmol_atoms, bar.lmol_parent_atom,
+                bar.lmol_in, bar.lmol_out, bar.lmol_tour_len, bar.lmol_mass_T, bar.lmol_invM,
+                bar.buf, gbox, wrap)
+        else
+            @cuda launch=false _mc_scale_large_euler_fast_kernel!(
+                coords..., bar.lmol_atom_off, bar.lmol_atoms, bar.lmol_parent_atom,
+                bar.lmol_in, bar.lmol_out, bar.lmol_tour_len, bar.lmol_mass_T, bar.lmol_invM,
+                bar.buf, gbox, wrap)
+        end
+    else
+        tx = reinterpret(Int16, bar.lwhole_x)
+        ty = reinterpret(Int16, bar.lwhole_y)
+        tz = reinterpret(Int16, bar.lwhole_z)
+        if launch
+            @cuda threads=1024 blocks=(nlarge, 3) _mc_scale_large_euler_global_kernel!(
+                coords..., bar.lmol_atom_off, bar.lmol_atoms, bar.lmol_parent_atom,
+                bar.lmol_in, bar.lmol_out, bar.lmol_tour_len, bar.lmol_mass_T, bar.lmol_invM,
+                tx, ty, tz, bar.buf, gbox, wrap)
+        else
+            @cuda launch=false _mc_scale_large_euler_global_kernel!(
+                coords..., bar.lmol_atom_off, bar.lmol_atoms, bar.lmol_parent_atom,
+                bar.lmol_in, bar.lmol_out, bar.lmol_tour_len, bar.lmol_mass_T, bar.lmol_invM,
+                tx, ty, tz, bar.buf, gbox, wrap)
         end
     end
     return nothing
@@ -415,19 +471,7 @@ function _mc_scale_all!(run, bar::DeviceMonteCarloBarostat, geom)
                 coords..., bar.mol_off, bar.mol_atoms, bar.mol_parent, bar.mol_mass_T,
                 bar.whole_x, bar.whole_y, bar.whole_z, bar.buf, geom, wrap)
         end
-        if nlarge > 0
-            if bar.lmol_max_tour <= _MC_EULER_SMEM_CAP
-                @cuda threads=1024 blocks=(nlarge, 3) _mc_scale_large_euler_fast_kernel!(
-                    coords..., bar.lmol_atom_off, bar.lmol_atoms, bar.lmol_parent_atom,
-                    bar.lmol_in, bar.lmol_out, bar.lmol_tour_len, bar.lmol_mass_T, bar.lmol_invM,
-                    bar.buf, geom, wrap)
-            else
-                @cuda threads=256 blocks=nlarge _mc_scale_large_mol_kernel!(
-                    coords..., bar.lmol_atom_off, bar.lmol_lvl_ptr, bar.lmol_lvl_off,
-                    bar.lmol_atoms, bar.lmol_parent, bar.lmol_mass,
-                    bar.lwhole_x, bar.lwhole_y, bar.lwhole_z, bar.buf, geom, wrap)
-            end
-        end
+        nlarge > 0 && _launch_mc_scale_large!(coords, bar, geom, wrap; launch=true)
     end
     return nothing
 end

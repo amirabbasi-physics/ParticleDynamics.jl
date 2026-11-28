@@ -62,12 +62,13 @@ has_cufft_plans(ws::MeshWorkspace) = getfield(ws, :_plan_fwd) !== nothing && get
 function MeshWorkspace(::Type{T}, mesh::NTuple{3,Int}, ik::Bool; compact_fft::Bool=true) where {T<:AbstractFloat}
     K1, K2, K3 = mesh
     K1h = K1 ÷ 2 + 1
+    noct = _octant_modes(K1, K2, K3)
     nnodes = Int128(K1) * K2 * K3
     nmodes = Int128(K1h) * K2 * K3
     nnodes < typemax(Int32) && nmodes < typemax(Int32) ||
         throw(ArgumentError("Mesh $(mesh) is too large for 32-bit grid indexing."))
     bytes = nnodes * sizeof(T) * (ik ? 4 : 1) + nmodes * sizeof(Complex{T}) * (ik ? 2 : 1) +
-            nmodes * 7 * sizeof(T)
+            Int128(noct) * 7 * sizeof(T)
     free = CUDA.free_memory() + CUDA.cached_memory()
     bytes < free ||
         throw(ArgumentError("Mesh $(mesh) needs ≈$(round(bytes / 2^20; digits=1)) MiB of device memory; only $(round(free / 2^20; digits=1)) MiB are free."))
@@ -77,8 +78,8 @@ function MeshWorkspace(::Type{T}, mesh::NTuple{3,Int}, ik::Bool; compact_fft::Bo
     # Skip eager cuFFT plan allocation when CompactFFT handles the mesh (saves tens of MiB VRAM).
     plan_fwd = cfft === nothing ? CUDA.CUFFT.plan_rfft(grid) : nothing
     plan_bwd = cfft === nothing ? CUDA.CUFFT.plan_brfft(spec, K1) : nothing
-    G = CUDA.zeros(T, K1h * K2 * K3)
-    Vc = CUDA.zeros(T, 6, K1h * K2 * K3)
+    G = CUDA.zeros(T, noct)
+    Vc = CUDA.zeros(T, 6, noct)
     acc = CUDA.zeros(Float64, 7)
     field = nothing
     field_flat = nothing
@@ -244,9 +245,9 @@ function refresh_geometry!(s::ElectrostaticsSolver{T}, box::NTuple{3,<:Real}) wh
         throw(ArgumentError("real_cutoff must stay below half the shortest box length."))
     s.box = boxF
     K1, K2, K3 = s.ws.mesh
-    nmodes = (K1 ÷ 2 + 1) * K2 * K3
-    G64 = CUDA.zeros(Float64, nmodes)
-    V64 = CUDA.zeros(Float64, 6, nmodes)
+    noct = _octant_modes(K1, K2, K3)
+    G64 = CUDA.zeros(Float64, noct)
+    V64 = CUDA.zeros(Float64, 6, noct)
     compute_influence!(G64, V64, s.spec, s.ws.mesh, boxF, Float64(s.C))
     copyto!(s.ws.G, T.(G64))
     copyto!(s.ws.Vc, T.(V64))
@@ -344,26 +345,31 @@ energy and virial with energies) and the inverse transforms. Touches only the
 solver workspace, so it may run on its own stream concurrently with
 short-range kernels.
 """
-# `part`: :all, :spread (clear and spread), :clear, :spread_only (spread into a cleared grid) or
-# :fft (transform, solve, inverse transform); the device engine overlaps the transforms with the
-# pair force and the clear with the list check.
+# `part`: :all, :spread (clear and spread), :clear, :spread_only (spread into a cleared grid),
+# :fft (transform, solve, inverse transform), :pre_solve (clear + spread + forward XY/R2C FFT),
+# or :post_solve (Z/spectral solve + inverse XY/C2R FFT); the device engine overlaps transforms
+# with pair forces, grid clears across steps, and barostat influence refreshes with :pre_solve.
 function mesh_transform!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, compute_energy::Bool, order;
                          geom=nothing, part::Symbol=:all, xq=nothing, perm=nothing, nsup=nothing,
-                         virial::Bool=compute_energy) where {T}
+                         virial::Bool=compute_energy, posq=nothing, s6_slot=nothing, bc=nothing) where {T}
     ws = s.ws
     K1, K2, K3 = Int32.(ws.mesh)
     # the box: a device geometry vector (engine runs, graphs stay valid when it changes)
     # or the solver's own lengths
     Lb = geom === nothing ? T.(s.box) : geom
     N = length(rx)
-    part === :fft && @goto transforms
     part === :clear && (fill!(ws.grid, zero(T)); return nothing)
+    (part === :fft || part === :post_solve) && @goto transforms
     part === :spread_only || fill!(ws.grid, zero(T))
     P = _stencil_order(s.stencil)
-    if s.smem_mesh && perm !== nothing && nsup !== nothing && xq === nothing && _smem_mesh_dense(N, K1, K2, K3, P, _spread_tile_cap_int(T, P))
-        nsmax = length(perm) ÷ 64
+    use_posq = posq !== nothing && eltype(posq) === NTuple{4,T} && (P == 4 || P == 5) &&
+               (perm === nothing ? length(posq) >= 64 : length(posq) >= length(perm))
+    if s.smem_mesh && nsup !== nothing && xq === nothing && (perm !== nothing || use_posq) &&
+       _smem_mesh_dense(N, K1, K2, K3, P, _spread_tile_cap_int(T, P))
+        nsmax = (perm !== nothing ? length(perm) : length(posq)) ÷ 64
         if nsmax > 0
-            _launch_spread_supercluster!(ws.grid_flat, rx, ry, rz, q, perm, nsup, Lb, K1, K2, K3, s.stencil, nsmax)
+            _launch_spread_supercluster!(ws.grid_flat, rx, ry, rz, q, perm, nsup, Lb, K1, K2, K3, s.stencil, nsmax;
+                                         posq=use_posq ? posq : nothing, bc=bc)
         end
     else
         @cuda threads=128 blocks=cld(N * MESH_LANES, 128) _spread_lines_kernel!(ws.grid_flat, rx, ry, rz, q, order, Lb,
@@ -372,17 +378,24 @@ function mesh_transform!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, compute_ener
     (part === :spread || part === :spread_only) && return nothing
     @label transforms
     if !is_ik(s) && s.compact_fft && ws.compact_fft !== nothing
-        _compact_fft_solve_single!(ws.compact_fft, ws.grid_flat, ws.spec_flat,
-                                   ws.G, ws.Vc, ws.acc, compute_energy; virial)
+        if part === :pre_solve
+            _compact_fft_fwd_single!(ws.compact_fft, ws.grid_flat, ws.spec_flat)
+        elseif part === :post_solve
+            _compact_fft_solve_bwd_single!(ws.compact_fft, ws.grid_flat, ws.spec_flat,
+                                           ws.G, ws.Vc, ws.acc, compute_energy; virial)
+        else
+            _compact_fft_solve_single!(ws.compact_fft, ws.grid_flat, ws.spec_flat,
+                                       ws.G, ws.Vc, ws.acc, compute_energy; virial)
+        end
         return nothing
     end
-    mul!(ws.spec, ws.plan_fwd, ws.grid)
-    nmodes = Int32(length(ws.G))
+    part === :post_solve || mul!(ws.spec, ws.plan_fwd, ws.grid)
+    part === :pre_solve && return nothing
+    nmodes = Int32(length(ws.spec_flat))
     compute_energy && fill!(ws.acc, 0.0)
     mthreads, mblocks = _launch1d(nmodes, 256)
     @cuda threads=mthreads blocks=mblocks _solve_kernel!(ws.spec_flat, ws.G, ws.Vc, ws.acc,
-                                                         K1, K1 ÷ Int32(2) + Int32(1), nmodes,
-                                                         Val(compute_energy))
+                                                         K1, K2, K3, Val(compute_energy))
     if is_ik(s)
         field = ws.field::NTuple{3,CuArray{T,3}}
         for d in 1:3
@@ -418,8 +431,11 @@ gather_sets(s::ElectrostaticsSolver) = !is_ik(s)
 
 function mesh_gather!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, fx, fy, fz, Epot, Vglobal,
                       compute_energy::Bool, order; geom=nothing, set::Bool=false,
-                      perm=nothing, nsup=nothing) where {T}
+                      perm=nothing, nsup=nothing, posq=nothing, s6_slot=nothing, bc=nothing,
+                      f_scale::Real=1, launch::Bool=true) where {T}
     set && !gather_sets(s) && throw(ArgumentError("mesh_gather!(set=true) needs the analytic-differentiation gather"))
+    fs = f_scale == 1 ? nothing : T(f_scale)
+    fs_tail = fs === nothing ? () : (fs,)
     ws = s.ws
     K1, K2, K3 = Int32.(ws.mesh)
     Lb = geom === nothing ? T.(s.box) : geom
@@ -427,20 +443,28 @@ function mesh_gather!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, fx, fy, fz, Epo
     if is_ik(s)
         pthreads, pblocks = _launch1d(length(rx), 128)
         ff = ws.field_flat::NTuple{3,CuArray{T,1}}
-        @cuda threads=pthreads blocks=pblocks _gather_ik_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order,
+        k = @cuda launch=false _gather_ik_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order,
             ff[1], ff[2], ff[3], ws.grid_flat, Lb, K1, K2, K3, s.stencil, bg_v,
-            Val(compute_energy))
+            Val(compute_energy), fs_tail...)
+        launch && k(fx, fy, fz, Epot, rx, ry, rz, q, order,
+            ff[1], ff[2], ff[3], ws.grid_flat, Lb, K1, K2, K3, s.stencil, bg_v,
+            Val(compute_energy), fs_tail...; threads=pthreads, blocks=pblocks)
     elseif s.smem_mesh && perm !== nothing && nsup !== nothing && _stencil_order(s.stencil) <= 8 && _smem_mesh_dense(length(rx), K1, K2, K3, _stencil_order(s.stencil), _gather_tile_cap_int(T, _stencil_order(s.stencil)))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
+            posq_use = (posq !== nothing && eltype(posq) === NTuple{4,T} && length(posq) >= length(perm)) ? posq : nothing
             _launch_gather_supercluster!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, ws.grid_flat,
-                Lb, K1, K2, K3, s.stencil, bg_v, nsmax, Val(compute_energy), Val(set))
+                Lb, K1, K2, K3, s.stencil, bg_v, nsmax, Val(compute_energy), Val(set);
+                posq=posq_use, bc=bc, f_scale=fs, launch)
         end
     else
-        @cuda threads=128 blocks=cld(length(rx) * MESH_LANES, 128) _gather_ad_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz,
-            q, order, ws.grid_flat, Lb, K1, K2, K3, s.stencil, bg_v, Val(compute_energy), Val(set))
+        k = @cuda launch=false _gather_ad_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz,
+            q, order, ws.grid_flat, Lb, K1, K2, K3, s.stencil, bg_v, Val(compute_energy), Val(set), fs_tail...)
+        launch && k(fx, fy, fz, Epot, rx, ry, rz,
+            q, order, ws.grid_flat, Lb, K1, K2, K3, s.stencil, bg_v, Val(compute_energy), Val(set), fs_tail...;
+            threads=128, blocks=cld(length(rx) * MESH_LANES, 128))
     end
-    compute_energy && _store_global_virial!(Vglobal, s, geom)
+    compute_energy && launch && _store_global_virial!(Vglobal, s, geom)
     return nothing
 end
 

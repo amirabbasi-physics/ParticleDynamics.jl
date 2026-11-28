@@ -6,14 +6,14 @@
 # eliminating the 1024-entry bitonic sort), coalesced scatter into CSR `cjo`, and
 # capacity-checked exclusive scan into `scio`.
 
-@inline function _cj_bb_hit(cj::Int32, ci::Int32, i_ok::Bool,
+@inline function _cj_bb_hit(cj::Int32, ci::Int32, same_S::Bool, i_ok::Bool,
                             ix::T, iy::T, iz::T, hix::T, hiy::T, hiz::T,
                             bb_lo, bcx_c, bcy_c, bcz_c, bhx_c, bhy_c, bhz_c,
                             hx::T, hy::T, hz::T, Lx::T, Ly::T, Lz::T, rl2::T,
                             ::Val{PACKED}) where {T,PACKED}
     @inbounds if PACKED
         v1 = _ldg_v4f32(bb_lo, (cj - Int32(1)) * Int32(2) + Int32(1))
-        if i_ok && !isnan(v1[1]) && (cj >= ci)
+        if i_ok && !isnan(v1[1]) && (!same_S || (cj >= ci))
             v2 = _ldg_v4f32(bb_lo, (cj - Int32(1)) * Int32(2) + Int32(2))
             return _bbgap2_h(ix, iy, iz, hix, hiy, hiz,
                              v1[1], v1[2], v1[3], v1[4], v2[1], v2[2],
@@ -22,7 +22,7 @@
         return false
     else
         jx = bcx_c[cj]
-        if i_ok && !isnan(jx) && (cj >= ci)
+        if i_ok && !isnan(jx) && (!same_S || (cj >= ci))
             return _bbgap2_h(ix, iy, iz, hix, hiy, hiz,
                              jx, bcy_c[cj], bcz_c[cj], bhx_c[cj], bhy_c[cj], bhz_c[cj],
                              hx, hy, hz, Lx, Ly, Lz) < rl2
@@ -114,10 +114,10 @@ function _search_sort_1pass_kernel!(cntc, sciw, cjw, counts, sc_col, col_sc_off,
             dy = k ÷ nxr; dx = k % nxr
             cc = mod(x0 + dx, ncx) + ncx * mod(y0 + dy, ncy) + Int32(1)
             lo = col_sc_off_c[cc] + Int32(1); hi = col_sc_off_c[cc + Int32(1)]
-            base = lo
+            base = max(lo, S)
             while base <= hi
                 S2 = base + lane
-                ok = (S2 <= hi) && (S2 >= S)
+                ok = (S2 <= hi) && _owns_sc_pair(S, S2)
                 if ok
                     if PACKED
                         sv1 = _ldg_v4f32(bb_hi, (S2 - Int32(1)) * Int32(2) + Int32(1))
@@ -216,7 +216,7 @@ function _search_sort_1pass_kernel!(cntc, sciw, cjw, counts, sc_col, col_sc_off,
             idx = base_c + g_in_warp
             S2 = sh_s2[(idx >> Int32(3)) + Int32(1)]
             cj = (S2 - Int32(1)) * Int32(CLUSTER) + (idx & Int32(7)) + Int32(1)
-            hit = _cj_bb_hit(cj, ci, i_ok, ix, iy, iz, hix, hiy, hiz,
+            hit = _cj_bb_hit(cj, ci, S2 == S, i_ok, ix, iy, iz, hix, hiy, hiz,
                              bb_lo, bcx_c, bcy_c, bcz_c, bhx_c, bhy_c, bhz_c,
                              hx, hy, hz, Lx, Ly, Lz, rl2, vpack)
             bal = vote_ballot_sync(0xffffffff, hit)
@@ -266,7 +266,7 @@ function _search_sort_1pass_kernel!(cntc, sciw, cjw, counts, sc_col, col_sc_off,
         while idx < total_cj
             S2 = sh_s2[(idx >> Int32(3)) + Int32(1)]
             cj = (S2 - Int32(1)) * Int32(CLUSTER) + (idx & Int32(7)) + Int32(1)
-            hit = _cj_bb_hit(cj, ci, i_ok, ix, iy, iz, hix, hiy, hiz,
+            hit = _cj_bb_hit(cj, ci, S2 == S, i_ok, ix, iy, iz, hix, hiy, hiz,
                              bb_lo, bcx_c, bcy_c, bcz_c, bhx_c, bhy_c, bhz_c,
                              hx, hy, hz, Lx, Ly, Lz, rl2, vpack)
             bal = vote_ballot_sync(0xffffffff, hit)
@@ -294,13 +294,14 @@ function _search_sort_1pass_kernel!(cntc, sciw, cjw, counts, sc_col, col_sc_off,
             cc = mod(x0 + dx, ncx) + ncx * mod(y0 + dy, ncy) + Int32(1)
             lo = col_sc_off_c[cc] + Int32(1); hi = col_sc_off_c[cc + Int32(1)]
             for S2 in max(lo, S):hi
+                _owns_sc_pair(S, S2) || continue
                 if _bbgap2_h(s1x, s1y, s1z, h1x, h1y, h1z,
                              sbcx_c[S2], sbcy_c[S2], sbcz_c[S2],
                              sbhx_c[S2], sbhy_c[S2], sbhz_c[S2],
                              hx, hy, hz, Lx, Ly, Lz) < rl2
                     if g < Int32(CLUSTER)
                         cj = (S2 - Int32(1)) * Int32(CLUSTER) + g + Int32(1)
-                        hit = _cj_bb_hit(cj, ci, i_ok, ix, iy, iz, hix, hiy, hiz,
+                        hit = _cj_bb_hit(cj, ci, S2 == S, i_ok, ix, iy, iz, hix, hiy, hiz,
                                          bb_lo, bcx_c, bcy_c, bcz_c, bhx_c, bhy_c, bhz_c,
                                          hx, hy, hz, Lx, Ly, Lz, rl2, Val(false))
                     else
@@ -446,13 +447,14 @@ function _scatter_cjw_to_cjo_kernel!(cjo, xido, scio, sciw, cjw, counts, sc_col,
             cc = mod(x0 + dx, ncx) + ncx * mod(y0 + dy, ncy) + Int32(1)
             lo = col_sc_off_c[cc] + Int32(1); hi = col_sc_off_c[cc + Int32(1)]
             for S2 in max(lo, S):hi
+                _owns_sc_pair(S, S2) || continue
                 if _bbgap2_h(s1x, s1y, s1z, h1x, h1y, h1z,
                              sbcx_c[S2], sbcy_c[S2], sbcz_c[S2],
                              sbhx_c[S2], sbhy_c[S2], sbhz_c[S2],
                              hx, hy, hz, Lx, Ly, Lz) < rl2
                     if g < Int32(CLUSTER)
                         cj = (S2 - Int32(1)) * Int32(CLUSTER) + g + Int32(1)
-                        hit = _cj_bb_hit(cj, ci, i_ok, ix, iy, iz, hix, hiy, hiz,
+                        hit = _cj_bb_hit(cj, ci, S2 == S, i_ok, ix, iy, iz, hix, hiy, hiz,
                                          bcx_c, bcx_c, bcy_c, bcz_c, bhx_c, bhy_c, bhz_c,
                                          hx, hy, hz, Lx, Ly, Lz, rl2, Val(false))
                     else
@@ -595,13 +597,12 @@ function _build_search_excl_cjf!(L::ClusterPairList{T}, rx, ry, rz, exo, exj, ex
         M = length(exj)
         tx, bx = _launch1(M)
         tm, bm = _launch1(CLUSTER * L.nexcap)
-        @cuda threads=tx blocks=bx _excl_pass1_edge_kernel!(L.xido, c,
+        @cuda threads=tx blocks=bx _excl_pass1_edge_kernel!(L.xido, L.ex_i, L.ex_e, c,
                                                             exo, exj, L.slot_of, L.scio, L.cjo)
         @cuda threads=tm blocks=bm _zero_allocated_masks_kernel!(L.masks, c)
         @cuda threads=tx blocks=bx _excl_pass2_edge_kernel!(L.masks, L.xido, c, L.pi, L.pj, L.pc,
                                                             L.lji, L.ljj, L.ljs, L.ljin,
-                                                            exo, exj, exs, exlj_arg,
-                                                            L.slot_of, L.scio, L.cjo,
+                                                            L.ex_i, L.ex_e, exj, exs, exlj_arg, L.slot_of,
                                                             Val(haslj), Val(disp), Val(coul))
     end
     @cuda threads=128 blocks=cld(L.NSmax, 4) _build_cjf_fast_kernel!(L.cjf, L.m8f, L.cjo, c, L.xido, L.scio,
@@ -622,33 +623,40 @@ exception CSR rows (storage indices) to bit masks, write the full-list masks
 and record the reference coordinates. Device work only, at the geometry of
 the last [`setup!`](@ref); an outer-list overflow latches `counts[CL_ERR]`.
 """
+function _launch_cluster_assign!(L::ClusterPairList{T}, rx, ry, rz, typ_arg, has_lj_arg,
+                                 vpack::Val{PACKED}, vseg::Val{SEG_ZLJ}) where {T,PACKED,SEG_ZLJ}
+    if length(L.anchor) == L.N
+        @cuda threads=SUPER blocks=L.NSmax _cluster_assign_pack_bbox_order_kernel!(
+            L.perm, L.slot_of, L.occ, L.xs, L.ys, L.zs,
+            L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
+            L.bcx_f, L.bcy_f, L.bcz_f,
+            L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz,
+            L.bb_lo, L.bb_hi, L.order,
+            L.border, L.sc_first, L.sc_n, L.counts, rx, ry, rz, typ_arg, has_lj_arg, L.anchor,
+            L.geom, vpack, vseg, Val(true))
+    else
+        @cuda threads=SUPER blocks=L.NSmax _cluster_assign_pack_bbox_order_kernel!(
+            L.perm, L.slot_of, L.occ, L.xs, L.ys, L.zs,
+            L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
+            L.bcx_f, L.bcy_f, L.bcz_f,
+            L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz,
+            L.bb_lo, L.bb_hi, L.order,
+            L.border, L.sc_first, L.sc_n, L.counts, rx, ry, rz, typ_arg, has_lj_arg, L.perm,
+            L.geom, vpack, vseg, Val(false))
+    end
+    return nothing
+end
+
 function build!(L::ClusterPairList{T}, rx, ry, rz; exo=nothing, exj=nothing, exs=nothing,
                 exlj=nothing, disp::Bool=false, coul::Bool=true, safe_pad::T=T(2.5) * L.rlist,
                 typ=nothing, has_lj_t=nothing, seg_zlj::Bool=false) where {T}
-    g = L.geom   # device box
-    c = L.counts
     _build_bin_and_cols!(L, rx, ry, rz)
-    packed = (T === Float32)
+    vpack = T === Float32 ? Val(true) : Val(false)
     if seg_zlj && typ !== nothing && has_lj_t !== nothing
-        @cuda threads=SUPER blocks=L.NSmax _cluster_assign_pack_bbox_kernel!(
-            L.perm, L.slot_of, L.occ, L.xs, L.ys, L.zs,
-            L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
-            L.bcx_f, L.bcy_f, L.bcz_f,
-            L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz,
-            L.bb_lo, L.bb_hi,
-            L.border, L.sc_first, L.sc_n, c, rx, ry, rz, typ, has_lj_t, g, Val(packed), Val(true))
+        _launch_cluster_assign!(L, rx, ry, rz, typ, has_lj_t, vpack, Val(true))
     else
-        @cuda threads=SUPER blocks=L.NSmax _cluster_assign_pack_bbox_kernel!(
-            L.perm, L.slot_of, L.occ, L.xs, L.ys, L.zs,
-            L.bcx, L.bcy, L.bcz, L.bhx, L.bhy, L.bhz,
-            L.bcx_f, L.bcy_f, L.bcz_f,
-            L.sbcx, L.sbcy, L.sbcz, L.sbhx, L.sbhy, L.sbhz,
-            L.bb_lo, L.bb_hi,
-            L.border, L.sc_first, L.sc_n, c, rx, ry, rz, g, Val(packed))
+        _launch_cluster_assign!(L, rx, ry, rz, L.perm, L.perm, vpack, Val(false))
     end
-    ts, bs = _launch1(L.nslot)
-    rank = scan!(L.scan_slot, L.occ)
-    @cuda threads=ts blocks=bs _order_kernel!(L.order, L.perm, rank, c)
     _build_search_excl_cjf!(L, rx, ry, rz, exo, exj, exs, exlj, disp, coul, safe_pad)
     return L
 end

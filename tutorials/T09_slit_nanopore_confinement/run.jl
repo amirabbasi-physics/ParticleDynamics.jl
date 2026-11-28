@@ -4,7 +4,7 @@
 #               Layering & Anisotropic Diffusion
 # ==============================================================================
 #
-# Reproduces landmark confined-fluid phenomenology in reduced LJ units
+# Reproduces confined-fluid phenomenology in reduced LJ units
 # (sigma = 1, epsilon = 1, m = 1):
 #   - Snook & Henderson (1978), J. Chem. Phys. 68, 2134–2139
 #   - Snook & van Megen (1980), J. Chem. Phys. 72, 2907–2913
@@ -14,7 +14,7 @@
 #   1. Zero-sync GPU-capturable `:additive` AbstractExternalPotential
 #      (9–3 Steele slit-pore wall with provides_virial=true, 0 host callbacks/step)
 #   2. Explicit atomistic crystalline FCC(100) walls via FreezeGroup(mode=:hold)
-#      and multi-type PairTable (zero wall–wall work, exact fluid-on-wall force)
+#      and multi-type PairTable (zero wall–wall work, direct fluid-on-wall force)
 #   3. FIRE energy minimization (`minimize!(sim; mobile=fluid_group, ...)`)
 #   4. Two-stage BAOAB thermalization -> CSVR canonical production on the mobile
 #      fluid group (preserving unperturbed lateral self-diffusion D_parallel)
@@ -364,7 +364,7 @@ end
 """Widom test-particle chemical potential `mu` in a smooth 9–3 slit with block-averaged SEM."""
 function widom_mu_slit(pos_frames::Array{Float64,3}, Lx::Float64, Ly::Float64, H::Float64,
                        wall::Steele93SlitWall, Tstar::Float64, rc::Float64;
-                       ntrials::Int=600, nframes_sample::Int=40, seed::Int=9001)
+                       ntrials::Int=2000, nframes_sample::Int=80, seed::Int=9001)
     N, _, nf = size(pos_frames)
     rc2 = rc * rc; s6c = (1.0 / rc)^6; ush_lj = 4.0 * (s6c * s6c - s6c)
     half_H = Float64(wall.half_H); ew = Float64(wall.eps_w); sw = Float64(wall.sig_w)
@@ -460,11 +460,11 @@ function run_bulk_reference(; rho_b::Float64, Tstar::Float64, dt::Float64,
     T_st = block_stats(d.thermo.temperature; nblocks=nb)
     msd_res = analyze_anisotropic_msd(d.unwrapped_positions, sample_every * dt;
                                       nblocks=nb, sub_com_xy=true)
-    # Widom chemical potential in bulk
+    # Widom chemical potential in bulk (higher trial count reduces statistical error on mu_bulk)
     rc = 2.5; rc2 = rc * rc; s6c = (1.0 / rc)^6; ush_lj = 4.0 * (s6c * s6c - s6c)
     rng_b = MersenneTwister(7777)
-    nf = length(d.step); step_f = max(1, nf ÷ (fast ? 20 : 60))
-    nt = fast ? 400 : 1000
+    nf = length(d.step); step_f = max(1, nf ÷ (fast ? 25 : 100))
+    nt = fast ? 600 : 2500
     bvals = Float64[]
     @inbounds for k in 1:step_f:nf
         P = @view d.positions[:, :, k]
@@ -579,15 +579,16 @@ function run_smooth_slit(; H::Float64, gamma_area::Float64, Tstar::Float64,
     msd_res = analyze_anisotropic_msd(data.unwrapped_positions, sample_every * dt;
                                       nblocks=nb, sub_com_xy=true)
     mu_st = widom_mu_slit(data.positions, Lx, Ly, H, wall, Tstar, 2.5;
-                          ntrials=fast ? 300 : 700,
-                          nframes_sample=fast ? 16 : 48,
+                          ntrials=fast ? 500 : 2000,
+                          nframes_sample=fast ? 20 : 80,
                           seed=9000 + round(Int, 100 * H))
 
-    @printf("  [SMOOTH H=%4.2f] N=%3d rho_eff=%.3f | T=%.3f | Pzz_w=%7.3f±%.3f Pzz_v=%7.3f±%.3f | mu=%6.2f±%.2f | npk=%d dz=%.3f rmax/r=%.2f | Dpar=%.4f±%.4f msdz=%.3f (2var=%.3f bnd=%.3f) | FIRE=%s(%d)\n",
+    @printf("  [SMOOTH H=%4.2f] N=%3d rho_eff=%.3f | T=%.3f | Pzz_w=%7.3f±%.3f Pzz_v=%7.3f±%.3f | mu=%6.3f±%.3f | npk=%d dz=%.3f rmax/r=%.2f | Dpar=%.4f±%.4f msdz=%.3f (2var=%.3f, sat=%.2f) | FIRE=%s(%d)\n",
             H, N, rho_eff, T_st.mean, Pw_st.mean, Pw_st.sem, Pv_st.mean, Pv_st.sem,
             mu_st.mean, mu_st.sem, prof.n_layers, prof.layer_spacing, prof.rho_max_ratio,
             msd_res.D_mean, msd_res.D_sem, msd_res.msd_z_plateau, prof.static_2var,
-            (H - 1.0)^2 / 6.0, string(res_min.reason), res_min.iterations)
+            msd_res.msd_z_plateau / max(prof.static_2var, 1e-12),
+            string(res_min.reason), res_min.iterations)
 
     return (; kind="smooth", H, H_eff, Lx, Ly, Lz, N_fluid=N, N_wall=0, rho_eff,
             T_st, Pw_st, Pv_st, mu_st, prof, msd_res,
@@ -620,7 +621,7 @@ function run_atomistic_slit(; H::Float64, gamma_area::Float64, Tstar::Float64,
     wall_g = Group(:wall, TypeSelection(:W))
 
     # Zero wall–wall LJ interaction (epsilon_WW = 0): skips frozen wall-wall pair work
-    # and ensures `forces[wall]` equals the exact fluid-on-wall mechanical force.
+    # and ensures `forces[wall]` equals the direct fluid-on-wall mechanical force.
     pt = PairTable(
         sigma=[1.0 1.0; 1.0 1.0],
         epsilon=[1.0 eps_wf; eps_wf 0.0],
@@ -648,7 +649,7 @@ function run_atomistic_slit(; H::Float64, gamma_area::Float64, Tstar::Float64,
                    Array(state(sim).ry)[(N_fl + 1):end],
                    Array(state(sim).rz)[(N_fl + 1):end])
 
-    # Stage 0: FIRE minimization on mobile fluid group only (wall stays bit-for-bit pinned)
+    # Stage 0: FIRE minimization on mobile fluid group only (wall remains pinned)
     res_min = minimize!(sim; method=FIRE(dt_initial=0.005, dt_max=0.05),
                         force_tolerance=fast ? 2.0 : 0.5, max_displacement=0.05, max_iterations=1000,
                         mobile=fluid_g)
@@ -672,7 +673,7 @@ function run_atomistic_slit(; H::Float64, gamma_area::Float64, Tstar::Float64,
     nf = length(data.step)
     nb = fast ? 4 : 8
 
-    # Verify exact bitwise immobility of frozen wall atoms across minimization + dynamics
+    # Verify immobility of frozen wall atoms across minimization + dynamics
     r_wall_end = data.positions[(N_fl + 1):end, :, end]
     wall_max_disp = maximum(abs.(r_wall_end .- r_wall0))
 
@@ -726,8 +727,14 @@ function main()
     zc = 3.5
     dt = 0.004
 
-    # Constant-chemical-potential calibrated areal loadings Gamma(H) = N / A
-    # matched to the bulk LJ reservoir (rho_b* = 0.72, T* = 1.0, mu_bulk ≈ -2.12).
+    # Pre-tabulated approximate constant-chemical-potential areal loadings Gamma(H) = N / A
+    # targeting the bulk LJ reservoir (rho_b* = 0.72, T* = 1.0, mu_bulk = -2.187 ± 0.121 in
+    # reference production runs). Because these loadings are fixed rather than determined by
+    # closed-loop GCMC or iterative Widom mu-matching, each slit's Widom mu(H) is measured
+    # and compared explicitly against mu_bulk below (and in analyze.jl). For strict
+    # grand-canonical calibration in fresh studies, iteratively adjust N(H) until
+    # |mu(H) - mu_bulk| lies within combined Widom SEM (e.g., H = 8.0 at Gamma = 5.18 is
+    # slightly underloaded relative to P_bulk = 0.693).
     smooth_spec = if fast
         [
             (3.00, 1.66),
@@ -783,12 +790,24 @@ function main()
                             eq_steps=eq_steps, prod_steps=prod_steps,
                             sample_every=sample_every, fast=fast,
                             check_graph_capture=(idx == 1))
+        dmu = r.mu_st.mean - bulk.mu_mean
+        dmu_sem = hypot(r.mu_st.sem, bulk.mu_sem)
+        z_mu = dmu_sem > 0 ? dmu / dmu_sem : 0.0
+        @printf("    -> Widom calibration check (H=%4.2f): mu(H) - mu_bulk = %+.3f ± %.3f (%+.2f sigma)\n",
+                H, dmu, dmu_sem, z_mu)
         push!(results, r)
     end
 
     # 3. Explicit atomistic frozen FCC(100) wall comparison at H = 5.0
+    # Note: the continuum 9–3 integral of a semi-infinite wall with rho_s = 1.0, sigma = 1.0
+    # gives eps_w^(9-3) = (2*pi/3) * rho_s * sigma^3 * eps_wf. At default eps_wf = 1.2,
+    # eps_w^(9-3) ≈ 2.513 (vs. smooth eps_w = 3.5; the 3-layer discrete FCC PMF minimum is
+    # -3.72 vs. shifted smooth -3.61, while P_zz, L_x, and cutoff r_c also differ).
+    # Set T09_MATCH_CONT_EPSW=1 to instead match the continuum 9–3 integral (eps_wf ≈ 1.671).
+    match_cont_epsw = lowercase(strip(get(ENV, "T09_MATCH_CONT_EPSW", "0"))) in ("1", "true", "yes")
+    atom_eps_wf = match_cont_epsw ? (eps_w / (2.0 * pi / 3.0)) : 1.2
     r_atom = run_atomistic_slit(; H=5.0, gamma_area=3.04, Tstar=Tstar,
-                                eps_wf=1.2, dt=dt,
+                                eps_wf=atom_eps_wf, dt=dt,
                                 eq_steps=eq_steps, prod_steps=prod_steps,
                                 sample_every=sample_every,
                                 nx_w=nx_fcc, ny_w=nx_fcc, fast=fast)
@@ -886,6 +905,7 @@ function main()
         ["T_star", @sprintf("%.6f", Tstar)],
         ["rho_bulk", @sprintf("%.6f", rho_bulk)],
         ["eps_w", @sprintf("%.6f", eps_w)],
+        ["atom_eps_wf", @sprintf("%.6f", atom_eps_wf)],
         ["sig_w", @sprintf("%.6f", sig_w)],
         ["zc", @sprintf("%.6f", zc)],
         ["dt", @sprintf("%.6f", dt)],

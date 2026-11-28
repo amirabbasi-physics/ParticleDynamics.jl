@@ -1,16 +1,17 @@
-# Tutorial T02: Canonical Thermostat Accuracy — BAOAB Superconvergence & CSVR Effective Energy
+# Tutorial T02: Canonical Thermostat Accuracy — Configurational Timestep Bias & Conserved Effective Energy
 #
-# Reproduces:
+# Evaluates:
 #   1. Leimkuhler & Matthews (2013), Appl. Math. Res. Express 2013:34 & J. Chem. Phys. 138:174102
 #      — Configurational vs. kinetic timestep-bias sweep across BAOAB, BAOABFast, BAOA,
 #        VelocityVerlet (GJF), half-step CSVR, and full-step NoseHooverChain on a dense 3D
 #        anharmonic Lennard-Jones liquid (N = 512, rho* = 0.8, T* = 1.0, Float64), plus
-#        BAOAB vs. BAOABFast trajectory parity, on-the-fly dU/dq first-law balance, and
-#        high-friction velocity-damping fidelity (BAOAB vs. GJF).
+#        independent Einstein frequency omega_E from <|F|^2> / (3 N m kT), BAOAB vs. BAOABFast
+#        trajectory parity, on-the-fly dU/dq first-law balance, and high-friction stability audit.
 #   2. Bussi, Donadio & Parrinello (2007), J. Chem. Phys. 126:014101
-#      — Exact canonical kinetic energy distribution (mean and variance against Gamma(d/2, kT)
-#        with d = kinetic_dof = 3N) and conservation of effective energy H_tilde = E_tot + Q_to_bath
-#        via BathExchangeObservable for CSVR and NoseHooverChain (:gromacs SY5 and :lammps MTTK).
+#      — Canonical kinetic energy distribution (mean and variance against Gamma(d/2, kT)
+#        with d = kinetic_dof = 3N) and drift of effective energy H_tilde = E_tot + Q_to_bath
+#        via BathExchangeObservable for CSVR and NoseHooverChain (:gromacs SY5 and :lammps MTTK),
+#        benchmarked against a matched-dt microcanonical NVE baseline.
 #
 # Usage:
 #   TUTORIAL_FAST=1 julia --project tutorials/T02_thermostat_accuracy/run.jl
@@ -273,7 +274,8 @@ function run_t02()
 
     sweep_rows = Vector{Vector{String}}()
 
-    # Tight-timestep canonical reference (BAOAB at dt = 0.001)
+    # Tight-timestep canonical reference (BAOAB at dt = 0.001) + independent Einstein frequency
+    # omega_E^2 = <|F|^2> / (3 N m kT) from recorded forces (no circular fit to T_kin).
     begin
         dt_ref = 0.001
         n_eq_ref = FAST ? 400 : 12_000
@@ -281,10 +283,14 @@ function run_t02()
         every_ref = FAST ? 40 : 400
         thermo = ThermodynamicObservable(allp; name=:thermo)
         press = PressureObservable(name=:press)
-        mem = InMemoryWriter(every=every_ref, observables=[
-            thermo => [:temperature, :potential_energy, :virial],
-            press => [:pressure, :volume],
-        ])
+        mem = InMemoryWriter(
+            every=every_ref,
+            fields=[:forces],
+            observables=[
+                thermo => [:temperature, :potential_energy, :virial],
+                press => [:pressure, :volume],
+            ],
+        )
         sim_ref = Simulation(
             sys_eq;
             groups=Groups(allp),
@@ -303,6 +309,24 @@ function run_t02()
         w_s = block_stats(d.thermo.virial ./ (3.0 * V); nblocks=8)
         p_s = block_stats(d.press.pressure; nblocks=8)
         t_s = block_stats(d.thermo.temperature; nblocks=8)
+
+        # Independent Einstein frequency via canonical force-variance / Hessian identity:
+        #   omega_E^2 = <sum_i |F_i|^2> / (3 N m k_B T)   (with m = 1)
+        Farr = d.forces   # N x 3 x nframes
+        nf_ref = size(Farr, 3)
+        w2_series = [sum(abs2, @view Farr[:, :, k]) / (3.0 * N_PARTICLES * KT_TARGET) for k in 1:nf_ref]
+        w2_s = block_stats(w2_series; nblocks=8)
+        omega_E_val = sqrt(max(w2_s.mean, 0.0))
+        omega_E_sem = omega_E_val > 0.0 ? w2_s.sem / (2.0 * omega_E_val) : 0.0
+        write_csv(
+            joinpath(OUT_DIR, "einstein_frequency.csv"),
+            ["metric", "value", "sem"],
+            [
+                ["omega_E_sq", @sprintf("%.8f", w2_s.mean), @sprintf("%.8f", w2_s.sem)],
+                ["omega_E",    @sprintf("%.8f", omega_E_val), @sprintf("%.8f", omega_E_sem)],
+            ],
+        )
+
         push!(sweep_rows, [
             "REF_BAOAB", @sprintf("%.4f", dt_ref), string(length(d.step)),
             @sprintf("%.8f", u_s.mean), @sprintf("%.8f", u_s.sem),
@@ -310,8 +334,8 @@ function run_t02()
             @sprintf("%.8f", p_s.mean), @sprintf("%.8f", p_s.sem),
             @sprintf("%.8f", t_s.mean), @sprintf("%.8f", t_s.sem),
         ])
-        @printf("  REF_BAOAB   dt=%.4f | U/N=%10.6f ± %.6f | W/(3V)=%9.5f ± %.5f | P*=%9.5f | T=%.5f\n",
-                dt_ref, u_s.mean, u_s.sem, w_s.mean, w_s.sem, p_s.mean, t_s.mean)
+        @printf("  REF_BAOAB   dt=%.4f | U/N=%10.6f ± %.6f | W/(3V)=%9.5f ± %.5f | P*=%9.5f ± %.5f | T=%.5f | omega_E=%.3f ± %.3f\n",
+                dt_ref, u_s.mean, u_s.sem, w_s.mean, w_s.sem, p_s.mean, p_s.sem, t_s.mean, omega_E_val, omega_E_sem)
     end
 
     for (si, sname) in enumerate(schemes_sweep)
@@ -350,8 +374,8 @@ function run_t02()
                 @sprintf("%.8f", p_s.mean), @sprintf("%.8f", p_s.sem),
                 @sprintf("%.8f", t_s.mean), @sprintf("%.8f", t_s.sem),
             ])
-            @printf("  %-11s dt=%.4f | U/N=%10.6f ± %.6f | W/(3V)=%9.5f ± %.5f | P*=%9.5f | T=%.5f\n",
-                    sname, dt, u_s.mean, u_s.sem, w_s.mean, w_s.sem, p_s.mean, t_s.mean)
+            @printf("  %-11s dt=%.4f | U/N=%10.6f ± %.6f | W/(3V)=%9.5f ± %.5f | P*=%9.5f ± %.5f | T=%.5f\n",
+                    sname, dt, u_s.mean, u_s.sem, w_s.mean, w_s.sem, p_s.mean, p_s.sem, t_s.mean)
         end
     end
     write_csv(
@@ -480,7 +504,49 @@ function run_t02()
         @printf("  %-12s (%.2fs, %d frames, dof=%d) | <K>/K_can=%.5f | var(K)/var_can=%.4f | std(Etot)/std(Heff)=%.1fx\n",
                 tname, time() - tc0, length(d.step), dof, k_ratio, v_ratio, h_ratio)
     end
-    @printf("[Exp 3] Canonical CSVR/NHC audit completed in %.2f s\n", time() - t3)
+
+    # Matched-dt NVE baseline (dt = 0.002) for benchmarking |dH_tilde/dt|/N drift directly
+    begin
+        tn0 = time()
+        thermo = ThermodynamicObservable(allp; name=:thermo)
+        mem_nve = InMemoryWriter(
+            every=every_can,
+            observables=[thermo => [:temperature, :kinetic_energy, :potential_energy, :total_energy]],
+        )
+        sim_nve = Simulation(
+            sys_eq;
+            groups=Groups(allp),
+            observables=[thermo],
+            writers=[mem_nve],
+            precision=Float64,
+            seed=5099,
+            integrator=Integrator(dt=dt_can, scheme=VelocityVerlet(), forces=[lj_force()],
+                                  methods=[ConstantVolume(allp)]),
+        )
+        run!(sim_nve, Stage(:eq_nve, steps=n_eq_can; progress=false))
+        empty!(mem_nve)
+        run!(sim_nve, Stage(:prod_nve, steps=n_prod_can; reset_observables=true, reset_step=0, progress=false))
+        dn = recorded_data(mem_nve)
+        t_nve = dn.step .* dt_can
+        write_csv(
+            joinpath(OUT_DIR, "trace_nve.csv"),
+            ["step", "time", "temperature", "kinetic_energy", "potential_energy", "total_energy"],
+            [
+                [
+                    string(dn.step[k]),
+                    @sprintf("%.6f", t_nve[k]),
+                    @sprintf("%.8f", dn.thermo.temperature[k]),
+                    @sprintf("%.8f", dn.thermo.kinetic_energy[k]),
+                    @sprintf("%.8f", dn.thermo.potential_energy[k]),
+                    @sprintf("%.8f", dn.thermo.total_energy[k]),
+                ]
+                for k in eachindex(dn.step)
+            ],
+        )
+        @printf("  %-12s (%.2fs, %d frames) | std(Etot)=%.6f (matched-dt NVE drift baseline)\n",
+                "NVE_baseline", time() - tn0, length(dn.step), std(dn.thermo.total_energy))
+    end
+    @printf("[Exp 3] Canonical CSVR/NHC + NVE audit completed in %.2f s\n", time() - t3)
 
     total_wall = time() - t_wall0
     post_jit_wall = time() - t_after_jit

@@ -63,6 +63,12 @@ end
         z = zero(d)
         return z, z, (ok ? zero(T) : T(NaN)), ok
     end
+    if T === Float64
+        r = sqrt(r2)
+        diff = r - r0
+        F2 = (-k * diff / r) * d
+        return -F2, F2, T(0.5) * k * diff * diff, isfinite(r)
+    end
     inv_r = rsqrt_fn(r2)
     r = r2 * inv_r
     diff = r - r0
@@ -73,19 +79,29 @@ end
 @inline pair_forces(::HarmonicBondKind, c::NTuple{2,T}, d::SVector{D,T}) where {D,T} =
     _harmonic_pair_forces(c, d, _cpu_rsqrt)
 
-@inline function pair_forces(::FENEBondKind, c::NTuple{2,T}, d::SVector{D,T}) where {D,T}
+@inline function _fene_pair_forces(c::NTuple{2,T}, d::SVector{D,T}, ::Val{DO_E}) where {D,T,DO_E}
     k, R0 = c
     R02 = R0 * R0
     r2 = dot(d, d)
-    denom = (R02 - r2) / R02
-    if !(r2 < R02) || !(denom > zero(T))
+    diff = R02 - r2
+    if !(r2 < R02) || !(diff > zero(T))
         z = zero(d)
         return z, z, T(NaN), false
     end
-    lg = r2 < R02 / 2 ? log1p(-r2 / R02) : log(denom)
-    F2 = (-k / denom) * d
-    return -F2, F2, -T(0.5) * k * R02 * lg, true
+    kR02 = -k * R02
+    F2 = (kR02 / diff) * d
+    U = if DO_E
+        inv_R02 = inv(R02)
+        lg = r2 < T(0.5) * R02 ? log1p(-r2 * inv_R02) : log(diff * inv_R02)
+        T(0.5) * kR02 * lg
+    else
+        zero(T)
+    end
+    return -F2, F2, U, true
 end
+
+@inline pair_forces(::FENEBondKind, c::NTuple{2,T}, d::SVector{D,T}) where {D,T} =
+    _fene_pair_forces(c, d, Val(true))
 
 # ---------------------------- angles ---------------------------------
 
@@ -227,18 +243,56 @@ end
     return n1, n2, b2n, inv_b2sq, inv_n1, inv_n2, x, y, true
 end
 
-# Blondel-Karplus atomic forces from scalar torque s = -dU/dφ.
-@inline function _torsion_bk_forces(s::T, b1::SVector{3,T}, b2::SVector{3,T}, b3::SVector{3,T},
-                                    n1::SVector{3,T}, n2::SVector{3,T},
-                                    b2n::T, inv_b2sq::T, inv_n1::T, inv_n2::T) where {T}
-    F1 = ((-s * b2n) * (inv_n1 * inv_n1)) * n1
-    F4 = (( s * b2n) * (inv_n2 * inv_n2)) * n2
+# Blondel-Karplus atomic forces from scalar torque s = -dU/dφ using pre-inverted |n1|⁻², |n2|⁻².
+@inline function _torsion_bk_forces_invsq(s::T, b1::SVector{3,T}, b2::SVector{3,T}, b3::SVector{3,T},
+                                          n1::SVector{3,T}, n2::SVector{3,T},
+                                          b2n::T, inv_b2sq::T, inv_n1sq::T, inv_n2sq::T) where {T}
+    F1 = ((-s * b2n) * inv_n1sq) * n1
+    F4 = (( s * b2n) * inv_n2sq) * n2
     p1 = dot(b1, b2) * inv_b2sq
     p3 = dot(b3, b2) * inv_b2sq
     dF = p1 * F1 - p3 * F4
     F2 = -F1 - dF
     F3 = -F4 + dF
     return F1, F2, F3, F4
+end
+
+@inline function _torsion_bk_forces(s::T, b1::SVector{3,T}, b2::SVector{3,T}, b3::SVector{3,T},
+                                    n1::SVector{3,T}, n2::SVector{3,T},
+                                    b2n::T, inv_b2sq::T, inv_n1::T, inv_n2::T) where {T}
+    return _torsion_bk_forces_invsq(s, b1, b2, b3, n1, n2, b2n, inv_b2sq, inv_n1 * inv_n1, inv_n2 * inv_n2)
+end
+
+# Blondel-Karplus geometry variant for `HarmonicImproperKind`: computes inv(n1sq), inv(n2sq) directly
+# (skipping two unnecessary rsqrt calls) and rotates (x, y) by precomputed (cos χ0, sin χ0) for a single atan2.
+@inline function _improper_forces_cs_rsqrt(k::T, c0::T, s0::T,
+                                           b1::SVector{3,T}, b2::SVector{3,T}, b3::SVector{3,T},
+                                           rsqrt_fn) where {T}
+    n1 = _cross3(b1, b2)
+    n2 = _cross3(b2, b3)
+    b2sq = dot(b2, b2)
+    n1sq = dot(n1, n1)
+    n2sq = dot(n2, n2)
+    tol = _degenerate_tol(T)^2
+    ok = b2sq > zero(T) &&
+         n1sq > tol * dot(b1, b1) * b2sq &&
+         n2sq > tol * dot(b3, b3) * b2sq &&
+         isfinite(n1sq) && isfinite(n2sq)
+    if !ok
+        z = zero(b1)
+        return z, z, z, z, zero(T), false
+    end
+    inv_b2n = rsqrt_fn(b2sq)
+    b2n = b2sq * inv_b2n
+    inv_b2sq = inv_b2n * inv_b2n
+    x = dot(n1, n2)
+    y = b2n * dot(n1, b3)
+    xp = fma(x, c0, y * s0)
+    yp = fma(y, c0, -(x * s0))
+    d = atan(yp, xp)
+    U = T(0.5) * k * d * d
+    F1, F2, F3, F4 = _torsion_bk_forces_invsq(-(k * d), b1, b2, b3, n1, n2, b2n, inv_b2sq, inv(n1sq), inv(n2sq))
+    return F1, F2, F3, F4, U, true
 end
 
 """
@@ -282,15 +336,8 @@ end
 
 @inline function _torsion_forces_rsqrt(::HarmonicImproperKind, c::NTuple{2,T},
                                        b1::SVector{3,T}, b2::SVector{3,T}, b3::SVector{3,T}, rsqrt_fn) where {T}
-    n1, n2, b2n, inv_b2sq, inv_n1, inv_n2, x, y, ok = _torsion_bk_geom(b1, b2, b3, rsqrt_fn)
-    if !ok
-        z = zero(b1)
-        return z, z, z, z, zero(T), false
-    end
-    φ = atan(y, x)
-    U, dUdφ = _torsion_energy(HarmonicImproperKind(), c, φ)
-    F1, F2, F3, F4 = _torsion_bk_forces(-dUdφ, b1, b2, b3, n1, n2, b2n, inv_b2sq, inv_n1, inv_n2)
-    return F1, F2, F3, F4, U, true
+    s0, c0 = sincos(c[2])
+    return _improper_forces_cs_rsqrt(c[1], c0, s0, b1, b2, b3, rsqrt_fn)
 end
 
 @inline function _torsion_forces_rsqrt(::RyckaertBellemansKind, c::NTuple{6,T},

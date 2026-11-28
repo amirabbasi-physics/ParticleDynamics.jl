@@ -30,9 +30,13 @@ include("workflow/Stages.jl")
 include("workflow/SimulationFacade.jl")
 include("workflow/RunLoop.jl")
 include("workflow/Minimization.jl")
+include("workflow/AutoTune.jl")
+include("workflow/Respa.jl")
 
 export PressureObservable, BoxObservable,
        ExternalPotentialForce,
-       Constraint, RigidWaterConstraint, ConstraintClusterSpec, HBondConstraints, FreezeGroup
+       Constraint, RigidWaterConstraint, ConstraintClusterSpec, HBondConstraints, FreezeGroup,
+       verlet_buffer_skin, tune_pme_parameters,
+       RespaStabilityReport, check_respa_stability, respa_engine_config
 
 end # module Workflow

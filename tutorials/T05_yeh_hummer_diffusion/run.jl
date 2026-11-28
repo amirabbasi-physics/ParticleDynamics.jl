@@ -5,15 +5,18 @@
 #   - `ClusterPairList` (`force_accumulation=:fixed64`) + `PairTable` zero-LJ H segregation
 #   - `ESP(continuity=:c2)` + `CompactFFT` shared cubic mesh across all box sizes
 #   - `RigidWaterConstraint` (`SETTLE`, `settle_mode=:df64`)
-#   - `CSVR` equilibration (half-step Bussi rescaling -> exact 298 K configurational T)
+#   - `CSVR` equilibration (half-step Bussi rescaling -> 298 K configurational T)
 #     -> microcanonical `NVE` production (+ weak `CSVR` tau=2.0 ps hydrodynamic parity)
 #   - `UnwrapFeature` via online `MSDObservable` on oxygen sites AND `GSDWriter(...; write_unwrapped=true)`
 #     verified frame-by-frame against offline `read_gsd_frame!` in `analyze.jl`,
-#     plus multi-origin sliding-window block-averaged MSD across 8 independent NVE blocks
+#     plus multi-origin sliding-window block-averaged MSD across independent NVE blocks
 #
 # Reproduces:
-#   Yeh & Hummer (2004), J. Phys. Chem. B 108, 15873-15879:
-#     D_PBC(L) = D_0 - (xi * k_B * T) / (6 * pi * eta * L),   xi = 2.837297
+#   - Yeh & Hummer (2004), J. Phys. Chem. B 108, 15873-15879:
+#       D_PBC(L) = D_0 - (xi * k_B * T) / (6 * pi * eta * L),   xi = 2.837297
+#     (TIP3P benchmark at rho = 0.986 g/cm^3, T = 298 K)
+#   - Gonzalez & Abascal (2010), J. Chem. Phys. 132, 096101 (SPC/E & TIP3P shear viscosities)
+#   - Tazi et al. (2012), J. Phys.: Condens. Matter 24, 284117 (SPC/E 1/L diffusion scaling)
 #   for rigid SPC/E (rho = 0.997 g/cm^3, T = 298 K) and rigid TIP3P (rho = 0.986 g/cm^3, T = 298 K).
 #
 # Usage:
@@ -40,9 +43,8 @@ const M_O        = 15.9994               # u (g/mol)
 const M_H        = 1.008                 # u (g/mol)
 const M_WATER    = M_O + 2.0 * M_H       # 18.0154 g/mol
 const T_TARGET   = 298.0                 # K (thermodynamic / half-step CSVR state temperature)
-const T_FULL_NVE = 296.0                 # K (full-step VV kinetic T at T_conf = 298.0 K, dt = 2 fs)
 const KT_TARGET  = KB_KJ * T_TARGET      # 2.47770986 kJ/mol
-const DT_PS      = 0.002                 # 2 fs
+const DT_PS      = 0.002                 # 2 fs (verify shadow-T shift with dt = 1 fs control if needed)
 const RC_NM      = 0.90                  # nm
 
 struct WaterModelSpec
@@ -321,12 +323,13 @@ function check_water_health(sim::Simulation, triples, oh::Float64, hh::Float64)
 end
 
 """
-    compute_sliding_msd(ux, uy, uz, max_lag) -> Vector{Float64}
+    compute_sliding_msd(ux, uy, uz, max_lag) -> (; msd, max_com_drift)
 
-Compute exact multi-origin sliding-window mean-squared displacement for lags `0:max_lag`
+Compute multi-origin sliding-window mean-squared displacement for lags `0:max_lag`
 from an unwrapped oxygen coordinate trajectory `ux, uy, uz` of shape `(nmol, n_frames)`.
-Subtracts the instantaneous frame-wise oxygen center of mass before differencing to
-eliminate any residual Float32 reciprocal-mesh COM acceleration drift.
+Measures the maximum Euclidean oxygen center-of-mass drift `|R_COM(t) - R_COM(0)|` across
+the block before subtracting the instantaneous frame-wise oxygen center of mass to
+eliminate residual Float32 reciprocal-mesh/SETTLE COM drift.
 """
 function compute_sliding_msd(
     ux::Matrix{Float64},
@@ -336,14 +339,22 @@ function compute_sliding_msd(
 )
     nmol, nframes = size(ux)
     @assert max_lag < nframes
-    # Remove instantaneous system COM drift frame-by-frame (restores exact P_tot = 0 frame)
+    inv_n = 1.0 / nmol
+    cx0 = 0.0; cy0 = 0.0; cz0 = 0.0
+    max_com_drift = 0.0
+    # Measure and remove instantaneous system COM drift frame-by-frame (restores P_tot = 0 frame)
     @inbounds for f in 1:nframes
         cx = 0.0; cy = 0.0; cz = 0.0
         for i in 1:nmol
             cx += ux[i, f]; cy += uy[i, f]; cz += uz[i, f]
         end
-        inv_n = 1.0 / nmol
         cx *= inv_n; cy *= inv_n; cz *= inv_n
+        if f == 1
+            cx0 = cx; cy0 = cy; cz0 = cz
+        else
+            dcom = sqrt((cx - cx0)^2 + (cy - cy0)^2 + (cz - cz0)^2)
+            dcom > max_com_drift && (max_com_drift = dcom)
+        end
         for i in 1:nmol
             ux[i, f] -= cx; uy[i, f] -= cy; uz[i, f] -= cz
         end
@@ -363,7 +374,7 @@ function compute_sliding_msd(
         end
         msd[lag + 1] = acc / (n_orig * nmol)
     end
-    return msd
+    return (; msd, max_com_drift)
 end
 
 # ------------------------------------------------------------------
@@ -387,6 +398,7 @@ function run_box_simulation(;
     gsd_steps::Int,
     gsd_every::Int,
     seed::UInt64,
+    T_full_target::Union{Nothing,Float64}=nothing,
 )
     t0 = time()
     run_id = "$(model.id)_N$(nmol)_$(ensemble)"
@@ -444,12 +456,13 @@ function run_box_simulation(;
 
     step_many!(st, sim.lowlevel_integrator, DT_PS, eq1_steps; compute_energy=false)
 
-    # Stage 1b: Gentle CSVR equilibration (tau = 0.5 ps) to relax hydrogen-bond network at 298 K.
-    # ParticleDynamics CSVR thermostats the leapfrog half-step kinetic energy v(t+h/2) at exact
-    # T_conf = 298.0 K (matching GROMACS v-rescale); because rigid-water librations at dt = 2 fs
-    # depress the full-step Velocity-Verlet kinetic temperature by ~2 K (T_full ≈ 296.0 K),
-    # all NVE boxes lock to the universal constant T_FULL_NVE = 296.0 K so every box shares the
-    # exact same 298.0 K thermodynamic state with < 0.3 K box-to-box scatter.
+    # Stage 1b: Gentle CSVR equilibration (tau = 0.5 ps) to relax the hydrogen-bond network at 298 K.
+    # CSVR thermostats the leapfrog half-step kinetic energy v(t + dt/2) at T_conf = 298.0 K.
+    # Because the shadow-temperature offset (T_conf - T_full) depends on each water model's
+    # librational spectrum (SPC/E vs softer-librating TIP3P) and timestep dt, we measure <T_full>
+    # directly per model during the second half of CSVR equilibration when `T_full_target === nothing`,
+    # rather than assuming a single hardcoded T_full across models. All NVE box sizes of a given
+    # model can then share that model's measured `T_full_eq` (and can be cross-checked with dt = 1 fs).
     sim.integrator = Integrator(
         dt=DT_PS,
         scheme=VelocityVerlet(),
@@ -458,8 +471,17 @@ function run_box_simulation(;
         constraints=[rw],
     )
     prepare!(sim)
-    step_many!(st, sim.lowlevel_integrator, DT_PS, eq2_steps; compute_energy=false)
-    T_full_eq = T_FULL_NVE
+    eq2_relax = eq2_steps ÷ 2
+    eq2_meas  = eq2_steps - eq2_relax
+    step_many!(st, sim.lowlevel_integrator, DT_PS, eq2_relax; compute_energy=false)
+    T_eq_samps = Float64[]
+    n_eq_samp = max(10, eq2_meas ÷ 100)
+    eq_sub = max(1, eq2_meas ÷ n_eq_samp)
+    for _ in 1:n_eq_samp
+        step_many!(st, sim.lowlevel_integrator, DT_PS, eq_sub; compute_energy=false)
+        push!(T_eq_samps, read_state_thermo(st; with_energy=false).T_K)
+    end
+    T_full_eq = T_full_target === nothing ? mean(T_eq_samps) : Float64(T_full_target)
     zero_com_and_shift_ke!(sim)
 
     # Stage 1c: Switch cleanly to production ensemble (microcanonical NVE or weak CSVR tau = 2.0 ps)
@@ -472,8 +494,9 @@ function run_box_simulation(;
             constraints=[rw],
         )
         prepare!(sim)
-        # Two short NVE settle + one-shot total-energy lock passes pinning every box to T_FULL_NVE
-        # (C_v ≈ 9.0 R per rigid water molecule -> exact thermal lock with < 0.3 K box-to-box scatter).
+        # Two short NVE settle + total-energy lock passes pinning every box of this model to
+        # the model-specific measured equilibrium full-step temperature `T_full_eq`
+        # (C_v ~ 9.0 R per rigid water molecule).
         for _ in 1:2
             t_samps = Float64[]
             n_sub = max(4, settle_steps ÷ 250)
@@ -483,7 +506,7 @@ function run_box_simulation(;
                 push!(t_samps, read_state_thermo(st; with_energy=false).T_K)
             end
             T_meas = mean(t_samps)
-            dE_shift = 9.0 * KB_KJ * nmol * (T_FULL_NVE - T_meas)
+            dE_shift = 9.0 * KB_KJ * nmol * (T_full_eq - T_meas)
             zero_com_and_shift_ke!(sim; dK_total=dE_shift)
             step_many!(st, sim.lowlevel_integrator, DT_PS, max(250, settle_steps ÷ 2); compute_energy=false)
         end
@@ -551,6 +574,7 @@ function run_box_simulation(;
     blk_T_means = zeros(Float64, n_blocks)
     blk_dE_rms = zeros(Float64, n_blocks)
     blk_dE_drift = zeros(Float64, n_blocks)
+    blk_com_drift = zeros(Float64, n_blocks)
 
     ux = Matrix{Float64}(undef, nmol, blk_frames + 1)
     uy = Matrix{Float64}(undef, nmol, blk_frames + 1)
@@ -562,14 +586,13 @@ function run_box_simulation(;
     t_prod_start = time()
     for b in 1:n_blocks
         if b > 1
-            # Remove residual mesh COM drift between independent blocks; in Float32 NVE runs,
-            # apply an unconditionally overdamped (0.5 * C_v = 4.5 R) energy trim whenever the
-            # previous block mean drifts > 0.20 K from T_FULL_NVE, keeping every box locked
-            # within ~0.2 K of the exact 298.0 K thermodynamic state with zero oscillation.
+            # Remove residual mesh/SETTLE COM drift between independent blocks; in Float32 NVE
+            # runs, apply an overdamped (0.5 * C_v = 4.5 R) energy trim whenever the previous
+            # block mean drifts > 0.20 K from the model's measured `T_full_eq`.
             if ensemble === :nve
                 prev_T = blk_T_means[b - 1]
-                if abs(prev_T - T_FULL_NVE) > 0.20
-                    dE_trim = 4.5 * KB_KJ * nmol * (T_FULL_NVE - prev_T)
+                if abs(prev_T - T_full_eq) > 0.20
+                    dE_trim = 4.5 * KB_KJ * nmol * (T_full_eq - prev_T)
                     zero_com_and_shift_ke!(sim; dK_total=dE_trim)
                     step_many!(st, sim.lowlevel_integrator, DT_PS, 500; compute_energy=false)
                 else
@@ -621,7 +644,9 @@ function run_box_simulation(;
             end
         end
 
-        msd_blk[:, b] .= compute_sliding_msd(ux, uy, uz, max_lag)
+        msd_res = compute_sliding_msd(ux, uy, uz, max_lag)
+        msd_blk[:, b] .= msd_res.msd
+        blk_com_drift[b] = msd_res.max_com_drift
         blk_T_means[b] = mean(T_samples)
         if track_energy && length(E_samples) > 1
             blk_dE_rms[b] = std(E_samples) / max(abs(mean(E_samples)), 1.0e-30)
@@ -654,7 +679,7 @@ function run_box_simulation(;
     end
     write_csv(joinpath(outdir, msd_file), msd_header, msd_rows)
 
-    # Save per-block thermodynamic stability CSV
+    # Save per-block thermodynamic stability and COM drift CSV
     thermo_file = "thermo_$(run_id).csv"
     thermo_rows = [
         String[
@@ -662,25 +687,31 @@ function run_box_simulation(;
             @sprintf("%.4f", blk_T_means[b]),
             @sprintf("%.4e", blk_dE_rms[b]),
             @sprintf("%.4e", blk_dE_drift[b]),
+            @sprintf("%.4e", blk_com_drift[b]),
         ] for b in 1:n_blocks
     ]
-    write_csv(joinpath(outdir, thermo_file), ["block", "T_full_K", "rel_dE_rms", "rel_dE_drift"], thermo_rows)
+    write_csv(
+        joinpath(outdir, thermo_file),
+        ["block", "T_full_K", "rel_dE_rms", "rel_dE_drift", "max_com_drift_nm"],
+        thermo_rows,
+    )
 
     T_all_mean = mean(blk_T_means)
     T_all_sem  = n_blocks > 1 ? std(blk_T_means) / sqrt(n_blocks) : 0.0
     med_dE_rms = median(blk_dE_rms)
+    max_com_drift_nm = maximum(blk_com_drift)
     elapsed = time() - t0
 
-    @printf("  %-18s L=%.4f nm (1/L=%.4f nm^-1) | %.2f ns in %5.1fs (%6.0f ns/day) | <T_full>=%.2f±%.2fK (eq=%.2fK) | |dE/E|=%.2e | dOH=%.2e dHH=%.2e NaN=%d\n",
+    @printf("  %-18s L=%.4f nm (1/L=%.4f nm^-1) | %.2f ns in %5.1fs (%6.0f ns/day) | <T_full>=%.2f±%.2fK (eq=%.2fK) | |dE/E|=%.2e | COM=%.2e nm | dOH=%.2e dHH=%.2e NaN=%d\n",
             run_id, L, 1.0 / L, total_prod_ns, prod_wall_s, ns_per_day,
-            T_all_mean, T_all_sem, T_full_eq, med_dE_rms, health.max_oh, health.max_hh, health.n_nan)
+            T_all_mean, T_all_sem, T_full_eq, med_dE_rms, max_com_drift_nm, health.max_oh, health.max_hh, health.n_nan)
 
     sim = nothing
     st = nothing
     GC.gc()
     CUDA.reclaim()
 
-    return String[
+    row = String[
         run_id,
         model.id,
         model.name,
@@ -706,6 +737,7 @@ function run_box_simulation(;
         @sprintf("%.4f", T_all_sem),
         @sprintf("%.4e", med_dE_rms),
         @sprintf("%.4e", maximum(blk_dE_drift)),
+        @sprintf("%.4e", max_com_drift_nm),
         @sprintf("%.4e", health.max_oh),
         @sprintf("%.4e", health.max_hh),
         string(health.n_nan),
@@ -717,6 +749,7 @@ function run_box_simulation(;
         gsd_file,
         gsd_online_csv,
     ]
+    return (; row, T_full_eq)
 end
 
 # ------------------------------------------------------------------
@@ -729,16 +762,18 @@ function main()
     outdir = tutorial_out_dir(@__DIR__)
 
     # Shared power-of-2 CompactFFT mesh (32, 32, 32) across all box sizes:
-    # compiles CompactFFT kernels ONCE for all 4 box sizes and both water models,
-    # giving mesh spacing h = L/32 in [0.062, 0.156] nm (finer than auto 0.166 nm!).
-    # Exact Yeh & Hummer (2004) box ladder N_mol in {256, 512, 1024, 4096} spans
-    # L = 1.97 to 4.99 nm (1/L in [0.200, 0.507] nm^-1) for a wide 2.5x lever arm.
+    # compiles CompactFFT kernels once for all 4 box sizes and both water models.
+    # For C^2 prolate ESP(rc = 0.90 nm, tol = 5e-4), the automatic mesh spacing is
+    # h_auto = 0.1762 nm (30^3 auto mesh in the L = 4.99 nm N = 4096 box), so the
+    # shared 32^3 mesh gives h = L/32 in [0.062, 0.156] nm (12% finer than auto at N = 4096).
+    # Box ladder N_mol in {256, 512, 1024, 4096} spans L = 1.97 to 4.99 nm
+    # (1/L in [0.200, 0.507] nm^-1) for a 2.5x lever arm.
     shared_mesh = (32, 32, 32)
     box_sizes = [256, 512, 1024, 4096]
 
     println("==========================================================================")
     println("Tutorial T05: Hydrodynamic Finite-Size Scaling of Water Self-Diffusion")
-    println("  Benchmark : Yeh & Hummer (2004), J. Phys. Chem. B 108, 15873-15879")
+    println("  References: Yeh & Hummer (2004) [TIP3P]; Gonzalez & Abascal (2010); Tazi et al. (2012) [SPC/E]")
     @printf("  Mode      : %s (T = %.1f K, dt = %.3f ps, rc = %.2f nm, mesh = %s)\n",
             fast ? "TUTORIAL_FAST" : "PRODUCTION", T_TARGET, DT_PS, RC_NM, string(shared_mesh))
     println("  Output dir: ", outdir)
@@ -759,7 +794,7 @@ function main()
 
         println("\n[SPC/E Weak-CSVR Smoke Sweep across 4 box sizes]")
         for (idx, nmol) in enumerate(box_sizes)
-            row = run_box_simulation(;
+            res = run_box_simulation(;
                 model=SPCE_MODEL,
                 nmol=nmol,
                 ensemble=:csvr_weak,
@@ -777,16 +812,18 @@ function main()
                 gsd_every=150,
                 seed=UInt64(500 + idx),
             )
-            push!(manifest_rows, row)
+            push!(manifest_rows, res.row)
         end
     else
         # Production mode: BOTH SPC/E and TIP3P across all 4 cubic box sizes in microcanonical NVE
-        # (zero canonical energy fluctuations -> ~2.5x tighter SEMs than NVT!) PLUS a momentum-
-        # conserving weak CSVR (tau = 2.0 ps) parity benchmark at SPC/E N = 512.
+        # plus a momentum-conserving weak CSVR (tau = 2.0 ps) parity run at SPC/E N = 512.
+        # For each water model, run N = 4096 first so its measured equilibrium full-step kinetic
+        # temperature <T_full> (lowest thermal variance) defines that model's shared NVE lock
+        # target across all 4 box sizes, then store rows in ascending N_mol order.
         eq1_steps    = 2_500    # 5 ps fast CSVR (tau = 0.1 ps)
         eq2_steps    = 5_000    # 10 ps gentle CSVR (tau = 0.5 ps)
         settle_steps = 2_500    # 5 ps NVE settle / temperature lock per iteration
-        sample_steps = 500      # 1.0 ps between unwrapped snapshots (500-step GPU step_many! batches!)
+        sample_steps = 500      # 1.0 ps between unwrapped snapshots (500-step GPU step_many! batches)
         max_lag      = 16       # 16.0 ps max lag (diffusive linear fit over [3, 8] ps)
         # Balanced sampling allocation tuned to hydrodynamic shear-mode variance 1/(L * T_blk)
         n_blocks_map   = Dict(256 => 14, 512 => 12, 1024 => 10, 4096 => 10)
@@ -796,10 +833,14 @@ function main()
             1024 => 80,   # 10 x 80 ps = 0.80 ns
             4096 => 55,   # 10 x 55 ps = 0.55 ns
         )
+        run_order = [4096, 1024, 512, 256]
 
         println("\n[1/3] SPC/E Microcanonical NVE Finite-Size Scaling Sweep (rho = 0.997 g/cm^3)")
-        for (idx, nmol) in enumerate(box_sizes)
-            row = run_box_simulation(;
+        spce_rows = Dict{Int,Vector{String}}()
+        T_full_spce = nothing
+        for nmol in run_order
+            idx = findfirst(==(nmol), box_sizes)
+            res = run_box_simulation(;
                 model=SPCE_MODEL,
                 nmol=nmol,
                 ensemble=:nve,
@@ -816,13 +857,23 @@ function main()
                 gsd_steps=10_000,   # 20 ps GSD + MSDObservable parity window (41 frames)
                 gsd_every=250,      # 0.5 ps cadence
                 seed=UInt64(1030 + idx),
+                T_full_target=T_full_spce,
             )
-            push!(manifest_rows, row)
+            if T_full_spce === nothing
+                T_full_spce = res.T_full_eq
+            end
+            spce_rows[nmol] = res.row
+        end
+        for nmol in box_sizes
+            push!(manifest_rows, spce_rows[nmol])
         end
 
         println("\n[2/3] TIP3P Microcanonical NVE Finite-Size Scaling Sweep (rho = 0.986 g/cm^3)")
-        for (idx, nmol) in enumerate(box_sizes)
-            row = run_box_simulation(;
+        tip3p_rows = Dict{Int,Vector{String}}()
+        T_full_tip3p = nothing
+        for nmol in run_order
+            idx = findfirst(==(nmol), box_sizes)
+            res = run_box_simulation(;
                 model=TIP3P_MODEL,
                 nmol=nmol,
                 ensemble=:nve,
@@ -839,12 +890,19 @@ function main()
                 gsd_steps=0,
                 gsd_every=250,
                 seed=UInt64(2030 + idx),
+                T_full_target=T_full_tip3p,
             )
-            push!(manifest_rows, row)
+            if T_full_tip3p === nothing
+                T_full_tip3p = res.T_full_eq
+            end
+            tip3p_rows[nmol] = res.row
+        end
+        for nmol in box_sizes
+            push!(manifest_rows, tip3p_rows[nmol])
         end
 
         println("\n[3/3] Weak CSVR (tau = 2.0 ps) vs NVE Hydrodynamic Parity Check (SPC/E, N = 512)")
-        row_csvr = run_box_simulation(;
+        res_csvr = run_box_simulation(;
             model=SPCE_MODEL,
             nmol=512,
             ensemble=:csvr_weak,
@@ -862,7 +920,7 @@ function main()
             gsd_every=250,
             seed=UInt64(3031),
         )
-        push!(manifest_rows, row_csvr)
+        push!(manifest_rows, res_csvr.row)
     end
 
     write_csv(
@@ -873,7 +931,7 @@ function main()
             "rc_nm", "dt_ps", "mesh_K", "compact_fft", "rw_fast_path",
             "n_blocks", "blk_frames", "sample_steps", "max_lag", "total_prod_ns",
             "T_target_K", "T_full_eq_K", "T_mean_K", "T_sem_K",
-            "rel_dE_rms", "max_dE_drift",
+            "rel_dE_rms", "max_dE_drift", "max_com_drift_nm",
             "max_dOH_nm", "max_dHH_nm", "n_nan",
             "prod_wall_s", "ns_per_day", "total_wall_s",
             "msd_file", "thermo_file", "gsd_file", "gsd_online_csv",

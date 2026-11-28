@@ -44,9 +44,9 @@ function _rw_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f
             oz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
             hw32=(0.5f0*dtT)*(sub==Int32(0) ? sc_df.wO.hi : sc_df.wH.hi)
             vhx=muladd(hw32,fx_j,vx_j); vhy=muladd(hw32,fy_j,vy_j); vhz=muladd(hw32,fz_j,vz_j)
-            oldx32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rx_j,ox,sbox[1],sbox[4]))
-            oldy32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(ry_j,oy,sbox[2],sbox[5]))
-            oldz32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rz_j,oz,sbox[3],sbox[6]))
+            oldx32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rx_j,ox,sbox[1],sbox[4])
+            oldy32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(ry_j,oy,sbox[2],sbox[5])
+            oldz32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rz_j,oz,sbox[3],sbox[6])
             tx32=fma(dtT,vhx,oldx32); ty32=fma(dtT,vhy,oldy32); tz32=fma(dtT,vhz,oldz32)
             nx32,ny32,nz32,dxx,dxy,dxz,ok=RWC.settle_water_warp_f32_s(oldx32,oldy32,oldz32,tx32,ty32,tz32,sc_df,sub,L0)
             p1_raw=ox+nx32; p2_raw=oy+ny32; p3_raw=oz+nz32
@@ -182,9 +182,9 @@ function _rw_kick_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,
             ox=CUDA.shfl_sync(0xffffffff,rx_j,L0)
             oy=CUDA.shfl_sync(0xffffffff,ry_j,L0)
             oz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
-            oldx32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rx_j,ox,sbox[1],sbox[4]))
-            oldy32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(ry_j,oy,sbox[2],sbox[5]))
-            oldz32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rz_j,oz,sbox[3],sbox[6]))
+            oldx32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rx_j,ox,sbox[1],sbox[4])
+            oldy32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(ry_j,oy,sbox[2],sbox[5])
+            oldz32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rz_j,oz,sbox[3],sbox[6])
             hw32=(0.5f0*dt)*(sub==Int32(0) ? sc_df.wO.hi : sc_df.wH.hi)
             s=CSVR ? scale[1] : 1.0f0
             ux0=muladd(hw32,fx_j,s*vx_j); uy0=muladd(hw32,fy_j,s*vy_j); uz0=muladd(hw32,fz_j,s*vz_j)
@@ -276,11 +276,19 @@ function _rw_baoab_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass
             ox=CUDA.shfl_sync(0xffffffff,rx_j,L0)
             oy=CUDA.shfl_sync(0xffffffff,ry_j,L0)
             oz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
+            Lx=sbox[1]; Ly=sbox[2]; Lz=sbox[3]; iLx=sbox[4]; iLy=sbox[5]; iLz=sbox[6]
+            oldx32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rx_j,ox,Lx,iLx)
+            oldy32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(ry_j,oy,Ly,iLy)
+            oldz32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rz_j,oz,Lz,iLz)
+            # B1(t) + RATTLE(r_n)
+            dax,day,daz=RWC.rattle_water_warp_f32_bonds(oldx32,oldy32,oldz32,sub,L0)
             hw32=(0.5f0*dtT)*(sub==Int32(0) ? sc_df.wO.hi : sc_df.wH.hi)
-            v1x=muladd(hw32,fx_j,vx_j); v1y=muladd(hw32,fy_j,vy_j); v1z=muladd(hw32,fz_j,vz_j)
-            if TRACK && valid
+            v1x0=muladd(hw32,fx_j,vx_j); v1y0=muladd(hw32,fy_j,vy_j); v1z0=muladd(hw32,fz_j,vz_j)
+            v1x,v1y,v1z,ok_r1=RWC.rattle_water_warp_f32_d(dax,day,daz,v1x0,v1y0,v1z0,sc_df,sub,L0)
+            if TRACK && valid && ok_r1
                 dU[j]+=muladd(v1x,fx_j,muladd(v1y,fy_j,v1z*fz_j))
             end
+            # O(t, DN_STEP) + RATTLE(r_n)
             step=state[NL.DN_STEP]%UInt64
             id=valid ? _noise_id(tags,j) : Int32(1)
             xi=philox_normals(Float32,Val(3),seed,step,id,UInt32(0))
@@ -294,29 +302,28 @@ function _rw_baoab_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass
                 rr_my=valid ? rrT_c[j] : 0.0f0
             end
             b1=s_my*xi[1]; b2=s_my*xi[2]; b3=s_my*xi[3]
-            v2x=fma(c_my,v1x,rr_my*b1); v2y=fma(c_my,v1y,rr_my*b2); v2z=fma(c_my,v1z,rr_my*b3)
-            if TRACK && valid
+            v2x0=fma(c_my,v1x,rr_my*b1); v2y0=fma(c_my,v1y,rr_my*b2); v2z0=fma(c_my,v1z,rr_my*b3)
+            v2x,v2y,v2z,ok_r2=RWC.rattle_water_warp_f32_d(dax,day,daz,v2x0,v2y0,v2z0,sc_df,sub,L0)
+            ok_r=ok_r1 & ok_r2
+            if TRACK && valid && ok_r
                 g_my=UNIF_BATH ? (sub==Int32(0) ? wdf.gO : wdf.gH) : gamma_c[j]
                 vb1=0.5f0*(v1x+v2x); vb2=0.5f0*(v1y+v2y); vb3=0.5f0*(v1z+v2z)
                 vb2n=muladd(vb1,vb1,muladd(vb2,vb2,vb3*vb3))
                 vbb=muladd(vb1,b1,muladd(vb2,b2,vb3*b3))
                 dq[j]+=muladd(-g_my,vb2n,vbb*inv_dt_f32)
             end
-            oldx32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rx_j,ox,sbox[1],sbox[4]))
-            oldy32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(ry_j,oy,sbox[2],sbox[5]))
-            oldz32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rz_j,oz,sbox[3],sbox[6]))
             h32=0.5f0*dtT
             tx32=fma(h32,v1x+v2x,oldx32); ty32=fma(h32,v1y+v2y,oldy32); tz32=fma(h32,v1z+v2z,oldz32)
-            nx32,ny32,nz32,dxx,dxy,dxz,ok=RWC.settle_water_warp_f32_s(oldx32,oldy32,oldz32,tx32,ty32,tz32,sc_df,sub,L0)
+            nx32,ny32,nz32,dxx,dxy,dxz,ok_s=RWC.settle_water_warp_f32_s(oldx32,oldy32,oldz32,tx32,ty32,tz32,sc_df,sub,L0)
             p1_raw=ox+nx32; p2_raw=oy+ny32; p3_raw=oz+nz32
             du1=nx32-oldx32; du2=ny32-oldy32; du3=nz32-oldz32
+            ok=ok_r & ok_s
             if valid
                 if sub==Int32(0)
-                    status[w]=ok ? Int32(0) : Int32(1)
+                    status[w]=ok ? Int32(0) : (ok_r ? Int32(1) : Int32(2))
                     ok || _rw_latch!(state)
                 end
                 if ok
-                    Lx=sbox[1]; Ly=sbox[2]; Lz=sbox[3]; iLx=sbox[4]; iLy=sbox[5]; iLz=sbox[6]
                     p1=_rw_wrap_box(p1_raw,Lx,iLx)
                     p2=_rw_wrap_box(p2_raw,Ly,iLy)
                     p3=_rw_wrap_box(p3_raw,Lz,iLz)
@@ -431,9 +438,9 @@ function _rw_baoab_kick_df64_kernel!(state,atoms,status,solute_ids,solute_imass,
             ox=CUDA.shfl_sync(0xffffffff,rx_j,L0)
             oy=CUDA.shfl_sync(0xffffffff,ry_j,L0)
             oz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
-            oldx32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rx_j,ox,sbox[1],sbox[4]))
-            oldy32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(ry_j,oy,sbox[2],sbox[5]))
-            oldz32=sub==Int32(0) ? 0.0f0 : Float32(RWC._mic_ff(rz_j,oz,sbox[3],sbox[6]))
+            oldx32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rx_j,ox,sbox[1],sbox[4])
+            oldy32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(ry_j,oy,sbox[2],sbox[5])
+            oldz32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rz_j,oz,sbox[3],sbox[6])
             hw32=(0.5f0*dt)*(sub==Int32(0) ? sc_df.wO.hi : sc_df.wH.hi)
             ux0=muladd(hw32,fx_j,vx_j); uy0=muladd(hw32,fy_j,vy_j); uz0=muladd(hw32,fz_j,vz_j)
             u1,u2,u3,ok=RWC.rattle_water_warp_f32_s(oldx32,oldy32,oldz32,ux0,uy0,uz0,sc_df,sub,L0)

@@ -59,7 +59,7 @@ reusable GPU-materialized selections ([`All`](@ref), [`TypeIDs`](@ref),
 (`Filters.freeze_particles!`, `Filters.unfreeze_particles!`), bath assignment
 (`Filters.assign_csvr_baths!`, `Filters.assign_nhc_baths!`), and per-subset
 stochastic parameter updates (`Filters.set_temperature!`,
-`Filters.set_friction!`, `Filters.set_corr_time!`, `Filters.set_noise_scale!`).
+`Filters.set_friction!`, `Filters.set_friction_rate!`, `Filters.set_corr_time!`, `Filters.set_noise_scale!`).
 
 See the [Workflow API reference](../reference/workflow_api.md#Groups) and
 [SimulationCore & Low-Level API](../reference/simulation_core.md#Particle-groups-and-filters)

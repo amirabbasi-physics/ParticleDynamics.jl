@@ -324,24 +324,54 @@ function save_reference!(ws::ConstraintClusterWorkspace, rx, ry, rz)
     return ws
 end
 
+function _launch_shake_stars_direct!(s::StarClusterData, dsqs, invm, status, r, v, u, L, ctrl,
+                                     f64::Val, ::Val{UPDATE_V}, ::Val{UNWRAP}) where {UPDATE_V,UNWRAP}
+    topo = star_topo(s)
+    refs = star_refs(s)
+    n123 = s.k_offsets[4] - 1
+    if n123 > 0
+        @cuda threads=STAR_THREADS blocks=cld(n123, STAR_THREADS) _shake_star123_kernel!(
+            topo, dsqs, invm, refs, status, r, v, u, L, ctrl, nothing,
+            Int32(n123), f64, Val(UPDATE_V), Val(UNWRAP), Val(false))
+    end
+    s4, n4 = star_range(s, 4)
+    if n4 > 0
+        @cuda threads=STAR_THREADS blocks=cld(n4, STAR_THREADS) _shake_star4_kernel!(
+            topo, dsqs, invm, refs, status, r, v, u, L, ctrl, nothing,
+            Int32(s4), Int32(n4), f64, Val(UPDATE_V), Val(UNWRAP), Val(false))
+    end
+    return nothing
+end
+
+function _launch_rattle_stars_direct!(s::StarClusterData, invm, status, r, v, L, f64::Val)
+    topo = star_topo(s)
+    refs = star_refs(s)
+    n123 = s.k_offsets[4] - 1
+    if n123 > 0
+        @cuda threads=STAR_THREADS blocks=cld(n123, STAR_THREADS) _rattle_star123_kernel!(
+            topo, invm, refs, status, r, v, L, nothing,
+            Int32(n123), f64, Val(false), Val(false))
+    end
+    s4, n4 = star_range(s, 4)
+    if n4 > 0
+        @cuda threads=STAR_THREADS blocks=cld(n4, STAR_THREADS) _rattle_star4_kernel!(
+            topo, invm, refs, status, r, v, L, nothing,
+            Int32(s4), Int32(n4), f64, Val(false), Val(false))
+    end
+    return nothing
+end
+
 function _launch_shake_clusters!(ws::ConstraintClusterWorkspace, r, v, u, L,
                                  ctrl::Tuple{Float64,Int32,Float64},
                                  ::Val{UPDATE_V}, ::Val{UNWRAP}) where {UPDATE_V,UNWRAP}
     s = ws.stars
     if s.n > 0
-        topo = star_topo(s); dsqs = star_dsq(s); invm = star_invm(s); refs = star_refs(s)
-        f64 = Val(use_constraint_f64(ws))
-        n123 = s.k_offsets[4] - 1
-        if n123 > 0
-            @cuda threads=STAR_THREADS blocks=cld(n123, STAR_THREADS) _shake_star123_kernel!(
-                topo, dsqs, invm, refs, ws.status, r, v, u, L, ctrl, nothing,
-                Int32(n123), f64, Val(UPDATE_V), Val(UNWRAP), Val(false))
-        end
-        s4, n4 = star_range(s, 4)
-        if n4 > 0
-            @cuda threads=STAR_THREADS blocks=cld(n4, STAR_THREADS) _shake_star4_kernel!(
-                topo, dsqs, invm, refs, ws.status, r, v, u, L, ctrl, nothing,
-                Int32(s4), Int32(n4), f64, Val(UPDATE_V), Val(UNWRAP), Val(false))
+        if use_constraint_f64(ws)
+            _launch_shake_stars_direct!(s, star_dsq(s), star_invm(s), ws.status, r, v, u, L, ctrl,
+                                        Val(true), Val(UPDATE_V), Val(UNWRAP))
+        else
+            _launch_shake_stars_direct!(s, star_dsq32(s), star_invm32(s), ws.status, r, v, u, L, ctrl,
+                                        Val(false), Val(UPDATE_V), Val(UNWRAP))
         end
     end
     g = ws.general
@@ -390,19 +420,10 @@ function constrain_velocities!(ws::ConstraintClusterWorkspace{T}, rx, ry, rz, vx
     r = (rx, ry, rz); v = (vx, vy, vz)
     s = ws.stars
     if s.n > 0
-        topo = star_topo(s); invm = star_invm(s); refs = star_refs(s)
-        f64 = Val(use_constraint_f64(ws))
-        n123 = s.k_offsets[4] - 1
-        if n123 > 0
-            @cuda threads=STAR_THREADS blocks=cld(n123, STAR_THREADS) _rattle_star123_kernel!(
-                topo, invm, refs, ws.status, r, v, L, nothing,
-                Int32(n123), f64, Val(false), Val(false))
-        end
-        s4, n4 = star_range(s, 4)
-        if n4 > 0
-            @cuda threads=STAR_THREADS blocks=cld(n4, STAR_THREADS) _rattle_star4_kernel!(
-                topo, invm, refs, ws.status, r, v, L, nothing,
-                Int32(s4), Int32(n4), f64, Val(false), Val(false))
+        if use_constraint_f64(ws)
+            _launch_rattle_stars_direct!(s, star_invm(s), ws.status, r, v, L, Val(true))
+        else
+            _launch_rattle_stars_direct!(s, star_invm32(s), ws.status, r, v, L, Val(false))
         end
     end
     g = ws.general

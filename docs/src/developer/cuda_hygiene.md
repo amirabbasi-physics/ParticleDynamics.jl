@@ -44,7 +44,7 @@ For read-modify-write counters that need the previous value (e.g., bin scatter c
 **Invariant**: Production hot-path kernels (direct-space `ClusterPairs` kernels, tight-AABB prune, `CompactFFT`, SMEM mesh spread/gather, rigid-water `:df64` and `ConstraintClusters` star/general kernels, inter-step fused BAOAB, and grouped bonded kernels) MUST compile with **`0 B` local memory** (`CUDA.memory(k).local == 0`) and zero `.local` declarations in PTX.
 
 ### Verification in Julia Tests
-Several GPU test suites (`test/test_w2_direct_pairs_gpu.jl`, `test/test_w3_direct_pairs_gpu.jl`, `test/test_p1de_solute_dry_fuse_gpu.jl`, `test/test_p1e2_general_constr_gpu.jl`, `test/test_w3_bonded_integ_gpu.jl`) enforce this automatically:
+Core GPU test suites (`test/test_p1e2_direct_pairs_gpu.jl`, `test/test_p1e2_scatter_prune_gpu.jl`, `test/test_p1de_cluster_perf_gpu.jl`, `test/test_p1de_solute_dry_fuse_gpu.jl`, `test/test_p1e2_general_constr_gpu.jl`, `test/test_w2_mc_oop_gpu.jl`, `test/test_w3_respa_gpu.jl`) enforce this automatically:
 
 ```julia
 using CUDA
@@ -87,10 +87,10 @@ ptxas -v -arch=sm_86 /tmp/kernel.ptx -o /dev/null
 
 ### How `Fixed64ForceMatrix` Works
 - **Adaptive Power-of-Two Scale (`_compute_fixed64_scale`)**: For standard reduced, nm, or Angstrom systems (`1e-3 <= f_char <= 1e5`), the scale is `FIXED64_SCALE = Float32(1 << 30)` (`2^30`, resolution `~9.3e-10` force units). For extreme unit systems (e.g., SI Newtons or ultra-stiff springs), `_compute_fixed64_scale` derives an exact power-of-two scale `ldexp(1.0f0, clamp(round(Int, 30 - log2(f_char)), -120, 120))` and inverse `ldexp(1.0, -p)` so conversion adds zero mantissa rounding error.
-- **Checked Conversion (`_to_fixed64_checked`)**:
-  - Fast path (`abs(f * scale) <= FIXED64_CLAMP = 2^60`): converts directly with single-instruction PTX `cvt.rni.s64.f32` (`_f32_to_i64_rni`) and accumulates via `Definitions.@red` (`atomicrmw add i64 ... monotonic`).
-  - **Non-finite forces (`!isfinite(f)`)**: Latches `counts[CL_ERR] = CL_ERR_FIXED64_NONFINITE` (`Int32(5)`) and returns `0`. Scatter kernels detect `_fixed64_error(fc)` and propagate `NaN` cleanly instead of silently zeroing bad forces, and `_list_invalid(counts)` halts subsequent kernels until the host boundary throws.
-  - **Overflowing finite forces (`abs(f * scale) > FIXED64_OVERFLOW_LIMIT = 9.0f18`)**: Clamps the accumulated term to `±FIXED64_CLAMP_I64` (`±2^60`) and latches `counts[CL_ERR] = CL_ERR_FIXED64_OVERFLOW` (`Int32(4)`) if no higher-priority error is set. Note that `_list_invalid` treats `CL_ERR_FIXED64_OVERFLOW` distinctly from fatal coordinate/capacity errors so diagnostics remain inspectable.
+- **Checked & Deferred-Check Clamped Conversion (`_to_fixed64_checked`, `_red_force_rchk!` + `_latch_fixed64_rchk!`)**:
+  - Hot tile-split pair kernels (`PairKernelsF32Split.jl`) convert each force via the 4-instruction clamped PTX sequence `_f32_to_i64_clamped_rni` (`±FIXED64_CLAMP = ±2^60`), accumulate with `Definitions.@red` (`atomicrmw add i64 ... monotonic`), and track a sticky NaN-preserving running magnitude `_fmax_nan_abs_f32(r_chk, r)` checked once at CTA epilogue in `_latch_fixed64_rchk!`.
+  - **Non-finite forces (`!isfinite(f)`)**: Latches `counts[CL_ERR] = CL_ERR_FIXED64_NONFINITE` (`Int32(5)`). Scatter kernels detect `_fixed64_error(fc)` and propagate `NaN` cleanly instead of silently zeroing bad forces, and `_list_invalid(counts)` halts subsequent kernels until the host boundary throws.
+  - **Overflowing finite forces (`abs(f * scale) > FIXED64_OVERFLOW_LIMIT = 9.0f18`)**: Clamps the accumulated term to `±FIXED64_CLAMP_I64` (`±2^60`) and latches `counts[CL_ERR] = CL_ERR_FIXED64_OVERFLOW` (`Int32(4)`) if no higher-priority error is set. `_list_invalid(counts)`, `_cluster_error_kernel!`, and `ensure_capacity!` treat `CL_ERR_FIXED64_OVERFLOW` as non-fatal so diagnostics remain inspectable without aborting valid clamped steps.
 
 ---
 
@@ -127,7 +127,7 @@ Because `compute-sanitizer` multiplies GPU kernel latency by ~10-50x, large suit
 
 ## 7. File Modularity (`<= 700` Lines) & Repository Hygiene
 
-- **`<= 700`-Line Source File Limit**: Every `.jl` file under `src/` is strictly capped at **700 lines** (current maximum across all 207 files in `src/` is 693 lines). When adding features or kernels, split cleanly by architectural layer (e.g., types/policies, kernels, launchers) rather than growing monolithic files. Check compliance before committing:
+- **`<= 700`-Line Source File Limit**: Every `.jl` file under `src/` is strictly capped at **700 lines** (current maximum across all 222 files in `src/` is 695 lines). When adding features or kernels, split cleanly by architectural layer (e.g., types/policies, kernels, launchers) rather than growing monolithic files. Check compliance before committing:
   ```bash
   find src -name '*.jl' -print0 | xargs -0 wc -l | sort -n | tail -n 15
   ```

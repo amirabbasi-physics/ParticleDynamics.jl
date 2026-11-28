@@ -17,7 +17,7 @@ using ..SimulationCore: SimulationState, IntegratorSpec, VVSpec, BAOABSpec, BAOA
 export Filter, All, TypeIDs, Indices, Selection,
        resolve, resolve_gpu, selection, count,
        assign_scalar!, assign_values!, gather, sum,
-       set_noise_scale!, set_temperature!, set_friction!, set_corr_time!, set_ou_spectrum!,
+       set_noise_scale!, set_temperature!, set_friction!, set_friction_rate!, set_corr_time!, set_ou_spectrum!,
        set_thermostat_temperature!, set_thermostat_timescale!, assign_nhc_baths!, assign_csvr_baths!,
        freeze_particles!, unfreeze_particles!
 
@@ -50,6 +50,32 @@ function _set_noise_from_gamma!(noise_scale::CuArray{T,1},
     blocks = cld(N, threads)
     k = CUDA.@cuda launch=false _set_noise_gamma_kernel!(noise_scale, gamma, idx, dt, temperature)
     CUDA.@sync k(noise_scale, gamma, idx, dt, temperature; threads, blocks)
+    return
+end
+
+function _set_friction_rate_kernel!(gamma::CuDeviceVector{T},
+                                    mass_arr::CuDeviceVector{T},
+                                    idx::CuDeviceVector{Int32},
+                                    rate::T) where {T<:AbstractFloat}
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    i > length(idx) && return
+    @inbounds begin
+        j = Int(idx[i])
+        gamma[j] = rate * mass_arr[j]
+    end
+    return
+end
+
+function _set_friction_rate_from_mass!(gamma::CuArray{T,1},
+                                       mass_arr::CuArray{T,1},
+                                       idx::CuArray{Int32,1},
+                                       rate::T) where {T<:AbstractFloat}
+    N = length(idx)
+    N == 0 && return
+    threads = min(256, N)
+    blocks = cld(N, threads)
+    k = CUDA.@cuda launch=false _set_friction_rate_kernel!(gamma, mass_arr, idx, rate)
+    CUDA.@sync k(gamma, mass_arr, idx, rate; threads, blocks)
     return
 end
 

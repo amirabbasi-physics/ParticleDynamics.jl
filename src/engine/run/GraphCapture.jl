@@ -22,7 +22,7 @@ bonded runs are not sorted (topology indices are storage slots).
 """
 function capture_step(run::Run{T,G,L,D};conditional::Bool=true,energy::Bool=false,warm::Bool=true,
                       event::Bool=false,virial::Bool=false,fast::Bool=false,high::Bool=engine_config().mesh_priority,
-                      known::Symbol=:none) where {T,G,L,D}
+                      known::Symbol=:none,respa_role::Symbol=:none) where {T,G,L,D}
     _host_forces(run) && error("Runs with host forces use capture_split_steps")
     # pressure events of fused ELL runs are unfused steps (rare: every `interval` steps)
     (run.fusion===nothing || event) || return capture_fused_step(run;conditional,energy)
@@ -33,6 +33,7 @@ function capture_step(run::Run{T,G,L,D};conditional::Bool=true,energy::Bool=fals
     # forces/observables at unchanged coordinates and does not advance a step.
     energy && warm && enqueue_force!(run;energy=true)
     energy && compile_observables!(run)
+    run.cluster!==nothing && _respa_active(run.cluster) && _compile_respa_kernels!(run,run.cluster)
     CUDA.synchronize()
     graph=if run.cluster!==nothing
         event && enqueue_crescale!(run,run.cluster;launch=false)   # compile the event kernels before capture
@@ -43,7 +44,7 @@ function capture_step(run::Run{T,G,L,D};conditional::Bool=true,energy::Bool=fals
             fill!(run.cluster.eng.vtrace,0.0)
             CUDA.synchronize()
         end
-        cluster_step_graph(run,run.cluster;energy,event,virial,fast,high,known)
+        cluster_step_graph(run,run.cluster;energy,event,virial,fast,high,known,respa_role)
     elseif conditional && !event && _ell_mesh_parallel(run)
         energy && run.barostat!==nothing && enqueue_virial_sample!(run,_baro_ctx(run);launch=false)
         CUDA.synchronize()
@@ -63,7 +64,9 @@ function capture_step(run::Run{T,G,L,D};conditional::Bool=true,energy::Bool=fals
             enqueue_step!(run;energy)
         end
     end
-    return CUDA.instantiate(graph,(run.cluster!==nothing && high) ? GRAPH_FLAGS() : 0)
+    use_prio=run.cluster!==nothing && (high || _rw_cc_parallel(run,event,0) ||
+        (event && _has_mesh(run.cluster) && run.cluster.barostat isa DeviceCRescale))
+    return CUDA.instantiate(graph,use_prio ? GRAPH_FLAGS() : 0)
 end
 
 """Sections of one captured step: `(prefix, rebuild)` pairs, each prefix ending with
@@ -112,29 +115,30 @@ and the mesh transform (spread, FFT, solve, inverse FFT); the gather (adds the m
 the pair force) and the kick join them."""
 function ell_mesh_graph(run;energy::Bool=false)
     CC_G=NL.ConditionalCUDA; ws=run.neighbors; m=run.mesh; th=run.thermostat
-    graph=CUDA.CuGraph()
+    graph=CUDA.CuGraph(); streams=NL._GraphCaptureStreams()
     handle=Ref{CC_G.CUgraphConditionalHandle}()
     CC_G.cuGraphConditionalHandleCreate(handle,graph,graph.ctx,UInt32(0),CC_G.CU_GRAPH_COND_ASSIGN_DEFAULT)
     CUDA.@cuda launch=false NL._device_set_rebuild_condition_kernel!(handle[],ws.state)
     CUDA.synchronize()
-    before=NL.capture_graph() do
+    first=NL._capture_into!(graph,CC_G.CUgraphNode[];streams) do
         enqueue_drift!(run;csvr=false); decide_policy!(ws,run.r,Val(run.rebuild_policy))
         CUDA.@cuda threads=1 blocks=1 NL._device_set_rebuild_condition_kernel!(handle[],ws.state)
     end
-    first=NL._add_child_graph!(graph,before,CC_G.CUgraphNode[])
-    cond,body=NL._add_conditional_graph!(graph,handle[],first)
+    cond,body=NL._add_conditional_graph_deps!(graph,handle[],first)
     NL._add_child_graph!(body,NL.capture_graph(()->enqueue_rebuild!(run)),CC_G.CUgraphNode[])
     deps=CC_G.CUgraphNode[cond]
-    pairs=NL._add_child_graph!(graph,NL.capture_graph(()->(features_position_sample!(run);
-        _enqueue_pair_force!(run;energy))),deps)
+    pairs=NL._capture_into!(graph,()->(features_position_sample!(run);
+        _enqueue_pair_force!(run;energy)),deps;streams)
     # the mesh follows the pair force: run concurrently, both slow down (L2 traffic of the
     # spread atomics and the pair loads; salt 10k: pair 27 → 51 µs, spread 11 → 42 µs)
-    mesh=NL._add_child_graph!(graph,NL.capture_graph(()->ES.mesh_transform!(m.solver,run.r...,m.q,energy,m.order;
-        geom=ws.geom)),CC_G.CUgraphNode[pairs])
-    joins=CC_G.CUgraphNode[mesh]
-    th isa CSVRData && push!(joins,NL._add_child_graph!(graph,NL.capture_graph(()->enqueue_csvr_half!(run,th)),deps))
-    NL._add_child_graph!(graph,NL.capture_graph(()->(ES.mesh_gather!(m.solver,run.r...,m.q,run.f...,run.energy,
-        m.Vglobal,energy,m.order;geom=ws.geom); features_after_force!(run;energy); _finish_after_force!(run;energy))),joins)
+    mesh=NL._capture_into!(graph,()->ES.mesh_transform!(m.solver,run.r...,m.q,energy,m.order;
+        geom=ws.geom),pairs;streams)
+    joins=mesh
+    if th isa CSVRData
+        joins=NL._merge_nodes(joins,NL._capture_into!(graph,()->enqueue_csvr_half!(run,th),deps;streams))
+    end
+    NL._capture_into!(graph,()->(ES.mesh_gather!(m.solver,run.r...,m.q,run.f...,run.energy,
+        m.Vglobal,energy,m.order;geom=ws.geom); features_after_force!(run;energy); _finish_after_force!(run;energy)),joins;streams)
     return graph
 end
 
@@ -174,14 +178,14 @@ function _cluster_simple_sections(run,b::ClusterBackend;resume::Integer=0,fast::
         CP._pack_static!(eng,b.q,b.typ)
         do_skip_pack && CP._pack_coords!(eng,r...,b.q)
         _validate_static_14!(b)
-        @cuda threads=1 blocks=1 _cluster_error_kernel!(ws.state,L.counts)
+        @cuda threads=1 blocks=1 _cluster_error_kernel!(ws.state,L.counts,Int64(0))
         features_after_rebuild!(run)
     end
     pack1=() -> begin
         features_position_sample!(run)
         do_skip_pack || CP._pack_coords!(eng,r...,b.q)
     end
-    prune1=() -> CP.enqueue_prune!(eng,r...)
+    prune1=() -> (CP.enqueue_prune!(eng,r...); @cuda threads=1 blocks=1 _cluster_error_kernel!(ws.state,L.counts,Int64(1)))
     prefix1=resume==1 ? decide : (() -> (enqueue_drift!(run;csvr=!sidebath,pack_posq=self_pack,opts); dstep()))
     sections=Any[
         (prefix1,known===:build ? nothing : L.counts,CP.CL_BUILD,fast ? nothing : build1),
@@ -197,39 +201,53 @@ function _set_dual_flag_condition_kernel!(h1::UInt64,h2::UInt64,flags,idx::Int32
     return nothing
 end
 
-function _add_conditional_graph_deps!(parent::CUDA.CuGraph,handle,deps::Vector{NL.ConditionalCUDA.CUgraphNode})
-    CC_G=NL.ConditionalCUDA
-    params=Ref(CC_G.CUgraphNodeParams(ntuple(_->UInt8(0),256)))
-    node=Ref{CC_G.CUgraphNode}()
-    GC.@preserve params parent deps begin
-        p=Base.unsafe_convert(Ptr{CC_G.CUgraphNodeParams},params)
-        p.type=CC_G.CU_GRAPH_NODE_TYPE_CONDITIONAL
-        p.conditional=CC_G.CUDA_CONDITIONAL_NODE_PARAMS(handle,CC_G.CU_GRAPH_COND_TYPE_IF,
-            UInt32(1),C_NULL,Base.unsafe_convert(CC_G.CUcontext,parent.ctx))
-        CC_G.cuGraphAddNode_v2(node,parent,deps,C_NULL,length(deps),params)
-        body=unsafe_load(params[].conditional.phGraph_out)
-        return node[],body
+_add_conditional_graph_deps!(parent::CUDA.CuGraph,handle,deps::Vector{NL.ConditionalCUDA.CUgraphNode})=
+    NL._add_conditional_graph_deps!(parent,handle,deps)
+
+# Only FENE bonds latch finite-stretch domain errors (`DN_FEATURE_ERROR`) in regular MD;
+# standard harmonic/angle/dihedral/improper force fields allow `DN_STEP` advancement to
+# run concurrently with Pairs & Mesh instead of waiting serially behind Static14.
+_bonded_has_fene(f::BondFeature)=f.fene
+_bonded_has_fene(f::BondedTermsFeature)=any(fam -> fam.kind isa BondedForces.FENEBondKind,f.terms.families)
+_bonded_has_fene(::EngineFeature)=false
+
+function _run_mesh_branch!(m)
+    if m isa Tuple
+        for fn in m
+            fn===nothing || fn()
+        end
+    elseif m!==nothing
+        m()
     end
+    return nothing
 end
 
 # Unified cluster-step CUDA Graph DAG appender shared by `_append_cluster_step!`,
 # `_append_mc_energy_step!`, and `_append_crescale_virial_step!`.
-# Emits conditional build/prune nodes, concurrent WaterFastPath || (Solute+CC) drift/kick
-# branches, parallel mesh/side-bath/post-build-exception/hoisted-kcopy branches, and deferred
-# inter-step kick advancement.
+# Captures unconditional operations flat into `graph` via `NL._capture_into!` (zero nested
+# child-graph wrappers on the root graph), submits latency-critical Mesh before Pairs to
+# prevent CTA starvation, supports hidden inter-step grid clear and decoupled C-rescale
+# influence overlap, and keeps conditional nodes strictly where device branching requires them.
 function _append_cluster_step_dag!(graph::CUDA.CuGraph,deps,run,sections,suffix,parallel,join,
                                    after::Int,side,exc_post;high::Bool,resume::Integer,
                                    event::Bool,fast::Bool,par_cc::Bool,cc,skip_drift::Bool,
                                    defer_kick::Bool,do_skip_pack::Bool,kick_energy::Bool,
                                    early_mesh_ok::Bool,heun::Bool=false,keep::Bool=false,
-                                   kcopy_fn=nothing,kcopy_cond::Bool=false)
+                                   kcopy_fn=nothing,kcopy_cond::Bool=false,
+                                   streams=nothing,mesh_clear_deps=NL.ConditionalCUDA.CUgraphNode[],
+                                   next_clear_fn=nothing,crescale_infl_fn=nothing,
+                                   return_clear::Bool=false,pre_step_fn=nothing,post_step_fn=nothing)
     CC_G=NL.ConditionalCUDA
+    st=streams===nothing ? NL._GraphCaptureStreams() : streams
     if parallel!==nothing && !engine_config().mesh_parallel
-        mesh=parallel; pairs=suffix
-        suffix=() -> (mesh(); pairs())
-        parallel=nothing
+        mesh=parallel; pairs=suffix; infl=crescale_infl_fn; exc=exc_post
+        suffix=() -> (infl===nothing || infl(); _run_mesh_branch!(mesh); exc===nothing || exc(); pairs===nothing || pairs())
+        parallel=nothing; exc_post=nothing; crescale_infl_fn=nothing; next_clear_fn=nothing
     end
-    cur=CC_G.CUgraphNode[deps...]
+    cur=NL._dedup_nodes(CC_G.CUgraphNode[deps...])
+    if pre_step_fn!==nothing
+        cur=NL._capture_into!(graph,pre_step_fn,cur;streams=st)
+    end
     firsts=Vector{Vector{CC_G.CUgraphNode}}()
     build_done=CC_G.CUgraphNode[]
     drift_done=CC_G.CUgraphNode[]
@@ -239,9 +257,13 @@ function _append_cluster_step_dag!(graph::CUDA.CuGraph,deps,run,sections,suffix,
         empty_p1=!event && fast && body===nothing && si==1 && resume==0
         empty_p2=do_skip_pack && !heun && !keep && si==2 && resume==0
         if par_cc && !skip_drift && si==1 && resume==0
-            nw=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_rw_drift!(run;solute=false)),cur)
-            ns=NL._add_child_graph!(graph,NL.capture_graph(() -> (enqueue_rw_solute_drift!(run); after_position!(run,cc))),cur)
-            cur=CC_G.CUgraphNode[nw,ns]
+            if run.thermostat isa LangevinData && run.thermostat.scheme==LANGEVIN_BAOAB
+                ns=NL._capture_into!(graph,() -> enqueue_cc_baoab_drift!(run,cc),cur;high=true,streams=st)
+            else
+                ns=NL._capture_into!(graph,() -> (enqueue_rw_solute_drift!(run); after_position!(run,cc)),cur;high=true,streams=st)
+            end
+            nw=NL._capture_into!(graph,() -> enqueue_rw_drift!(run;solute=false),cur;streams=st)
+            cur=NL._merge_nodes(ns,nw)
             drift_done=cur
             if empty_p1
                 push!(firsts,cur)
@@ -262,19 +284,19 @@ function _append_cluster_step_dag!(graph::CUDA.CuGraph,deps,run,sections,suffix,
             continue
         end
         if body===nothing
-            first=NL._add_child_graph!(graph,NL.capture_graph(prefix),cur)
-            push!(firsts,CC_G.CUgraphNode[first]); cur=CC_G.CUgraphNode[first]
+            first=NL._capture_into!(graph,prefix,cur;streams=st)
+            push!(firsts,first); cur=first
             si==after && (build_done=cur)
             continue
         end
         if flags===nothing
             if empty_p2
                 push!(firsts,cur)
-                cur=CC_G.CUgraphNode[NL._add_child_graph!(graph,NL.capture_graph(body),cur)]
+                cur=NL._capture_into!(graph,body,cur;streams=st)
             else
-                first=NL._add_child_graph!(graph,NL.capture_graph(prefix),cur)
-                push!(firsts,CC_G.CUgraphNode[first])
-                cur=CC_G.CUgraphNode[NL._add_child_graph!(graph,NL.capture_graph(body),CC_G.CUgraphNode[first])]
+                first=NL._capture_into!(graph,prefix,cur;streams=st)
+                push!(firsts,first)
+                cur=NL._capture_into!(graph,body,first;streams=st)
             end
             si==after && (build_done=cur)
             continue
@@ -287,7 +309,7 @@ function _append_cluster_step_dag!(graph::CUDA.CuGraph,deps,run,sections,suffix,
             CC_G.cuGraphConditionalHandleCreate(kh,graph,graph.ctx,UInt32(0),CC_G.CU_GRAPH_COND_ASSIGN_DEFAULT)
             CUDA.@cuda launch=false _set_dual_flag_condition_kernel!(handle[],kh[],flags,Int32(idx))
             CUDA.synchronize()
-            before=NL.capture_graph() do
+            first=NL._capture_into!(graph,cur;streams=st) do
                 prefix()
                 CUDA.@cuda threads=1 blocks=1 _set_dual_flag_condition_kernel!(handle[],kh[],flags,Int32(idx))
             end
@@ -295,76 +317,118 @@ function _append_cluster_step_dag!(graph::CUDA.CuGraph,deps,run,sections,suffix,
         else
             CUDA.@cuda launch=false NL._device_set_flag_condition_kernel!(handle[],flags,Int32(idx))
             CUDA.synchronize()
-            before=NL.capture_graph() do
+            first=NL._capture_into!(graph,cur;streams=st) do
                 prefix()
                 CUDA.@cuda threads=1 blocks=1 NL._device_set_flag_condition_kernel!(handle[],flags,Int32(idx))
             end
         end
-        first=NL._add_child_graph!(graph,before,cur)
-        push!(firsts,CC_G.CUgraphNode[first])
-        conditional,bgraph=NL._add_conditional_graph!(graph,handle[],first)
+        push!(firsts,first)
+        conditional,bgraph=NL._add_conditional_graph_deps!(graph,handle[],first)
         NL._add_child_graph!(bgraph,NL.capture_graph(body),CC_G.CUgraphNode[])
         cur=CC_G.CUgraphNode[conditional]
         si==after && (build_done=cur)
     end
 
-    suffix===nothing || (cur=CC_G.CUgraphNode[NL._add_child_graph!(graph,NL.capture_graph(suffix),cur)])
-    pnode_saved=nothing
+    pairs_deps=cur
+    pnodes_saved=CC_G.CUgraphNode[]
+    mesh_term=CC_G.CUgraphNode[]
+    extra_term=CC_G.CUgraphNode[]
+    next_clear_out=CC_G.CUgraphNode[]
+
+    # Submit low-block-count Mesh BEFORE high-block-count Pairs so hardware CTA tie-breaking
+    # launches Mesh immediately alongside Pairs instead of starving Mesh behind Pairs waves.
     if parallel!==nothing
         early_mesh=early_mesh_ok && !isempty(drift_done)
-        pdeps=early_mesh ? drift_done : (after>0 ? firsts[after] : CC_G.CUgraphNode[deps...])
-        pnode=NL._add_child_graph!(graph,NL.capture_graph(parallel;high),pdeps)
-        pnode_saved=pnode
-        if exc_post!==nothing
-            edeps=CC_G.CUgraphNode[pnode,build_done...]
-            push!(cur,NL._add_child_graph!(graph,NL.capture_graph(exc_post;high),edeps))
+        pdeps_base=early_mesh ? drift_done : (after>0 ? firsts[after] : CC_G.CUgraphNode[deps...])
+        pdeps=NL._merge_nodes(pdeps_base,mesh_clear_deps)
+        if crescale_infl_fn!==nothing
+            ideps=after>0 ? firsts[after] : CC_G.CUgraphNode[deps...]
+            infl_nodes=NL._capture_into!(graph,crescale_infl_fn,ideps;high=true,streams=st)
+            if parallel isa Tuple && length(parallel)==3
+                sp_nodes=NL._capture_into!(graph,parallel[1],pdeps;high,streams=st)
+                tg_nodes=NL._capture_into!(graph,parallel[2],NL._merge_nodes(sp_nodes,infl_nodes);high,streams=st)
+                next_clear_fn!==nothing && (next_clear_out=NL._capture_into!(graph,next_clear_fn,tg_nodes;high=false,streams=st))
+                pnodes=parallel[3]===nothing ? tg_nodes : NL._capture_into!(graph,parallel[3],tg_nodes;high,streams=st)
+            else
+                pdeps_i=NL._merge_nodes(pdeps,infl_nodes)
+                if parallel isa Tuple
+                    tg_nodes=NL._capture_into!(graph,parallel[1],pdeps_i;high,streams=st)
+                    next_clear_fn!==nothing && (next_clear_out=NL._capture_into!(graph,next_clear_fn,tg_nodes;high=false,streams=st))
+                    pnodes=parallel[2]===nothing ? tg_nodes : NL._capture_into!(graph,parallel[2],tg_nodes;high,streams=st)
+                else
+                    pnodes=NL._capture_into!(graph,parallel,pdeps_i;high,streams=st)
+                    next_clear_fn!==nothing && (next_clear_out=NL._capture_into!(graph,next_clear_fn,pnodes;high=false,streams=st))
+                end
+            end
+        elseif parallel isa Tuple
+            tg_nodes=NL._capture_into!(graph,parallel[1],pdeps;high,streams=st)
+            next_clear_fn!==nothing && (next_clear_out=NL._capture_into!(graph,next_clear_fn,tg_nodes;high=false,streams=st))
+            pnodes=parallel[2]===nothing ? tg_nodes : NL._capture_into!(graph,parallel[2],tg_nodes;high,streams=st)
         else
-            push!(cur,pnode)
+            pnodes=NL._capture_into!(graph,parallel,pdeps;high,streams=st)
+            next_clear_fn!==nothing && (next_clear_out=NL._capture_into!(graph,next_clear_fn,pnodes;high=false,streams=st))
+        end
+        pnodes_saved=pnodes
+        if exc_post!==nothing
+            edeps=NL._merge_nodes(pnodes,build_done)
+            mesh_term=NL._capture_into!(graph,exc_post,edeps;high,streams=st)
+        else
+            mesh_term=pnodes
         end
         if kcopy_fn!==nothing
-            kdeps=CC_G.CUgraphNode[pnode,build_done...]
+            kdeps=NL._merge_nodes(pnodes,build_done)
             if kcopy_handle!==nothing
-                knode,kbody=_add_conditional_graph_deps!(graph,kcopy_handle,kdeps)
+                knode,kbody=NL._add_conditional_graph_deps!(graph,kcopy_handle,kdeps)
                 NL._add_child_graph!(kbody,NL.capture_graph(kcopy_fn),CC_G.CUgraphNode[])
-                push!(cur,knode)
+                push!(extra_term,knode)
             else
-                push!(cur,NL._add_child_graph!(graph,NL.capture_graph(kcopy_fn),kdeps))
+                extra_term=NL._merge_nodes(extra_term,NL._capture_into!(graph,kcopy_fn,kdeps;streams=st))
             end
         end
     end
+
+    snodes=suffix===nothing ? pairs_deps : NL._capture_into!(graph,suffix,pairs_deps;streams=st)
+    cur=NL._merge_nodes(snodes,mesh_term,extra_term)
+
+    side_nodes=CC_G.CUgraphNode[]
     if side!==nothing
         sdeps=after>0 ? firsts[after] : CC_G.CUgraphNode[deps...]
-        push!(cur,NL._add_child_graph!(graph,NL.capture_graph(side),sdeps))
+        side_nodes=NL._capture_into!(graph,side,sdeps;streams=st)
+        cur=NL._merge_nodes(cur,side_nodes)
     end
     if join!==nothing
         if defer_kick && !kick_energy
-            jpre=NL._add_child_graph!(graph,NL.capture_graph(join),cur)
+            jpre=NL._capture_into!(graph,join,cur;streams=st)
             # Advance DN_STEP concurrently with join so fused inter-step boundary kernel(s)
             # observe exact step = t+1 with zero race and zero extra latency.
-            adv=NL._add_child_graph!(graph,NL.capture_graph(() -> NL.advance_device_neighbor_step!(run.neighbors)),cur)
-            cur=CC_G.CUgraphNode[jpre,adv]
+            adv=NL._capture_into!(graph,() -> NL.advance_device_neighbor_step!(run.neighbors),cur;streams=st)
+            cur=NL._merge_nodes(jpre,adv)
         elseif par_cc && !kick_energy
-            jpre=NL._add_child_graph!(graph,NL.capture_graph(join),cur)
-            kw=NL._add_child_graph!(graph,NL.capture_graph(() -> enqueue_rw_kick!(run;advance=true,solute=false,write_ekin=false)),CC_G.CUgraphNode[jpre])
-            ks=NL._add_child_graph!(graph,NL.capture_graph(() -> (enqueue_rw_solute_kick!(run;write_ekin=false); after_kick!(run,cc;energy=false))),CC_G.CUgraphNode[jpre])
-            cur=CC_G.CUgraphNode[kw,ks]
+            jpre=NL._capture_into!(graph,join,cur;streams=st)
+            ks=NL._capture_into!(graph,() -> (enqueue_rw_solute_kick!(run;write_ekin=false); after_kick!(run,cc;energy=false)),jpre;high=true,streams=st)
+            kw=NL._capture_into!(graph,() -> enqueue_rw_kick!(run;advance=true,solute=false,write_ekin=false),jpre;streams=st)
+            cur=NL._merge_nodes(ks,kw)
         else
-            jnode=NL._add_child_graph!(graph,NL.capture_graph(join),cur)
-            cur=CC_G.CUgraphNode[jnode]
+            cur=NL._capture_into!(graph,join,cur;streams=st)
         end
     elseif defer_kick && !kick_energy
-        # Empty join (scatter fused into next step's BAOAB kernel, kcopy hoisted/skipped):
-        # advance DN_STEP concurrently with pairs (and mesh when no error-latching bonded terms).
-        has_err_bonded=any(f -> (f isa BondFeature && f.fene) || f isa BondedTermsFeature,run.features)
+        # Empty join (scatter fused into next step's BAOAB/VV kernel, kcopy hoisted/skipped):
+        # advance DN_STEP concurrently with pairs & mesh unless FENE bonds can latch DN_ERROR
+        # or a CSVR side-bath kernel needs to read DN_STEP == t-1 first.
+        has_err_bonded=any(_bonded_has_fene,run.features)
         adv_deps=if has_err_bonded
-            pnode_saved!==nothing ? CC_G.CUgraphNode[pnode_saved,build_done...] : cur
+            !isempty(pnodes_saved) ? NL._merge_nodes(pnodes_saved,pairs_deps) : cur
         else
-            !isempty(build_done) ? build_done : CC_G.CUgraphNode[deps...]
+            !isempty(pairs_deps) ? pairs_deps : CC_G.CUgraphNode[deps...]
         end
-        adv=NL._add_child_graph!(graph,NL.capture_graph(() -> NL.advance_device_neighbor_step!(run.neighbors)),adv_deps)
-        push!(cur,adv)
+        isempty(side_nodes) || (adv_deps=NL._merge_nodes(adv_deps,side_nodes))
+        adv=NL._capture_into!(graph,() -> NL.advance_device_neighbor_step!(run.neighbors),adv_deps;streams=st)
+        cur=NL._merge_nodes(cur,adv)
     end
-    return cur
+    if post_step_fn!==nothing
+        cur=NL._capture_into!(graph,post_step_fn,cur;streams=st)
+    end
+    return return_clear ? (cur,next_clear_out) : cur
 end
 
 # Append one cluster step onto an existing root `graph` starting after `deps`, returning the
@@ -374,43 +438,69 @@ function _append_cluster_step!(graph::CUDA.CuGraph,deps,run,b;energy::Bool=false
                                event::Bool=false,virial::Bool=false,fast::Bool=false,
                                high::Bool=engine_config().mesh_priority,known::Symbol=:none,
                                skip_drift::Bool=false,defer_kick::Bool=false,skip_pack::Bool=false,
-                               skip_scatter::Bool=false)
+                               skip_scatter::Bool=false,streams=nothing,
+                               mesh_clear_deps=NL.ConditionalCUDA.CUgraphNode[],
+                               precleared::Bool=false,emit_next_clear::Bool=false,
+                               return_clear::Bool=false,respa_role::Symbol=:none,
+                               prune_no_build::Bool=false)
     par_cc=_rw_cc_parallel(run,event,resume)
     cc=par_cc ? _cc_feature(run) : nothing
     opts=StepCaptureOpts(energy,par_cc || skip_drift,(defer_kick || par_cc) && !energy)
     heun=run.thermostat isa BrownianData && run.thermostat.midpoint
     keep=any(needs_neighbors,run.features)
-    early=_has_mesh(b) && _gather_sets(b)
-    hoist_kcopy=_has_mesh(b) && !fast && early && !heun && !keep && resume==0 && engine_config().mesh_parallel
+    is_respa=respa_role!==:none && _respa_active(b)
+    M=is_respa ? b.mts_interval : 1
+    inner_step=is_respa && (respa_role===:first || respa_role===:mid)
+    outer_int=is_respa && respa_role===:internal_outer
+    do_mesh=_has_mesh(b) && (!inner_step || energy || virial)
+    save_f_slow=is_respa && do_mesh && !outer_int
+    early=do_mesh && _gather_sets(b) && (!save_f_slow || !energy)
+    hoist_kcopy=do_mesh && !fast && !prune_no_build && early && !heun && !keep && resume==0 && engine_config().mesh_parallel
+    split_infl=event && do_mesh && b.barostat isa DeviceCRescale && !heun && !keep && resume==0 && engine_config().mesh_parallel
+    do_clear=emit_next_clear && do_mesh && _can_hidden_grid_clear(b) && early && !energy && !heun && !keep && resume==0 && engine_config().mesh_parallel
     sections,suffix,parallel,join,after,side,exc_post=cluster_step_parts(run,b;energy,resume,event,virial,fast,known,
-        allow_exc_post=true,skip_pack,skip_drift,skip_scatter,hoist_kcopy,opts)
+        allow_exc_post=true,skip_pack,skip_drift,skip_scatter,hoist_kcopy,
+        precleared,split_mesh_post=do_clear,split_crescale_infl=split_infl,respa_role,opts,prune_no_build)
     self_pack=!skip_drift && !skip_pack && rw_fast_path(run) && _can_fuse_posq(run,b) && _cc_feature(run)===nothing && !event && !heun && !keep && resume==0 && known!==:build
     do_skip_pack=skip_pack || self_pack
     kcopy_fn=hoist_kcopy ? (() -> _kcopy_mesh_order_perm!(b,true)) : nothing
+    next_clear_fn=do_clear ? (() -> _mesh_clear!(b,run.r;geom=run.neighbors.geom)) : nothing
+    crescale_infl_fn=split_infl ? (() -> _enqueue_crescale_influence!(b,run.neighbors.geom)) : nothing
+    T=eltype(run.f[1])
+    pre_step_fn=(is_respa && respa_role===:first && resume==0 && !skip_drift) ?
+        (() -> _enqueue_respa_axpy3!(run.neighbors,run.f,b.f_slow,T(M-1))) : nothing
+    post_step_fn=(is_respa && respa_role===:last && !energy) ?
+        (() -> _enqueue_respa_axpy3!(run.neighbors,run.f,b.f_slow,T(-(M-1)))) : nothing
     return _append_cluster_step_dag!(graph,deps,run,sections,suffix,parallel,join,after,side,exc_post;
-        high,resume,event,fast,par_cc,cc,skip_drift,defer_kick,do_skip_pack,
+        high,resume,event,fast=fast || prune_no_build,par_cc,cc,skip_drift,defer_kick,do_skip_pack,
         kick_energy=energy,early_mesh_ok=!event && !heun && !keep && resume==0,heun,keep,
-        kcopy_fn,kcopy_cond=known!==:build)
+        kcopy_fn,kcopy_cond=known!==:build,streams,mesh_clear_deps,next_clear_fn,crescale_infl_fn,return_clear,
+        pre_step_fn,post_step_fn)
 end
 
 function cluster_step_graph(run,b;energy::Bool=false,resume::Integer=0,event::Bool=false,virial::Bool=false,
-                            fast::Bool=false,high::Bool=engine_config().mesh_priority,known::Symbol=:none)
-    graph=CUDA.CuGraph()
-    _append_cluster_step!(graph,NL.ConditionalCUDA.CUgraphNode[],run,b;energy,resume,event,virial,fast,high,known)
+                            fast::Bool=false,high::Bool=engine_config().mesh_priority,known::Symbol=:none,
+                            respa_role::Symbol=:none)
+    graph=CUDA.CuGraph(); streams=NL._GraphCaptureStreams()
+    _append_cluster_step!(graph,NL.ConditionalCUDA.CUgraphNode[],run,b;energy,resume,event,virial,fast,high,known,streams,respa_role)
     return graph
 end
 
 """Graph of a step with a device pressure event: the event after the move; no energies
 (the virial it reads comes from the step before)."""
-capture_event_graph(run;high::Bool=engine_config().mesh_priority)=capture_step(run;conditional=true,energy=false,warm=false,event=true,high)
+capture_event_graph(run;high::Bool=engine_config().mesh_priority,respa_role::Symbol=:none)=
+    capture_step(run;conditional=true,energy=false,warm=false,event=true,high,respa_role)
 """Graph of a plain step between scheduled steps of a host-scheduled run: no list decision."""
-capture_fast_graph(run;high::Bool=engine_config().mesh_priority)=capture_step(run;conditional=true,energy=false,warm=false,fast=true,high)
+capture_fast_graph(run;high::Bool=engine_config().mesh_priority,respa_role::Symbol=:none)=
+    capture_step(run;conditional=true,energy=false,warm=false,fast=true,high,respa_role)
 """Graph of a scheduled plain step of a host-scheduled run: the pruning pass without a
 conditional node (`known=:prune`; the rebuild stays conditional) or, on a build step, the rebuild and the
 pruning pass without conditional nodes (`known=:build`)."""
-capture_known_graph(run,known::Symbol;high::Bool=engine_config().mesh_priority)=capture_step(run;conditional=true,energy=false,warm=false,known,high)
+capture_known_graph(run,known::Symbol;high::Bool=engine_config().mesh_priority,respa_role::Symbol=:none)=
+    capture_step(run;conditional=true,energy=false,warm=false,known,high,respa_role)
 """Graph of the step before an event when no energies are requested: pairs in virial-trace mode."""
-capture_virial_graph(run;high::Bool=engine_config().mesh_priority)=capture_step(run;conditional=true,energy=false,warm=false,virial=true,high)
+capture_virial_graph(run;high::Bool=engine_config().mesh_priority,respa_role::Symbol=:none)=
+    capture_step(run;conditional=true,energy=false,warm=false,virial=true,high,respa_role)
 
 """Capture the regular and the observable split step of a host-force run. The
 segments mirror `capture_step`: the drift (and, when the list is kept, its check

@@ -77,12 +77,22 @@ function _build_fast_coeffs(::FourierTorsionKind, coeffs::Tuple, ::Type{T}) wher
     return (CuArray(oc_h), CuArray(terms_h))
 end
 
-function _build_fast_coeffs(::Union{HarmonicBondKind,HarmonicAngleKind,CosineSquaredAngleKind,HarmonicImproperKind},
+function _build_fast_coeffs(::Union{HarmonicBondKind,HarmonicAngleKind,CosineSquaredAngleKind},
                             coeffs::NTuple{2,Any}, ::Type{T}) where {T<:AbstractFloat}
     c1_h = Array(coeffs[1]); c2_h = Array(coeffs[2])
     packed = Vector{NTuple{2,VecElement{T}}}(undef, length(c1_h))
     @inbounds for i in eachindex(c1_h)
         packed[i] = (VecElement(T(c1_h[i])), VecElement(T(c2_h[i])))
+    end
+    return CuArray(packed)
+end
+
+function _build_fast_coeffs(::HarmonicImproperKind, coeffs::NTuple{2,Any}, ::Type{T}) where {T<:AbstractFloat}
+    k_h = Array(coeffs[1]); chi_h = Array(coeffs[2])
+    packed = Vector{NTuple{4,VecElement{T}}}(undef, length(k_h))
+    @inbounds for i in eachindex(k_h)
+        s0, c0 = sincos(Float64(chi_h[i]))
+        packed[i] = (VecElement(T(k_h[i])), VecElement(T(c0)), VecElement(T(s0)), VecElement(zero(T)))
     end
     return CuArray(packed)
 end
@@ -198,13 +208,6 @@ Base.isempty(terms::BondedTerms) = isempty(terms.families)
     return (c[1].value, c[2].value)
 end
 
-@inline _rsqrt_approx_f32(x::Float32) = ccall("llvm.nvvm.rsqrt.approx.ftz.f", llvmcall, Cfloat, (Cfloat,), x)
-@inline function _gpu_rsqrt(x::Float32)
-    y = _rsqrt_approx_f32(x)
-    return y * fma(-0.5f0 * x, y * y, 1.5f0)
-end
-@inline _gpu_rsqrt(x::Float64) = CUDA.rsqrt(x)
-
 @inline _const_arr(x::Nothing) = nothing
 @inline _const_arr(x) = CUDA.Const(x)
 
@@ -271,10 +274,14 @@ end
     F1, F2, U, ok = _harmonic_pair_forces(_coeffs_at_packed(coeffs, p), d12, _gpu_rsqrt)
     return (F1, F2), U, ok
 end
-@inline function _local_forces_vecs(kind::FENEBondKind, coeffs, p, d12)
-    F1, F2, U, ok = pair_forces(kind, _coeffs_at(coeffs, p), d12)
+@inline function _local_forces_vecs(::FENEBondKind, coeffs, p, d12, ::Val{DO_E}) where {DO_E}
+    F1, F2, U, ok = _fene_pair_forces(_coeffs_at(coeffs, p), d12, Val(DO_E))
     return (F1, F2), U, ok
 end
+@inline _local_forces_vecs(kind::FENEBondKind, coeffs, p, d12) =
+    _local_forces_vecs(kind, coeffs, p, d12, Val(true))
+@inline _local_forces_vecs(kind, coeffs, p, d12, ::Val{DO_E}) where {DO_E} =
+    _local_forces_vecs(kind, coeffs, p, d12)
 @inline function _local_forces_vecs(::HarmonicAngleKind, coeffs::Tuple, p, a, b)
     Fi, Fj, Fk, U, ok = _harmonic_angle_forces_rsqrt(_coeffs_at(coeffs, p), a, b, _gpu_rsqrt)
     return (Fi, Fj, Fk), U, ok
@@ -300,7 +307,8 @@ end
     return (F1, F2, F3, F4), U, ok
 end
 @inline function _local_forces_vecs(::HarmonicImproperKind, coeffs, p, b1, b2, b3)
-    F1, F2, F3, F4, U, ok = _torsion_forces_rsqrt(HarmonicImproperKind(), _coeffs_at_packed(coeffs, p), b1, b2, b3, _gpu_rsqrt)
+    v4 = @inbounds CUDA.Const(coeffs)[p]
+    F1, F2, F3, F4, U, ok = _improper_forces_cs_rsqrt(v4[1].value, v4[2].value, v4[3].value, b1, b2, b3, _gpu_rsqrt)
     return (F1, F2, F3, F4), U, ok
 end
 @inline function _local_forces_vecs(::RyckaertBellemansKind, coeffs, p, b1, b2, b3)
@@ -330,8 +338,14 @@ end
     return (F1, F2, F3, F4), U, ok
 end
 
-@inline _local_forces(kind, coeffs, p, pos::NTuple{2}) = _local_forces_vecs(kind, coeffs, p, pos[2] - pos[1])
+@inline _local_forces(kind, coeffs, p, pos::NTuple{2}, ::Val{DO_E}) where {DO_E} =
+    _local_forces_vecs(kind, coeffs, p, pos[2] - pos[1], Val(DO_E))
+@inline _local_forces(kind, coeffs, p, pos::NTuple{2}) = _local_forces_vecs(kind, coeffs, p, pos[2] - pos[1], Val(true))
+@inline _local_forces(kind, coeffs, p, pos::NTuple{3}, ::Val{DO_E}) where {DO_E} =
+    _local_forces_vecs(kind, coeffs, p, pos[1] - pos[2], pos[3] - pos[2])
 @inline _local_forces(kind, coeffs, p, pos::NTuple{3}) = _local_forces_vecs(kind, coeffs, p, pos[1] - pos[2], pos[3] - pos[2])
+@inline _local_forces(kind, coeffs, p, pos::NTuple{4}, ::Val{DO_E}) where {DO_E} =
+    _local_forces_vecs(kind, coeffs, p, pos[2] - pos[1], pos[3] - pos[2], pos[4] - pos[3])
 @inline _local_forces(kind, coeffs, p, pos::NTuple{4}) = _local_forces_vecs(kind, coeffs, p, pos[2] - pos[1], pos[3] - pos[2], pos[4] - pos[3])
 
 # Full tensor W = Σ_a p_a ⊗ F_a in virial_components order (statically unrolled up to K = 5).
@@ -394,11 +408,11 @@ geometry raises `DomainError` naming the family and topology index.
 """
 function evaluate_bonded!(terms::BondedTerms, rx::CuVector{T}, ry::CuVector{T}, rz::CuVector{T},
                           box::NTuple{D,T}, fx::CuVector{T}, fy::CuVector{T}, fz::CuVector{T},
-                          E::CuVector{T}, V::CuMatrix{T}, compute_ev::Bool;
+                          E::CuVector{T}, V::CuMatrix{T}, compute_ev::Union{Bool,Symbol};
                           check::Bool=true, direct::Bool=false) where {T<:AbstractFloat,D}
     isempty(terms) && return nothing
     fill!(terms.status, typemax(Int32))
-    ev = compute_ev ? Val(true) : Val(false)
+    ev = compute_ev === :energy ? Val(:energy) : (compute_ev ? Val(true) : Val(false))
     if direct
         _evaluate_families_direct!(terms, rx, ry, rz, box, fx, fy, fz, E, V, ev)
     else

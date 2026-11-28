@@ -209,11 +209,11 @@ def make_figure_1(meta, summary, work_by_speed, out_path: Path):
         bbox=dict(boxstyle="round,pad=0.22", facecolor="white", edgecolor="#CBD5E1", alpha=0.94),
     )
 
-    # First-law badge
+    # Discrete-time shadow-work badge (Sivak, Chodera & Crooks 2013)
     ax2.text(
         0.025, 0.965,
-        rf"1st Law: $\max|\langle\Delta E - W - Q\rangle| = {fl_mant:.1f}\times 10^{{{fl_exp}}}\,k_B T$",
-        transform=ax2.transAxes, ha="left", va="top", fontsize=8.4, color=NAVY,
+        rf"Shadow work: $\max|\langle\Delta E - W - Q\rangle| = {fl_mant:.1f}\times 10^{{{fl_exp}}}\,k_B T$",
+        transform=ax2.transAxes, ha="left", va="top", fontsize=8.3, color=NAVY,
         bbox=dict(boxstyle="round,pad=0.28", facecolor=LIGHT_BG, edgecolor="#CBD5E1"),
     )
 
@@ -276,14 +276,15 @@ def make_figure_2(meta, summary, hs_by_speed, df_by_speed, out_path: Path):
         ax_res.plot(x, err, color=st["color"], lw=1.4, alpha=0.9)
         ax_res.fill_between(x, err - 2.0 * sem, err + 2.0 * sem, color=st["color"], alpha=0.14)
 
-    # Annotate barrier height on U0(x)
+    # Annotate barrier peak potential and forward barrier height on U0(x)
     x_bar = x_dense[np.argmax(u0_dense[(x_dense > -0.5) & (x_dense < 0.5)]) + np.where(x_dense > -0.5)[0][0]]
     u_bar = Eb * ((x_bar / a) ** 2 - 1.0) ** 2 - c * (x_bar / a)
+    u_left = float(np.min(u0_dense[x_dense < -0.3]))
     ax_pmf.annotate(
-        r"Barrier peak ($4.05\,k_B T$)",
+        rf"Barrier peak ($U_0={u_bar:.2f},\;\Delta U_f={u_bar - u_left:.2f}\,k_B T$)",
         xy=(x_bar, u_bar),
-        xytext=(0.30, u_bar + 0.85),
-        fontsize=8.8, color=NAVY, fontweight="medium",
+        xytext=(0.18, u_bar + 0.85),
+        fontsize=8.5, color=NAVY, fontweight="medium",
         arrowprops=dict(arrowstyle="->", color=NAVY, lw=1.0),
     )
 

@@ -8,12 +8,33 @@
 # Thermostats eligible for ELL control-kernel fusion (`Fusion.jl` owns this predicate).
 _thermostat_fusable(th, D::Integer) =
     th === nothing ||
-    (th isa CSVRData && nbaths(th) == 1 && th.all_bath1 && D == 3) ||
-    (th isa LangevinData && th.scheme == LANGEVIN_BAOAB && D == 3)
+    (th isa CSVRData && nbaths(th) == 1 && th.all_bath1 && D in (2, 3)) ||
+    (th isa LangevinData && th.scheme == LANGEVIN_BAOAB && D in (2, 3))
 
 @inline _val_bool(::Val{B}) where {B} = B
-# Top-level kick returning the updated velocity tuple (avoids boxing reassigned force accumulator `a`).
+# Top-level tuple helpers (avoids boxing reassigned accumulators in device closures).
 @inline _tbkick!(v::NTuple{K},i,c,a::NTuple{K}) where {K}=ntuple(k->(@inbounds v[k][i]=muladd(c,a[k],v[k][i])),Val(K))
+@inline _fused_dot(a::NTuple{3,T},b::NTuple{3,T}) where {T}=muladd(a[1],b[1],muladd(a[2],b[2],a[3]*b[3]))
+@inline _fused_dot(a::NTuple{2,T},b::NTuple{2,T}) where {T}=muladd(a[1],b[1],a[2]*b[2])
+@inline _fused_load(a::NTuple{D},i) where {D}=ntuple(d->(@inbounds a[d][i]),Val(D))
+@inline _fused_tmuladd(c::T,a::NTuple{D,T},b::NTuple{D,T}) where {D,T}=ntuple(d->muladd(c,a[d],b[d]),Val(D))
+@inline _fused_tscale(s::T,a::NTuple{D,T}) where {D,T}=ntuple(d->s*a[d],Val(D))
+@inline _fused_tmid(a::NTuple{D,T},b::NTuple{D,T}) where {D,T}=ntuple(d->T(0.5)*(a[d]+b[d]),Val(D))
+@inline _fused_to_step(cb::T,v1::NTuple{D,T},rrb::T,bb::NTuple{D,T}) where {D,T}=
+    ntuple(d->muladd(cb,v1[d],rrb*bb[d]),Val(D))
+@inline function _fused_wrap_coord(x::T,L::T,h::T) where {T}
+    x-=(x>=h)*L
+    x+=(x< -h)*L
+    return x
+end
+@inline function _fused_drift_wrap!(r::NTuple{D},i,vel::NTuple{D,T},dt::T,box::NTuple{D,T}) where {D,T}
+    coords=ntuple(d->begin
+        L=box[d]; h=T(0.5)*L
+        _fused_wrap_coord(muladd(dt,vel[d],@inbounds(r[d][i])),L,h)
+    end,Val(D))
+    _tstore!(r,i,coords)
+    return coords
+end
 
 struct FusionWorkspace{U}
     maxbits::CuArray{U,1} # running maximum of displacement² as float bits
@@ -85,71 +106,58 @@ end
 # - NVE/CSVR: kick-drift (and half-step K reduction + Bussi update in the last block when `csvr !== nothing`).
 # - BAOAB (`baoab !== nothing`): B1(dt/2) -> O(dt, Philox, precomputed c/rr) -> A1+A2(dt) -> wrap,
 #   with optional dU/dq accumulation controlled at compile time by `Val(TRACK)`.
-function _fused_prefix_kernel!(state,handle::UInt64,rx,ry,rz,vx,vy,vz,fx,fy,fz,
-                               refx,refy,refz,c::T,dt::T,box,
-                               maxbits,ticket,threshold::T,::Val{SET},csvr,baoab,feats) where {T,SET}
-    box=NL._boxlen(box,Val(3))   # host tuple or device geometry
+function _fused_prefix_kernel!(state,handle::UInt64,r::NTuple{D},v::NTuple{D},f::NTuple{D},
+                               refs::NTuple{D},c::T,dt::T,box,
+                               maxbits,ticket,threshold::T,::Val{SET},csvr,baoab,feats) where {D,T,SET}
+    box=NL._boxlen(box,Val(D))   # host tuple or device geometry
     @inbounds state[NL.DN_ERROR]!=0 && return nothing # uniform: nothing runs after a latched error
     valid=NL._device_list_valid(state)
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
+    N=length(r[1])
     value=zero(T); ek=0.0
-    if i<=length(rx)
+    if i<=N
         @inbounds begin
             if valid
-                Lx,Ly,Lz=box
-                hx=T(0.5)*Lx; hy=T(0.5)*Ly; hz=T(0.5)*Lz
                 if baoab!==nothing
                     bg,bnoise,bcr,bdq,bdU,btags,bseed,bmass,binv_dt,btrack=baoab
                     ci=kick_coef(feats,c,dt,bmass,i)
-                    fxi=fx[i]; fyi=fy[i]; fzi=fz[i]
-                    v1x=muladd(ci,fxi,vx[i]); v1y=muladd(ci,fyi,vy[i]); v1z=muladd(ci,fzi,vz[i])
+                    fi=_fused_load(f,i)
+                    v1=_fused_tmuladd(ci,fi,_fused_load(v,i))
                     if _val_bool(btrack)
-                        bdU[i]+=muladd(v1x,fxi,muladd(v1y,fyi,v1z*fzi))
+                        bdU[i]+=_fused_dot(v1,fi)
                     end
                     g=_baoab_gamma(bg,i)
                     cb,rrb=_baoab_cr(bcr,g,dt,bmass,feats,i)
                     s=bnoise[i]
                     step=UInt64(state[NL.DN_STEP]); id=_noise_id(btags,i)
-                    xi=philox_normals(T,Val(3),bseed,step,id,UInt32(0))
-                    bx=s*xi[1]; by=s*xi[2]; bz=s*xi[3]
-                    v2x=muladd(cb,v1x,rrb*bx); v2y=muladd(cb,v1y,rrb*by); v2z=muladd(cb,v1z,rrb*bz)
-                    vx[i]=v2x; vy[i]=v2y; vz[i]=v2z
-                    vbx=T(0.5)*(v1x+v2x); vby=T(0.5)*(v1y+v2y); vbz=T(0.5)*(v1z+v2z)
+                    xi=philox_normals(T,Val(D),bseed,step,id,UInt32(0))
+                    bb=_fused_tscale(s,xi)
+                    v2=_fused_to_step(cb,v1,rrb,bb)
+                    _tstore!(v,i,v2)
+                    vb=_fused_tmid(v1,v2)
                     if _val_bool(btrack)
-                        vbar2=muladd(vbx,vbx,muladd(vby,vby,vbz*vbz))
-                        vb_dot_b=muladd(vbx,bx,muladd(vby,by,vbz*bz))
+                        vbar2=_fused_dot(vb,vb)
+                        vb_dot_b=_fused_dot(vb,bb)
                         bdq[i]+=muladd(-g,vbar2,vb_dot_b*binv_dt)
                     end
-                    x=muladd(dt,vbx,rx[i]); y=muladd(dt,vby,ry[i]); z=muladd(dt,vbz,rz[i])
-                    x-=(x>=hx)*Lx; x+=(x< -hx)*Lx
-                    y-=(y>=hy)*Ly; y+=(y< -hy)*Ly
-                    z-=(z>=hz)*Lz; z+=(z< -hz)*Lz
-                    rx[i]=x; ry[i]=y; rz[i]=z
-                    px=x; py=y; pz=z
-                else # identical to SC._nve_kick_drift3_kernel!
+                    coords=_fused_drift_wrap!(r,i,vb,dt,box)
+                else # identical to SC._nve_kick_drift3_kernel! / _kick_drift2_kernel!
                     ci=kick_coef(feats,c,dt,c,i)   # c, or dt/(2m_i) with per-particle masses (charged runs)
-                    ux=muladd(ci,fx[i],vx[i]); uy=muladd(ci,fy[i],vy[i]); uz=muladd(ci,fz[i],vz[i])
-                    vx[i]=ux; vy[i]=uy; vz[i]=uz
-                    csvr===nothing || (ek=0.5*Float64(mass_of(feats,csvr[12],i))*Float64(muladd(ux,ux,muladd(uy,uy,uz*uz))))
-                    x=muladd(dt,ux,rx[i]); y=muladd(dt,uy,ry[i]); z=muladd(dt,uz,rz[i])
-                    x-=(x>=hx)*Lx; x+=(x< -hx)*Lx
-                    y-=(y>=hy)*Ly; y+=(y< -hy)*Ly
-                    z-=(z>=hz)*Lz; z+=(z< -hz)*Lz
-                    rx[i]=x; ry[i]=y; rz[i]=z
-                    px=x; py=y; pz=z
+                    u=_fused_tmuladd(ci,_fused_load(f,i),_fused_load(v,i))
+                    _tstore!(v,i,u)
+                    csvr===nothing || (ek=0.5*Float64(mass_of(feats,csvr[12],i))*Float64(_fused_dot(u,u)))
+                    coords=_fused_drift_wrap!(r,i,u,dt,box)
                 end
             else
-                px=rx[i]; py=ry[i]; pz=rz[i]
+                coords=_fused_load(r,i)
             end
-            # identical to NL._device_displacement_kernel! (z, y, x nesting)
-            coords=(px,py,pz)
-            for d in 3:-1:1
+            # identical to NL._device_displacement_kernel! (D:-1:1 nesting)
+            for d in D:-1:1
                 x=coords[d]; h=T(0.5)*box[d]
                 if !(isfinite(x) && -h<=x<=h)
                     value=T(Inf)
                 elseif valid
-                    ref=d==3 ? refz[i] : d==2 ? refy[i] : refx[i]
-                    dx=NL.mic_fast(x-ref,h,box[d])
+                    dx=NL.mic_fast(x-refs[d][i],h,box[d])
                     value=muladd(dx,dx,value)
                 end
             end
@@ -160,7 +168,7 @@ function _fused_prefix_kernel!(state,handle::UInt64,rx,ry,rz,vx,vy,vz,fx,fy,fz,
     if csvr!==nothing
         sh=CUDA.CuStaticSharedArray(Float64,32)
         ks=_fused_block_sum(ek,sh)
-        nb=min(Int(blockDim().x),length(rx)-Int(blockIdx().x-1)*Int(blockDim().x))
+        nb=min(Int(blockDim().x),N-Int(blockIdx().x-1)*Int(blockDim().x))
         if threadIdx().x==1
             Definitions.@red csvr[1][1]+=ks
             Definitions.@red csvr[2][1]+=Int32(nb)
@@ -195,7 +203,7 @@ function _fused_prefix_kernel!(state,handle::UInt64,rx,ry,rz,vx,vy,vz,fx,fy,fz,
             _set_condition(handle,NL._device_rebuild_requested(state),Val(SET))
             if csvr!==nothing   # every block's K is in: the Bussi update (bath 1, precomputed draws)
                 kacc,nacc,target,tau,kinetic,exchange,scale,dof,seed,dtA,cdof,_,dr,iv=csvr
-                _csvr_bath_update_precomputed!(1,kacc,nacc,target,tau,kinetic,exchange,scale,dof,state,seed,dtA,3.0,cdof,dr,iv)
+                _csvr_bath_update_precomputed!(1,kacc,nacc,target,tau,kinetic,exchange,scale,dof,state,seed,dtA,Float64(D),cdof,dr,iv)
                 @inbounds dr[5]=Float64(state[NL.DN_STEP]+1)   # the side kernel draws for the next step
             end
         end
@@ -206,23 +214,23 @@ end
 # Next step's Bussi draws, one thread, in a graph branch parallel to the rebuild and the force
 # kernel (they need only the step, the seed and the dof), so the prefix's last block only does
 # the few flops of the update.
-function _csvr_draws_kernel!(dr,seed::UInt64,cdof,n::Int)
+function _csvr_draws_kernel!(dr,seed::UInt64,cdof,n::Int,dims::Float64)
     @inbounds begin
         dr[5]<0 && return nothing
-        step=UInt64(dr[5]); ndof=max(1,floor(Int,3.0*n-cdof[1]+0.5))
+        step=UInt64(dr[5]); ndof=max(1,floor(Int,dims*n-cdof[1]+0.5))
         r1,r2=_csvr_draws(seed,step,1,ndof)
         dr[1]=r1; dr[2]=r2; dr[3]=Float64(step); dr[4]=Float64(ndof)
     end
     return nothing
 end
-enqueue_csvr_draws!(run;launch::Bool=true)=(th=run.thermostat; o=run.fusion;
-    k=@cuda launch=false _csvr_draws_kernel!(o.draws,th.seed,th.cdof,length(run.r[1]));
-    launch && k(o.draws,th.seed,th.cdof,length(run.r[1]);threads=1,blocks=1); nothing)
+enqueue_csvr_draws!(run;launch::Bool=true)=(th=run.thermostat; o=run.fusion; dims=Float64(length(run.r));
+    k=@cuda launch=false _csvr_draws_kernel!(o.draws,th.seed,th.cdof,length(run.r[1]),dims);
+    launch && k(o.draws,th.seed,th.cdof,length(run.r[1]),dims;threads=1,blocks=1); nothing)
 
 # Seed the current step's Bussi draws (at run construction, non-graph steps, or after replay).
-function _csvr_draws_now_kernel!(dr,state,seed::UInt64,cdof,n::Int)
+function _csvr_draws_now_kernel!(dr,state,seed::UInt64,cdof,n::Int,dims::Float64)
     @inbounds begin
-        step=UInt64(state[NL.DN_STEP]); ndof=max(1,floor(Int,3.0*n-cdof[1]+0.5))
+        step=UInt64(state[NL.DN_STEP]); ndof=max(1,floor(Int,dims*n-cdof[1]+0.5))
         if dr[3]!=Float64(step) || dr[4]!=Float64(ndof)
             r1,r2=_csvr_draws(seed,step,1,ndof)
             dr[1]=r1; dr[2]=r2; dr[3]=Float64(step); dr[4]=Float64(ndof)
@@ -232,9 +240,9 @@ function _csvr_draws_now_kernel!(dr,state,seed::UInt64,cdof,n::Int)
 end
 function enqueue_csvr_draws_now!(run;launch::Bool=true)
     (run.fusion===nothing || _fused_csvr(run)===nothing) && return nothing
-    th=run.thermostat; o=run.fusion
-    k=@cuda launch=false _csvr_draws_now_kernel!(o.draws,run.neighbors.state,th.seed,th.cdof,length(run.r[1]))
-    launch && k(o.draws,run.neighbors.state,th.seed,th.cdof,length(run.r[1]);threads=1,blocks=1)
+    th=run.thermostat; o=run.fusion; dims=Float64(length(run.r))
+    k=@cuda launch=false _csvr_draws_now_kernel!(o.draws,run.neighbors.state,th.seed,th.cdof,length(run.r[1]),dims)
+    launch && k(o.draws,run.neighbors.state,th.seed,th.cdof,length(run.r[1]),dims;threads=1,blocks=1)
     return nothing
 end
 
@@ -252,12 +260,16 @@ function _fused_baoab(run)
             th.tags,th.seed,run.mass,inv(run.dt),Val(track))
 end
 
+_fused_refs(nb,::NTuple{3,CuArray{T,1}}) where {T}=(nb.rref_x,nb.rref_y,nb.rref_z::CuArray{T,1})
+_fused_refs(nb,::NTuple{2,CuArray{T,1}}) where {T}=(nb.rref_x,nb.rref_y)
+
 # `force`: a negative threshold, so every step requests a rebuild (the host-scheduled sort step)
 function enqueue_fused_prefix!(run,handle::UInt64,::Val{SET};force::Bool=false) where {SET}
     ws=run.neighbors; nb=ws.list; T=eltype(run.r[1]); N=length(run.r[1])
     o=run.fusion::FusionWorkspace
+    refs=_fused_refs(nb,run.r)
     @cuda threads=FUSED_PREFIX_THREADS blocks=cld(N,FUSED_PREFIX_THREADS) _fused_prefix_kernel!(
-        ws.state,handle,run.r...,run.v...,run.f...,nb.rref_x,nb.rref_y,nb.rref_z::CuArray{T,1},
+        ws.state,handle,run.r,run.v,run.f,refs,
         (run.dt/T(2))/run.mass,run.dt,ws.geom,o.maxbits,o.ticket,force ? -one(T) : T(0.25)*nb.skin*nb.skin,Val(SET),
         _fused_csvr(run),_fused_baoab(run),run.fx)
     return nothing
@@ -265,8 +277,9 @@ end
 
 function compile_fused_prefix!(run,handle::UInt64,::Val{SET}) where {SET}
     ws=run.neighbors; nb=ws.list; T=eltype(run.r[1]); o=run.fusion::FusionWorkspace
-    @cuda launch=false _fused_prefix_kernel!(ws.state,handle,run.r...,run.v...,run.f...,
-        nb.rref_x,nb.rref_y,nb.rref_z::CuArray{T,1},(run.dt/T(2))/run.mass,run.dt,ws.geom,
+    refs=_fused_refs(nb,run.r)
+    @cuda launch=false _fused_prefix_kernel!(ws.state,handle,run.r,run.v,run.f,
+        refs,(run.dt/T(2))/run.mass,run.dt,ws.geom,
         o.maxbits,o.ticket,T(0.25)*nb.skin*nb.skin,Val(SET),_fused_csvr(run),_fused_baoab(run),run.fx)
     return nothing
 end
@@ -329,7 +342,7 @@ function _pair_cooperative_baoab_kick_kernel!(kick,r::NTuple{D},f::NTuple{D},ene
             end
             u=_tbkick!(v,i,c,a)
             if TRACK
-                dU[i]+=muladd(u[1],a[1],muladd(u[2],a[2],u[3]*a[3]))
+                dU[i]+=_fused_dot(u,a)
             end
             Ekin[i]=T(0.5)*mass*_r2(u)
         end
@@ -460,17 +473,15 @@ host-scheduled sort step, a forced rebuild that sorts."""
 function fused_conditional_graph(run;energy::Bool=false,sort::Bool=false)
     CC=NL.ConditionalCUDA
     free=host_sorted(run) && !sort   # the rebuild does not sort: branches need not wait for it
-    graph=CUDA.CuGraph()
+    graph=CUDA.CuGraph(); streams=NL._GraphCaptureStreams()
     handle=Ref{CC.CUgraphConditionalHandle}()
     CC.cuGraphConditionalHandleCreate(handle,graph,graph.ctx,UInt32(0),CC.CU_GRAPH_COND_ASSIGN_DEFAULT)
     compile_fused_prefix!(run,UInt64(handle[]),Val(true))
     CUDA.synchronize()
-    before=NL.capture_graph(()->enqueue_fused_prefix!(run,UInt64(handle[]),Val(true);force=sort))
-    first=NL._add_child_graph!(graph,before,CC.CUgraphNode[])
-    conditional,body=NL._add_conditional_graph!(graph,handle[],first)
-    inside=NL.capture_graph(()->sort ? enqueue_rebuild!(run;always=true) : enqueue_rebuild!(run;reorder=!free))
-    branch=free ? first : conditional   # what the mesh spread and the CSVR half-step follow
-    NL._add_child_graph!(body,inside,CC.CUgraphNode[])
+    first=NL._capture_into!(graph,()->enqueue_fused_prefix!(run,UInt64(handle[]),Val(true);force=sort),CC.CUgraphNode[];streams)
+    conditional,body=NL._add_conditional_graph_deps!(graph,handle[],first)
+    NL._add_child_graph!(body,NL.capture_graph(()->sort ? enqueue_rebuild!(run;always=true) : enqueue_rebuild!(run;reorder=!free)),CC.CUgraphNode[])
+    branch=free ? first : CC.CUgraphNode[conditional]   # what the mesh spread and the CSVR half-step follow
     if run.mesh!==nothing && run.thermostat isa CSVRData
         # charged: the CSVR update (after the rebuild, which may sort) parallel to the pair force
         # and the mesh transform; the gather-kick joins both
@@ -479,26 +490,25 @@ function fused_conditional_graph(run;energy::Bool=false,sort::Bool=false)
         # spread writes packed (x, y, z, q) for the pair kernel, then pair force runs parallel to FFT
         xq=length(run.r)==3 ? m.xq : nothing
         # (a grid clear parallel to the list check measured slower: 0.0915 → 0.0934 ms/step at 10k)
-        spread=NL._add_child_graph!(graph,NL.capture_graph(()->ES.mesh_transform!(m.solver,run.r...,m.q,energy,m.sorder;
-            geom,part=:spread,xq)),CC.CUgraphNode[branch])
+        spread=NL._capture_into!(graph,()->ES.mesh_transform!(m.solver,run.r...,m.q,energy,m.sorder;
+            geom,part=:spread,xq),branch;streams)
         pfx=xq===nothing ? run.fx : (run.fx...,(xq=xq,))
-        pairs=NL._add_child_graph!(graph,NL.capture_graph(()->enqueue_cooperative_force!(run,run.traversal,Val(energy);fx=pfx)),
-            free ? CC.CUgraphNode[spread,conditional] : CC.CUgraphNode[spread])
+        pairs=NL._capture_into!(graph,()->enqueue_cooperative_force!(run,run.traversal,Val(energy);fx=pfx),
+            free ? NL._merge_nodes(spread,conditional) : spread;streams)
         # high priority: the FFT blocks go ahead of the pair kernel's remaining blocks
-        fft=NL._add_child_graph!(graph,NL.capture_graph(()->ES.mesh_transform!(m.solver,run.r...,m.q,energy,m.order;
-            geom,part=:fft);high=_fft_priority(run)),CC.CUgraphNode[spread])
-        forces=CC.CUgraphNode[pairs,fft]
-        bath=NL._add_child_graph!(graph,NL.capture_graph(()->enqueue_csvr_half!(run,th)),CC.CUgraphNode[branch])
-        NL._add_child_graph!(graph,NL.capture_graph(()->fused_suffix_tail!(run;energy)),CC.CUgraphNode[forces...,bath])
+        fft=NL._capture_into!(graph,()->ES.mesh_transform!(m.solver,run.r...,m.q,energy,m.order;
+            geom,part=:fft),spread;high=_fft_priority(run),streams)
+        forces=NL._merge_nodes(pairs,fft)
+        bath=NL._capture_into!(graph,()->enqueue_csvr_half!(run,th),branch;streams)
+        NL._capture_into!(graph,()->fused_suffix_tail!(run;energy),NL._merge_nodes(forces,bath);streams)
         return graph
     end
-    after=NL.capture_graph(()->fused_suffix!(run;energy))
-    after_node=NL._add_child_graph!(graph,after,CC.CUgraphNode[conditional])
+    after_node=NL._capture_into!(graph,()->fused_suffix!(run;energy),CC.CUgraphNode[conditional];streams)
     if run.thermostat isa CSVRData   # next step's Bussi draws, parallel to the rebuild and the force kernel
         enqueue_csvr_draws!(run;launch=false); CUDA.synchronize()
-        draws_node=NL._add_child_graph!(graph,NL.capture_graph(()->enqueue_csvr_draws!(run)),CC.CUgraphNode[first])
+        draws_node=NL._capture_into!(graph,()->enqueue_csvr_draws!(run),first;streams)
         join=Ref{CC.CUgraphNode}()
-        deps=CC.CUgraphNode[after_node,draws_node]
+        deps=NL._merge_nodes(after_node,draws_node)
         CC.cuGraphAddEmptyNode(join,graph,deps,length(deps))
     end
     return graph

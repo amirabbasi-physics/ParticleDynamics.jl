@@ -26,7 +26,6 @@ function engine_settings(N::Integer,density::Real;cutoff::Real=2.5,dims::Integer
     size_class=N<=30_000 ? 1 : N<=300_000 ? 2 : 3
     density_class=neighbors<9.8 ? 1 : neighbors<36.0 ? 2 : neighbors<72.0 ? 3 : 4
     b,f,s,u,c=ENGINE_SETTINGS[(size_class,density_class)]
-    dims==2 && (b=1; u=false; c=1) # cooperative builder, fusion and finer cells are 3D-only
     return (;build_lanes=b,force_lanes=f,skin=s*cutoff/2.5,fused=u,cell_sub=c)
 end
 

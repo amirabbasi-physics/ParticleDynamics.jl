@@ -6,8 +6,10 @@
 #   - `ThermodynamicObservable`, `VirialObservable`, `PressureObservable`
 #   - `MSDObservable`, `VACFObservable`, `TableWriter`, `InMemoryWriter`
 #
-# Reproduces:
+# Compares GPU NVE output against:
 #   1. Johnson, Zollweg & Gubbins (1993), Mol. Phys. 78, 591-618 (33-param MBWR EOS)
+#      and Thol et al. (2016), J. Phys. Chem. Ref. Data 45, 023101 (full LJ EOS);
+#      plus Thol et al. (2015), Int. J. Thermophys. 36, 25-43 for LJTS (rc = 2.5)
 #   2. Meier, Laesecke & Kabelac (2004), J. Chem. Phys. 121, 9526-9535 (self-diffusion)
 #
 # Usage:
@@ -384,28 +386,32 @@ function main()
     msd_win_steps = fast ? 1_500 : 3_000       # 6.0 tau (fast) / 12.0 tau (production)
     msd_every     = 25                         # 0.1 tau (plain_chunk=24 -> step_many!)
     vacf_windows  = fast ? 16 : 160
-    vacf_win_steps = 500                       # 2.0 tau
+    vacf_win_steps = 1_000                     # 4.0 tau (reduces hydrodynamic t^{-3/2} tail truncation)
     vacf_every    = 4                          # 0.016 tau (plain_chunk=3 -> step_many!)
 
     println("==================================================================")
     println("Tutorial T01: Lennard-Jones Fluid EOS & Self-Diffusion Transport")
     @printf("  Mode      : %s (N = %d, dt = %.4f)\n", fast ? "TUTORIAL_FAST" : "PRODUCTION", 4 * nc^3, dt)
-    @printf("  Cutoffs   : rc_full = %.2f (:none + tail), rc_shift = %.2f (:potential_shift)\n", rc_full, rc_shift)
+    @printf("  Cutoffs   : rc_full = %.2f (:none + tail), rc_shift = %.2f (:potential_shift & matched :none)\n", rc_full, rc_shift)
     println("  Output dir: ", outdir)
     println("==================================================================")
 
-    # Full-LJ states (Johnson 1993 MBWR validation + T*=1.00 isotherm sweep)
+    # Full-LJ states (rc = 3.5 + analytical tail; compared against JZG 1993 MBWR),
+    # LJTS states (:potential_shift, rc = 2.5; distinct truncated-and-shifted fluid),
+    # and a matched-cutoff (:none, rc = 2.5) run for an unconfounded NVE energy-conservation check.
     # Note: keep labels comma-free for pure-stdlib CSV parsing in `_common.jl`.
     eos_specs = [
-        (id="full_T085_r8442", label="T*=0.85 | rho*=0.8442", T=0.85, rho=0.8442, rc=rc_full,  mod=:none,            transport=false, seed=UInt64(101)),
-        (id="full_T090_r0800", label="T*=0.90 | rho*=0.8000", T=0.90, rho=0.8000, rc=rc_full,  mod=:none,            transport=true,  seed=UInt64(102)),
-        (id="full_T100_r0850", label="T*=1.00 | rho*=0.8500", T=1.00, rho=0.8500, rc=rc_full,  mod=:none,            transport=true,  seed=UInt64(103)),
-        (id="full_T100_r0700", label="T*=1.00 | rho*=0.7000", T=1.00, rho=0.7000, rc=rc_full,  mod=:none,            transport=false, seed=UInt64(104)),
-        (id="full_T100_r0900", label="T*=1.00 | rho*=0.9000", T=1.00, rho=0.9000, rc=rc_full,  mod=:none,            transport=false, seed=UInt64(105)),
-        # Shifted-potential comparison (vdw_modifier=:potential_shift, rc=2.5)
-        (id="shift_T085_r8442", label="T*=0.85 | rho*=0.8442 (shift)", T=0.85, rho=0.8442, rc=rc_shift, mod=:potential_shift, transport=false, seed=UInt64(201)),
-        (id="shift_T090_r0800", label="T*=0.90 | rho*=0.8000 (shift)", T=0.90, rho=0.8000, rc=rc_shift, mod=:potential_shift, transport=false, seed=UInt64(202)),
-        (id="shift_T100_r0850", label="T*=1.00 | rho*=0.8500 (shift)", T=1.00, rho=0.8500, rc=rc_shift, mod=:potential_shift, transport=false, seed=UInt64(203)),
+        (id="full_T085_r8442",       label="T*=0.85 | rho*=0.8442",              T=0.85, rho=0.8442, rc=rc_full,  mod=:none,            transport=false, seed=UInt64(101)),
+        (id="full_T090_r0800",       label="T*=0.90 | rho*=0.8000",              T=0.90, rho=0.8000, rc=rc_full,  mod=:none,            transport=true,  seed=UInt64(102)),
+        (id="full_T100_r0850",       label="T*=1.00 | rho*=0.8500",              T=1.00, rho=0.8500, rc=rc_full,  mod=:none,            transport=true,  seed=UInt64(103)),
+        (id="full_T100_r0700",       label="T*=1.00 | rho*=0.7000",              T=1.00, rho=0.7000, rc=rc_full,  mod=:none,            transport=false, seed=UInt64(104)),
+        (id="full_T100_r0900",       label="T*=1.00 | rho*=0.9000",              T=1.00, rho=0.9000, rc=rc_full,  mod=:none,            transport=false, seed=UInt64(105)),
+        # Truncated-and-shifted LJTS states (vdw_modifier=:potential_shift, rc=2.5)
+        (id="shift_T085_r8442",      label="T*=0.85 | rho*=0.8442 (LJTS)",       T=0.85, rho=0.8442, rc=rc_shift, mod=:potential_shift, transport=false, seed=UInt64(201)),
+        (id="shift_T090_r0800",      label="T*=0.90 | rho*=0.8000 (LJTS)",       T=0.90, rho=0.8000, rc=rc_shift, mod=:potential_shift, transport=false, seed=UInt64(202)),
+        (id="shift_T100_r0850",      label="T*=1.00 | rho*=0.8500 (LJTS)",       T=1.00, rho=0.8500, rc=rc_shift, mod=:potential_shift, transport=false, seed=UInt64(203)),
+        # Matched-cutoff unshifted control (rc=2.5, :none) isolating potential-shift NVE energy conservation
+        (id="unshifted_rc25_T090_r0800", label="T*=0.90 | rho*=0.8000 (rc=2.5 :none)", T=0.90, rho=0.8000, rc=rc_shift, mod=:none, transport=false, seed=UInt64(202)),
     ]
 
     eos_manifest_rows = Vector{Vector{String}}()

@@ -11,11 +11,12 @@
 #     `PressureObservable`, `CollisionObservable`
 #   - `TableWriter` (thermodynamics/virial/collision series) & `GSDWriter` (2D trajectories)
 #
-# Reproduces:
+# Investigates finite-size signatures (N = 4,096, 256x smaller than Bernard & Krauth
+# 2011's 1024^2 ~ 10^6) of two-step 2D melting motivated by:
 #   1. Bernard & Krauth (2011), Phys. Rev. Lett. 107, 155704
 #      (two-step 2D melting: first-order liquid-hexatic + continuous hexatic-solid)
 #   2. Kapfer & Krauth (2015), Phys. Rev. Lett. 114, 035702
-#      (Mayer-Wood pressure loop for n >= 6 steep soft disks & WCA; KTHNY eta_6 <= 1/4)
+#      (Mayer-Wood pressure loop for n ≳ 6 steep soft disks & WCA; KTHNY eta_6 <= 1/4)
 #   3. Khali, Chakraborty & Chaudhuri (2021), Soft Matter 17, 3473-3485
 #      (2D WCA phase boundaries at T* = 1.0: rho_L ~ 0.90, rho_H ~ 0.916-0.918, rho_s ~ 0.920)
 #
@@ -198,7 +199,7 @@ function run_wca_state!(;
     rng = MersenneTwister(seed)
     local cfg, positions, box, N, Lx, Ly, a
     if init_mode === :hex_random
-        # Showcase `InitGenerators.hex_random_2d` directly for isotropic liquid initialization!
+        # Showcase `InitGenerators.hex_random_2d` directly for isotropic liquid initialization
         N = nx * ny
         phi_disk = (pi / 4.0) * rho
         aspect = (nx) / (ny * sqrt(3.0) / 2.0)
@@ -372,7 +373,7 @@ function run_custom_r12_benchmark!(; fast::Bool, outdir::String)
     rc = 2.0
     pot64 = InversePower12Potential(epsilon=1.0, sigma=1.0, rcut=rc, T=Float64)
 
-    # 4A. Exact GPU vs direct O(N^2) CPU force & potential-energy parity check in Float64
+    # 4A. GPU vs direct O(N^2) CPU force & potential-energy parity check in Float64
     cfg_par = make_commensurate_hex_2d(12, 12, 0.85)
     rng_par = MersenneTwister(9001)
     # Displace slightly from exact lattice to produce nonzero asymmetric forces on every particle
@@ -544,7 +545,7 @@ function main()
     println("  Output dir: ", outdir)
     println("==========================================================================")
 
-    # Primary 2D WCA density sweep spanning liquid -> Mayer-Wood coexistence -> hexatic -> solid
+    # Primary 2D WCA density sweep spanning liquid -> coexistence region -> putative hexatic -> solid
     wca_specs = if fast
         [
             (id="wca_r0820", rho=0.820, eq=5_000, prod=5_000, samp=200, nfr=10, seed=UInt64(1001)),
@@ -561,12 +562,12 @@ function main()
             (id="wca_r0850", rho=0.850, eq=50_000,  prod=80_000,  samp=400, nfr=40, seed=UInt64(1002)),
             (id="wca_r0880", rho=0.880, eq=80_000,  prod=120_000, samp=400, nfr=40, seed=UInt64(1003)),
             (id="wca_r0892", rho=0.892, eq=140_000, prod=240_000, samp=600, nfr=40, seed=UInt64(1004)),
-            # First-order liquid-hexatic coexistence (Mayer-Wood pressure loop)
+            # Liquid-hexatic coexistence window (finite-size N = 4,096)
             (id="wca_r0898", rho=0.898, eq=160_000, prod=280_000, samp=700, nfr=40, seed=UInt64(1005)),
             (id="wca_r0903", rho=0.903, eq=160_000, prod=280_000, samp=700, nfr=40, seed=UInt64(1006)),
             (id="wca_r0908", rho=0.908, eq=160_000, prod=280_000, samp=700, nfr=40, seed=UInt64(1007)),
             (id="wca_r0912", rho=0.912, eq=160_000, prod=280_000, samp=700, nfr=40, seed=UInt64(1008)),
-            # Single-phase hexatic window (algebraic g6(r) with eta_6 <= 1/4, short-range g_G(r))
+            # Putative hexatic-to-solid crossover window (finite-size N = 4,096)
             (id="wca_r0916", rho=0.916, eq=160_000, prod=280_000, samp=700, nfr=40, seed=UInt64(1009)),
             (id="wca_r0919", rho=0.919, eq=160_000, prod=280_000, samp=700, nfr=40, seed=UInt64(1010)),
             # 2D triangular solid branch (long-range g6(r) plateau, quasi-long-range g_G(r) with eta_G <= 1/3)

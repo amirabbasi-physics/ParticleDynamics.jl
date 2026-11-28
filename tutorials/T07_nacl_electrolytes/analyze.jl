@@ -2,16 +2,20 @@
 # ==============================================================
 # Analyzes GPU trajectories and observables produced by `run.jl` against:
 #   - Joung & Cheatham (2008), J. Phys. Chem. B 112, 9020-9041 (SPC/E NaCl parameters & hydration)
-#   - Joung & Cheatham (2009), J. Phys. Chem. B 113, 13279-13290 (concentrated solutions & no precipitation)
-#   - Experimental aqueous NaCl density (Lo Surdo et al. 1982 / CRC) and ionic transport at 298.15 K
+#   - Joung & Cheatham (2009), J. Phys. Chem. B 113, 13279-13290 (concentrated solutions)
+#   - Nezbeda, Moucka & Smith (2016), Mol. Phys. 114, 1665-1690 (JC-SPC/E solubility ~3.6-3.7 m)
+#   - Mancinelli et al. (2007), J. Phys. Chem. B 111, 13570-13577 (experimental NaCl hydration shells)
+#   - Lo Surdo et al. (1982), J. Chem. Thermodyn. 14, 649-662 (experimental density & V_phi at 298.15 K)
+#   - Chambers, Stokes & Stokes (1956), J. Phys. Chem. 60, 985-986 (experimental NaCl conductivity)
 #
 # Computes with 8-block standard errors of the mean (SEM):
-#   1. NPT solution density rho(m), molarity c(m), temperature, and pressure
+#   1. NPT solution density rho(m), apparent molar volume V_phi(m), molarity c(m), T, and P
 #   2. Partial radial distribution functions g_Na-O(r), g_Cl-O(r), g_Na-Cl(r), g_O-O(r) and
-#      running coordination numbers CN(Na-O), CN(Cl-O), CN(Na-Cl) (verifying no precipitation!)
+#      running coordination numbers CN(Na-O), CN(Cl-O), CN_CIP(Na-Cl) at explicit r_min cutoffs
 #   3. Per-species self-diffusion D_OW, D_Na+, D_Cl- (both GPU MSDObservable and unwrapped GSD
-#      COM-corrected multi-origin MSD), Nernst-Einstein conductivity sigma_NE, collective
-#      Einstein-Helfand conductivity sigma_EH, and inverse Haven ratio H_R^-1 = sigma_EH / sigma_NE.
+#      COM-corrected multi-origin MSD on aligned fit windows), Nernst-Einstein conductivity
+#      sigma_NE, collective Einstein-Helfand conductivity sigma_EH (using target T = 298.15 K),
+#      and inverse Haven ratio H_R^-1 = sigma_EH / sigma_NE.
 #
 # Usage:
 #   TUTORIAL_FAST=1 julia --project tutorials/T07_nacl_electrolytes/analyze.jl
@@ -28,6 +32,7 @@ include(joinpath(@__DIR__, "..", "_common.jl"))
 # ------------------------------------------------------------------
 
 const KB_KJ           = 0.00831446261815324    # kJ / (mol·K)
+const T_TARGET_K      = 298.15                 # K (thermodynamic target temperature)
 const BAR_TO_SIM      = 0.0602214076           # 1 bar in kJ / (mol·nm³)
 const NA_NM3_TO_GCM3  = 602.214076             # N_A * 1e-21
 const NA_NM3_TO_MOLAR = 0.602214076            # N_A * 1e-24 (ion pairs/nm³ -> mol/L)
@@ -35,17 +40,48 @@ const NA_NM3_TO_MOLAR = 0.602214076            # N_A * 1e-24 (ion pairs/nm³ -> 
 # SI conductivity conversion: e² * (1 nm²/ps) / (1 nm³ * 1 kJ/mol) in S/m
 const COND_SIM_TO_SM  = 15458.65456
 
-const MASS_OW = 15.9994
-const MASS_HW = 1.008
-const MASS_NA = 22.98977
-const MASS_CL = 35.453
+const MASS_OW   = 15.9994
+const MASS_HW   = 1.008
+const MASS_NA   = 22.98977
+const MASS_CL   = 35.453
+const MASS_NACL = MASS_NA + MASS_CL
 
 # Experimental aqueous NaCl mass density at 298.15 K, 1 bar (Lo Surdo et al. 1982 / CRC Handbook)
 # Interpolated smoothly by molality m (mol/kg):
 #   0 m -> 0.9970 g/cm³, 1 m -> 1.0362, 3 m -> 1.1058, 5 m -> 1.1678 g/cm³
 function exp_nacl_density(m::Float64)
-    # Accurate polynomial fit to Lo Surdo et al. (1982) / CRC experimental density at 298.15 K (0..6 m)
+    # Polynomial fit to Lo Surdo et al. (1982) / CRC experimental density at 298.15 K (0..6 m)
     return 0.997048 + 0.04056 * m - 0.00148 * m^2 + 3.9e-5 * m^3
+end
+
+"""Apparent molar volume V_phi (cm^3/mol) from solution density rho and pure-solvent density rho0."""
+function apparent_molar_volume(m::Float64, rho::Float64, rho0::Float64)
+    m > 0.0 || return NaN
+    return 1000.0 * (rho0 - rho) / (m * rho * rho0) + MASS_NACL / rho
+end
+
+"""Propagated SE on V_phi from independent SEs on rho and pure-solvent rho0."""
+function apparent_molar_volume_se(m::Float64, rho::Float64, rho_se::Float64, rho0::Float64, rho0_se::Float64)
+    m > 0.0 || return 0.0
+    d_drho  = -(1000.0 / m + MASS_NACL) / (rho * rho)
+    d_drho0 = (1000.0 / m) / (rho0 * rho0)
+    return hypot(d_drho * rho_se, d_drho0 * rho0_se)
+end
+
+# Experimental aqueous NaCl specific conductivity (S/m) at 298.15 K interpolated from
+# Chambers, Stokes & Stokes (1956), J. Phys. Chem. 60, 985-986 (rises monotonically to ~25.1 S/m near saturation ~5.3 M / 6.1 m)
+function exp_nacl_conductivity_Sm(molarity_M::Float64)
+    # Piecewise linear interpolation over Chambers, Stokes & Stokes (1956) 25 C table (M -> S/m)
+    c_tab = (0.0, 0.5, 1.0, 2.0, 3.0, 4.0, 4.5, 5.0, 5.3)
+    k_tab = (0.0, 4.68, 8.58, 14.95, 19.67, 22.85, 23.80, 24.65, 25.10)
+    c = clamp(molarity_M, c_tab[1], c_tab[end])
+    for j in 1:(length(c_tab) - 1)
+        if c_tab[j] <= c <= c_tab[j + 1]
+            t = (c - c_tab[j]) / (c_tab[j + 1] - c_tab[j])
+            return (1.0 - t) * k_tab[j] + t * k_tab[j + 1]
+        end
+    end
+    return k_tab[end]
 end
 
 # ------------------------------------------------------------------
@@ -260,16 +296,19 @@ function main()
 
     man = read_csv_columns(joinpath(outdir, "manifest.csv"))
     n_runs = length(man["run_id"])
-    all_ok = true
+    checks_ok = true
+    phys_ok   = true
 
     density_rows   = Vector{Vector{String}}()
     structure_rows = Vector{Vector{String}}()
     transport_rows = Vector{Vector{String}}()
 
-    # Track arrays across concentrations for monotonicity & hierarchy checks
+    # Track arrays across concentrations for monotonicity, V_phi & hierarchy checks
     m_list     = Float64[]
     rho_list   = Float64[]
     rho_sems   = Float64[]
+    rho0_sim   = NaN
+    rho0_sem   = 0.0
     D_ow_list  = Float64[]
     D_na_list  = Float64[]
     D_cl_list  = Float64[]
@@ -309,14 +348,12 @@ function main()
         @printf("\n==========================================================================\n")
         @printf("State %d/%d: %s  (m = %.3f mol/kg, N_H2O=%d, N_NaCl=%d)\n",
                 idx, n_runs, label, molality, n_water, n_pairs)
-        @printf("  API checks: active_LJ_types=%d, fixed64=%s, CompactFFT=%s, DeviceCRescale=%s, SETTLE_err=%.2e nm\n",
-                act_lj, string(fixed64), string(cfft), string(dev_cr), settle_err)
-        @assert act_lj == 3 "Expected 3 active LJ types after HW compaction; got $(act_lj)"
-        @assert fixed64 "Expected ClusterPairList force_accumulation=:fixed64 active"
-        @assert dev_cr "Expected GPU-resident DeviceCRescale active"
-        @assert settle_err < 1e-5 "RigidWaterConstraint SETTLE error too large: $(settle_err)"
+        checks_ok &= verify_check("API/Engine ($(run_id))",
+                                  (act_lj == 3) && fixed64 && dev_cr && (settle_err < 1e-5),
+                                  @sprintf("act_LJ=%d, fixed64=%s, CompactFFT=%s, DeviceCRescale=%s, SETTLE=%.2e nm",
+                                           act_lj, string(fixed64), string(cfft), string(dev_cr), settle_err))
 
-        # --- Part A: NPT Density & Thermodynamics ---
+        # --- Part A: NPT Density, Apparent Molar Volume V_phi & Thermodynamics ---
         npt_cols = read_csv_columns(joinpath(outdir, npt_csv))
         T_npt_vec = col_f64(npt_cols, "thermo.temperature") ./ KB_KJ
         P_npt_vec = col_f64(npt_cols, "press.pressure") ./ BAR_TO_SIM
@@ -332,16 +369,32 @@ function main()
         rho_st  = block_stats(rho_vec;   nblocks=nblocks)
         mol_st  = block_stats(molar_vec; nblocks=nblocks)
         rho_exp = exp_nacl_density(molality)
-        rho_err_pct = 100.0 * (rho_st.mean - rho_exp) / rho_exp
+        rho_diff = rho_st.mean - rho_exp
+        rho_z    = rho_st.sem > 0 ? abs(rho_diff) / rho_st.sem : Inf
+        rho_err_pct = 100.0 * rho_diff / rho_exp
 
-        @printf("  [NPT] <T> = %.2f ± %.2f K | <P> = %.1f ± %.1f bar | <L> = %.4f ± %.4f nm\n",
+        if !has_ions
+            rho0_sim = rho_st.mean
+            rho0_sem = rho_st.sem
+        end
+        V_phi_sim = has_ions && isfinite(rho0_sim) ? apparent_molar_volume(molality, rho_st.mean, rho0_sim) : NaN
+        V_phi_sem = has_ions && isfinite(rho0_sim) ? apparent_molar_volume_se(molality, rho_st.mean, rho_st.sem, rho0_sim, rho0_sem) : 0.0
+        V_phi_exp = has_ions ? apparent_molar_volume(molality, rho_exp, exp_nacl_density(0.0)) : NaN
+        V_phi_pct = isfinite(V_phi_sim) ? 100.0 * (V_phi_sim - V_phi_exp) / V_phi_exp : NaN
+
+        @printf("  [NPT] <T_full> = %.2f ± %.2f K | <P> = %.1f ± %.1f bar | <L> = %.4f ± %.4f nm\n",
                 T_st.mean, T_st.sem, P_st.mean, P_st.sem, L_st.mean, L_st.sem)
-        @printf("  [NPT] <rho> = %.4f ± %.4f g/cm³ (exp: %.4f, diff: %+.2f%%) | c = %.3f ± %.3f M\n",
-                rho_st.mean, rho_st.sem, rho_exp, rho_err_pct, mol_st.mean, mol_st.sem)
+        @printf("  [NPT] <rho> = %.4f ± %.4f g/cm³ (exp: %.4f, Δ=%+.4f ± %.4f g/cm³, %+.2f%%, %.1fσ) | c = %.3f ± %.3f M\n",
+                rho_st.mean, rho_st.sem, rho_exp, rho_diff, rho_st.sem, rho_err_pct, rho_z, mol_st.mean, mol_st.sem)
+        if isfinite(V_phi_sim)
+            report_diagnostic("Apparent molar volume V_phi ($(run_id))", V_phi_sim, V_phi_sem;
+                              unit="cm³/mol",
+                              note=@sprintf("exp=%.2f, Δ=%+.2f (%+.1f%%)", V_phi_exp, V_phi_sim - V_phi_exp, V_phi_pct))
+        end
 
-        # Verify density within ~2% of experimental/JC curve
-        all_ok &= verify_range("rho($(run_id)) vs exp", rho_st.mean, rho_st.sem,
-                               rho_exp * 0.975, rho_exp * 1.025; unit="g/cm³", fast_relax=fast)
+        # Verify density within JC-SPC/E model expectation (~2.5% of experimental curve; note signed V_phi trend)
+        phys_ok &= verify_range("rho($(run_id)) vs exp", rho_st.mean, rho_st.sem,
+                                rho_exp * 0.975, rho_exp * 1.025; unit="g/cm³", fast_relax=fast)
 
         push!(m_list, molality)
         push!(rho_list, rho_st.mean)
@@ -357,6 +410,10 @@ function main()
             @sprintf("%.6f", V_st.mean), @sprintf("%.6f", V_st.sem),
             @sprintf("%.6f", rho_st.mean), @sprintf("%.6f", rho_st.sem),
             @sprintf("%.6f", rho_exp), @sprintf("%.3f", rho_err_pct),
+            isfinite(V_phi_sim) ? @sprintf("%.3f", V_phi_sim) : "NaN",
+            isfinite(V_phi_sim) ? @sprintf("%.3f", V_phi_sem) : "NaN",
+            isfinite(V_phi_exp) ? @sprintf("%.3f", V_phi_exp) : "NaN",
+            isfinite(V_phi_pct) ? @sprintf("%.2f", V_phi_pct) : "NaN",
         ])
 
         # --- Load GSD unwrapped + wrapped trajectory via public read_gsd_frame! ---
@@ -530,13 +587,16 @@ function main()
             @printf("  [RDF] Na-Cl : r_max = %.4f nm (g=%.2f), CN_CIP(r_min=%.3f) = %.3f ± %.3f\n",
                     r_nacl_pk, g_nacl_pk, r_nacl_min, cn_nacl_val, cn_nacl_sem)
 
-            all_ok &= verify_range("r_max(Na-O) ($(run_id))", r_nao_pk, r_nao_sem, 0.233, 0.244; unit="nm", fast_relax=fast)
-            all_ok &= verify_range("CN(Na-O) ($(run_id))",    cn_nao_val, cn_nao_sem, 5.1, 6.0; fast_relax=fast)
-            all_ok &= verify_range("r_max(Cl-O) ($(run_id))", r_clo_pk, r_clo_sem, 0.308, 0.324; unit="nm", fast_relax=fast)
-            all_ok &= verify_range("CN(Cl-O) ($(run_id))",    cn_clo_val, cn_clo_sem, 5.8, 7.4; fast_relax=fast)
+            phys_ok &= verify_range("r_max(Na-O) ($(run_id))", r_nao_pk, r_nao_sem, 0.233, 0.244; unit="nm", fast_relax=fast)
+            phys_ok &= verify_range("CN(Na-O) ($(run_id))",    cn_nao_val, cn_nao_sem, 5.1, 6.0; fast_relax=fast)
+            phys_ok &= verify_range("r_max(Cl-O) ($(run_id))", r_clo_pk, r_clo_sem, 0.308, 0.324; unit="nm", fast_relax=fast)
+            phys_ok &= verify_range("CN(Cl-O) ($(run_id))",    cn_clo_val, cn_clo_sem, 6.0, 7.5; fast_relax=fast)
             if molality > 4.0
                 cn_nacl_5m = (cn_nacl_val, cn_nacl_sem)
-                all_ok &= verify_range("No precipitation CN(Na-Cl) at 5m", cn_nacl_val, cn_nacl_sem, 0.0, 1.2; fast_relax=fast)
+                # Note: 5 m exceeds JC-SPC/E equilibrium solubility (~3.6-3.7 m, Nezbeda et al. 2016);
+                # low CN_CIP over ~1 ns verifies short-time metastable dispersion, not thermodynamic stability.
+                report_diagnostic("Metastable 5m CN_CIP(Na-Cl)", cn_nacl_val, cn_nacl_sem;
+                                  note=@sprintf("r_min=%.3f nm; supersaturated vs JC sol. ~3.7 m", r_nacl_min))
             end
         else
             @printf("  [RDF] O-O   : r_max = %.4f ± %.4f nm (g=%.2f), CN(r_min=%.3f) = %.2f ± %.2f\n",
@@ -556,12 +616,27 @@ function main()
         ])
 
         # --- Part C: Per-Species Self-Diffusion (GPU MSDObservable + GSD Unwrapped) & Conductivity ---
-        # 1. GPU MSDObservable linear slope across windows
+        # Align the online GPU MSDObservable fit interval with the offline GSD sliding-window
+        # fit interval ([8.0, 36.0] ps in production) for an apples-to-apples comparison.
+        dt_frame = gsd_every * dt    # ps per GSD frame
+        max_lag_ps = fast ? 4.8 : 40.0
+        max_lag = max(4, floor(Int, max_lag_ps / dt_frame))
+        msd_ow_blk = block_species_msd(pos_ow, max_lag, nblocks)
+        n_lag = size(msd_ow_blk, 1)
+        t_lag = [(k - 1) * dt_frame for k in 1:n_lag]
+
+        fit_lo_u = fast ? max(1.2, 0.25 * t_lag[end]) : 8.0
+        fit_hi_u = fast ? t_lag[end] : min(36.0, t_lag[end])
+        uidx = findall(t -> fit_lo_u <= t <= fit_hi_u, t_lag)
+        @assert length(uidx) >= 3 "Insufficient lag points for MSD fit: $(length(uidx))"
+
+        # 1. GPU MSDObservable linear slope across windows on the SAME [fit_lo_u, fit_hi_u] window
         msd_cols = read_csv_columns(joinpath(outdir, msd_csv))
         t_gpu    = col_f64(msd_cols, "elapsed_time")
-        fit_lo_g = fast ? 3.0 : 10.0
-        fit_hi_g = fast ? 11.0 : 45.0
+        fit_lo_g = fit_lo_u
+        fit_hi_g = min(fit_hi_u, t_gpu[end])
         gidx = findall(t -> fit_lo_g <= t <= fit_hi_g, t_gpu)
+        @assert length(gidx) >= 3 "Insufficient GPU MSD points in [$fit_lo_g, $fit_hi_g]"
 
         function fit_gpu_species(prefix::String)
             ds = Float64[]
@@ -577,18 +652,6 @@ function main()
         D_cl_gpu, D_cl_gpu_sem = has_ions ? fit_gpu_species("cl") : (NaN, 0.0)
 
         # 2. Sliding-origin COM-corrected unwrapped GSD MSD & Einstein-Helfand collective charge MSD
-        dt_frame = gsd_every * dt    # ps per GSD frame
-        max_lag_ps = fast ? 4.8 : 40.0
-        max_lag = max(4, floor(Int, max_lag_ps / dt_frame))
-        msd_ow_blk = block_species_msd(pos_ow, max_lag, nblocks)
-        n_lag = size(msd_ow_blk, 1)
-        t_lag = [(k - 1) * dt_frame for k in 1:n_lag]
-
-        fit_lo_u = fast ? max(1.2, 0.25 * t_lag[end]) : 8.0
-        fit_hi_u = fast ? t_lag[end] : min(36.0, t_lag[end])
-        uidx = findall(t -> fit_lo_u <= t <= fit_hi_u, t_lag)
-        @assert length(uidx) >= 3 "Insufficient lag points for MSD fit: $(length(uidx))"
-
         D_ow_b = [linear_fit(t_lag, @view(msd_ow_blk[:, b]), uidx).slope / 6.0 for b in 1:nblocks]
         D_ow_u = mean(D_ow_b); D_ow_u_sem = std(D_ow_b) / sqrt(nblocks)
 
@@ -610,7 +673,9 @@ function main()
             # Nernst-Einstein uncorrelated charge displacement curve: N_pair * (MSD_Na + MSD_Cl)
             ne_curve_blk .= n_pairs .* (msd_na_blk .+ msd_cl_blk)
 
-            kT_eff = KB_KJ * T_nvt_K
+            # Use the thermodynamic state temperature T_TARGET_K = 298.15 K (half-step CSVR
+            # equilibrium state), not the depressed full-step Velocity-Verlet T_nvt_K (~296 K).
+            kT_eff = KB_KJ * T_TARGET_K
             pref_cond = COND_SIM_TO_SM / (V_eq * kT_eff)
 
             D_na_b = Float64[]; D_cl_b = Float64[]
@@ -671,19 +736,25 @@ function main()
         # Print diffusion in 10^-9 m²/s (= 1000 * nm²/ps)
         @printf("  [MSD] D_OW (GSD/GPU) = %.3f ± %.3f / %.3f ± %.3f × 10⁻⁹ m²/s\n",
                 1000 * D_ow_u, 1000 * D_ow_u_sem, 1000 * D_ow_gpu, 1000 * D_ow_gpu_sem)
+        verify_consistent("Online vs Offline D_OW ($(run_id))", 1000 * D_ow_gpu, 1000 * D_ow_gpu_sem,
+                          1000 * D_ow_u; ref_err=1000 * D_ow_u_sem, zmax=2.5,
+                          unit="10⁻⁹ m²/s", fast_relax=true)
         if has_ions
+            sig_exp = exp_nacl_conductivity_Sm(mol_st.mean)
             @printf("  [MSD] D_Na (GSD/GPU) = %.3f ± %.3f / %.3f ± %.3f × 10⁻⁹ m²/s\n",
                     1000 * D_na_u, 1000 * D_na_u_sem, 1000 * D_na_gpu, 1000 * D_na_gpu_sem)
             @printf("  [MSD] D_Cl (GSD/GPU) = %.3f ± %.3f / %.3f ± %.3f × 10⁻⁹ m²/s\n",
                     1000 * D_cl_u, 1000 * D_cl_u_sem, 1000 * D_cl_gpu, 1000 * D_cl_gpu_sem)
-            @printf("  [Cond] sigma_NE = %.2f ± %.2f S/m | sigma_EH = %.2f ± %.2f S/m | H_R⁻¹ = %.3f ± %.3f\n",
-                    sig_ne, sig_ne_sem, sig_eh, sig_eh_sem, hr_inv, hr_inv_sem)
-            all_ok &= verify_range("D_Cl > D_Na ($(run_id))", 1000 * (D_cl_u - D_na_u),
-                                   1000 * hypot(D_cl_u_sem, D_na_u_sem), 0.0, 2.5;
-                                   unit="10⁻⁹ m²/s", fast_relax=fast)
+            @printf("  [Cond] sigma_NE = %.2f ± %.2f S/m | sigma_EH = %.2f ± %.2f S/m (exp ~%.1f S/m) | H_R⁻¹ = %.3f ± %.3f\n",
+                    sig_ne, sig_ne_sem, sig_eh, sig_eh_sem, sig_exp, hr_inv, hr_inv_sem)
+            report_diagnostic("NVT <T_full> ($(run_id))", T_nvt_K; unit="K",
+                              note="kT_eff uses target 298.15 K")
+            phys_ok &= verify_range("D_Cl > D_Na ($(run_id))", 1000 * (D_cl_u - D_na_u),
+                                    1000 * hypot(D_cl_u_sem, D_na_u_sem), 0.0, 2.5;
+                                    unit="10⁻⁹ m²/s", fast_relax=fast)
             if molality >= 2.5
-                all_ok &= verify_range("Haven ratio H_R⁻¹ < 1 ($(run_id))", hr_inv, hr_inv_sem,
-                                       0.20, 0.98; fast_relax=fast)
+                phys_ok &= verify_range("Haven ratio H_R⁻¹ < 1 ($(run_id))", hr_inv, hr_inv_sem,
+                                        0.20, 0.98; fast_relax=fast)
             end
         end
 
@@ -717,25 +788,25 @@ function main()
     @printf("  [%-9s] Monotonic density increase rho(0m < 1m < 3m < 5m): %s\n",
             rho_mono ? "PASS" : (fast ? "FAST_WARN" : "FAIL"),
             join([@sprintf("%.4f", r) for r in rho_list], " < "))
-    all_ok &= (rho_mono || fast)
+    phys_ok &= (rho_mono || fast)
 
     dow_mono = all(D_ow_list[k + 1] < D_ow_list[k] for k in 1:(length(D_ow_list) - 1))
     @printf("  [%-9s] Monotonic water slowing D_OW(0m > 1m > 3m > 5m): %s\n",
             dow_mono ? "PASS" : (fast ? "FAST_WARN" : "FAIL"),
             join([@sprintf("%.3f", d) for d in D_ow_list], " > "))
-    all_ok &= (dow_mono || fast)
+    phys_ok &= (dow_mono || fast)
 
     dna_mono = all(D_na_list[k + 1] < D_na_list[k] for k in 1:(length(D_na_list) - 1))
     @printf("  [%-9s] Monotonic Na+ slowing D_Na(1m > 3m > 5m): %s\n",
             dna_mono ? "PASS" : (fast ? "FAST_WARN" : "FAIL"),
             join([@sprintf("%.3f", d) for d in D_na_list], " > "))
-    all_ok &= (dna_mono || fast)
+    phys_ok &= (dna_mono || fast)
 
     dcl_mono = all(D_cl_list[k + 1] < D_cl_list[k] for k in 1:(length(D_cl_list) - 1))
     @printf("  [%-9s] Monotonic Cl- slowing D_Cl(1m > 3m > 5m): %s\n",
             dcl_mono ? "PASS" : (fast ? "FAST_WARN" : "FAIL"),
             join([@sprintf("%.3f", d) for d in D_cl_list], " > "))
-    all_ok &= (dcl_mono || fast)
+    phys_ok &= (dcl_mono || fast)
 
     # Save master summary CSVs for plot.py and docs
     write_csv(
@@ -746,6 +817,7 @@ function main()
             "T_K", "T_sem_K", "P_bar", "P_sem_bar",
             "L_nm", "L_sem_nm", "V_nm3", "V_sem_nm3",
             "rho_gcm3", "rho_sem_gcm3", "rho_exp_gcm3", "rho_rel_err_pct",
+            "V_phi_cm3_mol", "V_phi_sem_cm3_mol", "V_phi_exp_cm3_mol", "V_phi_rel_err_pct",
         ],
         density_rows,
     )
@@ -774,7 +846,9 @@ function main()
     )
 
     println("\n==========================================================================")
-    if all_ok
+    @printf("  Software/API checks : %s\n", checks_ok ? "PASS" : "FAIL")
+    @printf("  Physical validation : %s\n", phys_ok ? "PASS" : "FAIL")
+    if checks_ok && phys_ok
         println("OVERALL T07 VALIDATION: PASS")
     else
         println("OVERALL T07 VALIDATION: FAIL")

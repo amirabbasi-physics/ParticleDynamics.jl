@@ -156,11 +156,12 @@ end
 
 Explicit `mesh`, or FFT-friendly dimensions from `mesh_spacing`.
 """
-# Above the 64-point compact SMEM FFT ceiling, cuFFT's R2C/C2R transform falls back to slow
-# multi-pass pack/postprocess kernels on odd sizes (e.g. 75 = 3×5²); prefer even smooth sizes.
+# Prefer even 2-3-5-7 smooth sizes for m >= 32: even K1 enables packed float2 half-length
+# R2C transforms in CompactFFT (XYMODE=3) and avoids cuFFT's slow odd-size pack/postprocess
+# passes while strictly preserving mesh accuracy (m >= n).
 function _resolve_mesh_dim(n::Integer, P::Integer)
     m = max(fft_friendly(n), Int(P))
-    if m > 64 && isodd(m)
+    if m >= 32 && isodd(m)
         m = fft_friendly(m + 1)
         while isodd(m)
             m = fft_friendly(m + 1)

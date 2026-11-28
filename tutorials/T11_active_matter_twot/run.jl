@@ -8,22 +8,28 @@
 #     - `MSDObservable` free-particle analytical calibration
 #     - `SoftRepulsive` 2D persistence-time (`tau`) sweep from near-equilibrium
 #       (asymptotic detailed balance) into bimodal Motility-Induced Phase Separation
+#       plus a `dt/2` discretization-convergence check at the smallest `tau`
 #     - `GSDWriter` 2D trajectory archival for structural & local-density analysis
-#   Part B — Two-Temperature Binary 2D Lennard-Jones Mixture:
+#   Part B — Two-Temperature Binary 2D Purely Repulsive WCA Mixture:
 #     - Multi-group `Group(:cold, TypeSelection(:C))` + `Group(:hot, TypeSelection(:H))`
+#     - Purely repulsive `WCA` (`r_c = 2^(1/6) sigma`, zero attraction) in the fluid regime
 #     - Distinct `Langevin(cold; gamma, kT=T_C)` + `Langevin(hot; gamma, kT=T_H)` under `BAOAB`
 #     - Per-group `ThermodynamicObservable` (`:cold`, `:hot`, `:all`)
 #     - `BathExchangeObservable` (`:heat`, `:entropy_production_rate`)
 #     - `CollisionObservable` (`:pair_rates`)
 #     - `GSDWriter` -> `ParticleSystem.from_gsd` checkpoint restart continuation audit
 #
-# Landmark Literature Reproduced (2D reduced units sigma=1, epsilon=1, m=1):
+# Literature References (2D reduced units sigma=1, epsilon=1, m=1):
 #   1. Fodor, Nardini, Cates, Tailleur, Visco & van Wijland (2016),
-#      Phys. Rev. Lett. 117, 038103 — "How Far from Equilibrium Is Active Matter?"
-#   2. Weber, Weber & Frey (2016),
+#      Phys. Rev. Lett. 117, 038103 — AOUP entropy production & effective equilibrium.
+#   2. Tailleur & Cates (2008), Phys. Rev. Lett. 100, 218103;
+#      Fily & Marchetti (2012), Phys. Rev. Lett. 108, 235702;
+#      Cates & Tailleur (2015), Annu. Rev. Condens. Matter Phys. 6, 219;
+#      Martin et al. (2021), Phys. Rev. E 103, 032607 — MIPS & AOUP phase behavior.
+#   3. Weber, Weber & Frey (2016),
 #      Phys. Rev. Lett. 116, 058301 — "Binary Mixtures of Particles with Different
-#      Diffusivities Demix" (primary Part B reference; with Grosberg & Joanny 2015,
-#      Phys. Rev. E 92, 032118 as complementary nonequilibrium thermodynamics theory).
+#      Diffusivities Demix" (purely repulsive 2D WCA demixing; with Grosberg &
+#      Joanny 2015, Phys. Rev. E 92, 032118 for two-temperature thermodynamics).
 #
 # Usage:
 #   TUTORIAL_FAST=1 julia --project tutorials/T11_active_matter_twot/run.jl
@@ -46,7 +52,7 @@ const OUT_DIR = tutorial_out_dir(@__DIR__)
 
 @inline mic(d::Float64, L::Float64) = d - L * round(d / L)
 
-# Exact discrete-time OU noise_scale giving free-particle diffusivity D_a
+# Discrete-time OU noise_scale giving free-particle diffusivity D_a
 # for all dt / tau:  D_a = S^2 / (2 gamma^2 dt) * (1 + exp(-dt/tau)) / (1 - exp(-dt/tau))
 # => S = gamma * sqrt(2 D_a dt tanh(dt / (2 tau))) -> gamma * dt * sqrt(D_a / tau) as dt << tau.
 function aoup_noise_scale(gamma::Float64, D_a::Float64, tau::Float64, dt::Float64)::Float64
@@ -139,12 +145,12 @@ function summarize_phi_loc(phi_loc::Vector{Float64})
 end
 
 """
-Exact Stratonovich midpoint Fodor et al. (2016) Eq. (8) entropy production rate per particle
-for 2D SoftRepulsive pair potential u(r) = (eps/2) * (1 - r/sigma)^2 (r < sigma):
+Stratonovich midpoint estimator of Fodor et al. (2016) Eq. (8) entropy production rate
+per particle for 2D SoftRepulsive pair potential u(r) = (eps/2) * (1 - r/sigma)^2 (r < sigma):
     s_dot = (mu * tau^2 / (2 * D_a * N)) * sum_{i<j} (v_{m,ij} . nabla)^3 u(r_{m,ij})
 where (v . nabla)^3 u(r) = 3 * (eps / (sigma * r^2)) * v_par * v_perp^2.
-Evaluating at the midpoint r_m = (r0 + r1)/2 with v_m = (r1 - r0)/dt is strictly
-antisymmetric under time reversal (r0 <-> r1), eliminating Ito discretization bias.
+Evaluating at the midpoint r_m = (r0 + r1)/2 with v_m = (r1 - r0)/dt is antisymmetric
+under time reversal (r0 <-> r1), avoiding Ito discretization bias.
 """
 function sample_fodor_midpoint_sr(sim, gamma::Float64, D_a::Float64, tau::Float64,
                                   dt::Float64, eps_p::Float64, sig_p::Float64)
@@ -239,6 +245,7 @@ Compute Weber, Weber & Frey (2016) 2D two-temperature structural order parameter
   - phi_loc_C, phi_loc_H: mean local packing fraction around cold vs hot particles (R_loc = 2.0)
   - psi6_C, psi6_H: mean local 6-fold hexatic bond-orientational order (1/6)|sum_{r<r_hex} e^{6i theta}|
     for cold domains vs hot fluid (r_hex = 1.38, first-shell cutoff)
+  - Psi6_global: coherent global 6-fold bond-orientational order |(1/N) sum_i psi6_i|
 """
 function twot_structural_metrics(rx::Vector{Float64}, ry::Vector{Float64}, tid::Vector{Int32},
                                  Lx::Float64, Ly::Float64;
@@ -326,11 +333,12 @@ function twot_structural_metrics(rx::Vector{Float64}, ry::Vector{Float64}, tid::
 
     phi_loc = Float64.(nT_loc) ./ (4.0 * R_loc * R_loc)
     c_loc   = Float64.(nC_comp) ./ Float64.(nT_comp)
-    # 6-fold normalized hexatic order (avoids artificial |psi6|=1 for isolated gas dimers)
+    # 6-fold normalized hexatic order (avoids artificial |psi6|=1 for isolated dimers)
     psi6_abs = Vector{Float64}(undef, N)
     @inbounds for i in 1:N
         psi6_abs[i] = hypot(psi6_re[i], psi6_im[i]) / 6.0
     end
+    Psi6_global = hypot(sum(psi6_re), sum(psi6_im)) / (6.0 * N)
 
     is_c = (tid .== Int32(1))
     is_h = (tid .== Int32(2))
@@ -347,14 +355,15 @@ function twot_structural_metrics(rx::Vector{Float64}, ry::Vector{Float64}, tid::
     scc = 0.5 * ((c1 * c1 + s1 * s1) + (c2 * c2 + s2 * s2)) / N
 
     return (
-        f_like    = tot > 0 ? like / tot : 0.5,
-        f_like_C  = tot_c > 0 ? like_c / tot_c : 0.5,
-        comp_std  = std(c_loc),
-        scc_kmin  = scc,
-        phi_loc_C = mean(phi_loc[is_c]),
-        phi_loc_H = mean(phi_loc[is_h]),
-        psi6_C    = mean(psi6_abs[is_c]),
-        psi6_H    = mean(psi6_abs[is_h]),
+        f_like      = tot > 0 ? like / tot : 0.5,
+        f_like_C    = tot_c > 0 ? like_c / tot_c : 0.5,
+        comp_std    = std(c_loc),
+        scc_kmin    = scc,
+        phi_loc_C   = mean(phi_loc[is_c]),
+        phi_loc_H   = mean(phi_loc[is_h]),
+        psi6_C      = mean(psi6_abs[is_c]),
+        psi6_H      = mean(psi6_abs[is_h]),
+        Psi6_global = Psi6_global,
     )
 end
 
@@ -422,7 +431,7 @@ function run_part_a0_msd_calibration()
             precision=Float64,
         )
         prepare!(sim)
-        # Equilibrate OU modes cleanly before setting MSD origin
+        # Equilibrate OU modes before setting MSD origin
         run!(sim, Stage(:eq, steps=400; progress=false))
         reset_observables!(sim)
         prev_s = 0
@@ -453,8 +462,86 @@ end
 # PART A: 2D AOUP Persistence-Time Sweep — MIPS & Fodor et al. (2016) EPR
 # ------------------------------------------------------------------------------
 
+function run_aoup_point(cfg, N::Int, L::Float64, gamma::Float64, D_a::Float64,
+                        eps_sr::Float64, sigma::Float64, tau::Float64, dt::Float64,
+                        n_eq::Int, nsamp_epr::Int, stride_epr::Int;
+                        gsd_tag::String="", nframes_gsd::Int=0, seed::UInt64=UInt64(2000))
+    S = aoup_noise_scale(gamma, D_a, tau, dt)
+    sys = ParticleSystem(cfg; types=[:A], typeids=fill(Int32(1), N), masses=Dict(:A => 0.0))
+    allp = Group(:all, AllSelection())
+
+    writers = Any[]
+    gsd_stride = max(100, min(800, round(Int, max(0.3, 0.015 * tau) / dt)))
+    if !isempty(gsd_tag) && nframes_gsd > 0
+        gsd_path = joinpath(OUT_DIR, "aoup_$(gsd_tag).gsd")
+        push!(writers, GSDWriter(gsd_path; every=gsd_stride, group=allp,
+                                 write_start=false, mode=:replace, diameter=sigma))
+    end
+
+    sim = Simulation(
+        sys;
+        groups=Groups(allp),
+        integrator=Integrator(
+            dt=dt,
+            scheme=EulerHeun(),
+            forces=[SoftRepulsive(epsilon=eps_sr, sigma=sigma, cutoff=sigma,
+                                  pairs=:neighborlist,
+                                  neighborlist=CellList(buffer=0.4, capacity=64, rebuild_interval=10))],
+            methods=[ActiveOrnsteinUhlenbeck(allp; gamma=gamma, tau=tau, noise_scale=S)],
+        ),
+        writers=writers,
+        seed=seed,
+        precision=Float64,
+    )
+    prepare!(sim)
+
+    # Equilibrate to nonequilibrium steady state (GPU-batched loop)
+    SC.step_many!(sim.state, sim.lowlevel_integrator, dt, n_eq; compute_energy=false)
+
+    # Write GSD production frames via Workflow Stage(:production) for structural regimes
+    gsd_written = 0
+    if !isempty(gsd_tag) && nframes_gsd > 0
+        reset_step!(sim, 0)
+        run!(sim, Stage(:production, steps=nframes_gsd * gsd_stride; progress=false))
+        gsd_written = nframes_gsd
+    end
+
+    s_vals = Float64[]; f2_vals = Float64[]; tkin_vals = Float64[]
+    pstd_vals = Float64[]; bc_vals = Float64[]; fd_vals = Float64[]
+    q10_vals = Float64[]; q90_vals = Float64[]
+
+    for _ in 1:nsamp_epr
+        SC.step_many!(sim.state, sim.lowlevel_integrator, dt, stride_epr; compute_energy=false)
+        fe = sample_fodor_midpoint_sr(sim, gamma, D_a, tau, dt, eps_sr, sigma)
+        phi_loc = local_packing_fractions(fe.rx, fe.ry, L, L; R_loc=3.5)
+        st_phi  = summarize_phi_loc(phi_loc)
+
+        push!(s_vals, fe.s_fodor)
+        push!(f2_vals, fe.f2_mean)
+        push!(tkin_vals, fe.tkin_ratio)
+        push!(pstd_vals, st_phi.phi_std)
+        push!(bc_vals, st_phi.bc)
+        push!(fd_vals, st_phi.f_dense)
+        push!(q10_vals, st_phi.q10)
+        push!(q90_vals, st_phi.q90)
+    end
+
+    return (;
+        S, gsd_written,
+        s_vals, f2_vals, tkin_vals, pstd_vals, bc_vals, fd_vals, q10_vals, q90_vals,
+        bs_s    = block_stats(s_vals; nblocks=8),
+        bs_taus = block_stats(tau .* s_vals; nblocks=8),
+        bs_tkin = block_stats(tkin_vals; nblocks=8),
+        bs_pstd = block_stats(pstd_vals; nblocks=8),
+        bs_bc   = block_stats(bc_vals; nblocks=8),
+        bs_fd   = block_stats(fd_vals; nblocks=8),
+        bs_q10  = block_stats(q10_vals; nblocks=8),
+        bs_q90  = block_stats(q90_vals; nblocks=8),
+    )
+end
+
 function run_part_a_aoup_sweep()
-    println("\n--- Part A: 2D AOUP Persistence Sweep (Fodor et al. 2016 PRL 117, 038103) ---")
+    println("\n--- Part A: 2D AOUP Persistence Sweep (MIPS & Fodor et al. 2016 EPR) ---")
     N      = FAST ? 400 : 2000
     phi    = 0.58
     sigma  = 1.0
@@ -490,116 +577,85 @@ function run_part_a_aoup_sweep()
 
     block_rows   = Vector{Vector{String}}()
     summary_rows = Vector{Vector{String}}()
+    dt_conv_rows = Vector{Vector{String}}()
     gsd_counts   = Dict{String,Int}()
 
     for (idx_t, (tau, dt, n_eq, gsd_tag)) in enumerate(schedule)
         t0 = time()
-        S = aoup_noise_scale(gamma, D_a, tau, dt)
         Pe = sqrt(2.0 * D_a * tau) / sigma
-
-        sys = ParticleSystem(cfg; types=[:A], typeids=fill(Int32(1), N), masses=Dict(:A => 0.0))
-        allp = Group(:all, AllSelection())
-
-        writers = Any[]
-        gsd_stride = max(100, min(800, round(Int, max(0.3, 0.015 * tau) / dt)))
-        if !isempty(gsd_tag)
-            gsd_path = joinpath(OUT_DIR, "aoup_$(gsd_tag).gsd")
-            push!(writers, GSDWriter(gsd_path; every=gsd_stride, group=allp,
-                                     write_start=false, mode=:replace, diameter=sigma))
-        end
-
-        sim = Simulation(
-            sys;
-            groups=Groups(allp),
-            integrator=Integrator(
-                dt=dt,
-                scheme=EulerHeun(),
-                forces=[SoftRepulsive(epsilon=eps_sr, sigma=sigma, cutoff=sigma,
-                                      pairs=:neighborlist,
-                                      neighborlist=CellList(buffer=0.4, capacity=64, rebuild_interval=10))],
-                methods=[ActiveOrnsteinUhlenbeck(allp; gamma=gamma, tau=tau, noise_scale=S)],
-            ),
-            writers=writers,
-            seed=UInt64(2000 + idx_t),
-            precision=Float64,
-        )
-        prepare!(sim)
-
-        # Equilibrate to nonequilibrium steady state (GPU-batched graph loop)
-        SC.step_many!(sim.state, sim.lowlevel_integrator, dt, n_eq; compute_energy=false)
-
-        # Write GSD production frames via Workflow Stage(:production) for structural regimes
-        if !isempty(gsd_tag)
-            reset_step!(sim, 0)
-            run!(sim, Stage(:production, steps=nframes_gsd * gsd_stride; progress=false))
-            gsd_counts[gsd_tag] = nframes_gsd
-        end
-
-        # Sample Stratonovich midpoint Fodor EPR, active kinetic temperature, and structure
         stride_epr = max(25, min(300, n_eq ÷ max(nsamp_epr, 1)))
-        s_vals = Float64[]; f2_vals = Float64[]; tkin_vals = Float64[]
-        pstd_vals = Float64[]; bc_vals = Float64[]; fd_vals = Float64[]
-        q10_vals = Float64[]; q90_vals = Float64[]
+
+        res = run_aoup_point(cfg, N, L, gamma, D_a, eps_sr, sigma, tau, dt,
+                             n_eq, nsamp_epr, stride_epr;
+                             gsd_tag=gsd_tag, nframes_gsd=nframes_gsd,
+                             seed=UInt64(2000 + idx_t))
+        if res.gsd_written > 0
+            gsd_counts[gsd_tag] = res.gsd_written
+        end
 
         for k in 1:nsamp_epr
-            SC.step_many!(sim.state, sim.lowlevel_integrator, dt, stride_epr; compute_energy=false)
-            fe = sample_fodor_midpoint_sr(sim, gamma, D_a, tau, dt, eps_sr, sigma)
-            phi_loc = local_packing_fractions(fe.rx, fe.ry, L, L; R_loc=3.5)
-            st_phi  = summarize_phi_loc(phi_loc)
-
-            push!(s_vals, fe.s_fodor)
-            push!(f2_vals, fe.f2_mean)
-            push!(tkin_vals, fe.tkin_ratio)
-            push!(pstd_vals, st_phi.phi_std)
-            push!(bc_vals, st_phi.bc)
-            push!(fd_vals, st_phi.f_dense)
-            push!(q10_vals, st_phi.q10)
-            push!(q90_vals, st_phi.q90)
-
             push!(block_rows, [
                 @sprintf("%.6g", tau),
                 string(k),
-                @sprintf("%.6e", fe.s_fodor),
-                @sprintf("%.6e", tau * fe.s_fodor),
-                @sprintf("%.6f", fe.tkin_ratio),
-                @sprintf("%.6e", fe.f2_mean),
-                @sprintf("%.6f", st_phi.phi_std),
-                @sprintf("%.6f", st_phi.bc),
-                @sprintf("%.6f", st_phi.f_dense),
-                @sprintf("%.6f", st_phi.q10),
-                @sprintf("%.6f", st_phi.q90),
+                @sprintf("%.6e", res.s_vals[k]),
+                @sprintf("%.6e", tau * res.s_vals[k]),
+                @sprintf("%.6f", res.tkin_vals[k]),
+                @sprintf("%.6e", res.f2_vals[k]),
+                @sprintf("%.6f", res.pstd_vals[k]),
+                @sprintf("%.6f", res.bc_vals[k]),
+                @sprintf("%.6f", res.fd_vals[k]),
+                @sprintf("%.6f", res.q10_vals[k]),
+                @sprintf("%.6f", res.q90_vals[k]),
             ])
         end
 
-        bs_s    = block_stats(s_vals; nblocks=8)
-        bs_taus = block_stats(tau .* s_vals; nblocks=8)
-        bs_tkin = block_stats(tkin_vals; nblocks=8)
-        bs_pstd = block_stats(pstd_vals; nblocks=8)
-        bs_bc   = block_stats(bc_vals; nblocks=8)
-        bs_fd   = block_stats(fd_vals; nblocks=8)
-        bs_q10  = block_stats(q10_vals; nblocks=8)
-        bs_q90  = block_stats(q90_vals; nblocks=8)
         el = time() - t0
-
-        @printf("  [A] tau=%7.3f Pe=%5.1f dt=%.1e (%.1fs): pstd=%.3f BC=%.3f [%.2f,%.2f] s_Fod=%+.3e±%.1e tau*s=%+.2e Tkin/Ta=%.3f\n",
-                tau, Pe, dt, el, bs_pstd.mean, bs_bc.mean, bs_q10.mean, bs_q90.mean,
-                bs_s.mean, bs_s.sem, bs_taus.mean, bs_tkin.mean)
+        @printf("  [A] tau=%7.3f Pe=%5.1f dt=%.1e (%.1fs): pstd=%.3f BC=%.3f [%.2f,%.2f] s_Fod=%+.3e±%.1e tau*s=%+.2e Tkin/Ta=%.4f\n",
+                tau, Pe, dt, el, res.bs_pstd.mean, res.bs_bc.mean, res.bs_q10.mean, res.bs_q90.mean,
+                res.bs_s.mean, res.bs_s.sem, res.bs_taus.mean, res.bs_tkin.mean)
 
         push!(summary_rows, [
             @sprintf("%.6g", tau),
             @sprintf("%.4f", Pe),
             @sprintf("%.6e", dt),
-            @sprintf("%.6e", S),
+            @sprintf("%.6e", res.S),
             gsd_tag,
-            @sprintf("%.6e", bs_s.mean),    @sprintf("%.6e", bs_s.sem),
-            @sprintf("%.6e", bs_taus.mean), @sprintf("%.6e", bs_taus.sem),
-            @sprintf("%.6f", bs_tkin.mean), @sprintf("%.6f", bs_tkin.sem),
-            @sprintf("%.6f", bs_pstd.mean), @sprintf("%.6f", bs_pstd.sem),
-            @sprintf("%.6f", bs_bc.mean),   @sprintf("%.6f", bs_bc.sem),
-            @sprintf("%.6f", bs_fd.mean),   @sprintf("%.6f", bs_fd.sem),
-            @sprintf("%.6f", bs_q10.mean),  @sprintf("%.6f", bs_q90.mean),
+            @sprintf("%.6e", res.bs_s.mean),    @sprintf("%.6e", res.bs_s.sem),
+            @sprintf("%.6e", res.bs_taus.mean), @sprintf("%.6e", res.bs_taus.sem),
+            @sprintf("%.6f", res.bs_tkin.mean), @sprintf("%.6f", res.bs_tkin.sem),
+            @sprintf("%.6f", res.bs_pstd.mean), @sprintf("%.6f", res.bs_pstd.sem),
+            @sprintf("%.6f", res.bs_bc.mean),   @sprintf("%.6f", res.bs_bc.sem),
+            @sprintf("%.6f", res.bs_fd.mean),   @sprintf("%.6f", res.bs_fd.sem),
+            @sprintf("%.6f", res.bs_q10.mean),  @sprintf("%.6f", res.bs_q90.mean),
             @sprintf("%.2f", el),
         ])
+
+        # Discretization convergence audit at smallest tau (where dt/tau is largest):
+        # repeat at dt/2 with identical physical equilibration and sampling intervals.
+        if idx_t == 1
+            push!(dt_conv_rows, [
+                @sprintf("%.6g", tau), @sprintf("%.6e", dt), @sprintf("%.4f", dt / tau),
+                @sprintf("%.6e", res.bs_s.mean),    @sprintf("%.6e", res.bs_s.sem),
+                @sprintf("%.6f", res.bs_tkin.mean), @sprintf("%.6f", res.bs_tkin.sem),
+                @sprintf("%.6f", res.bs_pstd.mean), @sprintf("%.6f", res.bs_pstd.sem),
+            ])
+            t_dt = time()
+            dt_half = 0.5 * dt
+            res_half = run_aoup_point(cfg, N, L, gamma, D_a, eps_sr, sigma, tau, dt_half,
+                                      2 * n_eq, nsamp_epr, 2 * stride_epr;
+                                      seed=UInt64(2501))
+            push!(dt_conv_rows, [
+                @sprintf("%.6g", tau), @sprintf("%.6e", dt_half), @sprintf("%.4f", dt_half / tau),
+                @sprintf("%.6e", res_half.bs_s.mean),    @sprintf("%.6e", res_half.bs_s.sem),
+                @sprintf("%.6f", res_half.bs_tkin.mean), @sprintf("%.6f", res_half.bs_tkin.sem),
+                @sprintf("%.6f", res_half.bs_pstd.mean), @sprintf("%.6f", res_half.bs_pstd.sem),
+            ])
+            @printf("  [A-dt/2] tau=%7.3f dt=%.1e (dt/tau=%.3f, %.1fs): s_Fod=%+.3e±%.1e Tkin/Ta=%.4f±%.4f (coarse: %.4f±%.4f)\n",
+                    tau, dt_half, dt_half / tau, time() - t_dt,
+                    res_half.bs_s.mean, res_half.bs_s.sem,
+                    res_half.bs_tkin.mean, res_half.bs_tkin.sem,
+                    res.bs_tkin.mean, res.bs_tkin.sem)
+        end
     end
 
     write_csv(
@@ -617,17 +673,25 @@ function run_part_a_aoup_sweep()
          "q10_mean", "q90_mean", "wall_s"],
         summary_rows,
     )
+    write_csv(
+        joinpath(OUT_DIR, "aoup_dt_convergence.csv"),
+        ["tau", "dt", "dt_over_tau",
+         "s_fodor_mean", "s_fodor_sem", "tkin_mean", "tkin_sem",
+         "phi_std_mean", "phi_std_sem"],
+        dt_conv_rows,
+    )
 
     return (; N, phi, L, gamma, D_a, eps_sr, sigma, gsd_counts)
 end
 
 # ------------------------------------------------------------------------------
-# PART B: Two-Temperature Binary 2D LJ Mixture (Weber, Weber & Frey 2016)
+# PART B: Two-Temperature Binary 2D Purely Repulsive WCA Mixture
+#         (Weber, Weber & Frey 2016, PRL 116, 058301)
 #         + BathExchangeObservable + CollisionObservable + GSD Checkpoint Restart
 # ------------------------------------------------------------------------------
 
 function build_twot_sim(sys::ParticleSystem, T_C::Float64, T_H::Float64,
-                        gamma::Float64, dt::Float64, sigma::Float64, rcut::Float64;
+                        gamma::Float64, dt::Float64, sigma::Float64;
                         gsd_path::Union{Nothing,String}=nothing,
                         gsd_every::Int=1000,
                         seed::UInt64=UInt64(3000))
@@ -647,15 +711,16 @@ function build_twot_sim(sys::ParticleSystem, T_C::Float64, T_H::Float64,
                                  write_start=false, mode=:replace, diameter=sigma))
     end
 
+    # Purely repulsive WCA (r_c = 2^(1/6) sigma, shifted to zero at r_c)
     sim = Simulation(
         sys;
         groups=Groups(cold, hot, allp),
         integrator=Integrator(
             dt=dt,
             scheme=BAOAB(track_thermo=true),
-            forces=[LennardJones(epsilon=1.0, sigma=sigma, cutoff=rcut,
-                                 pairs=:neighborlist,
-                                 neighborlist=CellList(buffer=0.5, capacity=128, rebuild_interval=10))],
+            forces=[WCA(epsilon=1.0, sigma=sigma,
+                        pairs=:neighborlist,
+                        neighborlist=CellList(buffer=0.45, capacity=48, rebuild_interval=10))],
             methods=[
                 Langevin(cold; gamma=gamma, kT=T_C),
                 Langevin(hot; gamma=gamma, kT=T_H),
@@ -691,7 +756,8 @@ function sample_twot_blocks!(block_rows::Vector{Vector{String}}, bundle, stage_l
         db   = WF.sample_observable(sim, bundle.bath;   fields=[:heat, :entropy, :entropy_production_rate])
         dcol = WF.sample_observable(sim, bundle.coll;   fields=[:pair_rates])
 
-        # Exact per-species bath heat flow (BAOAB: sgn = -1 -> heat from particle to bath = -dq * dt)
+        # Species-resolved bath heat flow from the same BAOAB st.dq accumulator
+        # (sgn = -1 -> heat transferred from particles to bath = -dq * dt)
         dq_h  = Float64.(Array(st.dq))
         tid_h = Int32.(Array(st.typeid))
         qdot_cold = -sum(dq_h[tid_h .== Int32(1)]) * dt / block_time
@@ -729,6 +795,7 @@ function sample_twot_blocks!(block_rows::Vector{Vector{String}}, bundle, stage_l
             @sprintf("%.6f", op.phi_loc_H),
             @sprintf("%.6f", op.psi6_C),
             @sprintf("%.6f", op.psi6_H),
+            @sprintf("%.6f", op.Psi6_global),
             @sprintf("%.4f", g_cc),
             @sprintf("%.4f", g_ch),
             @sprintf("%.4f", g_hh),
@@ -738,47 +805,69 @@ function sample_twot_blocks!(block_rows::Vector{Vector{String}}, bundle, stage_l
 end
 
 function run_part_b_twot_mixture()
-    println("\n--- Part B: Two-Temperature Binary 2D LJ Mixture (Weber, Weber & Frey 2016 PRL 116, 058301) ---")
+    println("\n--- Part B: Two-Temperature Binary 2D WCA Mixture (Weber, Weber & Frey 2016 PRL 116, 058301) ---")
+    # Purely repulsive 2D WCA disks (r_c = 2^(1/6) sigma, zero attraction) in the dense
+    # isotropic fluid phase: phi = 0.52 (rho = 0.662, WCA-cutoff area fraction phi_WCA = 0.655),
+    # T_C = 0.05 (effective diameter d_eff ~ 1.085 sigma -> phi_eff ~ 0.612 < 0.70 freezing),
+    # strong Langevin damping gamma = 20.0 approaching Weber, Weber & Frey's overdamped limit.
     N     = FAST ? 400 : 2000
-    phi   = 0.45
+    phi   = 0.52
     sigma = 1.0
-    rcut  = 2.5
-    T_C   = 0.15
-    gamma = 12.0
+    rcut  = sigma * 2.0^(1.0 / 6.0)
+    T_C   = 0.05
+    gamma = 20.0
 
     cfg = hex_random_2d(N, sigma, phi; T=Float64, rng=MersenneTwister(123))
     L   = cfg.box[1]
     tids = vcat(fill(Int32(1), N ÷ 2), fill(Int32(2), N - N ÷ 2))
     shuffle!(MersenneTwister(456), tids)
 
-    ratios       = [1.0, 2.0, 5.0, 10.0, 20.0]
-    t_eq         = FAST ? 110.0 : 900.0
-    nblocks_prod = FAST ? 6     : 16
-    t_block      = FAST ? 2.0   : 5.0
+    ratios       = [1.0, 5.0, 20.0, 50.0, 80.0]
+    ratio_hi     = ratios[end]
+    nblocks_prod = FAST ? 6    : 16
+    t_block_neq  = FAST ? 10.0 : 20.0
+    t_block_eq   = FAST ? 40.0 : 100.0
 
     block_rows   = Vector{Vector{String}}()
     restart_rows = Vector{Vector{String}}()
-    stage1_time  = nblocks_prod * t_block
-    stage2_time  = nblocks_prod * t_block
+    stage1_time  = nblocks_prod * t_block_neq
+    stage2_time  = nblocks_prod * t_block_neq
 
     for (idx_r, ratio) in enumerate(ratios)
         t0 = time()
         T_H = T_C * ratio
-        dt  = T_H >= 2.5 ? 0.003 : 0.004
-        n_eq        = round(Int, t_eq / dt)
-        block_steps = round(Int, t_block / dt)
+        # Scale dt down at high T_H so steep WCA collisions stay numerically stable
+        dt = if T_H >= 3.5
+            0.0020
+        elseif T_H >= 2.0
+            0.0025
+        elseif T_H >= 0.8
+            0.0030
+        elseif T_H >= 0.2
+            0.0040
+        else
+            0.0050
+        end
+        t_eq_r = if FAST
+            ratio >= 50.0 ? 900.0 : 600.0
+        else
+            ratio >= 50.0 ? 2400.0 : 2000.0
+        end
+        t_blk_r     = ratio == 1.0 ? t_block_eq : t_block_neq
+        n_eq        = round(Int, t_eq_r / dt)
+        block_steps = round(Int, t_blk_r / dt)
 
         sys = ParticleSystem(cfg; types=[:C, :H], typeids=tids, masses=Dict(:C => 1.0, :H => 1.0))
 
         gsd_path = if ratio == 1.0
             joinpath(OUT_DIR, "twot_eq.gsd")
-        elseif ratio == 20.0
+        elseif ratio == ratio_hi
             joinpath(OUT_DIR, "twot_stage1.gsd")
         else
             nothing
         end
 
-        bundle = build_twot_sim(sys, T_C, T_H, gamma, dt, sigma, rcut;
+        bundle = build_twot_sim(sys, T_C, T_H, gamma, dt, sigma;
                                 gsd_path=gsd_path, gsd_every=block_steps,
                                 seed=UInt64(3100 + idx_r))
 
@@ -787,7 +876,7 @@ function run_part_b_twot_mixture()
         reset_step!(bundle.sim, 0)
         reset_observables!(bundle.sim)
 
-        stage_lbl = ratio == 20.0 ? "stage1" : "prod"
+        stage_lbl = ratio == ratio_hi ? "stage1" : "prod"
         sample_twot_blocks!(block_rows, bundle, stage_lbl, ratio, T_C, T_H,
                             dt, nblocks_prod, block_steps, 0.0, L)
 
@@ -798,14 +887,15 @@ function run_part_b_twot_mixture()
         phH_m = mean(parse(Float64, block_rows[i][18]) for i in sub_idx)
         psC_m = mean(parse(Float64, block_rows[i][19]) for i in sub_idx)
         psH_m = mean(parse(Float64, block_rows[i][20]) for i in sub_idx)
+        P6_m  = mean(parse(Float64, block_rows[i][21]) for i in sub_idx)
         tc_m  = mean(parse(Float64, block_rows[i][5])  for i in sub_idx)
         th_m  = mean(parse(Float64, block_rows[i][6])  for i in sub_idx)
         sd_m  = mean(parse(Float64, block_rows[i][11]) for i in sub_idx)
-        @printf("  [B] TH/TC=%4.1f (%.1fs): f_like=%.3f phiC=%.3f phiH=%.3f psi6C=%.3f psi6H=%.3f TC_k=%.3f TH_k=%.3f Sdot=%.1f\n",
-                ratio, time() - t0, fl_m, phC_m, phH_m, psC_m, psH_m, tc_m, th_m, sd_m)
+        @printf("  [B] TH/TC=%4.1f dt=%.4f (%.1fs): f_like=%.3f phiC=%.3f phiH=%.3f psi6C=%.3f psi6H=%.3f |Psi6|=%.3f TC_k=%.3f TH_k=%.3f Sdot=%.1f\n",
+                ratio, dt, time() - t0, fl_m, phC_m, phH_m, psC_m, psH_m, P6_m, tc_m, th_m, sd_m)
 
-        # Checkpoint Restart Verification at highest contrast TH/TC = 20.0
-        if ratio == 20.0
+        # Checkpoint restart verification at highest temperature contrast
+        if ratio == ratio_hi
             t1 = time()
             st1 = bundle.sim.state
             SC._engine_boundary!(st1.engine, st1)
@@ -816,7 +906,7 @@ function run_part_b_twot_mixture()
             tid_end = read_unpermuted_i32(st1, st1.typeid)
             step_end = st1.step
 
-            # Reload exact checkpoint from GSD via v1.0.0 ParticleSystem.from_gsd
+            # Reload checkpoint from GSD via ParticleSystem.from_gsd
             sys_res = ParticleSystem.from_gsd(gsd_path)
             max_dr = maximum(hypot(mic(Float64(sys_res.positions[i][1]) - rx_end[i], L),
                                    mic(Float64(sys_res.positions[i][2]) - ry_end[i], L)) for i in 1:N)
@@ -837,9 +927,9 @@ function run_part_b_twot_mixture()
             push!(restart_rows, ["tid_mismatches", string(tid_mismatch)])
             push!(restart_rows, ["box_err",        @sprintf("%.6e", box_err)])
 
-            # Continue seamlessly into Stage 2 with fresh Simulation built from sys_res
+            # Continue into Stage 2 with a fresh Simulation built from sys_res
             stage2_gsd = joinpath(OUT_DIR, "twot_stage2.gsd")
-            bundle2 = build_twot_sim(sys_res, T_C, T_H, gamma, dt, sigma, rcut;
+            bundle2 = build_twot_sim(sys_res, T_C, T_H, gamma, dt, sigma;
                                      gsd_path=stage2_gsd, gsd_every=block_steps,
                                      seed=UInt64(3200))
             sample_twot_blocks!(block_rows, bundle2, "stage2", ratio, T_C, T_H,
@@ -850,8 +940,8 @@ function run_part_b_twot_mixture()
             sd2 = mean(parse(Float64, block_rows[i][11]) for i in sub2)
             tc2 = mean(parse(Float64, block_rows[i][5])  for i in sub2)
             th2 = mean(parse(Float64, block_rows[i][6])  for i in sub2)
-            @printf("  [B-STAGE2]  TH/TC=20.0 (%.1fs): f_like=%.3f TC_k=%.3f TH_k=%.3f Sdot=%.1f\n",
-                    time() - t1, fl2, tc2, th2, sd2)
+            @printf("  [B-STAGE2]  TH/TC=%4.1f (%.1fs): f_like=%.3f TC_k=%.3f TH_k=%.3f Sdot=%.1f\n",
+                    ratio, time() - t1, fl2, tc2, th2, sd2)
         end
     end
 
@@ -862,7 +952,7 @@ function run_part_b_twot_mixture()
          "Qdot_C", "Qdot_H", "Qdot_net",
          "Sdot_obs", "Sdot_manual",
          "f_like", "f_like_C", "comp_std", "S_CC",
-         "phi_loc_C", "phi_loc_H", "psi6_C", "psi6_H",
+         "phi_loc_C", "phi_loc_H", "psi6_C", "psi6_H", "Psi6_global",
          "rate_CC", "rate_CH", "rate_HH"],
         block_rows,
     )
@@ -872,7 +962,7 @@ function run_part_b_twot_mixture()
         restart_rows,
     )
 
-    return (; N, phi, L, T_C, gamma, sigma, rcut, nblocks_prod, stage1_time, stage2_time)
+    return (; N, phi, L, T_C, gamma, sigma, rcut, ratio_hi, nblocks_prod, stage1_time, stage2_time)
 end
 
 function main()
@@ -904,13 +994,15 @@ function main()
         ["aoup_eps",         @sprintf("%.4f", info_a.eps_sr)],
         ["aoup_sigma",       @sprintf("%.4f", info_a.sigma)],
         ["aoup_gsd_nframes", string(get(info_a.gsd_counts, "mips", 0))],
+        ["twot_potential",   "WCA"],
         ["twot_N",           string(info_b.N)],
         ["twot_phi",         @sprintf("%.4f", info_b.phi)],
         ["twot_L",           @sprintf("%.6f", info_b.L)],
         ["twot_TC",          @sprintf("%.4f", info_b.T_C)],
         ["twot_gamma",       @sprintf("%.4f", info_b.gamma)],
         ["twot_sigma",       @sprintf("%.4f", info_b.sigma)],
-        ["twot_rcut",        @sprintf("%.4f", info_b.rcut)],
+        ["twot_rcut",        @sprintf("%.6f", info_b.rcut)],
+        ["twot_ratio_hi",    @sprintf("%.1f", info_b.ratio_hi)],
         ["twot_nblocks",     string(info_b.nblocks_prod)],
         ["twot_stage1_time", @sprintf("%.4f", info_b.stage1_time)],
         ["twot_stage2_time", @sprintf("%.4f", info_b.stage2_time)],

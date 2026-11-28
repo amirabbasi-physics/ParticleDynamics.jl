@@ -21,11 +21,13 @@ end
 
 """
     EngineConfig(; skin=NaN, cell_sub=0, mesh_priority=false, mesh_parallel=true,
-                   batch_graph=true, max_batch_steps=20, max_super_batch_steps=50,
-                   max_cached_batches=16, diagnostics=false)
+                   batch_graph=true, max_batch_steps=40, max_super_batch_steps=50,
+                   max_cached_batches=16, diagnostics=false, mts_mesh_interval=1)
 
 Immutable tuning and diagnostic configuration for `DeviceEngine`.
 Hashed into `StateEngine._fingerprint` so cached graphs never desync with active knobs.
+Set `mts_mesh_interval > 1` to enable symplectic reciprocal-space multiple time stepping
+(`BAOAB-RESPA` / `r-RESPA`), evaluating the reciprocal mesh every `mts_mesh_interval` steps.
 """
 struct EngineConfig
     skin::Float64
@@ -37,6 +39,7 @@ struct EngineConfig
     max_super_batch_steps::Int
     max_cached_batches::Int
     diagnostics::Bool
+    mts_mesh_interval::Int
 end
 
 function EngineConfig(; skin::Real=NaN,
@@ -44,13 +47,16 @@ function EngineConfig(; skin::Real=NaN,
                       mesh_priority::Bool=false,
                       mesh_parallel::Bool=true,
                       batch_graph::Bool=true,
-                      max_batch_steps::Integer=20,
+                      max_batch_steps::Integer=40,
                       max_super_batch_steps::Integer=50,
                       max_cached_batches::Integer=16,
-                      diagnostics::Bool=false)
+                      diagnostics::Bool=false,
+                      mts_mesh_interval::Integer=1)
+    mts = Int(mts_mesh_interval)
+    mts >= 1 || throw(ArgumentError("mts_mesh_interval must be >= 1; got $(mts_mesh_interval)"))
     return EngineConfig(Float64(skin), Int(cell_sub), mesh_priority, mesh_parallel,
                         batch_graph, Int(max_batch_steps), Int(max_super_batch_steps),
-                        Int(max_cached_batches), diagnostics)
+                        Int(max_cached_batches), diagnostics, mts)
 end
 
 function Base.:(==)(a::EngineConfig, b::EngineConfig)
@@ -62,7 +68,8 @@ function Base.:(==)(a::EngineConfig, b::EngineConfig)
            a.max_batch_steps == b.max_batch_steps &&
            a.max_super_batch_steps == b.max_super_batch_steps &&
            a.max_cached_batches == b.max_cached_batches &&
-           a.diagnostics == b.diagnostics
+           a.diagnostics == b.diagnostics &&
+           a.mts_mesh_interval == b.mts_mesh_interval
 end
 
 function Base.hash(a::EngineConfig, h::UInt)
@@ -76,6 +83,7 @@ function Base.hash(a::EngineConfig, h::UInt)
     h = hash(a.max_super_batch_steps, h)
     h = hash(a.max_cached_batches, h)
     h = hash(a.diagnostics, h)
+    h = hash(a.mts_mesh_interval, h)
     return h
 end
 
@@ -91,10 +99,11 @@ function engine_config(base::EngineConfig;
                        max_batch_steps::Integer=base.max_batch_steps,
                        max_super_batch_steps::Integer=base.max_super_batch_steps,
                        max_cached_batches::Integer=base.max_cached_batches,
-                       diagnostics::Bool=base.diagnostics)
+                       diagnostics::Bool=base.diagnostics,
+                       mts_mesh_interval::Integer=base.mts_mesh_interval)
     return EngineConfig(; skin, cell_sub, mesh_priority, mesh_parallel,
                         batch_graph, max_batch_steps, max_super_batch_steps,
-                        max_cached_batches, diagnostics)
+                        max_cached_batches, diagnostics, mts_mesh_interval)
 end
 @inline function engine_config(; kwargs...)
     isempty(kwargs) && return DEFAULT_ENGINE_CONFIG[]
@@ -141,6 +150,9 @@ mutable struct ClusterBackend
                     # spread, one batched FFT pair, one gather), or nothing
     ex_in_rlist::Int8 # cached: -1 unchecked, 0 false, 1 all exclusions strictly inside rlist
     static14::Any   # Static14Table{T} or nothing (pre-baked fused static 1-4 exceptions)
+    f_slow::Any     # NTuple{3,CuVector{T}} slow reciprocal forces when mts_interval > 1, else nothing
+    mts_interval::Int # reciprocal-space RESPA interval M >= 1 (1 when unmeshed or disabled)
+    respa_phase::Int  # current substep phase in 0:(mts_interval - 1) (0 at outer boundaries)
 end
 
 function _build_static_14_table(eng::CP.ClusterPairEngine{T},q,typ) where {T}
@@ -215,7 +227,9 @@ function _mesh_grid_bytes(solver,dsolver,dual)
     return max(qb,db)
 end
 
-function ClusterBackend(eng,solver,q,typ,Vglobal;barostat=nothing,dsolver=nothing,dw=nothing)
+_cluster_eltype(::CP.ClusterPairEngine{T}) where {T}=T
+
+function ClusterBackend(eng,solver,q,typ,Vglobal;barostat=nothing,dsolver=nothing,dw=nothing,mts_interval::Integer=1)
     meshed=solver!==nothing || dsolver!==nothing
     order=meshed ? copy(CP.mesh_order(eng)) : nothing
     perm=meshed ? copy(CP.mesh_perm(eng)) : nothing
@@ -230,10 +244,17 @@ function ClusterBackend(eng,solver,q,typ,Vglobal;barostat=nothing,dsolver=nothin
             CuArray(_spread_order(length(order),gb)) : order
     end
     static14=_build_static_14_table(eng,q,typ)
-    return ClusterBackend(eng,solver,q,typ,order,spread_order,perm,nsup,Vglobal,barostat,dsolver,dw,dual,Int8(-1),static14)
+    mts=meshed ? Int(mts_interval) : 1
+    mts>=1 || throw(ArgumentError("mts_interval must be >= 1; got $(mts_interval)"))
+    T=_cluster_eltype(eng)
+    N=eng.list.N
+    f_slow=mts>1 ? (CUDA.zeros(T,N),CUDA.zeros(T,N),CUDA.zeros(T,N)) : nothing
+    return ClusterBackend(eng,solver,q,typ,order,spread_order,perm,nsup,Vglobal,barostat,dsolver,dw,dual,Int8(-1),static14,f_slow,mts,0)
 end
 
 _has_mesh(b::ClusterBackend)=b.solver!==nothing || b.dsolver!==nothing
+@inline _respa_interval(b::ClusterBackend)=b.mts_interval
+@inline _respa_active(b::ClusterBackend)=b.mts_interval>1 && b.f_slow!==nothing
 
 # Check once (cached on `b.ex_in_rlist`) whether every excluded pair belongs to a rigid water
 # triangle strictly inside `L.rlist`, guaranteeing zero out-of-list exception entries when

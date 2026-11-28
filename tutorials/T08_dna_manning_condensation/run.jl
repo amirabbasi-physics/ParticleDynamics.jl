@@ -1,21 +1,23 @@
 #!/usr/bin/env julia
 # ==============================================================================
-# Tutorial T08: DNA / Polyelectrolyte Electrostatics & Manning Counterion
-#               Condensation
+# Tutorial T08: Primitive Cylindrical Polyelectrolyte Electrostatics & Manning
+#               Counterion Condensation (DNA-like Linear Charge Density xi = 4.2)
 # ==============================================================================
 #
-# Reproduces the landmark polyelectrolyte counterion condensation benchmarks
-# in reduced Bjerrum / WCA units (sigma = 1, epsilon = 1, k_B T = 1, m = 1):
+# Reproduces the polyelectrolyte counterion condensation benchmarks of
+# Manning (1969) and Deserno, Holm & May (2000) in a primitive-model (implicit-
+# solvent) cylindrical rod system in reduced Bjerrum / WCA units
+# (sigma = 1, epsilon = 1, k_B T = 1, m = 1):
 #   1. G. S. Manning (1969), J. Chem. Phys. 51, 924–933
 #   2. M. Deserno, C. Holm & S. May (2000), Macromolecules 33, 199–206
 #      ("Fraction of Condensed Counterions around a Charged Rod: Comparison of
 #       Poisson-Boltzmann Theory and Computer Simulations")
 #
-# Showcases ParticleDynamics v1.0.0 APIs:
-#   - High-charge periodic DNA-like rod along z pinned with `FreezeGroup(:hold)`
+# Showcases ParticleDynamics APIs:
+#   - High-charge periodic polyelectrolyte rod along z pinned with `FreezeGroup(:hold)`
 #   - `WCA` excluded volume via multi-type `PairTable` (zero rod-rod WCA work)
-#   - `ClusterPairList(force_accumulation=:fixed64)` in Float32 (bitwise-
-#     associative 64-bit fixed-point pair-force accumulation)
+#   - `ClusterPairList(force_accumulation=:fixed64)` in Float32 (associative
+#     64-bit fixed-point pair-force accumulation)
 #   - `ESP(continuity=:c2)` + `CompactFFT` (audited against Float64 reference)
 #   - Strict electroneutral salt-free cells (`net_charge=:error`) vs explicit
 #     uniform neutralizing jellium background (`net_charge=:background`)
@@ -49,7 +51,7 @@ const EPSILON = 1.0
 const KT      = 1.0
 const WCA_RC  = 2.0^(1.0 / 6.0) * SIGMA   # 1.122462048309373 sigma
 
-const B_ROD   = 0.25                       # rod monomer axial spacing (sigma; physical B-DNA b/r0 = 0.25)
+const B_ROD   = 0.25                       # rod monomer axial spacing (sigma; gives b = 0.17 nm for sigma = 0.68 nm, thinner than B-DNA r0 ~ 1.0-1.2 nm where b/r0 ~ 0.14-0.17)
 const N_ROD   = 160                        # rod monomers spanning periodic Lz
 const LZ      = N_ROD * B_ROD              # 40.0 sigma
 const LX      = 28.0                       # transverse box width (sigma)
@@ -84,11 +86,11 @@ end
 
 function make_cases()
     return [
-        # Case 1: B-DNA monovalent counterions (Na+), xi = l_B / b = 1.05 / 0.25 = 4.2, Xi = 4.41
-        RodCase("mono_bdna",    "B-DNA Monovalent (z=+1; xi=4.2)",
+        # Case 1: Primitive rod at DNA-like linear charge density with z=+1 counterions: xi = l_B / b = 1.05 / 0.25 = 4.2, Xi = 4.41
+        RodCase("mono_bdna",    "Primitive Rod Monovalent (z=+1; xi=4.2)",
                 -1.0, 1.0, N_ROD,      1.05, :error,      UInt64(801)),
-        # Case 2: B-DNA divalent counterions (Mg2+), z*xi = 8.4, strong coupling Xi = 35.3
-        RodCase("diva_bdna",    "B-DNA Divalent (z=+2; z*xi=8.4)",
+        # Case 2: Primitive rod at DNA-like linear charge density with z=+2 counterions: z*xi = 8.4, strong coupling Xi = 35.3
+        RodCase("diva_bdna",    "Primitive Rod Divalent (z=+2; z*xi=8.4)",
                 -1.0, 2.0, N_ROD ÷ 2,  1.05, :error,      UInt64(802)),
         # Case 3: Sub-critical weak-charge control, xi = |q_rod|*q_ion*l_B/b = 0.50 < 1
         RodCase("subcrit_weak", "Sub-critical Weak Rod (z=+1; xi=0.5)",
@@ -178,9 +180,9 @@ end
 
 """Build multi-type WCA excluded volume with zero rod-rod WCA work on `ClusterPairList(:fixed64)`."""
 function make_rod_wca()
-    # Rod beads are spaced by b = 0.5*sigma and held rigid by FreezeGroup(:hold);
+    # Rod beads are spaced by b = 0.25*sigma and held rigid by FreezeGroup(:hold);
     # setting epsilon_Rod,Rod = 0 skips rod-rod steric overlap & pair work while
-    # preserving exact WCA repulsion for Rod-Ion and Ion-Ion pairs.
+    # preserving WCA repulsion for Rod-Ion and Ion-Ion pairs.
     pt = PairTable(
         sigma=[SIGMA SIGMA; SIGMA SIGMA],
         epsilon=[0.0 EPSILON; EPSILON EPSILON],
@@ -195,7 +197,7 @@ function make_rod_wca()
 end
 
 # ------------------------------------------------------------------------------
-# Configure & optionally audit C2-ESP + CompactFFT on the monovalent B-DNA cell
+# Configure & optionally audit C2-ESP + CompactFFT on the monovalent primitive-rod cell
 # ------------------------------------------------------------------------------
 
 function configure_bdna_c2_esp(c_mono::RodCase; audit_f64_ref::Bool=true)
@@ -555,7 +557,7 @@ function run_case(
             end
         end
 
-        # Verify bitwise immobility of frozen DNA rod beads at end of every block
+        # Verify immobility of frozen rod beads at end of every block
         p_end = @view pos[:, :, end]
         @inbounds for m in 1:N_ROD
             p0 = built.rod_positions0[m]

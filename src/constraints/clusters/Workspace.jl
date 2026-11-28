@@ -96,6 +96,14 @@ const GEN_VIRIAL_SMEM_EDGES    = 640
     elseif g.max_atoms > 4 && g.max_atoms <= 8 && threads > 64
         threads = 64
     end
+    if g.max_atoms <= GEN_MAX_SMEM_ATOMS && g.max_edges <= GEN_MAX_SMEM_EDGES
+        acap = g.use_f64 ? GEN_SHAKE_F64_SMEM_ATOMS : GEN_SHAKE_F32_SMEM_ATOMS
+        ecap = g.use_f64 ? GEN_SHAKE_F64_SMEM_EDGES : GEN_SHAKE_F32_SMEM_EDGES
+        want_e = max(g.max_atoms, g.max_edges)
+        while threads > 32 && (threads * g.max_atoms > acap || threads * want_e > ecap)
+            threads >>= 1
+        end
+    end
     return threads, cld(n, threads)
 end
 

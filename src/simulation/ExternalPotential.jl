@@ -365,6 +365,18 @@ end
 # Reference custom pair potentials: Morse & Screened Yukawa
 # -------------------------
 
+@inline _ext_rsqrt_approx_f32(x::Float32) = ccall("llvm.nvvm.rsqrt.approx.ftz.f", llvmcall, Cfloat, (Cfloat,), x)
+@inline function _gpu_rsqrt(x::Float32)
+    y = _ext_rsqrt_approx_f32(x)
+    return y * fma(-0.5f0 * (x * y), y, 1.5f0)
+end
+@inline function _gpu_rsqrt(x::Float64)
+    y = CUDA.rsqrt(x)
+    y = y * fma(-0.5 * (x * y), y, 1.5)
+    y = y * fma(-0.5 * (x * y), y, 1.5)
+    return y
+end
+
 """
     MorsePotential(; D0, alpha, r0, rcut, shift=true, T=Float64)
 
@@ -400,12 +412,13 @@ pair_cutoff(m::MorsePotential) = m.rcut
     rc2 = T(m.rc2)
     inside = (r2 > zero(T)) & (r2 < rc2)
     inside || return false, zero(T), zero(T)
-    r = sqrt(r2)
+    invr = _gpu_rsqrt(r2)
+    r = r2 * invr
     a = T(m.alpha)
     D0 = T(m.D0)
     x = exp(-a * (r - T(m.r0)))
     u = D0 * x * (x - T(2)) - T(m.eshift)
-    fr = (T(2) * a * D0 * x * (x - one(T))) / r
+    fr = (T(2) * a * D0 * x * (x - one(T))) * invr
     return true, fr, u
 end
 
@@ -463,12 +476,12 @@ pair_fingerprint(p::YukawaPotential{T,HAS_Q}) where {T,HAS_Q} =
     rc2 = T(p.rc2)
     inside = (r2 > zero(T)) & (r2 < rc2)
     inside || return false, zero(T), zero(T)
-    r = sqrt(r2)
-    invr = one(T) / r
+    invr = _gpu_rsqrt(r2)
+    r = r2 * invr
     kap = T(p.kappa)
     e = exp(-kap * r)
     coeff = HAS_Q ? T(p.A) * T(ctx) * T(@inbounds data[1][j]) : T(p.A)
     u = coeff * (e * invr - T(p.ushift))
-    fr = coeff * e * muladd(kap, r, one(T)) * (invr / r2)
+    fr = coeff * e * muladd(kap, r, one(T)) * (invr * invr * invr)
     return true, fr, u
 end

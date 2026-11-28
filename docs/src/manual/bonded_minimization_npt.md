@@ -166,16 +166,18 @@ unchanged.
   background energy `U_bg(V)` and virial `W_bg(V)` refresh dynamically on the
   GPU at every volume update with zero graph recaptures.
 - **[`MonteCarloBarostat`](@ref)**: runs GPU-resident with zero-sync
-  `step_many!` super-batches, supporting:
+  `step_many!` super-batches and out-of-place zero-restore energy-only trial
+  evaluation (avoiding coordinate rollback on rejected moves and skipping force
+  computation during trials), supporting:
   - `mode=:isotropic`: uniform scaling of `(Lx, Ly, Lz)`.
   - `mode=:semiisotropic`: alternating `xy` and `z` moves (`pressure` may be a
     scalar or `(P_xy, P_z)` — ideal for lipid bilayers and liquid–vapor slabs).
   - `mode=:z` (or `:z_only`): scales `Lz` at fixed cross-section `Lx * Ly`.
-  - `scale=:atoms` or `scale=:molecules`: parallel O(1)-pass shared-memory
-    Euler-tour molecular center-of-mass scaling (with automatic level-BFS
-    fallback for molecules larger than 4,096 atoms) so rigid waters,
-    `ConstraintClusters`, and bonded molecules translate rigidly without
-    breaking internal constraints.
+  - `scale=:atoms` or `scale=:molecules`: 3-axis parallel O(1)-pass Euler-tour
+    molecular center-of-mass scaling (`40 KB` `Int16` shared memory up to
+    `10,241` atoms per macromolecule, with an unlimited zero-extra-VRAM global
+    fallback for larger complexes) so rigid waters, `ConstraintClusters`, and
+    bonded macromolecules translate rigidly without breaking internal constraints.
   - `tune=true`: adaptive proposal step-size tuning toward target acceptance.
 - **Supported integrators**: both barostats work with inertial MD
   (`ConstantVolume` with `NVE`, [`CSVR`](@ref), or [`NoseHooverChain`](@ref)

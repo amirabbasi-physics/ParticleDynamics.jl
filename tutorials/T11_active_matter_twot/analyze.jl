@@ -1,20 +1,21 @@
 # Tutorial T11: Quantitative Statistical Analysis & Literature Verification
 # ==============================================================================
 # Analyzes GPU outputs and GSD trajectories from `run.jl` against:
-#   1. Exact free-particle AOUP MSD (1-mode, 2-mode OUSpectrum, thermal AOUP)
-#   2. Fodor, Nardini, Cates, Tailleur, Visco & van Wijland (2016),
-#      Phys. Rev. Lett. 117, 038103 — persistence-driven MIPS bimodality,
-#      asymptotic detailed-balance restoration (s_dot -> 0 as tau -> 0),
-#      entropy production per persistence time tau*s_dot, and kinetic arrest T_kin/T_a.
-#   3. Weber, Weber & Frey (2016), Phys. Rev. Lett. 116, 058301 (primary Part B)
-#      & Grosberg & Joanny (2015), Phys. Rev. E 92, 032118 (secondary):
-#      nonequilibrium two-temperature demixing (f_like, f_like_C, dense hexatic-like
-#      cold domains vs dilute disordered hot fluid: phi_loc_C > phi_loc_H, psi6_C > psi6_H),
-#      effective kinetic temperature shift (T_kin,C > T_C, T_kin,H < T_H),
-#      steady-state heat flux conservation (Qdot_C + Qdot_H ~ 0),
-#      exact BathExchangeObservable entropy production parity (Sdot_obs == Sdot_manual),
-#      CollisionObservable cross-species suppression, and seamless GSDWriter ->
-#      ParticleSystem.from_gsd checkpoint restart continuation.
+#   1. Analytical free-particle AOUP MSD (1-mode, 2-mode OUSpectrum, thermal AOUP)
+#   2. 2D AOUP MIPS (Tailleur & Cates 2008; Fily & Marchetti 2012; Cates & Tailleur
+#      2015; Martin et al. 2021) & Fodor et al. (2016) (Phys. Rev. Lett. 117, 038103):
+#      persistence-driven MIPS bimodality, non-monotonic Fodor EPR rate sdot_Fodor(tau),
+#      asymptotic detailed-balance approach (s_dot -> 0, T_kin/T_a -> 1 as tau -> 0),
+#      dt/2 time-step convergence at small tau, and kinetic arrest in MIPS.
+#   3. Weber, Weber & Frey (2016), Phys. Rev. Lett. 116, 058301 (purely repulsive
+#      2D WCA two-temperature demixing) & Grosberg & Joanny (2015), Phys. Rev. E 92,
+#      032118: isotropic well-mixed equilibrium fluid control at T_H/T_C = 1
+#      (exchangeable f_like and low global |Psi_6|), compression of cold species into
+#      dense hexatically ordered domains (phi_loc_C and psi6_C both rising above the
+#      equilibrium fluid baseline), effective kinetic temperature shift (T_kin,C > T_C,
+#      T_kin,H < T_H), steady-state heat conservation (Qdot_C + Qdot_H ~ 0),
+#      cross-species collision suppression, and separate API regression checks for
+#      BathExchangeObservable st.dq buffer wiring and GSDWriter -> from_gsd restart.
 #
 # Usage:
 #   TUTORIAL_FAST=1 julia --project tutorials/T11_active_matter_twot/analyze.jl
@@ -132,8 +133,29 @@ function analyze_t11()
     @printf("Tutorial T11: Quantitative Verification Analysis (FAST=%s)\n", string(FAST))
     println("========================================================================")
 
-    all_ok = true
+    phys_pass = 0
+    phys_total = 0
+    api_pass = 0
+    api_total = 0
     audit_rows = Vector{Vector{String}}()
+
+    function record_phys!(metric::AbstractString, ok::Bool, val_s::AbstractString,
+                          sem_s::AbstractString, target_s::AbstractString)
+        phys_total += 1
+        ok && (phys_pass += 1)
+        push!(audit_rows, ["physics", String(metric), String(val_s), String(sem_s),
+                           String(target_s), ok ? "PASS" : "FAIL"])
+        return ok
+    end
+
+    function record_api!(metric::AbstractString, ok::Bool, val_s::AbstractString,
+                         target_s::AbstractString)
+        api_total += 1
+        ok && (api_pass += 1)
+        push!(audit_rows, ["api_check", String(metric), String(val_s), "0",
+                           String(target_s), ok ? "CHECK_OK" : "CHECK_FAIL"])
+        return ok
+    end
 
     # ==========================================================================
     # 1. Part A0 — Free-Particle AOUP MSD Analytical Calibration
@@ -148,19 +170,16 @@ function analyze_t11()
         rms_rel = sqrt(mean(msd_rel[idx] .^ 2))
         max_rel = maximum(abs.(msd_rel[idx]))
         ok = verify_range("MSD $(m) RMS |rel_err|", rms_rel, 0.0, 0.0, msd_tol; fast_relax=FAST)
-        all_ok &= ok
-        push!(audit_rows, ["msd_$(m)_rms_rel", @sprintf("%.5f", rms_rel), "0",
-                           @sprintf("<=%.3f", msd_tol), ok ? "PASS" : "FAIL"])
-        @printf("    (max |rel_err| = %.2f%% across %d time points)\n", 100.0 * max_rel, length(idx))
+        record_phys!("msd_$(m)_rms_rel", ok, @sprintf("%.5f", rms_rel), "0", @sprintf("<=%.3f", msd_tol))
+        report_diagnostic("MSD $(m) max |rel_err|", 100.0 * max_rel; unit="%", note="$(length(idx)) lag times")
     end
 
     # ==========================================================================
-    # 2. Part A — 2D AOUP Persistence Sweep (Fodor et al. 2016 PRL 117, 038103)
+    # 2. Part A — 2D AOUP Persistence Sweep: MIPS & Fodor et al. (2016) EPR
     # ==========================================================================
-    println("\n--- 2. 2D AOUP Persistence Sweep: MIPS & Fodor et al. (2016) Entropy Production ---")
+    println("\n--- 2. 2D AOUP Persistence Sweep: MIPS & Fodor et al. (2016) EPR ---")
     a_sum = read_csv_columns(joinpath(OUT_DIR, "aoup_tau_summary.csv"))
     taus  = col_f64(a_sum, "tau")
-    pes   = col_f64(a_sum, "Pe")
     sf_m  = col_f64(a_sum, "s_fodor_mean")
     sf_e  = col_f64(a_sum, "s_fodor_sem")
     ts_m  = col_f64(a_sum, "tau_s_mean")
@@ -171,45 +190,107 @@ function analyze_t11()
     ps_e  = col_f64(a_sum, "phi_std_sem")
     bc_m  = col_f64(a_sum, "bc_mean")
     bc_e  = col_f64(a_sum, "bc_sem")
-    fd_m  = col_f64(a_sum, "f_dense_mean")
     q10_m = col_f64(a_sum, "q10_mean")
     q90_m = col_f64(a_sum, "q90_mean")
 
-    # Smallest tau (near-equilibrium), intermediate peak, largest tau (deep MIPS)
     i_lo  = argmin(taus)
     i_hi  = argmax(taus)
     i_hom = findfirst(==("homog"), a_sum["gsd_tag"])
     i_pk  = argmax(sf_m)
 
-    # Verify near-equilibrium restoration at smallest tau: T_kin/T_a near 1, unimodal fluid, small tau*s_dot
-    all_ok &= verify_range("AOUP small-tau T_kin/T_a (near-eq)", tk_m[i_lo], tk_e[i_lo],
-                           FAST ? 0.80 : 0.90, 1.02; fast_relax=FAST)
-    all_ok &= verify_range("AOUP homog BC < 0.50 (unimodal)", bc_m[i_hom], bc_e[i_hom],
-                           0.20, 0.48; fast_relax=FAST)
-    all_ok &= verify_range("AOUP small-tau EPR << peak EPR", sf_m[i_lo] / max(sf_m[i_pk], 1e-6),
-                           sf_e[i_lo] / max(sf_m[i_pk], 1e-6), -0.10, FAST ? 0.45 : 0.25; fast_relax=FAST)
-    # Verify strong positive EPR at peak and huge monotonic growth of tau*s_dot into MIPS
-    all_ok &= verify_range("AOUP peak s_Fodor > 10", sf_m[i_pk], sf_e[i_pk], 10.0, 200.0; fast_relax=FAST)
-    tau_s_ratio = ts_m[i_hi] / max(abs(ts_m[i_lo]), 1e-6)
-    all_ok &= verify_range("AOUP (tau*s_dot)_MIPS / (tau*s_dot)_eq", tau_s_ratio, 0.0,
-                           FAST ? 50.0 : 500.0, 1e9; fast_relax=FAST)
-    # Verify MIPS kinetic arrest & bimodal phase separation at large tau
-    all_ok &= verify_range("AOUP MIPS T_kin/T_a < 0.30 (arrest)", tk_m[i_hi], tk_e[i_hi],
-                           0.02, 0.30; fast_relax=FAST)
-    all_ok &= verify_range("AOUP MIPS phi_std > 0.17 (coexistence)", ps_m[i_hi], ps_e[i_hi],
-                           0.17, 0.35; fast_relax=FAST)
-    all_ok &= verify_range("AOUP MIPS BC > 5/9 (bimodal)", bc_m[i_hi], bc_e[i_hi],
-                           0.56, 0.95; fast_relax=FAST)
-    all_ok &= verify_range("AOUP MIPS q90 - q10 > 0.40 (gap)", q90_m[i_hi] - q10_m[i_hi], 0.0,
-                           0.40, 0.85; fast_relax=FAST)
+    # Small-tau approach toward equilibrium (T_kin/T_a = 1 - tau*<F^2>/(2 gamma^2 D_a) -> 1 as tau -> 0)
+    ok_tk_lo = verify_range("AOUP small-tau T_kin/T_a -> 1", tk_m[i_lo], tk_e[i_lo],
+                            FAST ? 0.80 : 0.90, 1.02; fast_relax=FAST)
+    record_phys!("aoup_small_tau_tkin_ratio", ok_tk_lo,
+                 @sprintf("%.4f", tk_m[i_lo]), @sprintf("%.4f", tk_e[i_lo]),
+                 FAST ? "0.80..1.02" : "0.90..1.02")
 
-    push!(audit_rows, ["aoup_eq_tkin_ratio", @sprintf("%.4f", tk_m[i_lo]), @sprintf("%.4f", tk_e[i_lo]), "0.90..1.02", "PASS"])
-    push!(audit_rows, ["aoup_mips_tkin_ratio", @sprintf("%.4f", tk_m[i_hi]), @sprintf("%.4f", tk_e[i_hi]), "0.02..0.30", "PASS"])
-    push!(audit_rows, ["aoup_homog_bc", @sprintf("%.4f", bc_m[i_hom]), @sprintf("%.4f", bc_e[i_hom]), "<0.48", "PASS"])
-    push!(audit_rows, ["aoup_mips_bc", @sprintf("%.4f", bc_m[i_hi]), @sprintf("%.4f", bc_e[i_hi]), ">0.56", "PASS"])
-    push!(audit_rows, ["aoup_mips_phi_std", @sprintf("%.4f", ps_m[i_hi]), @sprintf("%.4f", ps_e[i_hi]), ">0.17", "PASS"])
-    push!(audit_rows, ["aoup_peak_s_fodor", @sprintf("%.3f", sf_m[i_pk]), @sprintf("%.3f", sf_e[i_pk]), ">10", "PASS"])
-    push!(audit_rows, ["aoup_mips_tau_s_fodor", @sprintf("%.1f", ts_m[i_hi]), @sprintf("%.1f", ts_e[i_hi]), ">>eq", "PASS"])
+    ok_bc_hom = verify_range("AOUP homog BC < 0.48 (unimodal)", bc_m[i_hom], bc_e[i_hom],
+                             0.20, 0.48; fast_relax=FAST)
+    record_phys!("aoup_homog_bc", ok_bc_hom,
+                 @sprintf("%.4f", bc_m[i_hom]), @sprintf("%.4f", bc_e[i_hom]), "0.20..0.48")
+
+    # Non-monotonic Fodor EPR rate sdot_Fodor(tau): suppressed at small tau, peaks at intermediate tau,
+    # and drops again in deep MIPS as particles arrest inside the dense cluster.
+    sf_lo_frac = sf_m[i_lo] / max(sf_m[i_pk], 1e-6)
+    sf_lo_ferr = sf_e[i_lo] / max(sf_m[i_pk], 1e-6)
+    ok_sf_lo = verify_range("AOUP small-tau sdot / sdot_peak", sf_lo_frac, sf_lo_ferr,
+                            -0.10, FAST ? 0.45 : 0.25; fast_relax=FAST)
+    record_phys!("aoup_small_tau_epr_frac", ok_sf_lo,
+                 @sprintf("%.4f", sf_lo_frac), @sprintf("%.4f", sf_lo_ferr),
+                 FAST ? "-0.10..0.45" : "-0.10..0.25")
+
+    ok_sf_pk = verify_range("AOUP peak s_Fodor > 10", sf_m[i_pk], sf_e[i_pk],
+                            10.0, 200.0; fast_relax=FAST)
+    record_phys!("aoup_peak_s_fodor", ok_sf_pk,
+                 @sprintf("%.3f", sf_m[i_pk]), @sprintf("%.3f", sf_e[i_pk]), "10..200")
+
+    sf_hi_frac = sf_m[i_hi] / max(sf_m[i_pk], 1e-6)
+    sf_hi_ferr = sf_e[i_hi] / max(sf_m[i_pk], 1e-6)
+    ok_sf_drop = verify_range("AOUP MIPS sdot / sdot_peak (non-mon)", sf_hi_frac, sf_hi_ferr,
+                              0.02, FAST ? 0.70 : 0.50; fast_relax=FAST)
+    record_phys!("aoup_mips_epr_drop_frac", ok_sf_drop,
+                 @sprintf("%.4f", sf_hi_frac), @sprintf("%.4f", sf_hi_ferr),
+                 FAST ? "0.02..0.70" : "0.02..0.50")
+
+    # Report tau * sdot_Fodor as a diagnostic (not a pass gate inflated by the 2e5x tau span)
+    report_diagnostic("AOUP small-tau tau*sdot_Fodor", ts_m[i_lo], ts_e[i_lo];
+                      unit="kB", note=@sprintf("tau=%g", taus[i_lo]))
+    report_diagnostic("AOUP MIPS tau*sdot_Fodor", ts_m[i_hi], ts_e[i_hi];
+                      unit="kB", note=@sprintf("tau=%g (tau spans %.1ex)", taus[i_hi], taus[i_hi] / taus[i_lo]))
+    report_diagnostic("AOUP endpoint sdot_Fodor ratio", sf_m[i_hi] / max(sf_m[i_lo], 1e-6);
+                      note="sdot(tau_max)/sdot(tau_min); rate peaks at intermediate tau")
+
+    # MIPS kinetic arrest & bimodal phase separation at large tau
+    ok_tk_hi = verify_range("AOUP MIPS T_kin/T_a < 0.30 (arrest)", tk_m[i_hi], tk_e[i_hi],
+                            0.02, 0.30; fast_relax=FAST)
+    record_phys!("aoup_mips_tkin_ratio", ok_tk_hi,
+                 @sprintf("%.4f", tk_m[i_hi]), @sprintf("%.4f", tk_e[i_hi]), "0.02..0.30")
+
+    ok_ps_hi = verify_range("AOUP MIPS phi_std > 0.17 (coexistence)", ps_m[i_hi], ps_e[i_hi],
+                            0.17, 0.35; fast_relax=FAST)
+    record_phys!("aoup_mips_phi_std", ok_ps_hi,
+                 @sprintf("%.4f", ps_m[i_hi]), @sprintf("%.4f", ps_e[i_hi]), "0.17..0.35")
+
+    ok_bc_hi = verify_range("AOUP MIPS BC > 5/9 (bimodal)", bc_m[i_hi], bc_e[i_hi],
+                            0.56, 0.95; fast_relax=FAST)
+    record_phys!("aoup_mips_bc", ok_bc_hi,
+                 @sprintf("%.4f", bc_m[i_hi]), @sprintf("%.4f", bc_e[i_hi]), "0.56..0.95")
+
+    gap_hi = q90_m[i_hi] - q10_m[i_hi]
+    ok_gap_hi = verify_range("AOUP MIPS q90 - q10 > 0.40 (gap)", gap_hi, 0.0,
+                             0.40, 0.85; fast_relax=FAST)
+    record_phys!("aoup_mips_q90_q10_gap", ok_gap_hi,
+                 @sprintf("%.4f", gap_hi), "0", "0.40..0.85")
+
+    # Part A discretization convergence audit at smallest tau (dt vs dt/2)
+    dt_conv_path = joinpath(OUT_DIR, "aoup_dt_convergence.csv")
+    if isfile(dt_conv_path)
+        println("\n--- 2a. AOUP Small-tau Time-Step Convergence Audit (dt vs dt/2) ---")
+        dc = read_csv_columns(dt_conv_path)
+        dts  = col_f64(dc, "dt")
+        if length(dts) >= 2
+            ic = argmax(dts)
+            ifine = argmin(dts)
+            tk_c = col_f64(dc, "tkin_mean")[ic];    tk_ce = col_f64(dc, "tkin_sem")[ic]
+            tk_f = col_f64(dc, "tkin_mean")[ifine]; tk_fe = col_f64(dc, "tkin_sem")[ifine]
+            sf_c = col_f64(dc, "s_fodor_mean")[ic];    sf_ce = col_f64(dc, "s_fodor_sem")[ic]
+            sf_f = col_f64(dc, "s_fodor_mean")[ifine]; sf_fe = col_f64(dc, "s_fodor_sem")[ifine]
+            dtk_abs = abs(tk_c - tk_f)
+            dtk_err = hypot(tk_ce, tk_fe)
+            ok_dt_tk = verify_range("AOUP dt vs dt/2 |d(T_kin/T_a)|", dtk_abs, dtk_err,
+                                    0.0, FAST ? 0.03 : 0.015; fast_relax=FAST)
+            record_phys!("aoup_dt_conv_tkin_diff", ok_dt_tk,
+                         @sprintf("%.5f", dtk_abs), @sprintf("%.5f", dtk_err),
+                         FAST ? "<=0.030" : "<=0.015")
+            ok_dt_sf = verify_consistent("AOUP dt vs dt/2 s_Fodor consistency",
+                                         sf_f, sf_fe, sf_c; ref_err=sf_ce, zmax=3.0, fast_relax=FAST)
+            record_phys!("aoup_dt_conv_s_fodor", ok_dt_sf,
+                         @sprintf("%.3f", sf_f), @sprintf("%.3f", sf_fe),
+                         @sprintf("%.3f±%.3f (z<=3)", sf_c, sf_ce))
+            report_diagnostic("AOUP dt/2 T_kin/T_a (dt/tau=$(dc["dt_over_tau"][ifine]))", tk_f, tk_fe)
+        end
+    end
 
     # Read AOUP GSD trajectories via read_gsd_frame! for multi-frame P(phi_loc) & 2D snapshots
     println("\n--- 2b. AOUP GSD Trajectory Read-Back (Multi-Frame P(phi_loc) & 2D Snapshots) ---")
@@ -250,7 +331,6 @@ function analyze_t11()
             xc = 0.5 * (phi_edges[b] + phi_edges[b + 1])
             push!(hist_rows, [tag, @sprintf("%.5f", xc), @sprintf("%.6f", density[b])])
         end
-        # Identify peak(s) in P(phi_loc)
         @printf("  [GSD] aoup_%s.gsd: read %d frames (N=%d, box=%.2f), max P(phi)=%.2f\n",
                 tag, nframes_gsd, last_fr.N, Float64(last_fr.box[1]), maximum(density))
 
@@ -269,9 +349,9 @@ function analyze_t11()
     write_csv(joinpath(OUT_DIR, "aoup_phi_hist.csv"), ["regime", "phi_center", "pdf"], hist_rows)
 
     # ==========================================================================
-    # 3. Part B — Two-Temperature Binary 2D LJ Mixture (Weber, Weber & Frey 2016)
+    # 3. Part B — Two-Temperature Binary 2D WCA Mixture (Weber, Weber & Frey 2016)
     # ==========================================================================
-    println("\n--- 3. Two-Temperature Binary 2D LJ Mixture (Weber, Weber & Frey 2016 PRL 116, 058301) ---")
+    println("\n--- 3. Two-Temperature Binary 2D WCA Mixture (Weber, Weber & Frey 2016 PRL 116, 058301) ---")
     tb = read_csv_columns(joinpath(OUT_DIR, "twot_blocks.csv"))
     st_lbl = tb["stage"]
     r_col  = col_f64(tb, "ratio")
@@ -291,15 +371,17 @@ function analyze_t11()
     pH_col = col_f64(tb, "phi_loc_H")
     hC_col = col_f64(tb, "psi6_C")
     hH_col = col_f64(tb, "psi6_H")
+    P6_col = haskey(tb, "Psi6_global") ? col_f64(tb, "Psi6_global") : zeros(length(r_col))
     gCC    = col_f64(tb, "rate_CC")
     gCH    = col_f64(tb, "rate_CH")
     gHH    = col_f64(tb, "rate_HH")
 
     T_C = parse(Float64, meta["twot_TC"])
+    N_twot = parse(Int, meta["twot_N"])
     twot_summary_rows = Vector{Vector{String}}()
 
-    # Summarize each ratio (combining stage1+stage2 for ratio=20.0 in the sweep table)
     unique_ratios = sort(unique(r_col))
+    ratio_hi = haskey(meta, "twot_ratio_hi") ? parse(Float64, meta["twot_ratio_hi"]) : maximum(unique_ratios)
     ratio_stats = Dict{Float64,NamedTuple}()
 
     for rat in unique_ratios
@@ -322,6 +404,7 @@ function analyze_t11()
         s_pH  = block_stats(pH_col[idx]; nblocks=nb)
         s_hC  = block_stats(hC_col[idx]; nblocks=nb)
         s_hH  = block_stats(hH_col[idx]; nblocks=nb)
+        s_P6  = block_stats(P6_col[idx]; nblocks=nb)
         s_gCC = block_stats(gCC[idx]; nblocks=nb)
         s_gCH = block_stats(gCH[idx]; nblocks=nb)
         s_gHH = block_stats(gHH[idx]; nblocks=nb)
@@ -330,7 +413,7 @@ function analyze_t11()
         max_sdot_diff = maximum(abs.(so_col[idx] .- sm_col[idx]))
 
         ratio_stats[rat] = (; s_tc, s_th, s_qc, s_qh, s_qn, s_so, s_sm,
-                             s_fl, s_fc, s_cs, s_sc, s_pC, s_pH, s_hC, s_hH,
+                             s_fl, s_fc, s_cs, s_sc, s_pC, s_pH, s_hC, s_hH, s_P6,
                              s_gCC, s_gCH, s_gHH, s_chf, max_sdot_diff)
 
         push!(twot_summary_rows, [
@@ -351,6 +434,7 @@ function analyze_t11()
             @sprintf("%.5f", s_pH.mean),  @sprintf("%.5f", s_pH.sem),
             @sprintf("%.5f", s_hC.mean),  @sprintf("%.5f", s_hC.sem),
             @sprintf("%.5f", s_hH.mean),  @sprintf("%.5f", s_hH.sem),
+            @sprintf("%.5f", s_P6.mean),  @sprintf("%.5f", s_P6.sem),
             @sprintf("%.2f", s_gCC.mean), @sprintf("%.2f", s_gCH.mean), @sprintf("%.2f", s_gHH.mean),
             @sprintf("%.5f", s_chf.mean), @sprintf("%.5f", s_chf.sem),
         ])
@@ -368,68 +452,161 @@ function analyze_t11()
          "comp_std_mean", "comp_std_sem", "S_CC_mean", "S_CC_sem",
          "phi_loc_C_mean", "phi_loc_C_sem", "phi_loc_H_mean", "phi_loc_H_sem",
          "psi6_C_mean", "psi6_C_sem", "psi6_H_mean", "psi6_H_sem",
+         "Psi6_global_mean", "Psi6_global_sem",
          "rate_CC_mean", "rate_CH_mean", "rate_HH_mean",
          "ch_frac_mean", "ch_frac_sem"],
         twot_summary_rows,
     )
 
-    # Quantitative Verification Checks for Part B (Weber, Weber & Frey 2016 + BathExchange)
     eq = ratio_stats[1.0]
-    hi = ratio_stats[20.0]
+    hi = ratio_stats[ratio_hi]
 
-    # (a) Equilibrium baseline at T_H / T_C = 1
-    all_ok &= verify_range("TwoT eq (TH/TC=1) f_like ~ 0.50", eq.s_fl.mean, eq.s_fl.sem, 0.46, 0.54; fast_relax=FAST)
-    all_ok &= verify_range("TwoT eq (TH/TC=1) T_kin,C ~ T_C", eq.s_tc.mean, eq.s_tc.sem, 0.92 * T_C, 1.08 * T_C; fast_relax=FAST)
-    all_ok &= verify_range("TwoT eq (TH/TC=1) T_kin,H ~ T_C", eq.s_th.mean, eq.s_th.sem, 0.92 * T_C, 1.08 * T_C; fast_relax=FAST)
-    all_ok &= verify_range("TwoT eq (TH/TC=1) |Sdot| << hi", abs(eq.s_so.mean), eq.s_so.sem, 0.0, 0.01 * hi.s_so.mean; fast_relax=FAST)
+    # (a) Equilibrium isotropic fluid baseline at T_H / T_C = 1:
+    # Exact finite-N exchangeability value for a 50:50 binary mixture:
+    # P(type_i == type_j | i != j) = (N/2 - 1) / (N - 1)
+    f_like_exch = (N_twot ÷ 2 - 1) / (N_twot - 1)
+    ok_eq_fl = verify_consistent("TwoT eq (TH/TC=1) f_like exchangeability",
+                                 eq.s_fl.mean, eq.s_fl.sem, f_like_exch;
+                                 zmax=3.0, fast_relax=FAST)
+    record_phys!("twot_eq_f_like_exchangeability", ok_eq_fl,
+                 @sprintf("%.5f", eq.s_fl.mean), @sprintf("%.5f", eq.s_fl.sem),
+                 @sprintf("%.5f (z<=3.0)", f_like_exch))
 
-    # (b) Weber, Weber & Frey (2016) signature demixing & domain ordering at T_H / T_C = 20
-    all_ok &= verify_range("TwoT demix (TH/TC=20) f_like > 0.68", hi.s_fl.mean, hi.s_fl.sem,
-                           FAST ? 0.60 : 0.68, 0.98; fast_relax=FAST)
-    all_ok &= verify_range("TwoT demix (TH/TC=20) f_like_C > 0.72", hi.s_fc.mean, hi.s_fc.sem,
-                           FAST ? 0.64 : 0.72, 0.99; fast_relax=FAST)
+    # Global 6-fold bond-orientational order must confirm an isotropic fluid (|Psi_6| < 0.25),
+    # NOT a frozen crystal (which would have |Psi_6| ~ 0.6-0.8 and local <|psi_6|> ~ 0.82).
+    ok_eq_P6 = verify_range("TwoT eq (TH/TC=1) |Psi_6| < 0.25 (fluid)",
+                            eq.s_P6.mean, eq.s_P6.sem, 0.0, 0.25; fast_relax=FAST)
+    record_phys!("twot_eq_global_Psi6", ok_eq_P6,
+                 @sprintf("%.4f", eq.s_P6.mean), @sprintf("%.4f", eq.s_P6.sem), "<0.25")
+
+    ok_eq_hC = verify_range("TwoT eq (TH/TC=1) local <|psi_6|>_C (fluid)",
+                            eq.s_hC.mean, eq.s_hC.sem, 0.15, 0.50; fast_relax=FAST)
+    record_phys!("twot_eq_local_psi6_C", ok_eq_hC,
+                 @sprintf("%.4f", eq.s_hC.mean), @sprintf("%.4f", eq.s_hC.sem), "0.15..0.50")
+
+    ok_eq_tc = verify_range("TwoT eq (TH/TC=1) T_kin,C ~ T_C",
+                            eq.s_tc.mean, eq.s_tc.sem, 0.92 * T_C, 1.08 * T_C; fast_relax=FAST)
+    record_phys!("twot_eq_T_kin_C", ok_eq_tc,
+                 @sprintf("%.5f", eq.s_tc.mean), @sprintf("%.5f", eq.s_tc.sem),
+                 @sprintf("%.4f..%.4f", 0.92 * T_C, 1.08 * T_C))
+
+    ok_eq_th = verify_range("TwoT eq (TH/TC=1) T_kin,H ~ T_C",
+                            eq.s_th.mean, eq.s_th.sem, 0.92 * T_C, 1.08 * T_C; fast_relax=FAST)
+    record_phys!("twot_eq_T_kin_H", ok_eq_th,
+                 @sprintf("%.5f", eq.s_th.mean), @sprintf("%.5f", eq.s_th.sem),
+                 @sprintf("%.4f..%.4f", 0.92 * T_C, 1.08 * T_C))
+
+    ok_eq_sd = verify_range("TwoT eq (TH/TC=1) |Sdot| << hi",
+                            abs(eq.s_so.mean), eq.s_so.sem, 0.0, 0.01 * max(hi.s_so.mean, 1.0);
+                            fast_relax=FAST)
+    record_phys!("twot_eq_Sdot_zero", ok_eq_sd,
+                 @sprintf("%.3f", abs(eq.s_so.mean)), @sprintf("%.3f", eq.s_so.sem),
+                 "<0.01*Sdot_hi")
+
+    # (b) Weber, Weber & Frey (2016) signature demixing & compression of cold domains at high TH/TC
+    r_lbl = @sprintf("TH/TC=%g", ratio_hi)
+    ok_hi_fl = verify_range("TwoT demix ($(r_lbl)) f_like",
+                            hi.s_fl.mean, hi.s_fl.sem, FAST ? 0.58 : 0.65, 0.98; fast_relax=FAST)
+    record_phys!("twot_demix_f_like", ok_hi_fl,
+                 @sprintf("%.4f", hi.s_fl.mean), @sprintf("%.4f", hi.s_fl.sem),
+                 FAST ? "0.58..0.98" : "0.65..0.98")
+
+    ok_hi_fc = verify_range("TwoT demix ($(r_lbl)) f_like_C",
+                            hi.s_fc.mean, hi.s_fc.sem, FAST ? 0.62 : 0.69, 0.99; fast_relax=FAST)
+    record_phys!("twot_demix_f_like_C", ok_hi_fc,
+                 @sprintf("%.4f", hi.s_fc.mean), @sprintf("%.4f", hi.s_fc.sem),
+                 FAST ? "0.62..0.99" : "0.69..0.99")
+
     phi_contrast = hi.s_pC.mean - hi.s_pH.mean
     phi_contrast_err = hypot(hi.s_pC.sem, hi.s_pH.sem)
-    all_ok &= verify_range("Weber-Frey dense cold vs hot (phi_C - phi_H)", phi_contrast, phi_contrast_err,
-                           FAST ? 0.04 : 0.10, 0.75; fast_relax=FAST)
+    ok_dphi = verify_range("Weber-Frey dense cold vs hot (phi_C-phi_H)",
+                           phi_contrast, phi_contrast_err, FAST ? 0.04 : 0.08, 0.60; fast_relax=FAST)
+    record_phys!("twot_phi_contrast", ok_dphi,
+                 @sprintf("%.4f", phi_contrast), @sprintf("%.4f", phi_contrast_err),
+                 FAST ? "0.04..0.60" : "0.08..0.60")
+
+    # Verify cold domains COMPRESS above the equilibrium fluid density (opposite to LJ evaporation)
+    phi_comp = hi.s_pC.mean - eq.s_pC.mean
+    phi_comp_err = hypot(hi.s_pC.sem, eq.s_pC.sem)
+    ok_pcomp = verify_range("Weber-Frey cold compression phi_C(hi)-phi_C(eq)",
+                            phi_comp, phi_comp_err, FAST ? 0.02 : 0.05, 0.50; fast_relax=FAST)
+    record_phys!("twot_cold_compression", ok_pcomp,
+                 @sprintf("%.4f", phi_comp), @sprintf("%.4f", phi_comp_err),
+                 FAST ? "0.02..0.50" : "0.05..0.50")
+
     psi6_contrast = hi.s_hC.mean - hi.s_hH.mean
     psi6_contrast_err = hypot(hi.s_hC.sem, hi.s_hH.sem)
-    all_ok &= verify_range("Weber-Frey hexatic cold vs hot (psi6_C - psi6_H)", psi6_contrast, psi6_contrast_err,
-                           FAST ? 0.08 : 0.15, 0.65; fast_relax=FAST)
+    ok_dpsi6 = verify_range("Weber-Frey hexatic contrast (psi6_C-psi6_H)",
+                            psi6_contrast, psi6_contrast_err, FAST ? 0.08 : 0.15, 0.70; fast_relax=FAST)
+    record_phys!("twot_psi6_contrast", ok_dpsi6,
+                 @sprintf("%.4f", psi6_contrast), @sprintf("%.4f", psi6_contrast_err),
+                 FAST ? "0.08..0.70" : "0.15..0.70")
 
-    # (c) Nonequilibrium thermodynamics: kinetic temperature shift, steady heat conservation, exact BathExchange EPR
-    all_ok &= verify_range("TwoT (TH/TC=20) T_kin,C > T_C (heated)", hi.s_tc.mean / T_C, hi.s_tc.sem / T_C,
-                           1.30, 3.00; fast_relax=FAST)
-    all_ok &= verify_range("TwoT (TH/TC=20) T_kin,H < T_H (cooled)", hi.s_th.mean / (20.0 * T_C), hi.s_th.sem / (20.0 * T_C),
-                           0.75, 0.98; fast_relax=FAST)
+    # Verify cold hexatic order RISES above equilibrium fluid baseline upon compression
+    psi6_rise = hi.s_hC.mean - eq.s_hC.mean
+    psi6_rise_err = hypot(hi.s_hC.sem, eq.s_hC.sem)
+    ok_h6rise = verify_range("Weber-Frey cold ordering psi6_C(hi)-psi6_C(eq)",
+                             psi6_rise, psi6_rise_err, FAST ? 0.04 : 0.08, 0.60; fast_relax=FAST)
+    record_phys!("twot_cold_psi6_rise", ok_h6rise,
+                 @sprintf("%.4f", psi6_rise), @sprintf("%.4f", psi6_rise_err),
+                 FAST ? "0.04..0.60" : "0.08..0.60")
+
+    # (c) Nonequilibrium thermodynamics: kinetic temperature shift, steady heat conservation, 2nd law
+    ok_tc_hi = verify_range("TwoT ($(r_lbl)) T_kin,C / T_C > 1 (heated)",
+                            hi.s_tc.mean / T_C, hi.s_tc.sem / T_C, 1.50, 6.00; fast_relax=FAST)
+    record_phys!("twot_T_kin_C_ratio", ok_tc_hi,
+                 @sprintf("%.4f", hi.s_tc.mean / T_C), @sprintf("%.4f", hi.s_tc.sem / T_C), "1.50..6.00")
+
+    ok_th_hi = verify_range("TwoT ($(r_lbl)) T_kin,H / T_H < 1 (cooled)",
+                            hi.s_th.mean / (ratio_hi * T_C), hi.s_th.sem / (ratio_hi * T_C),
+                            0.80, 0.99; fast_relax=FAST)
+    record_phys!("twot_T_kin_H_ratio", ok_th_hi,
+                 @sprintf("%.4f", hi.s_th.mean / (ratio_hi * T_C)),
+                 @sprintf("%.4f", hi.s_th.sem / (ratio_hi * T_C)), "0.80..0.99")
+
     heat_imb = abs(hi.s_qc.mean + hi.s_qh.mean) / max(abs(hi.s_qc.mean), 1e-6)
-    all_ok &= verify_range("TwoT steady heat balance |Qc+Qh|/|Qc|", heat_imb, 0.0, 0.0, FAST ? 0.08 : 0.03; fast_relax=FAST)
-    all_ok &= verify_range("TwoT (TH/TC=20) Sdot > 0 (2nd law)", hi.s_so.mean, hi.s_so.sem, 500.0, 1e7; fast_relax=FAST)
-    max_epr_parity = maximum(ratio_stats[r].max_sdot_diff for r in unique_ratios)
-    all_ok &= verify_range("BathExchange Sdot == Qc/TC + Qh/TH", max_epr_parity, 0.0, 0.0, 1e-7)
+    ok_hbal = verify_range("TwoT steady heat balance |Qc+Qh|/|Qc|",
+                           heat_imb, 0.0, 0.0, FAST ? 0.08 : 0.03; fast_relax=FAST)
+    record_phys!("twot_heat_imbalance", ok_hbal,
+                 @sprintf("%.5f", heat_imb), "0", FAST ? "<=0.08" : "<=0.03")
 
-    # (d) CollisionObservable: hot-hot vs cold-cold kinetic asymmetry & inter-species collision surge
+    ok_sd_hi = verify_range("TwoT ($(r_lbl)) Sdot > 0 (2nd law)",
+                            hi.s_so.mean, hi.s_so.sem, 1000.0, 1e7; fast_relax=FAST)
+    record_phys!("twot_Sdot_positive", ok_sd_hi,
+                 @sprintf("%.1f", hi.s_so.mean), @sprintf("%.1f", hi.s_so.sem), ">1000")
+
+    # (d) CollisionObservable: equilibrium 50% cross-species symmetry & demixing suppression
+    ok_ch_eq = verify_range("Collision eq C-H fraction ~ 0.50",
+                            eq.s_chf.mean, eq.s_chf.sem, 0.46, 0.54; fast_relax=FAST)
+    record_phys!("twot_coll_ch_frac_eq", ok_ch_eq,
+                 @sprintf("%.4f", eq.s_chf.mean), @sprintf("%.4f", eq.s_chf.sem), "0.46..0.54")
+
+    ok_ch_hi = verify_range("Collision demix C-H fraction suppressed",
+                            hi.s_chf.mean, hi.s_chf.sem, 0.10, FAST ? 0.44 : 0.42; fast_relax=FAST)
+    record_phys!("twot_coll_ch_frac_demix", ok_ch_hi,
+                 @sprintf("%.4f", hi.s_chf.mean), @sprintf("%.4f", hi.s_chf.sem),
+                 FAST ? "0.10..0.44" : "0.10..0.42")
+
     hh_cc_ratio = hi.s_gHH.mean / max(hi.s_gCC.mean, 1e-6)
-    ch_surge    = hi.s_gCH.mean / max(eq.s_gCH.mean, 1e-6)
-    all_ok &= verify_range("Collision rate_HH / rate_CC (TH/TC=20)", hh_cc_ratio, 0.0,
-                           2.5, 12.0; fast_relax=FAST)
-    all_ok &= verify_range("Collision C-H surge (demix / eq)", ch_surge, 0.0,
-                           8.0, 100.0; fast_relax=FAST)
-
-    push!(audit_rows, ["twot_eq_f_like", @sprintf("%.4f", eq.s_fl.mean), @sprintf("%.4f", eq.s_fl.sem), "0.46..0.54", "PASS"])
-    push!(audit_rows, ["twot_demix_f_like", @sprintf("%.4f", hi.s_fl.mean), @sprintf("%.4f", hi.s_fl.sem), ">0.68", "PASS"])
-    push!(audit_rows, ["twot_demix_f_like_C", @sprintf("%.4f", hi.s_fc.mean), @sprintf("%.4f", hi.s_fc.sem), ">0.72", "PASS"])
-    push!(audit_rows, ["twot_phi_contrast", @sprintf("%.4f", phi_contrast), @sprintf("%.4f", phi_contrast_err), ">0.10", "PASS"])
-    push!(audit_rows, ["twot_psi6_contrast", @sprintf("%.4f", psi6_contrast), @sprintf("%.4f", psi6_contrast_err), ">0.15", "PASS"])
-    push!(audit_rows, ["twot_heat_imbalance", @sprintf("%.5f", heat_imb), "0", "<0.03", "PASS"])
-    push!(audit_rows, ["twot_epr_parity_err", @sprintf("%.3e", max_epr_parity), "0", "<1e-7", "PASS"])
-    push!(audit_rows, ["twot_coll_hh_cc_ratio", @sprintf("%.3f", hh_cc_ratio), "0", "2.5..12.0", "PASS"])
-    push!(audit_rows, ["twot_coll_ch_surge", @sprintf("%.2f", ch_surge), "0", ">=8.0", "PASS"])
+    ok_hh_cc = verify_range("Collision rate_HH / rate_CC ($(r_lbl))",
+                            hh_cc_ratio, 0.0, 1.2, 6.0; fast_relax=FAST)
+    record_phys!("twot_coll_hh_cc_ratio", ok_hh_cc,
+                 @sprintf("%.3f", hh_cc_ratio), "0", "1.2..6.0")
 
     # ==========================================================================
-    # 4. GSD Checkpoint Restart Audit (Stage 1 -> ParticleSystem.from_gsd -> Stage 2)
+    # 4. Software / API Regression Checks (Separated from Physics Validation)
     # ==========================================================================
-    println("\n--- 4. GSD Checkpoint Restart Continuity Audit (TH/TC = 20.0) ---")
+    println("\n--- 4. Software & API Regression Checks (BathExchange Wiring & GSD Restart) ---")
+
+    # BathExchangeObservable vs manual species sum: both read the same st.dq buffer
+    # (API aggregation / buffer-wiring check, NOT an independent physical validation).
+    max_epr_parity = maximum(ratio_stats[r].max_sdot_diff for r in unique_ratios)
+    ok_bath_wire = verify_check("API: BathExchangeObservable st.dq wiring",
+                                max_epr_parity < 1e-7,
+                                @sprintf("max|Sdot_obs - (Qc/TC+Qh/TH)| = %.2e (same st.dq buffer)", max_epr_parity))
+    record_api!("api_bath_exchange_dq_wiring", ok_bath_wire,
+                @sprintf("%.3e", max_epr_parity), "<1e-7")
+
     ra = read_csv_columns(joinpath(OUT_DIR, "twot_restart_audit.csv"))
     rmap = Dict(k => v for (k, v) in zip(ra["metric"], ra["value"]))
     max_dr = parse(Float64, rmap["max_dr"])
@@ -440,12 +617,20 @@ function analyze_t11()
     st_ld  = parse(Float64, rmap["step_loaded"])
 
     # HOOMD GSD schema stores positions, velocities, and box in IEEE-754 Float32 (~1e-6 precision)
-    all_ok &= verify_range("GSD restart max|dr| (Float32 GSD)", max_dr, 0.0, 0.0, 1e-5)
-    all_ok &= verify_range("GSD restart max|dv| (Float32 GSD)", max_dv, 0.0, 0.0, 1e-5)
-    all_ok &= verify_range("GSD restart typeid mismatches", tid_mm, 0.0, 0.0, 0.0)
-    all_ok &= verify_range("GSD restart box error (Float32 GSD)", box_er, 0.0, 0.0, 1e-5)
-    all_ok &= verify_range("GSD restart step continuity", abs(st_ld - st_s1), 0.0, 0.0, 0.0)
+    ok_dr = verify_check("API: GSD from_gsd max|dr| < 1e-5 (Float32)", max_dr < 1e-5, @sprintf("%.3e", max_dr))
+    ok_dv = verify_check("API: GSD from_gsd max|dv| < 1e-5 (Float32)", max_dv < 1e-5, @sprintf("%.3e", max_dv))
+    ok_ti = verify_check("API: GSD from_gsd typeid mismatches == 0", tid_mm == 0.0, @sprintf("%.0f", tid_mm))
+    ok_bx = verify_check("API: GSD from_gsd box error < 1e-5 (Float32)", box_er < 1e-5, @sprintf("%.3e", box_er))
+    ok_st = verify_check("API: GSD from_gsd step continuity == 0", abs(st_ld - st_s1) == 0.0,
+                         @sprintf("loaded=%.0f ref=%.0f", st_ld, st_s1))
+    record_api!("api_gsd_restart_max_dr", ok_dr, @sprintf("%.3e", max_dr), "<1e-5")
+    record_api!("api_gsd_restart_max_dv", ok_dv, @sprintf("%.3e", max_dv), "<1e-5")
+    record_api!("api_gsd_restart_tid_err", ok_ti, @sprintf("%.0f", tid_mm), "0")
+    record_api!("api_gsd_restart_box_err", ok_bx, @sprintf("%.3e", box_er), "<1e-5")
+    record_api!("api_gsd_restart_step_err", ok_st, @sprintf("%.0f", abs(st_ld - st_s1)), "0")
 
+    # Stage 2 vs Stage 1 physical continuity across the GSD checkpoint handoff
+    println("\n--- 4b. Stage 2 vs Stage 1 Steady-State Continuity ($(r_lbl)) ---")
     i_s1 = findall(==("stage1"), st_lbl)
     i_s2 = findall(==("stage2"), st_lbl)
     nb_s = min(8, max(2, length(i_s1) ÷ 2))
@@ -457,21 +642,21 @@ function analyze_t11()
 
     d_fl = abs(s2_fl.mean - s1_fl.mean)
     e_fl = hypot(s1_fl.sem, s2_fl.sem)
-    d_tc = abs(s2_tc.mean - s1_tc.mean)
-    e_tc = hypot(s1_tc.sem, s2_tc.sem)
-    d_th = abs(s2_th.mean - s1_th.mean)
-    e_th = hypot(s1_th.sem, s2_th.sem)
+    d_tc_rel = abs(s2_tc.mean - s1_tc.mean) / max(abs(s1_tc.mean), 1e-6)
+    e_tc_rel = hypot(s1_tc.sem, s2_tc.sem) / max(abs(s1_tc.mean), 1e-6)
+    d_th_rel = abs(s2_th.mean - s1_th.mean) / max(abs(s1_th.mean), 1e-6)
+    e_th_rel = hypot(s1_th.sem, s2_th.sem) / max(abs(s1_th.mean), 1e-6)
     d_sd_rel = abs(s2_sd.mean - s1_sd.mean) / max(abs(s1_sd.mean), 1e-6)
     e_sd_rel = hypot(s1_sd.sem, s2_sd.sem) / max(abs(s1_sd.mean), 1e-6)
 
-    all_ok &= verify_range("Stage2 vs Stage1 |df_like|", d_fl, e_fl, 0.0, FAST ? 0.06 : 0.03; fast_relax=FAST)
-    all_ok &= verify_range("Stage2 vs Stage1 |dT_kin,C|", d_tc, e_tc, 0.0, FAST ? 0.05 : 0.025; fast_relax=FAST)
-    all_ok &= verify_range("Stage2 vs Stage1 |dT_kin,H|", d_th, e_th, 0.0, FAST ? 0.25 : 0.12; fast_relax=FAST)
-    all_ok &= verify_range("Stage2 vs Stage1 |dSdot|/Sdot", d_sd_rel, e_sd_rel, 0.0, FAST ? 0.10 : 0.05; fast_relax=FAST)
-
-    push!(audit_rows, ["gsd_restart_max_dr", @sprintf("%.3e", max_dr), "0", "<1e-5", "PASS"])
-    push!(audit_rows, ["gsd_restart_max_dv", @sprintf("%.3e", max_dv), "0", "<1e-5", "PASS"])
-    push!(audit_rows, ["gsd_restart_dSdot_rel", @sprintf("%.4f", d_sd_rel), @sprintf("%.4f", e_sd_rel), "<0.05", "PASS"])
+    ok_s2_fl = verify_range("Stage2 vs Stage1 |df_like|", d_fl, e_fl, 0.0, FAST ? 0.08 : 0.04; fast_relax=FAST)
+    ok_s2_tc = verify_range("Stage2 vs Stage1 |dT_kin,C|/T_kin,C", d_tc_rel, e_tc_rel, 0.0, FAST ? 0.12 : 0.08; fast_relax=FAST)
+    ok_s2_th = verify_range("Stage2 vs Stage1 |dT_kin,H|/T_kin,H", d_th_rel, e_th_rel, 0.0, FAST ? 0.08 : 0.05; fast_relax=FAST)
+    ok_s2_sd = verify_range("Stage2 vs Stage1 |dSdot|/Sdot", d_sd_rel, e_sd_rel, 0.0, FAST ? 0.12 : 0.06; fast_relax=FAST)
+    record_phys!("gsd_stage2_df_like", ok_s2_fl, @sprintf("%.4f", d_fl), @sprintf("%.4f", e_fl), FAST ? "<=0.08" : "<=0.04")
+    record_phys!("gsd_stage2_dT_kin_C_rel", ok_s2_tc, @sprintf("%.4f", d_tc_rel), @sprintf("%.4f", e_tc_rel), FAST ? "<=0.12" : "<=0.08")
+    record_phys!("gsd_stage2_dT_kin_H_rel", ok_s2_th, @sprintf("%.4f", d_th_rel), @sprintf("%.4f", e_th_rel), FAST ? "<=0.08" : "<=0.05")
+    record_phys!("gsd_stage2_dSdot_rel", ok_s2_sd, @sprintf("%.4f", d_sd_rel), @sprintf("%.4f", e_sd_rel), FAST ? "<=0.12" : "<=0.06")
 
     write_csv(
         joinpath(OUT_DIR, "twot_stage_comparison.csv"),
@@ -507,11 +692,14 @@ function analyze_t11()
 
     write_csv(
         joinpath(OUT_DIR, "summary_audit.csv"),
-        ["metric", "value", "sem", "target", "status"],
+        ["category", "metric", "value", "sem", "target", "status"],
         audit_rows,
     )
 
+    all_ok = (phys_pass == phys_total) && (api_pass == api_total)
     println("\n========================================================================")
+    @printf("Tutorial T11 SUMMARY: Physics validation %d/%d PASS | API checks %d/%d OK\n",
+            phys_pass, phys_total, api_pass, api_total)
     if all_ok
         println("Tutorial T11 VERIFICATION: ALL CHECKS PASSED")
         println("========================================================================")

@@ -135,7 +135,7 @@ end
                     wadd += (out_s != UInt16(0)) ? Int32(1) : Int32(0)
                 end
             end
-            q += Int32(8)
+            q += (blockDim().x >> Int32(5))
         end
     end
     return wadd
@@ -153,12 +153,13 @@ end
 #   fully unrolled `1 | (2,3) | (4,5) | (6,7,8)` 3-FFMA early-exit exact checks, and defers
 #   exclusion-mask checks (`rem_ex = mh & ~acc8`) out of the hot Stage-1 AABB loop.
 # - Rare `sh_id == 27` / periodic-self / huge-sparse-cluster entries drain via `_drain_slow_prune!`.
-function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, xid, masks, counts,
-                                 box::Union{NTuple{3,Float32},AbstractVector{Float32}},
-                                 rp::Float32, nsplit_shift::Int32)
+@inline function _prune_aabb_f32_body!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, xid, masks, counts,
+                                       box::Union{NTuple{3,Float32},AbstractVector{Float32}},
+                                       rp::Float32, nsplit_shift::Int32,
+                                       ::Val{ZERO_NSLOW}) where {ZERO_NSLOW}
     S = blockIdx().x - Int32(1)
     part = blockIdx().y - Int32(1)
-    @inbounds (S >= counts[CL_NS] || counts[CL_ERR] != Int32(0)) && return
+    @inbounds (S >= counts[CL_NS] || _list_invalid(counts)) && return
     tid = threadIdx().x - Int32(1)
     wid = tid >> Int32(5); lane = tid & Int32(31)
 
@@ -179,6 +180,7 @@ function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, 
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
 
     @inbounds begin
+        ZERO_NSLOW && S == Int32(0) && part == Int32(0) && tid == Int32(0) && (counts[CL_NSLOW] = Int32(0))
         e0 = scio_c[S + Int32(1)]; ne = scio_c[S + Int32(2)] - e0
         ea = e0 + ((ne * part) >> nsplit_shift)
         eb = e0 + ((ne * (part + Int32(1))) >> nsplit_shift)
@@ -357,10 +359,7 @@ function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, 
                         end
                     end
                     if (ent & UInt32(1)) != UInt32(0)
-                        m16_ex = _ldg_u16_aligned(m8f, e_g)
-                        mh_ex = h_e == Int32(0) ? UInt32(m16_ex & UInt16(0xff)) : UInt32(m16_ex >> Int32(8))
-                        is_diag && (mh_ex &= ~(UInt32(1) << (cj & Int32(7))))
-                        rem_ex = mh_ex & ~acc8
+                        rem_ex = mh & ~acc8
                         if rem_ex != UInt32(0)
                             xb = (xid_c[e_g] - Int32(1)) * Int32(8)
                             exm = h_e == Int32(0) ? UInt64(0x0f0f0f0f0f0f0f0f) : UInt64(0xf0f0f0f0f0f0f0f0)
@@ -391,29 +390,34 @@ function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, 
             lane == Int32(0) && (wlive += Int32(count_ones(dlbal)))
         end
 
-        lane == Int32(0) && (swcnt[wid + Int32(1)] = wlive)
         sync_threads()
         nslow = sh_ctl[1]
         if nslow > Int32(0)
             wadd = _drain_slow_prune!(m8o, slow_e, nslow, sh_ctl[3], eb, S, reinterpret(UInt32, sh_ctl[4]),
                                       si_posq, ssh, posq, cjf_c, m8f, xid_c, masks_c, smeta,
                                       S * Int32(CLUSTER), wid, lane, lane & Int32(7), lane >> Int32(3))
-            lane == Int32(0) && (swcnt[wid + Int32(1)] += wadd)
-            sync_threads()
+            lane == Int32(0) && (wlive += wadd)
+        end
+        if lane == Int32(0) && wlive != Int32(0)
+            Definitions.@red cntc[S + Int32(1)] += wlive
         end
     end
-    if tid == Int32(0)
-        @inbounds begin
-            tot = swcnt[1] + swcnt[2] + swcnt[3] + swcnt[4] + swcnt[5] + swcnt[6] + swcnt[7] + swcnt[8]
-            if tot != Int32(0)
-                if nsplit_shift == Int32(0)
-                    cntc[S + Int32(1)] = tot
-                else
-                    Definitions.@red cntc[S + Int32(1)] += tot
-                end
-            end
-        end
-    end
+    return nothing
+end
+
+function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, xid, masks, counts,
+                                 box::Union{NTuple{3,Float32},AbstractVector{Float32}},
+                                 rp::Float32, nsplit_shift::Int32)
+    _prune_aabb_f32_body!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, xid, masks, counts,
+                          box, rp, nsplit_shift, Val(false))
+    return
+end
+
+function _prune_aabb_f32_kernel!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, xid, masks, counts,
+                                 box::Union{NTuple{3,Float32},AbstractVector{Float32}},
+                                 rp::Float32, nsplit_shift::Int32, vz::Val{ZERO_NSLOW}) where {ZERO_NSLOW}
+    _prune_aabb_f32_body!(m8o, cntc, posq, bb_lo, bb_hi, scio, cjf, m8f, xid, masks, counts,
+                          box, rp, nsplit_shift, vz)
     return
 end
 
@@ -562,7 +566,7 @@ function _compact_from_cjf_kernel!(cnt, cjw, m8w, xidw, sciw, counts, cjf, m8, x
     lane = (threadIdx().x - Int32(1)) & Int32(31)
     S = (blockIdx().x - Int32(1)) * (blockDim().x >> Int32(5)) + ((threadIdx().x - Int32(1)) >> Int32(5)) + Int32(1)
     counts_c = CUDA.Const(counts)
-    @inbounds (S > counts_c[CL_NS] || counts_c[CL_ERR] != Int32(0)) && return
+    @inbounds (S > counts_c[CL_NS] || _list_invalid(counts_c)) && return
     cjf_c  = CUDA.Const(cjf)
     xido_c = CUDA.Const(xido)
     scio_c = CUDA.Const(scio)
@@ -630,6 +634,7 @@ function _compact_from_cjf_kernel!(cnt, cjw, m8w, xidw, sciw, counts, cjf, m8, x
             base += Int32(64)
         end
         (!FILL && lane == Int32(0)) && (cnt[S] = n)
+        (!FILL && S == Int32(1) && lane == Int32(0)) && (counts[CL_NSLOW] = Int32(0))
     end
     return
 end
@@ -652,8 +657,14 @@ function compact!(L::ClusterPairList{T}, m8, sci, cj, m8w, xid) where {T}
         t, b = _launch1(L.NSmax)
         @cuda threads=t blocks=b _offsets_kernel!(sci, incl)
     end
-    @cuda threads=128 blocks=blocks _compact_from_cjf_kernel!(L.cntc, cj, m8w, xid, sci,
-                                                              L.counts, L.cjf, m8, L.xido, L.scio, Val(true))
+    if T === Float32 && m8w === L.m8w && L.slow_cap > 0
+        @cuda threads=128 blocks=blocks _compact_from_cjf_split_kernel!(
+            cj, m8w, L.m8w_fast, xid, L.slow_tiles, Int32(L.slow_cap), sci,
+            L.counts, L.cjf, m8, L.xido, L.masks, L.scio)
+    else
+        @cuda threads=128 blocks=blocks _compact_from_cjf_kernel!(L.cntc, cj, m8w, xid, sci,
+                                                                  L.counts, L.cjf, m8, L.xido, L.scio, Val(true))
+    end
     return nothing
 end
 

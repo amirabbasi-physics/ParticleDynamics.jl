@@ -83,6 +83,113 @@ end
     return f >= 0.0f0 ? FIXED64_CLAMP_I64 : -FIXED64_CLAMP_I64
 end
 
+@inline function _to_fixed64_code(f::Float32, scale::Float32)
+    return Base.llvmcall(("""
+    define { i64, i32 } @entry(float %f, float %sc) #0 {
+        %res = call { i64, i32 } asm "
+            {
+            .reg .f32 %s, %as, %c;
+            .reg .pred %pfin, %pbig;
+            .reg .u32 %c1, %c2;
+            mul.f32 %s, \$2, \$3;
+            testp.finite.f32 %pfin, \$2;
+            abs.f32 %as, %s;
+            setp.gtu.f32 %pbig, %as, 0f5EFA677B;
+            selp.u32 %c1, 1, 0, %pbig;
+            selp.u32 %c2, 0, 2, %pfin;
+            or.b32 \$1, %c1, %c2;
+            max.f32 %c, %s, 0fDD800000;
+            min.f32 %c, %c, 0f5D800000;
+            selp.f32 %c, %c, 0f00000000, %pfin;
+            cvt.rni.s64.f32 \$0, %c;
+            }
+        ", "=l,=r,f,f"(float %f, float %sc)
+        ret { i64, i32 } %res
+    }
+    attributes #0 = { alwaysinline nounwind readnone }
+    """, "entry"), Tuple{Int64,UInt32}, Tuple{Float32,Float32}, f, scale)
+end
+
+@inline function _red_force_code!(fc_data::CuDeviceMatrix{Int64}, idx::Int32, r::Float32, scale::Float32)
+    v, code = _to_fixed64_code(r, scale)
+    Definitions.red_add!(pointer(fc_data, idx), v)
+    return code
+end
+@inline function _red_force_code!(fc_data::CuDeviceMatrix{Float32}, idx::Int32, r::Float32, ::Float32)
+    Definitions.red_add!(pointer(fc_data, idx), r)
+    return UInt32(0)
+end
+
+# Clamped 4-instruction fixed64 conversion (`±FIXED64_CLAMP = ±2^60`) + sticky NaN-preserving
+# `max(r_chk, |r|)` — 100% semantically equivalent to `_to_fixed64_code` with deferred epilogue check.
+@inline function _f32_to_i64_clamped_rni(f::Float32, scale::Float32)
+    return Base.llvmcall(("""
+    define i64 @entry(float %f, float %sc) #0 {
+        %r = call i64 asm "
+            {
+            .reg .f32 %s;
+            mul.f32 %s, \$1, \$2;
+            max.f32 %s, %s, 0fDD800000;
+            min.f32 %s, %s, 0f5D800000;
+            cvt.rni.s64.f32 \$0, %s;
+            }
+        ", "=l,f,f"(float %f, float %sc)
+        ret i64 %r
+    }
+    attributes #0 = { alwaysinline nounwind readnone }
+    """, "entry"), Int64, Tuple{Float32,Float32}, f, scale)
+end
+
+@inline function _fmax_nan_abs_f32(r_chk::Float32, r::Float32)
+    return Base.llvmcall(("""
+    define float @entry(float %a, float %b) #0 {
+        %res = call float asm "
+            {
+            .reg .f32 %ar, %mx;
+            .reg .pred %p;
+            abs.f32 %ar, \$2;
+            max.f32 %mx, \$1, %ar;
+            setp.nan.f32 %p, \$1, \$2;
+            selp.f32 \$0, 0f7FC00000, %mx, %p;
+            }
+        ", "=f,f,f"(float %a, float %b)
+        ret float %res
+    }
+    attributes #0 = { alwaysinline nounwind readnone }
+    """, "entry"), Float32, Tuple{Float32,Float32}, r_chk, r)
+end
+
+@inline function _red_force_rchk!(fc_data::CuDeviceMatrix{Int64}, idx::Int32, r::Float32, scale::Float32, r_chk::Float32)
+    Definitions.red_add!(pointer(fc_data, idx), _f32_to_i64_clamped_rni(r, scale))
+    return _fmax_nan_abs_f32(r_chk, r)
+end
+@inline function _red_force_rchk!(fc_data::CuDeviceMatrix{Float32}, idx::Int32, r::Float32, ::Float32, r_chk::Float32)
+    Definitions.red_add!(pointer(fc_data, idx), r)
+    return r_chk
+end
+
+@inline function _latch_fixed64_rchk!(counts, r_chk::Float32, scale::Float32)
+    if !(r_chk <= FIXED64_OVERFLOW_LIMIT / scale)
+        @inbounds if !isfinite(r_chk)
+            counts[CL_ERR] = CL_ERR_FIXED64_NONFINITE
+        elseif counts[CL_ERR] == Int32(0)
+            counts[CL_ERR] = CL_ERR_FIXED64_OVERFLOW
+        end
+    end
+    return nothing
+end
+
+@inline function _latch_fixed64_err!(counts, err_flags::UInt32)
+    if err_flags != UInt32(0)
+        @inbounds if (err_flags & UInt32(2)) != UInt32(0)
+            counts[CL_ERR] = CL_ERR_FIXED64_NONFINITE
+        elseif counts[CL_ERR] == Int32(0)
+            counts[CL_ERR] = CL_ERR_FIXED64_OVERFLOW
+        end
+    end
+    return nothing
+end
+
 @inline _acc_force(::AbstractMatrix{T}, v::T) where {T<:AbstractFloat} = v
 @inline _acc_force(::AbstractMatrix{Int64}, v::Float32) = _to_fixed64(v)
 @inline _acc_force(fc::Fixed64ForceMatrix, v::Float32) = _to_fixed64_checked(v, fc.scale, fc.counts)
@@ -91,7 +198,7 @@ end
 @inline _read_force(fc::AbstractMatrix{Int64}, s, d::Integer, ::Type{Float32}) =
     (@inbounds Float32(fc[s, d])) * FIXED64_INV_SCALE
 @inline _read_force(fc::Fixed64ForceMatrix, s, d::Integer, ::Type{Float32}) =
-    Float32((@inbounds Float64(fc.data[s, d])) * fc.inv_scale)
+    (@inbounds Float32(fc.data[s, d])) * Float32(fc.inv_scale)
 
 @inline _fixed64_error(::AbstractMatrix) = false
 @inline _fixed64_error(fc::Fixed64ForceMatrix) = (@inbounds fc.counts[CL_ERR] == CL_ERR_FIXED64_NONFINITE)

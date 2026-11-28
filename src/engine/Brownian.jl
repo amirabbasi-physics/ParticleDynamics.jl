@@ -94,21 +94,20 @@ conditional handle from the device rebuild request (as
 `NL.device_conditional_graph`, which has one)."""
 function chained_conditional_graph(sections,suffix,state)
     CC=NL.ConditionalCUDA
-    graph=CUDA.CuGraph(); deps=CC.CUgraphNode[]
+    graph=CUDA.CuGraph(); streams=NL._GraphCaptureStreams(); deps=CC.CUgraphNode[]
     for (prefix,rebuild) in sections
         handle=Ref{CC.CUgraphConditionalHandle}()
         CC.cuGraphConditionalHandleCreate(handle,graph,graph.ctx,UInt32(0),CC.CU_GRAPH_COND_ASSIGN_DEFAULT)
         CUDA.@cuda launch=false NL._device_set_rebuild_condition_kernel!(handle[],state)
         CUDA.synchronize()
-        before=NL.capture_graph() do
+        first=NL._capture_into!(graph,deps;streams) do
             prefix()
             CUDA.@cuda threads=1 blocks=1 NL._device_set_rebuild_condition_kernel!(handle[],state)
         end
-        first=NL._add_child_graph!(graph,before,deps)
-        conditional,body=NL._add_conditional_graph!(graph,handle[],first)
+        conditional,body=NL._add_conditional_graph_deps!(graph,handle[],first)
         NL._add_child_graph!(body,NL.capture_graph(rebuild),CC.CUgraphNode[])
         deps=CC.CUgraphNode[conditional]
     end
-    suffix===nothing || NL._add_child_graph!(graph,NL.capture_graph(suffix),deps)
+    suffix===nothing || NL._capture_into!(graph,suffix,deps;streams)
     return graph
 end

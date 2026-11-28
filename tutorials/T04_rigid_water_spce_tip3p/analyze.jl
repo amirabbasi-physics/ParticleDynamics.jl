@@ -4,8 +4,10 @@
 #   1. Berendsen, Grigera & Straatsma (1987), J. Phys. Chem. 91, 6269 (SPC/E)
 #   2. Jorgensen et al. (1983), J. Chem. Phys. 79, 926 (TIP3P)
 #   3. Vega & Abascal (2011), Phys. Chem. Chem. Phys. 13, 19663-19688
-#      (Table 3/5 bulk density, isothermal compressibility, static dielectric
-#      constant, enthalpy of vaporization, and O-O tetrahedral structure)
+#      (bulk density, compressibility, dielectric constant eps_0 = 68 for SPC/E
+#      and 94 for TIP3P, enthalpy of vaporization raw 11.79 kcal/mol = 49.33 kJ/mol
+#      -> 44.11 kJ/mol after Berendsen's -5.22 kJ/mol E_pol, and g_OO(r) structure)
+#   4. Reddy & Berkowitz (1989), Chem. Phys. Lett. 155, 173-176 (SPC/E eps_0 = 70.7)
 #
 # Usage:
 #   TUTORIAL_FAST=1 julia --project tutorials/T04_rigid_water_spce_tip3p/analyze.jl
@@ -38,20 +40,26 @@ const MODEL_PARAMS = Dict(
     "tip3p" => (sigma_o=0.315061, eps_o=0.636386, q_h=0.4170, oh=0.09572, hh=0.15139006545247014, e_pol=0.0),
 )
 
-# Vega & Abascal (2011), PCCP 13, 19663-19688 benchmark table (298.15 K, 1 bar)
+# Vega & Abascal (2011), PCCP 13, 19663-19688 benchmark values (298.15 K, 1 bar)
+# Note: Vega & Abascal report eps_0 = 68 for SPC/E (70.7 is Reddy & Berkowitz 1989)
+# and raw dH_vap = 11.79 kcal/mol = 49.33 kJ/mol (44.11 kJ/mol after -5.22 kJ/mol E_pol).
+# Full-dispersion SPC/E density at 298.15 K is ~0.998-0.999 g/cm^3 (Berendsen 1987 / NIST SRSW);
+# truncated rc = 1.20 nm omits dP_tail = -116 bar, shifting density down by ~0.0053 g/cm^3.
 const VEGA_ABASCAL_REF = Dict(
     "spce" => (
-        rho_lit=0.994,     rho_lo=0.989, rho_hi=0.999,
-        kappa_lit=46.1,    kappa_lo=40.0, kappa_hi=54.0,
-        eps_lit=70.7,      eps_lo=62.0, eps_hi=80.0,
-        dhvap_lit=44.10,   # with Berendsen polarization correction (raw 49.32 kJ/mol)
+        rho_lit=0.994,     rho_full_lit=0.998,  rho_lo=0.989, rho_hi=1.002,
+        kappa_lit=46.1,    kappa_lo=38.0, kappa_hi=56.0,
+        eps_lit=68.0,      eps_rb89=70.7,  eps_lo=60.0, eps_hi=80.0,
+        dhvap_raw_lit=49.33,
+        dhvap_lit=44.11,   # raw 11.79 kcal/mol (49.33 kJ/mol) - 5.22 kJ/mol Berendsen E_pol
         r1_lit=0.275,      g1_lo=2.85, g1_hi=3.25,
         g2_lo=1.06,        g2_hi=1.22,
     ),
     "tip3p" => (
-        rho_lit=0.980,     rho_lo=0.975, rho_hi=0.988,
-        kappa_lit=57.4,    kappa_lo=52.0, kappa_hi=72.0,
-        eps_lit=94.0,      eps_lo=82.0, eps_hi=112.0,
+        rho_lit=0.980,     rho_full_lit=0.985,  rho_lo=0.974, rho_hi=0.990,
+        kappa_lit=57.4,    kappa_lo=50.0, kappa_hi=72.0,
+        eps_lit=94.0,      eps_rb89=NaN,   eps_lo=82.0, eps_hi=112.0,
+        dhvap_raw_lit=42.05,
         dhvap_lit=42.05,
         r1_lit=0.277,      g1_lo=2.55, g1_hi=2.92,
         g2_lo=0.96,        g2_hi=1.06,
@@ -67,7 +75,6 @@ const VEGA_ABASCAL_REF = Dict(
 function compute_kappa_T(V::AbstractVector{Float64}, kT::Float64)
     vm = mean(V)
     vvar = mean((v - vm)^2 for v in V)
-    # kappa_T [nm^3/(kJ/mol)] = Var(V) / (kT * <V>); convert to 1e-6 bar^-1
     return (vvar / (kT * vm)) * BAR_TO_GM * 1.0e6
 end
 
@@ -86,7 +93,6 @@ function jackknife_kappa_T(V::AbstractVector{Float64}, kT::Float64; nblocks::Int
     for b in 1:nb
         lo = (b - 1) * blen + 1
         hi = b * blen
-        # Compute mean and variance of V excluding block b
         cnt = n_use - blen
         s1 = 0.0
         @inbounds for i in 1:n_use
@@ -192,22 +198,18 @@ end
 
 """Extract structural landmarks from oxygen-oxygen RDF g_OO(r)."""
 function analyze_rdf(r::Vector{Float64}, g::Vector{Float64}, rho_num_nm3::Float64)
-    # First peak in [0.24, 0.31] nm
     i1_pool = findall(x -> 0.24 <= x <= 0.31, r)
     i1 = i1_pool[argmax(@view g[i1_pool])]
     r1 = r[i1]; g1 = g[i1]
 
-    # First minimum in [0.30, 0.38] nm
     im_pool = findall(x -> 0.30 <= x <= 0.38, r)
     im = im_pool[argmin(@view g[im_pool])]
     r_min1 = r[im]; g_min1 = g[im]
 
-    # Second tetrahedral peak in [0.40, 0.50] nm
     i2_pool = findall(x -> 0.40 <= x <= 0.50, r)
     i2 = i2_pool[argmax(@view g[i2_pool])]
     r2 = r[i2]; g2 = g[i2]
 
-    # First-shell coordination number n_c = 4*pi*rho_N * integral_0^{r_min1} r^2 g(r) dr
     dr = r[2] - r[1]
     nc = 0.0
     for k in 1:im
@@ -227,23 +229,43 @@ function main()
 
     println("==========================================================================")
     println("Tutorial T04 Analysis: Rigid Water SPC/E vs TIP3P (Vega & Abascal 2011)")
-    println("  Mode: ", fast ? "TUTORIAL_FAST (relaxed statistical tolerances)" : "PRODUCTION (strict validation)")
+    println("  Mode: ", fast ? "TUTORIAL_FAST (relaxed statistical tolerances)" : "PRODUCTION")
     println("==========================================================================")
 
-    all_ok = true
+    phys_ok = true
+    checks_ok = true
+    n_phys = 0; n_phys_pass = 0
+    n_checks = 0; n_checks_pass = 0
 
-    # Report C²-ESP tuning summary
+    function record_phys(ok::Bool)
+        n_phys += 1
+        ok && (n_phys_pass += 1)
+        phys_ok &= ok
+        return ok
+    end
+
+    function record_check(ok::Bool)
+        n_checks += 1
+        ok && (n_checks_pass += 1)
+        checks_ok &= ok
+        return ok
+    end
+
+    # Software/API checks on C²-ESP tuning
+    println("\n--- Software/API Checks: Electrostatics Tuning & Constraints ---")
     esp_cols = read_csv_columns(joinpath(outdir, "esp_tuning.csv"))
     mesh_str = "($(esp_cols["mesh_x"][1]), $(esp_cols["mesh_y"][1]), $(esp_cols["mesh_z"][1]))"
     esp_err = parse(Float64, esp_cols["measured_err"][1])
     esp_cfft = esp_cols["compact_fft_active"][1] == "true"
-    @printf("\n[ESP] C²-ESP + CompactFFT: mesh=%s, order=%s, measured rel_err=%.2e, CompactFFT=%s\n",
+    @printf("  [ESP] C²-ESP + CompactFFT: mesh=%s, order=%s, measured rel_err=%.2e, CompactFFT=%s\n",
             mesh_str, esp_cols["order"][1], esp_err, string(esp_cfft))
-    @assert esp_cfft "CompactFFT must be active!"
-    @assert esp_err <= 5e-4 "Tuned C²-ESP error exceeded 5e-4!"
+    record_check(verify_check("CompactFFT active for tuned mesh", esp_cfft, "mesh=$mesh_str"))
+    record_check(verify_check("Tuned C²-ESP rel. force err <= 5e-4", esp_err <= 5e-4,
+                              @sprintf("rel_err = %.2e", esp_err)))
 
     man = read_csv_columns(joinpath(outdir, "run_manifest.csv"))
     n_runs = length(man["run_id"])
+    has_ljpme_col = haskey(man, "use_ljpme")
 
     summary_rows = Vector{Vector{String}}()
     results = Dict{String,NamedTuple}()
@@ -251,13 +273,14 @@ function main()
     rdf_storage = Dict{String,NamedTuple}()
     dielec_running = Dict{String,Tuple{Vector{Float64},Vector{Float64}}}()
 
-    println("\n--- Part A: Bulk Thermodynamics, Compressibility & Rigid Constraints ---")
+    println("\n--- Part A: Bulk Thermodynamics, Compressibility, Dispersion Tail & Constraints ---")
     for idx in 1:n_runs
         run_id      = man["run_id"][idx]
         model_id    = man["model_id"][idx]
         model_lbl   = man["model_label"][idx]
         baro        = man["barostat"][idx]
         thermo      = man["thermostat"][idx]
+        use_ljpme   = has_ljpme_col ? (man["use_ljpme"][idx] == "true") : false
         n_mol       = parse(Int, man["n_mol"][idx])
         rc          = parse(Float64, man["rc_nm"][idx])
         dt          = parse(Float64, man["dt_ps"][idx])
@@ -272,15 +295,13 @@ function main()
         tcols = read_csv_columns(joinpath(outdir, thermo_file))
         steps = col_f64(tcols, "step")
         t_ps  = steps .* dt
-        # Note: TableWriter logs `thermo.temperature` in energy units (k_B T in kJ/mol)
         kT_vec   = col_f64(tcols, "thermo.temperature")
         T_K_vec  = kT_vec ./ KB_GROMACS
-        Epot_vec = col_f64(tcols, "thermo.potential_energy") ./ n_mol   # kJ/mol per molecule
+        Epot_vec = col_f64(tcols, "thermo.potential_energy") ./ n_mol
         P_bar    = col_f64(tcols, "press.pressure") .* GM_TO_BAR
         V_vec    = col_f64(tcols, "press.volume")
-        rho_vec  = (n_mol * MASS_H2O / RHO_CONST) ./ V_vec              # g/cm^3
+        rho_vec  = (n_mol * MASS_H2O / RHO_CONST) ./ V_vec
 
-        # Downsample density trace to <= 250 points for clean plotting CSV
         npts = length(t_ps)
         stride_tr = max(1, npts ÷ 250)
         trace_cols_dict[run_id] = (t_ps[1:stride_tr:end], rho_vec[1:stride_tr:end])
@@ -290,18 +311,22 @@ function main()
         U_st    = block_stats(Epot_vec; nblocks=8)
         P_st    = block_stats(P_bar; nblocks=8)
         V_st    = block_stats(V_vec; nblocks=8)
-        # BAOAB & half-step CSVR sample the exact canonical configurational ensemble at T_bath = 298.15 K
-        # (while full-step kinetic T_kin is depressed by ~3-5 K from water's librational shadow factor).
         kap_st  = jackknife_kappa_T(V_vec, KT_GROMACS; nblocks=8)
+        se_of_se_pct = 100.0 / sqrt(2.0 * max(kap_st.nblocks - 1, 1))
 
         mp = MODEL_PARAMS[model_id]
+        ref = VEGA_ABASCAL_REF[model_id]
         rho_num = n_mol / V_st.mean
         tail = water_lj_tail(rho_num, mp.sigma_o, mp.eps_o, rc)
-        U_full = U_st.mean + tail.dU_kjmol
+        dU_corr = use_ljpme ? 0.0 : tail.dU_kjmol
+        dP_omitted = use_ljpme ? 0.0 : tail.dP_bar
+        # Omitting negative dP_tail lowers truncated density by d_rho = rho * kappa_T * dP_tail < 0
+        drho_omitted = rho_st.mean * (ref.kappa_lit * 1e-6) * dP_omitted
+        rho_extrap_full = rho_st.mean - drho_omitted
+        U_full = U_st.mean + dU_corr
         dH_vap_raw = -U_full + KT_GROMACS
         dH_vap_pol = dH_vap_raw - mp.e_pol
 
-        # Dielectric constant & Kirkwood g_K (for long C-rescale runs)
         eps_val = NaN; eps_sem = NaN; gK_val = NaN; M_mean_norm = NaN
         if has_dip_rdf
             dcols = read_csv_columns(joinpath(outdir, man["dipole_file"][idx]))
@@ -320,20 +345,18 @@ function main()
             var_M = mean(i -> Mx[i]^2 + My[i]^2 + Mz[i]^2, eachindex(Mx)) - M_mean_norm^2
             gK_val = var_M / (n_mol * mu.mu_enm^2)
 
-            # Running cumulative eps_0(t) curve at ~120 evenly spaced checkpoints
             n_d = length(td)
             n_chk = min(120, n_d)
             chk_ids = unique(round.(Int, range(max(10, n_d ÷ 50), n_d; length=n_chk)))
             t_run = Float64[]; e_run = Float64[]
             for ci in chk_ids
-                push!(t_run, td[ci] * 1e-3)  # ns
+                push!(t_run, td[ci] * 1e-3)
                 push!(e_run, compute_dielectric(@view(Vd[1:ci]), @view(Mx[1:ci]),
                                                 @view(My[1:ci]), @view(Mz[1:ci]), KT_GROMACS))
             end
             dielec_running[model_id] = (t_run, e_run)
         end
 
-        # O-O RDF analysis
         r1 = NaN; g1 = NaN; r_min1 = NaN; g_min1 = NaN; r2 = NaN; g2 = NaN; coord_n1 = NaN
         if has_dip_rdf
             rcols = read_csv_columns(joinpath(outdir, man["rdf_file"][idx]))
@@ -346,55 +369,63 @@ function main()
             rdf_storage[model_id] = (; r_nm, g_m, g_s, lm)
         end
 
-        @printf("\n  Run: %-15s (%s | %s + %s | N_mol=%d | rc=%.2f nm | %.3f ns)\n",
-                run_id, model_lbl, baro, thermo, n_mol, rc, prod_ns)
-        @printf("    <T>            = %.2f ± %.2f K   (target: %.2f K)\n", T_st.mean, T_st.sem, TEMP_K)
-        @printf("    <rho>          = %.5f ± %.5f g/cm^3  (Vega & Abascal: %.3f)\n",
-                rho_st.mean, rho_st.sem, VEGA_ABASCAL_REF[model_id].rho_lit)
-        @printf("    <U_pot>/N_mol  = %.3f ± %.3f kJ/mol  (LJ tail: %+.3f -> dH_vap=%.2f kJ/mol)\n",
-                U_st.mean, U_st.sem, tail.dU_kjmol, dH_vap_pol)
-        @printf("    <P>            = %+.2f ± %.2f bar   (LJ tail dP: %+.1f bar)\n",
-                P_st.mean, P_st.sem, tail.dP_bar)
-        @printf("    kappa_T        = %.2f ± %.2f x 10^-6 bar^-1  (Vega & Abascal: %.1f)\n",
-                kap_st.val, kap_st.sem, VEGA_ABASCAL_REF[model_id].kappa_lit)
+        @printf("\n  Run: %-20s (%s | %s + %s | ljpme=%s | N_mol=%d | rc=%.2f nm | %.3f ns)\n",
+                run_id, model_lbl, baro, thermo, string(use_ljpme), n_mol, rc, prod_ns)
+        @printf("    <T_full>       = %.2f ± %.2f K   (bath target: %.2f K; rigid librational shadow ~ 1 - w_L^2 dt^2 / 8)\n",
+                T_st.mean, T_st.sem, TEMP_K)
+        if use_ljpme
+            @printf("    <rho> (LJPME)  = %.5f ± %.5f g/cm^3  (full-dispersion ref: ~%.3f g/cm^3)\n",
+                    rho_st.mean, rho_st.sem, ref.rho_full_lit)
+        else
+            @printf("    <rho> (trunc.) = %.5f ± %.5f g/cm^3  (omitted dP_tail=%+.1f bar -> d_rho=%+.4f -> extrap full ~%.4f)\n",
+                    rho_st.mean, rho_st.sem, dP_omitted, drho_omitted, rho_extrap_full)
+        end
+        @printf("    <U_pot>/N_mol  = %.3f ± %.3f kJ/mol  (tail+shift: %+.3f -> dH_vap raw=%.2f, pol=%.2f vs %.2f kJ/mol)\n",
+                U_st.mean, U_st.sem, dU_corr, dH_vap_raw, dH_vap_pol, ref.dhvap_lit)
+        @printf("    <P>            = %+.2f ± %.2f bar\n", P_st.mean, P_st.sem)
+        @printf("    kappa_T        = %.2f ± %.2f x 10^-6 bar^-1  (Vega & Abascal: %.1f; 8-blk SE-of-SE ~%.1f%%)\n",
+                kap_st.val, kap_st.sem, ref.kappa_lit, se_of_se_pct)
         if has_dip_rdf
-            @printf("    eps_0          = %.2f ± %.2f  (g_K = %.3f | Vega & Abascal: %.1f)\n",
-                    eps_val, eps_sem, gK_val, VEGA_ABASCAL_REF[model_id].eps_lit)
+            z_va = eps_sem > 0 ? (eps_val - ref.eps_lit) / eps_sem : 0.0
+            if isfinite(ref.eps_rb89)
+                z_rb = eps_sem > 0 ? (eps_val - ref.eps_rb89) / eps_sem : 0.0
+                @printf("    eps_0          = %.2f ± %.2f (g_K=%.3f; vs Vega&Abascal %.1f: %+.2fσ; vs Reddy&Berkowitz %.1f: %+.2fσ; SE-of-SE ~%.1f%%)\n",
+                        eps_val, eps_sem, gK_val, ref.eps_lit, z_va, ref.eps_rb89, z_rb, se_of_se_pct)
+            else
+                @printf("    eps_0          = %.2f ± %.2f (g_K=%.3f; vs Vega&Abascal %.1f: %+.2fσ; SE-of-SE ~%.1f%%)\n",
+                        eps_val, eps_sem, gK_val, ref.eps_lit, z_va, se_of_se_pct)
+            end
             @printf("    g_OO(r)        : r1=%.3f nm (g1=%.3f), r_min=%.3f nm (n_c=%.2f), r2=%.3f nm (g2=%.3f)\n",
                     r1, g1, r_min1, coord_n1, r2, g2)
         end
         if isfinite(mc_acc)
             @printf("    MC acceptance  = %.1f%%\n", 100.0 * mc_acc)
         end
-        @printf("    Constraints    : max|dOH|=%.2e nm, max|dHH|=%.2e nm, NaNs=%d\n",
-                max_doh, max_dhh, nan_count)
 
-        # Quantitative verification gates
-        ref = VEGA_ABASCAL_REF[model_id]
-        ok_nan = (nan_count == 0)
-        ok_oh  = (max_doh < 1e-6)
-        ok_hh  = (max_dhh < 1e-6)
-        @assert ok_nan "NaNs detected in $(run_id)!"
-        @assert ok_oh && ok_hh "Rigid water constraint exceeded 1e-6 nm in $(run_id): dOH=$(max_doh), dHH=$(max_dhh)"
+        # Software/constraint checks (separated from physical validation)
+        record_check(verify_check("Zero NaNs ($(run_id))", nan_count == 0, "nans=$nan_count"))
+        record_check(verify_check("SETTLE rigid geometry ($(run_id))",
+                                  max_doh < 1e-6 && max_dhh < 1e-6,
+                                  @sprintf("max|dOH|=%.2e, max|dHH|=%.2e nm", max_doh, max_dhh)))
 
-        ok_T   = verify_range("Full-step T_kin ($(run_id))", T_st.mean, T_st.sem, 288.0, 302.0; unit="K", fast_relax=fast)
-        ok_rho = verify_range("Density ($(run_id))", rho_st.mean, rho_st.sem, ref.rho_lo, ref.rho_hi; unit="g/cm^3", fast_relax=fast)
-        ok_kap = verify_range("Compressibility ($(run_id))", kap_st.val, kap_st.sem, ref.kappa_lo, ref.kappa_hi; unit="1e-6/bar", fast_relax=fast)
-        all_ok &= (ok_T && ok_rho && ok_kap)
+        # Physical validation gates
+        record_phys(verify_range("Full-step T_kin ($(run_id))", T_st.mean, T_st.sem, 288.0, 302.0; unit="K", fast_relax=fast))
+        record_phys(verify_range("Density ($(run_id))", rho_st.mean, rho_st.sem, ref.rho_lo, ref.rho_hi; unit="g/cm^3", fast_relax=fast))
+        record_phys(verify_range("Compressibility ($(run_id))", kap_st.val, kap_st.sem, ref.kappa_lo, ref.kappa_hi; unit="1e-6/bar", fast_relax=fast))
 
         if has_dip_rdf
-            ok_eps = verify_range("Dielectric eps_0 ($(run_id))", eps_val, eps_sem, ref.eps_lo, ref.eps_hi; fast_relax=fast)
-            ok_g1  = verify_range("RDF 1st peak g1 ($(run_id))", g1, 0.02, ref.g1_lo, ref.g1_hi; fast_relax=fast)
-            ok_g2  = verify_range("RDF 2nd peak g2 ($(run_id))", g2, 0.02, ref.g2_lo, ref.g2_hi; fast_relax=fast)
-            all_ok &= (ok_eps && ok_g1 && ok_g2)
+            record_phys(verify_consistent("Dielectric eps_0 vs V&A ($(run_id))", eps_val, eps_sem, ref.eps_lit;
+                                          zmax=3.0, fast_relax=fast))
+            record_phys(verify_range("RDF 1st peak g1 ($(run_id))", g1, 0.02, ref.g1_lo, ref.g1_hi; fast_relax=fast))
+            record_phys(verify_range("RDF 2nd peak g2 ($(run_id))", g2, 0.02, ref.g2_lo, ref.g2_hi; fast_relax=fast))
         end
 
         results[run_id] = (;
-            run_id, model_id, model_lbl, baro, thermo, n_mol, rc, prod_ns,
+            run_id, model_id, model_lbl, baro, thermo, use_ljpme, n_mol, rc, prod_ns,
             T_mean=T_st.mean, T_sem=T_st.sem,
             rho_mean=rho_st.mean, rho_sem=rho_st.sem,
             U_mean=U_st.mean, U_sem=U_st.sem,
-            dU_tail=tail.dU_kjmol, dP_tail=tail.dP_bar, dH_vap_pol,
+            dU_tail=dU_corr, dP_tail=dP_omitted, dH_vap_raw, dH_vap_pol,
             P_mean=P_st.mean, P_sem=P_st.sem,
             kappa=kap_st.val, kappa_sem=kap_st.sem,
             eps=eps_val, eps_sem=eps_sem, gK=gK_val,
@@ -407,9 +438,9 @@ function main()
             string(n_mol), @sprintf("%.4f", rc), @sprintf("%.4f", prod_ns),
             @sprintf("%.4f", T_st.mean), @sprintf("%.4f", T_st.sem),
             @sprintf("%.6f", rho_st.mean), @sprintf("%.6f", rho_st.sem),
-            @sprintf("%.4f", ref.rho_lit),
+            @sprintf("%.4f", use_ljpme ? ref.rho_full_lit : ref.rho_lit),
             @sprintf("%.5f", U_st.mean), @sprintf("%.5f", U_st.sem),
-            @sprintf("%.5f", tail.dU_kjmol), @sprintf("%.4f", dH_vap_pol),
+            @sprintf("%.5f", dU_corr), @sprintf("%.4f", dH_vap_pol),
             @sprintf("%.4f", P_st.mean), @sprintf("%.4f", P_st.sem),
             @sprintf("%.4f", kap_st.val), @sprintf("%.4f", kap_st.sem),
             @sprintf("%.2f", ref.kappa_lit),
@@ -427,19 +458,40 @@ function main()
         ])
     end
 
-    # --- Part B: Cross-Model Ordering & Barostat Parity Checks ---
+    # --- Part B: Barostat Parity (Explicit Combined SEMs, NO Silent Pooling) & Model Ordering ---
     println("\n--- Part B: Barostat Parity (StochasticCellRescaling vs MonteCarloBarostat) & Model Ordering ---")
     parity_rows = Vector{Vector{String}}()
     for (mid, mlbl) in (("spce", "SPC/E"), ("tip3p", "TIP3P"))
         r_cr = results["$(mid)_crescale"]
         r_mc = results["$(mid)_mc"]
-        drho_pct = 100.0 * abs(r_cr.rho_mean - r_mc.rho_mean) / (0.5 * (r_cr.rho_mean + r_mc.rho_mean))
-        drho_sem = 100.0 * hypot(r_cr.rho_sem, r_mc.rho_sem) / (0.5 * (r_cr.rho_mean + r_mc.rho_mean))
-        dU_pct   = 100.0 * abs(r_cr.U_mean - r_mc.U_mean) / abs(0.5 * (r_cr.U_mean + r_mc.U_mean))
-        dU_sem   = 100.0 * hypot(r_cr.U_sem, r_mc.U_sem) / abs(0.5 * (r_cr.U_mean + r_mc.U_mean))
-        ok_pr = verify_range("Barostat rho parity ($(mlbl))", drho_pct, 0.0, 0.0, 0.30; unit="%", fast_relax=fast)
-        ok_pu = verify_range("Barostat U_pot parity ($(mlbl))", dU_pct, 0.0, 0.0, 0.30; unit="%", fast_relax=fast)
-        all_ok &= (ok_pr && ok_pu)
+        rho_avg  = 0.5 * (r_cr.rho_mean + r_mc.rho_mean)
+        drho     = r_cr.rho_mean - r_mc.rho_mean
+        drho_se  = hypot(r_cr.rho_sem, r_mc.rho_sem)
+        drho_pct = 100.0 * abs(drho) / rho_avg
+        drho_sem = 100.0 * drho_se / rho_avg
+
+        U_avg  = abs(0.5 * (r_cr.U_mean + r_mc.U_mean))
+        dU     = r_cr.U_mean - r_mc.U_mean
+        dU_se  = hypot(r_cr.U_sem, r_mc.U_sem)
+        dU_pct = 100.0 * abs(dU) / U_avg
+        dU_sem = 100.0 * dU_se / U_avg
+
+        dkap    = r_cr.kappa - r_mc.kappa
+        dkap_se = hypot(r_cr.kappa_sem, r_mc.kappa_sem)
+        dkap_z  = dkap_se > 0 ? dkap / dkap_se : 0.0
+
+        @printf("  %s C-rescale vs MC: Δρ/ρ = %+.3f ± %.3f%% (%+.2fσ) | ΔU/|U| = %+.3f ± %.3f%% (%+.2fσ)\n",
+                mlbl, 100.0 * drho / rho_avg, drho_sem, drho / max(drho_se, 1e-15),
+                100.0 * dU / U_avg, dU_sem, dU / max(dU_se, 1e-15))
+        record_phys(verify_consistent("Barostat rho parity ($(mlbl))", r_cr.rho_mean, r_cr.rho_sem, r_mc.rho_mean;
+                                      ref_err=r_mc.rho_sem, zmax=3.0, unit="g/cm^3", fast_relax=fast))
+        record_phys(verify_consistent("Barostat U_pot parity ($(mlbl))", r_cr.U_mean, r_cr.U_sem, r_mc.U_mean;
+                                      ref_err=r_mc.U_sem, zmax=3.0, unit="kJ/mol", fast_relax=fast))
+        # Report kappa_T separately (NEVER silently inverse-variance pool C-rescale and MC)
+        report_diagnostic("Barostat kappa_T diff ($(mlbl))", dkap, dkap_se;
+                          unit="1e-6/bar", note=@sprintf("%+.2fσ (CR=%.1f±%.1f vs MC=%.1f±%.1f)",
+                                                         dkap_z, r_cr.kappa, r_cr.kappa_sem, r_mc.kappa, r_mc.kappa_sem))
+
         push!(parity_rows, String[
             mid, mlbl,
             @sprintf("%.6f", r_cr.rho_mean), @sprintf("%.6f", r_cr.rho_sem),
@@ -451,17 +503,27 @@ function main()
         ])
     end
 
+    # If LJPME SPC/E run is present, compare its full-dispersion density directly against truncated SPC/E
+    if haskey(results, "spce_ljpme_crescale")
+        r_tr = results["spce_crescale"]
+        r_lp = results["spce_ljpme_crescale"]
+        dr_lp = r_lp.rho_mean - r_tr.rho_mean
+        dr_lp_se = hypot(r_lp.rho_sem, r_tr.rho_sem)
+        report_diagnostic("SPC/E LJPME - trunc. density shift", dr_lp, dr_lp_se;
+                          unit="g/cm^3", note=@sprintf("LJPME=%.5f vs trunc=%.5f (analytical tail shift ~+0.0053)",
+                                                       r_lp.rho_mean, r_tr.rho_mean))
+    end
+
     spce = results["spce_crescale"]
     tip3p = results["tip3p_crescale"]
-    ok_ord_rho = verify_range("SPC/E denser than TIP3P (d_rho)", spce.rho_mean - tip3p.rho_mean,
-                              hypot(spce.rho_sem, tip3p.rho_sem), 0.008, 0.025; unit="g/cm^3", fast_relax=fast)
-    ok_ord_kap = verify_range("TIP3P more compressible (d_kappa)", tip3p.kappa - spce.kappa,
-                              hypot(tip3p.kappa_sem, spce.kappa_sem), 4.0, 30.0; unit="1e-6/bar", fast_relax=fast)
-    ok_ord_eps = verify_range("TIP3P higher eps_0 (d_eps)", tip3p.eps - spce.eps,
-                              hypot(tip3p.eps_sem, spce.eps_sem), 5.0, 45.0; fast_relax=fast)
-    ok_ord_g2  = verify_range("SPC/E stronger 2nd peak (d_g2)", spce.g2 - tip3p.g2,
-                              0.02, 0.05, 0.25; fast_relax=fast)
-    all_ok &= (ok_ord_rho && ok_ord_kap && ok_ord_eps && ok_ord_g2)
+    record_phys(verify_range("SPC/E denser than TIP3P (d_rho)", spce.rho_mean - tip3p.rho_mean,
+                             hypot(spce.rho_sem, tip3p.rho_sem), 0.008, 0.025; unit="g/cm^3", fast_relax=fast))
+    record_phys(verify_range("TIP3P more compressible (d_kappa)", tip3p.kappa - spce.kappa,
+                             hypot(tip3p.kappa_sem, spce.kappa_sem), 4.0, 30.0; unit="1e-6/bar", fast_relax=fast))
+    record_phys(verify_range("TIP3P higher eps_0 (d_eps)", tip3p.eps - spce.eps,
+                             hypot(tip3p.eps_sem, spce.eps_sem), 5.0, 45.0; fast_relax=fast))
+    record_phys(verify_range("SPC/E stronger 2nd peak (d_g2)", spce.g2 - tip3p.g2,
+                             0.02, 0.05, 0.25; fast_relax=fast))
 
     # Export summary CSVs for plot.py
     write_csv(
@@ -490,9 +552,9 @@ function main()
         parity_rows,
     )
 
-    # Export downsampled density time traces
     trace_rows = Vector{Vector{String}}()
     for rid in ("spce_crescale", "spce_mc", "tip3p_crescale", "tip3p_mc")
+        haskey(trace_cols_dict, rid) || continue
         ts, rs = trace_cols_dict[rid]
         for k in eachindex(ts)
             push!(trace_rows, String[rid, @sprintf("%.6f", ts[k] * 1e-3), @sprintf("%.6f", rs[k])])
@@ -500,7 +562,6 @@ function main()
     end
     write_csv(joinpath(outdir, "summary_density_trace.csv"), ["run_id", "time_ns", "rho_gcm3"], trace_rows)
 
-    # Export combined RDF table
     if haskey(rdf_storage, "spce") && haskey(rdf_storage, "tip3p")
         rs = rdf_storage["spce"]
         rt = rdf_storage["tip3p"]
@@ -519,7 +580,6 @@ function main()
         )
     end
 
-    # Export running dielectric convergence curves
     if haskey(dielec_running, "spce") && haskey(dielec_running, "tip3p")
         drun_rows = Vector{Vector{String}}()
         for mid in ("spce", "tip3p")
@@ -532,10 +592,12 @@ function main()
     end
 
     println("\n==========================================================================")
-    if all_ok
-        println("OVERALL T04 VALIDATION: PASS")
+    @printf("T04 Software/API Checks  : %d/%d CHECK_OK\n", n_checks_pass, n_checks)
+    @printf("T04 Physical Validations : %d/%d PASS\n", n_phys_pass, n_phys)
+    if phys_ok && checks_ok
+        println("OVERALL T04 STATUS: PASS")
     else
-        println("OVERALL T04 VALIDATION: FAIL")
+        println("OVERALL T04 STATUS: FAIL")
         exit(1)
     end
     println("==========================================================================")

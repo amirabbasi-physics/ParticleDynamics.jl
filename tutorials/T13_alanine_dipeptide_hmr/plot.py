@@ -352,13 +352,17 @@ def plot_ramachandran_figure(data_dir: Path, out_path: Path) -> None:
     fe_by_tr = {r["transition"]: r for r in fe_rows}
     ar_pii = fe_by_tr["alpha_R - P_II"]
     c5_pii = fe_by_tr["C_5 - P_II"]
+    ar_d = float(ar_pii.get("diff_kj", ar_pii.get("abs_diff_kj", "0.0"))) / KCAL_TO_KJ
+    ar_s = float(ar_pii.get("diff_sem_kj", np.hypot(float(ar_pii["sem_2fs_kj"]), float(ar_pii["sem_4fs_kj"])))) / KCAL_TO_KJ
+    c5_d = float(c5_pii.get("diff_kj", c5_pii.get("abs_diff_kj", "0.0"))) / KCAL_TO_KJ
+    c5_s = float(c5_pii.get("diff_sem_kj", np.hypot(float(c5_pii["sem_2fs_kj"]), float(c5_pii["sem_4fs_kj"])))) / KCAL_TO_KJ
     df_box = (
         r"$\Delta F(\alpha_R - P_{\mathrm{II}})$: "
         f"{float(ar_pii['dF_2fs_kj']) / KCAL_TO_KJ:+.2f} vs {float(ar_pii['dF_4fs_kj']) / KCAL_TO_KJ:+.2f} kcal/mol "
-        f"($|\\Delta\\Delta F| = {float(ar_pii['abs_diff_kj']) / KCAL_TO_KJ:.2f}$)\n"
+        f"($\\Delta\\Delta F = {ar_d:+.2f} \\pm {ar_s:.2f}$)\n"
         r"$\Delta F(C_5 - P_{\mathrm{II}})$: "
         f"{float(c5_pii['dF_2fs_kj']) / KCAL_TO_KJ:+.2f} vs {float(c5_pii['dF_4fs_kj']) / KCAL_TO_KJ:+.2f} kcal/mol "
-        f"($|\\Delta\\Delta F| = {float(c5_pii['abs_diff_kj']) / KCAL_TO_KJ:.2f}$)"
+        f"($\\Delta\\Delta F = {c5_d:+.2f} \\pm {c5_s:.2f}$)"
     )
     ax_pop.text(
         0.50,
@@ -680,7 +684,7 @@ def plot_hmr_units_figure(data_dir: Path, out_path: Path) -> None:
     ax_uni.legend(loc="lower right", fontsize=7.8)
 
     fig.suptitle(
-        "4 fs Hydrogen Mass Repartitioning Stability, GPU Speedup & Exact Unit-System Invariance (nm/kJ·mol⁻¹ vs Å/kcal·mol⁻¹)",
+        "4 fs Hydrogen Mass Repartitioning Stability, GPU Speedup & Unit-System Invariance (nm/kJ·mol⁻¹ vs Å/kcal·mol⁻¹)",
         fontsize=11.9,
         fontweight="bold",
         color=NAVY,

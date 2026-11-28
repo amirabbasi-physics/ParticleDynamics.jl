@@ -93,7 +93,7 @@ def plot_eos_figure(data_dir: Path, out_path: Path) -> None:
         u_val = np.array([float(r["U_mbwr"]) for r in sub])
         curves[t_key] = (rho, p_val, u_val)
 
-    full_rows = [r for r in eos_rows if r["vdw_modifier"] == "none"]
+    full_rows = [r for r in eos_rows if r["run_id"].startswith("full_")]
     shift_rows = [r for r in eos_rows if r["vdw_modifier"] == "potential_shift"]
 
     rc_full = float(full_rows[0]["rc"])
@@ -162,7 +162,7 @@ def plot_eos_figure(data_dir: Path, out_path: Path) -> None:
             elinewidth=1.2,
             zorder=5,
             label=(
-                f"GPU NVE (:potential_shift, $r_c={rc_shift:.1f}$)"
+                f"GPU NVE LJTS (:potential_shift, $r_c={rc_shift:.1f}$)"
                 if not labeled_shift_p
                 else None
             ),
@@ -254,7 +254,7 @@ def plot_eos_figure(data_dir: Path, out_path: Path) -> None:
             capsize=3.0,
             elinewidth=1.2,
             zorder=5,
-            label=f":potential_shift ($r_c={rc_shift:.1f}$)" if not labeled_shift_u else None,
+            label=f"LJTS :potential_shift ($r_c={rc_shift:.1f}$)" if not labeled_shift_u else None,
         )
         labeled_shift_u = True
 
@@ -316,10 +316,10 @@ def plot_transport_figure(data_dir: Path, out_path: Path) -> None:
     style_axes(ax_msd)
 
     ax_v.axhline(0.0, color=SLATE, linewidth=0.9, linestyle=":", zorder=1)
-    ax_gk.axvspan(1.5, 2.0, color="#F1F5F9", alpha=0.85, zorder=0, label="Plateau window [1.5, 2.0]")
 
     n_part = int(tr_rows[0]["N"])
     t_msd_max = 0.0
+    t_vacf_max = 2.0
 
     for r in tr_rows:
         sid = r["state_id"]
@@ -332,6 +332,7 @@ def plot_transport_figure(data_dir: Path, out_path: Path) -> None:
 
         vacf_rows = read_csv_rows(data_dir / f"summary_vacf_gk_{sid}.csv")
         t_v = np.array([float(x["elapsed_time"]) for x in vacf_rows])
+        t_vacf_max = max(t_vacf_max, float(t_v[-1]))
         z_m = np.array([float(x["vacf_mean"]) for x in vacf_rows])
         z_s = np.array([float(x["vacf_sem"]) for x in vacf_rows])
         gk_m = np.array([float(x["d_gk_mean"]) for x in vacf_rows])
@@ -409,17 +410,27 @@ def plot_transport_figure(data_dir: Path, out_path: Path) -> None:
         arrowprops=dict(arrowstyle="->", color=SLATE, lw=1.0, connectionstyle="arc3,rad=-0.12"),
         bbox=dict(boxstyle="round,pad=0.24", facecolor="#F8FAFC", edgecolor="#CBD5E1", lw=0.7),
     )
+    plat_lo = 3.0 if t_vacf_max >= 3.5 else 0.75 * t_vacf_max
+    ax_gk.axvspan(
+        plat_lo,
+        t_vacf_max,
+        color="#F1F5F9",
+        alpha=0.85,
+        zorder=0,
+        label=f"Plateau window [{plat_lo:.1f}, {t_vacf_max:.1f}]",
+    )
+
     ax_v.set_xlabel(r"Lag time $t / \tau_{\mathrm{LJ}}$")
     ax_v.set_ylabel(r"Normalized VACF $Z(t) / Z(0)$")
     ax_v.set_title("(a) Velocity Autocorrelation (VACF)", pad=8)
-    ax_v.set_xlim(0.0, 2.0)
+    ax_v.set_xlim(0.0, t_vacf_max)
     ax_v.set_ylim(-0.30, 1.08)
     ax_v.legend(loc="upper right")
 
     ax_gk.set_xlabel(r"Upper integration limit $t / \tau_{\mathrm{LJ}}$")
     ax_gk.set_ylabel(r"Running integral $D^*_{\mathrm{GK}}(t)$")
-    ax_gk.set_title("(b) Green-Kubo vs Einstein Parity", pad=8)
-    ax_gk.set_xlim(0.0, 2.0)
+    ax_gk.set_title("(b) Green-Kubo vs Einstein Comparison", pad=8)
+    ax_gk.set_xlim(0.0, t_vacf_max)
     ax_gk.set_ylim(0.0, max(0.115, ax_gk.get_ylim()[1] * 1.18))
     ax_gk.legend(loc="upper right", fontsize=8.0)
 

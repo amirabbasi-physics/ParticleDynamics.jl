@@ -99,7 +99,7 @@ function _cpu_outer_list_oracle(eng::CP.ClusterPairEngine{T}) where {T}
         for dy in 0:(nyr - 1), dx in 0:(nxr - 1)
             cc = mod(x0 + dx, ncx) + ncx * mod(y0 + dy, ncy) + 1
             for S2 in (Int(col_sc_off[cc]) + 1):Int(col_sc_off[cc + 1])
-                S2 >= S || continue
+                CP._owns_sc_pair(Int32(S), Int32(S2)) || continue
                 if CP._bbgap2_h(sbcx[S], sbcy[S], sbcz[S], sbhx[S], sbhy[S], sbhz[S],
                                 sbcx[S2], sbcy[S2], sbcz[S2], sbhx[S2], sbhy[S2], sbhz[S2],
                                 hx, hy, hz, Lx, Ly, Lz) < rl2
@@ -115,7 +115,7 @@ function _cpu_outer_list_oracle(eng::CP.ClusterPairEngine{T}) where {T}
             m = UInt32(0)
             for k in 0:7
                 ci = ci0 + k + 1
-                (!isnan(bcx[ci]) && cj >= ci &&
+                (!isnan(bcx[ci]) && (S2 != S || cj >= ci) &&
                  CP._bbgap2_h(bcx[ci], bcy[ci], bcz[ci], bhx[ci], bhy[ci], bhz[ci],
                               bcx[cj], bcy[cj], bcz[cj], bhx[cj], bhy[cj], bhz[cj],
                               hx, hy, hz, Lx, Ly, Lz) < rl2) && (m |= UInt32(1) << k)
@@ -135,7 +135,7 @@ function _cpu_outer_list_oracle(eng::CP.ClusterPairEngine{T}) where {T}
         for p in Int(exo[i]):(Int(exo[i + 1]) - 1)
             j = Int(exj[p])
             sj = Int(slot_of[j]); cj = sj >> 3; sj_loc = sj & 7
-            (ci < cj || (ci == cj && si_loc < sj_loc)) || continue
+            CP._owns_slot_pair(Int32(si), Int32(sj)) || continue
             S = (ci >> 3) + 1; k = ci & 7
             lo = Int(scio_ref[S]) + 1; hi = Int(scio_ref[S + 1])
             found = 0

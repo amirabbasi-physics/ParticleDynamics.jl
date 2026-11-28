@@ -497,7 +497,8 @@ def plot_spce_figure(data_dir: Path, out_path: Path) -> None:
     # Panel (c): Centered water mass density profile rho(z) (kg/m^3)
     # ------------------------------------------------------------------
     style_axes(ax_p)
-    ax_p.axhline(997.0, color=TEAL, linestyle="--", linewidth=1.25, alpha=0.85, zorder=2)
+    ax_p.axhspan(994.0, 998.0, color=TEAL, alpha=0.12, zorder=1)
+    ax_p.axhline(996.5, color=TEAL, linestyle="--", linewidth=1.25, alpha=0.85, zorder=2)
 
     spce_profiles: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for rid, col, ls, lw, lbl in cumul_specs:
@@ -515,11 +516,13 @@ def plot_spce_figure(data_dir: Path, out_path: Path) -> None:
 
     ax_p.text(
         -0.47 * lz,
-        1035.0,
-        rf"Bulk SPC/E: $997$ kg/m$^3$" + "\n" + rf"(LJPME: ${rho_lp:.1f}$ kg/m$^3$)",
+        1030.0,
+        r"Exp. $\mathrm{H_2O}$ (300 K): $996.5$ kg/m$^3$"
+        + "\n"
+        + rf"SPC/E lit.: $994$–$998$ (LJPME: ${rho_lp:.1f}$)",
         ha="left",
         va="bottom",
-        fontsize=7.6,
+        fontsize=7.3,
         color=TEAL,
         fontweight="bold",
     )
@@ -543,7 +546,8 @@ def plot_spce_figure(data_dir: Path, out_path: Path) -> None:
     ax_in_w.spines["top"].set_visible(False)
     ax_in_w.spines["right"].set_visible(False)
     ax_in_w.grid(True, axis="y", linestyle=":", linewidth=0.5, color=LIGHT_GRID)
-    ax_in_w.axhline(997.0, color=TEAL, linestyle="--", linewidth=1.1, alpha=0.9, zorder=2)
+    ax_in_w.axhspan(994.0, 998.0, color=TEAL, alpha=0.14, zorder=1)
+    ax_in_w.axhline(996.5, color=TEAL, linestyle="--", linewidth=1.1, alpha=0.9, zorder=2)
 
     core_specs = [
         ("spce_trunc_rc09", CRIMSON, "o", "0.9\ntr"),

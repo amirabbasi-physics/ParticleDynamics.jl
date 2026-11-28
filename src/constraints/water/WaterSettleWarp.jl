@@ -127,9 +127,8 @@ end
 
 # 3-lane warp-cooperative Float32 RATTLE on local water coordinates (~0.1 nm, 1 ULP ≈ 6e-9 nm):
 # matches Float32 velocity storage precision with half the shuffles and ~8x fewer FP32 ops than df64.
-@inline function rattle_water_warp_f32_s(rx::Float32, ry::Float32, rz::Float32,
-                                         ux::Float32, uy::Float32, uz::Float32,
-                                         sc_df::SettleDF64, sub::Int32, L0::Int32)
+@inline function rattle_water_warp_f32_bonds(rx::Float32, ry::Float32, rz::Float32,
+                                             sub::Int32, L0::Int32)
     L1 = L0 + Int32(1)
     L2 = L0 + Int32(2)
     src_a = sub == Int32(2) ? L1 : L0
@@ -137,6 +136,16 @@ end
     dax = CUDA.shfl_sync(0xffffffff, rx, src_a) - CUDA.shfl_sync(0xffffffff, rx, src_b)
     day = CUDA.shfl_sync(0xffffffff, ry, src_a) - CUDA.shfl_sync(0xffffffff, ry, src_b)
     daz = CUDA.shfl_sync(0xffffffff, rz, src_a) - CUDA.shfl_sync(0xffffffff, rz, src_b)
+    return dax, day, daz
+end
+
+@inline function rattle_water_warp_f32_d(dax::Float32, day::Float32, daz::Float32,
+                                         ux::Float32, uy::Float32, uz::Float32,
+                                         sc_df::SettleDF64, sub::Int32, L0::Int32)
+    L1 = L0 + Int32(1)
+    L2 = L0 + Int32(2)
+    src_a = sub == Int32(2) ? L1 : L0
+    src_b = sub == Int32(0) ? L1 : L2
     dvx = CUDA.shfl_sync(0xffffffff, ux, src_a) - CUDA.shfl_sync(0xffffffff, ux, src_b)
     dvy = CUDA.shfl_sync(0xffffffff, uy, src_a) - CUDA.shfl_sync(0xffffffff, uy, src_b)
     dvz = CUDA.shfl_sync(0xffffffff, uz, src_a) - CUDA.shfl_sync(0xffffffff, uz, src_b)
@@ -168,6 +177,13 @@ end
     ok_l = isfinite(l_my) & isfinite(unx) & isfinite(uny) & isfinite(unz)
     ok = _warp_all3(ok_l, L0, L1, L2)
     return (ok ? unx : ux), (ok ? uny : uy), (ok ? unz : uz), ok
+end
+
+@inline function rattle_water_warp_f32_s(rx::Float32, ry::Float32, rz::Float32,
+                                         ux::Float32, uy::Float32, uz::Float32,
+                                         sc_df::SettleDF64, sub::Int32, L0::Int32)
+    dax, day, daz = rattle_water_warp_f32_bonds(rx, ry, rz, sub, L0)
+    return rattle_water_warp_f32_d(dax, day, daz, ux, uy, uz, sc_df, sub, L0)
 end
 
 # 3-lane warp-cooperative Float32 SETTLE in exact local water coordinates with zero-COM-impulse

@@ -22,16 +22,16 @@ hero:
 
 features:
   - icon: ⚡
-    title: CUDA-Graph GPU Runtime
-    details: Device-resident execution with automatic K-step graph batching, deterministic :fixed64 force accumulation, and 0 B PTX register spills across hot kernels.
+    title: Flat CUDA-Graph GPU Runtime
+    details: Device-resident flat CUDA graphs with K=40/50 super-batching, molecule-anchored cluster pairs, opt-in symplectic BAOAB-RESPA, deterministic :fixed64 accumulation, and 0 B PTX spills.
     link: /developer/architecture
   - icon: 🧲
     title: Dual-Mesh C²-ESP & LJPME
-    details: Smooth prolate Ewald electrostatics and 1/r⁶ lattice dispersion sharing one CompactFFT mesh — eliminating truncated-LJ artifacts on membranes and interfaces.
+    details: Smooth prolate Ewald electrostatics and 1/r⁶ lattice dispersion sharing one CompactFFT mesh up to 128³ — with analytical PME/Verlet auto-tuners and zero truncated-LJ interface artifacts.
     link: /manual/electrostatics
   - icon: 🧬
     title: Biomolecular Force Fields & 4 fs HMR
-    details: Full typed bonded stack, 1–4 scaling, closed-form :df64 SETTLE water, analytical X–Hₙ ConstraintClusters, and GPU-resident isotropic & semiisotropic NPT barostats.
+    details: Full typed bonded stack, 1–4 scaling, closed-form :df64 SETTLE water, analytical X–Hₙ ConstraintClusters, exact constrained-BAOAB projections, and out-of-place energy-only NPT-MC.
     link: /manual/bonded_minimization_npt
   - icon: 🤖
     title: Native GPU MLIPs & Custom Potentials
@@ -61,14 +61,14 @@ features:
 
   <div class="pd-stats-grid">
     <div class="pd-stat-card">
-      <div class="pd-stat-value">1.1–1.5×</div>
+      <div class="pd-stat-value">1.04–1.30×</div>
       <div class="pd-stat-label">Faster than OpenMM + cuPotential</div>
-      <div class="pd-stat-sub">15/15 clean sweep across 24k–100k-atom biomolecular &amp; water NPT with LJPME (1.21× on 92k ApoA1).</div>
+      <div class="pd-stat-sub">Beats OPcuPO on 5/5 biomolecular NPT-MC workloads at 0.90 nm PME (1.04–1.09×), 4/5 NVT + 30k SPC/E, and 1.22–1.30× on LJPME 0.70 nm (up to 1.48× M=2 RESPA).</div>
     </div>
     <div class="pd-stat-card is-teal">
-      <div class="pd-stat-value">1.4–2.1×</div>
+      <div class="pd-stat-value">1.8–2.1×</div>
       <div class="pd-stat-label">Faster than GROMACS 2026.2 GPU</div>
-      <div class="pd-stat-sub">12/12 clean sweep on pure LJ fluids, 30k rigid SPC/E water, and 5 M NaCl aqueous electrolytes.</div>
+      <div class="pd-stat-sub">1.83–1.89× faster on 30k rigid SPC/E water &amp; 5 M NaCl PME (0.90 nm) and 1.20–2.13× across pure LJ fluids.</div>
     </div>
     <div class="pd-stat-card">
       <div class="pd-stat-value">#1 (6 / 6)</div>
@@ -76,9 +76,9 @@ features:
       <div class="pd-stat-sub">Lower RMS force error vs. exact 128³ Float64 Ewald reference than both OpenMM and GROMACS on every system.</div>
     </div>
     <div class="pd-stat-card is-teal">
-      <div class="pd-stat-value">4,535 ns/d</div>
+      <div class="pd-stat-value">4,270 ns/d</div>
       <div class="pd-stat-label">4 fs HMR Explicit-Solvent MD</div>
-      <div class="pd-stat-sub">Analytical :df64 SETTLE + X–Hₙ ConstraintClusters with sub-3×10⁻⁷ nm constraint accuracy &amp; bitwise GSD restarts.</div>
+      <div class="pd-stat-sub">Analytical :df64 SETTLE + X–Hₙ ConstraintClusters, exact constrained-BAOAB velocity projections &amp; bitwise GSD restarts.</div>
     </div>
   </div>
 

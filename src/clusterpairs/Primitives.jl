@@ -164,6 +164,36 @@ end
     return nothing
 end
 
+@inline function _ldg_v2u64(a, idx::Int32)
+    p = pointer(a, idx)
+    return Base.llvmcall(("""
+    define [2 x i64] @entry(ptr addrspace(1) %p) #0 {
+        %v = load <2 x i64>, ptr addrspace(1) %p, align 16, !invariant.load !0
+        %x = extractelement <2 x i64> %v, i32 0
+        %y = extractelement <2 x i64> %v, i32 1
+        %r0 = insertvalue [2 x i64] undef, i64 %x, 0
+        %r1 = insertvalue [2 x i64] %r0, i64 %y, 1
+        ret [2 x i64] %r1
+    }
+    attributes #0 = { alwaysinline nounwind readonly }
+    !0 = !{}
+    """, "entry"), NTuple{2,UInt64}, Tuple{Core.LLVMPtr{NTuple{2,UInt64},1}}, p)
+end
+
+@inline function _stg_v2u64!(a, idx::Int32, lo::UInt64, hi::UInt64)
+    p = pointer(a, idx)
+    Base.llvmcall(("""
+    define void @entry(ptr addrspace(1) %p, i64 %x, i64 %y) #0 {
+        %v0 = insertelement <2 x i64> undef, i64 %x, i32 0
+        %v1 = insertelement <2 x i64> %v0, i64 %y, i32 1
+        store <2 x i64> %v1, ptr addrspace(1) %p, align 16
+        ret void
+    }
+    attributes #0 = { alwaysinline nounwind }
+    """, "entry"), Cvoid, Tuple{Core.LLVMPtr{NTuple{2,UInt64},1},UInt64,UInt64}, p, lo, hi)
+    return nothing
+end
+
 @inline function _lds_v4f32(a, idx::Int32)
     p = pointer(a, idx)
     return Base.llvmcall(("""
@@ -314,6 +344,23 @@ end
 end
 
 @inline _ratio(d2::T, thr2::T) where {T} = thr2 > zero(T) ? d2 / thr2 : ifelse(d2 > zero(T), T(Inf), zero(T))
+
+# Upper-triangular half-shell super-cluster ownership (`S2 >= S`, invariant under 0-based or
+# 1-based indices). Adjacent super-clusters `S` and `S+1` share ~90% of their `S2 > S+1`
+# neighbors in L2 cache while moving monotonically through `posq` and `fc_i64` (measured
+# 9–13% faster than parity-alternating checkerboard ownership on GPU).
+@inline _owns_sc_pair(S::Int32, S2::Int32) = S2 >= S
+
+# Unique directed-edge ownership predicate for 0-based slot indices `(si, sj)` matching
+# `_owns_sc_pair` across super-clusters and upper-triangular `(ci, si_loc)` within a super-cluster.
+@inline function _owns_slot_pair(si::Int32, sj::Int32)
+    ci = si >> Int32(3); cj = sj >> Int32(3)
+    Si = ci >> Int32(3); Sj = cj >> Int32(3)
+    if Si != Sj
+        return _owns_sc_pair(Si, Sj)
+    end
+    return (ci < cj) | ((ci == cj) & ((si & Int32(7)) < (sj & Int32(7))))
+end
 
 # ---------- graph-safe fill and copy kernels ----------
 # Fills and copies as kernels: build and prune run inside conditional graph bodies,

@@ -32,7 +32,7 @@ struct WaterBaoabConsts
 end
 WaterBaoabConsts() = WaterBaoabConsts(false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
-struct LangevinData{T,V<:CuArray{T,1},I,F}
+struct LangevinData{T,V<:CuArray{T,1},I,F,B}
     scheme::UInt8
     f0::F           # GJF: the state's old-force slots (NTuple); otherwise nothing
     gamma::V        # spec-owned, permuted in place by sorting
@@ -52,10 +52,11 @@ struct LangevinData{T,V<:CuArray{T,1},I,F}
     g0::T                      # uniform scalar gamma (valid when uniform_cr)
     c0::T                      # uniform scalar c = exp(-γ dt/m) in T (valid when uniform_cr)
     rr0::T                     # uniform scalar rr = √((1-c²)/(2γ dt m)) in T (valid when uniform_cr)
+    v1_buf::B                  # scratch NTuple{D,CuVector{T}} for constrained BAOAB/BAOA (or nothing)
 end
 function LangevinData(scheme::UInt8, f0, gamma::V, noise::V, dq::V, dU::V, Ekin::V, tags, seed::UInt64,
                       c64::CuVector{Float64}, rr64::CuVector{Float64}, cT::V, rrT::V,
-                      wconsts::WaterBaoabConsts, track_thermo::Bool) where {T,V<:CuArray{T,1}}
+                      wconsts::WaterBaoabConsts, track_thermo::Bool, v1_buf=nothing) where {T,V<:CuArray{T,1}}
     if !isempty(c64) && !isempty(gamma)
         cmin, cmax = extrema(c64)
         rrmin, rrmax = extrema(rr64)
@@ -66,14 +67,14 @@ function LangevinData(scheme::UInt8, f0, gamma::V, noise::V, dq::V, dU::V, Ekin:
         uniform_cr = false
         g0 = zero(T); c0 = zero(T); rr0 = zero(T)
     end
-    return LangevinData{T,V,typeof(tags),typeof(f0)}(scheme, f0, gamma, noise, dq, dU, Ekin, tags, seed,
+    return LangevinData{T,V,typeof(tags),typeof(f0),typeof(v1_buf)}(scheme, f0, gamma, noise, dq, dU, Ekin, tags, seed,
                                                      c64, rr64, cT, rrT, wconsts, track_thermo,
-                                                     uniform_cr, g0, c0, rr0)
+                                                     uniform_cr, g0, c0, rr0, v1_buf)
 end
 LangevinData(scheme::UInt8, f0, gamma::V, noise::V, dq::V, dU::V, Ekin::V, tags, seed::UInt64,
              c64::CuVector{Float64}, rr64::CuVector{Float64}, cT::V, rrT::V,
              wconsts::WaterBaoabConsts) where {T,V<:CuArray{T,1}} =
-    LangevinData(scheme, f0, gamma, noise, dq, dU, Ekin, tags, seed, c64, rr64, cT, rrT, wconsts, true)
+    LangevinData(scheme, f0, gamma, noise, dq, dU, Ekin, tags, seed, c64, rr64, cT, rrT, wconsts, true, nothing)
 
 @inline _noise_id(tags::Nothing,i)=i
 @inline _noise_id(tags,i)=@inbounds tags[i]
@@ -219,6 +220,95 @@ end
 function enqueue_oa!(run,th::LangevinData)
     s=run.neighbors.state; N=length(run.r[1])
     @cuda threads=256 blocks=cld(N,256) NL._device_if_valid!(s,_oa_kernel!,_oa_args(run,th)...)
+    return nothing
+end
+
+# Unfused constrained BAOAB/BAOA drift: B1 -> RATTLE(r_n) -> O -> RATTLE(r_n) -> A1+A2.
+# Keeps r fixed at r_n until both B1 and O velocities have been projected onto the cotangent
+# space of active holonomic constraints (`RigidWaterFeature`, `ConstraintClustersFeature`).
+_constrained_baoa(run,th)=false
+_constrained_baoa(run,th::LangevinData)=
+    th.scheme!=LANGEVIN_GJF && th.v1_buf!==nothing && any(constrains_velocities,run.features)
+
+function _baoa_b1_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{T}},
+                          mass::T,kick::T,fx) where {D,T}
+    i=(blockIdx().x-1)*blockDim().x+threadIdx().x
+    i>length(v[1]) && return nothing
+    @inbounds begin
+        h=kick_coef(fx,(kick/T(2))/mass,kick,mass,i)
+        _put!(v,i,map((a,b)->muladd(h,b,a),_get(v,i),_get(f,i)))
+    end
+    return nothing
+end
+
+function _baoa_o_kernel!(v::NTuple{D,<:CuDeviceVector{T}},v1_buf::NTuple{D,<:CuDeviceVector{T}},
+                         f::NTuple{D,<:CuDeviceVector{T}},gamma,noise,cr,dU,tags,state,
+                         seed::UInt64,dt::T,mass::T,fx,::Val{TRACK}) where {D,T,TRACK}
+    i=(blockIdx().x-1)*blockDim().x+threadIdx().x
+    i>length(v[1]) && return nothing
+    @inbounds begin
+        v1=_get(v,i)
+        _put!(v1_buf,i,v1)
+        if TRACK
+            dU[i]+=_dot(v1,_get(f,i))
+        end
+        g=_baoab_gamma(gamma,i)
+        c,rr=_baoab_cr(cr,g,dt,mass,fx,i)
+        s=noise[i]
+        step=UInt64(state[NL.DN_STEP]); id=_noise_id(tags,i)
+        xi=philox_normals(T,Val(D),seed,step,id,UInt32(0))
+        beta=noise_add(fx,map(z->s*z,xi),T,Val(D),seed,step,id,i,true)
+        _put!(v,i,map((a,b)->muladd(c,a,rr*b),v1,beta))
+    end
+    return nothing
+end
+
+function _baoa_a12_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVector{T}},
+                           v1_buf::NTuple{D,<:CuDeviceVector{T}},gamma,noise,dq,tags,state,
+                           seed::UInt64,dt::T,inv_dt::T,box,fx,::Val{TRACK}) where {D,T,TRACK}
+    i=(blockIdx().x-1)*blockDim().x+threadIdx().x
+    i>length(r[1]) && return nothing
+    @inbounds begin
+        v1=_get(v1_buf,i)
+        v2=_get(v,i)
+        vbar=map((a,b)->T(0.5)*(a+b),v1,v2)
+        if TRACK
+            g=_baoab_gamma(gamma,i)
+            s=noise[i]
+            step=UInt64(state[NL.DN_STEP]); id=_noise_id(tags,i)
+            xi=philox_normals(T,Val(D),seed,step,id,UInt32(0))
+            beta=noise_add(fx,map(z->s*z,xi),T,Val(D),seed,step,id,i,false)
+            dq[i]+=muladd(-g,_dot(vbar,vbar),_dot(vbar,beta)*inv_dt)
+        end
+        r0=_get(r,i)
+        x2=map((a,b)->muladd(dt,b,a),r0,vbar)
+        displace!(fx,i,map((a,b)->a-b,x2,r0))
+        _put!(r,i,map((a,L)->_wrap(a,L),x2,Definitions.box_lengths(box,Val(D))))
+    end
+    return nothing
+end
+
+function enqueue_constrained_baoa_drift!(run,th::LangevinData;launch::Bool=true)
+    s=run.neighbors.state; N=length(run.r[1])
+    kick=th.scheme==LANGEVIN_BAOA ? 2*run.dt : run.dt
+    track=th.track_thermo
+    a1=(run.v,run.f,run.mass,kick,run.fx)
+    k1=@cuda launch=false NL._device_if_valid!(s,_baoa_b1_kernel!,a1...)
+    launch && k1(s,_baoa_b1_kernel!,a1...;threads=256,blocks=cld(N,256))
+    for feat in run.features
+        constrains_velocities(feat) && constrain_velocities!(run,feat;launch)
+    end
+    a2=(run.v,th.v1_buf,run.f,_langevin_gamma(th),th.noise,_langevin_cr(run,th),
+        track ? th.dU : nothing,th.tags,s,th.seed,run.dt,run.mass,run.fx,Val(track))
+    k2=@cuda launch=false NL._device_if_valid!(s,_baoa_o_kernel!,a2...)
+    launch && k2(s,_baoa_o_kernel!,a2...;threads=256,blocks=cld(N,256))
+    for feat in run.features
+        constrains_velocities(feat) && constrain_velocities!(run,feat;launch)
+    end
+    a3=(run.r,run.v,th.v1_buf,_langevin_gamma(th),th.noise,
+        track ? th.dq : nothing,th.tags,s,th.seed,run.dt,inv(run.dt),run.neighbors.geom,run.fx,Val(track))
+    k3=@cuda launch=false NL._device_if_valid!(s,_baoa_a12_kernel!,a3...)
+    launch && k3(s,_baoa_a12_kernel!,a3...;threads=256,blocks=cld(N,256))
     return nothing
 end
 

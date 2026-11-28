@@ -30,30 +30,165 @@ mutable struct StateEngine
     mc_step::Any       # lightweight MC-energy step graph (kind 5: skips observables/virials), or nothing
     batches::Dict{Any,Any} # lazy K-step batched CUDA graph cache (cleared on recapture/dispose)
     build_pending::Bool    # pending cluster request_build! must not be skipped by :fast/:prune
+    respa_singles::Any     # lazy Dict for mts_mesh_interval > 1 single-step graphs, or nothing
 end
 
-"""Choice of the fast step graph's mesh priority: after `MESH_TUNE_WARM`
-fast launches, `MESH_TUNE_ROUNDS` pairs of `MESH_TUNE_BLOCK`-launch blocks alternate the
-high-priority variant (`alt`) and the regular one, each launch timed by device events; the
-variant with the lower median duration becomes `e.fast`. The physics is the same either way."""
+"""Choice of mesh priority (`high=false` vs `high=true`):
+- In `step_many!` (production path), tunes directly on the actual K-step batched CUDA graph
+  by alternating `high=true` and `high=false` on matched-workload batches (after 1 warm batch),
+  timed with `CuEvent`s, picking the lower median in ~5–7 batches (<15 ms on typical systems).
+- In single-step `step!`, alternates `e.fast` and `t.alt` after `MESH_TUNE_WARM` launches.
+The physics is identical either way."""
 mutable struct MeshTune
-    alt::Any                    # high-priority fast graph (until decided)
-    n::Int                      # fast launches seen
-    samples::Vector{Any}        # (start event, stop event, high)
+    alt::Any                    # high-priority single-step fast graph (lazy; until decided)
+    n::Int                      # single-step fast launches seen
+    samples::Vector{Any}        # (start event, stop event, high) for single-step tuning
     decided::Bool
     high::Bool                  # the choice once decided
+    bn::Int                     # batch launches seen during batch tuning
+    bsig::Any                   # matched batch workload signature (K, nbuilds, nprunes)
+    bsamples::Vector{Any}       # (start event, stop event, high) for batch tuning
+    bcache::Dict{Any,Any}       # (key, high) => CuGraphExec during batch tuning
+    brepeat::Bool               # true when batch key repeats every launch
 end
-MeshTune(alt)=MeshTune(alt,0,Any[],false,false)
+MeshTune(alt=nothing)=MeshTune(alt,0,Any[],false,false,0,nothing,Any[],Dict{Any,Any}(),false)
 const MESH_TUNE_WARM=40
 const MESH_TUNE_BLOCK=8
 const MESH_TUNE_ROUNDS=4
 
 _fast_high(e)=e.tune===nothing ? engine_config().mesh_priority : e.tune.decided && e.tune.high
 
+function _clear_batch_tune!(t::MeshTune)
+    t.bn=0; t.bsig=nothing; empty!(t.bsamples); empty!(t.bcache); t.brepeat=false
+    return nothing
+end
+
+function _apply_mesh_tune_winner!(e,t::MeshTune)
+    if t.high
+        r_ev=_respa_default_role(e.run,:event); r_vi=_respa_default_role(e.run,:virial); r_f=_respa_default_role(e.run,:fast)
+        e.fast=t.alt!==nothing ? t.alt : capture_fast_graph(e.run;high=true,respa_role=r_f)
+        e.prune===nothing || (e.prune=capture_known_graph(e.run,:prune;high=true,respa_role=r_f))
+        e.build===nothing || (e.build=capture_known_graph(e.run,:build;high=true,respa_role=r_f))
+        e.event===nothing || (e.event=capture_event_graph(e.run;high=true,respa_role=r_ev))
+        e.virial===nothing || (e.virial=virial_trace_ok(e.run) ? capture_virial_graph(e.run;high=true,respa_role=r_vi) : capture_crescale_virial_graph(e.run;high=true,warm=false))
+        e.mc_step===nothing || (e.mc_step=capture_mc_step_graph(e.run;high=true,warm=false))
+        e.respa_singles===nothing || empty!(e.respa_singles)
+        if _has_barostat(e.run)
+            bar=_baro_ctx(e.run).barostat
+            bar isa DeviceMonteCarloBarostat && (bar.mc_fast_graph[]=nothing)
+        end
+    end
+    t.alt=nothing; empty!(t.samples); _clear_batch_tune!(t); t.decided=true
+    return nothing
+end
+
+@inline function _respa_default_role(run,kind::Symbol)
+    (run.cluster===nothing || !_respa_active(run.cluster)) && return :none
+    kind===:event && return :last
+    kind===:virial && return run.cluster.mts_interval==2 ? :first : :mid
+    return :first
+end
+
+function _batch_tune_sig(kinds::AbstractVector{Symbol})
+    nb=0; np=0
+    @inbounds for k in kinds
+        if k===:build || k===:mc_build || k===:virial_build || k===:event_build
+            nb+=1
+        elseif k===:prune || k===:mc_prune || k===:virial_prune || k===:event_prune
+            np+=1
+        end
+    end
+    return (length(kinds),nb,np)
+end
+
+@inline function _batch_key_repeating(key)
+    key isa Tuple || return false
+    tag=key[1]
+    (tag===:list_cycle || tag===:plain_batch) && return true
+    if (tag===:npt_mc_cycle || tag===:npt_cr_cycle) && length(key)>=5
+        return key[2]%key[5]==0
+    end
+    return false
+end
+
+@inline function _batch_tune_eligible(key)
+    key isa Tuple || return false
+    tag=key[1]
+    return tag===:list_cycle || tag===:npt_mc_cycle || tag===:npt_cr_cycle ||
+           tag===:npt_mc_plain || tag===:npt_cr_plain || tag===:plain_batch
+end
+
+function _tuned_batch_launch!(t::MeshTune,e,key,kinds::AbstractVector{Symbol};warm::Bool=true)
+    if t.bn==0
+        g=get!(t.bcache,(key,false)) do
+            capture_batch_steps(e.run,kinds;high=false,warm)
+        end
+        CUDA.launch(g)
+        t.bn+=1
+        return nothing
+    end
+    if !_batch_tune_eligible(key)
+        g=get!(t.bcache,(key,false)) do
+            capture_batch_steps(e.run,kinds;high=false,warm)
+        end
+        CUDA.launch(g)
+        t.bn+=1
+        return nothing
+    end
+    sig=_batch_tune_sig(kinds)
+    if t.bsig===nothing
+        t.bsig=sig
+        t.brepeat=_batch_key_repeating(key)
+    end
+    if sig!=t.bsig
+        g=get!(t.bcache,(key,false)) do
+            capture_batch_steps(e.run,kinds;high=false,warm)
+        end
+        CUDA.launch(g)
+        t.bn+=1
+        return nothing
+    end
+    # Ensure both `(key, false)` and `(key, true)` execute at least once untimed on the matched
+    # workload before recording timed samples (eliminates first-launch graph cold bias).
+    if !haskey(t.bcache,(key,false))
+        g=capture_batch_steps(e.run,kinds;high=false,warm)
+        t.bcache[(key,false)]=g
+        CUDA.launch(g)
+        t.bn+=1
+        return nothing
+    elseif !haskey(t.bcache,(key,true))
+        g=capture_batch_steps(e.run,kinds;high=true,warm)
+        t.bcache[(key,true)]=g
+        CUDA.launch(g)
+        t.bn+=1
+        return nothing
+    end
+    sidx=length(t.bsamples)+1
+    h=iseven(sidx)
+    g=t.bcache[(key,h)]
+    a=CUDA.CuEvent(); b=CUDA.CuEvent()
+    CUDA.record(a); CUDA.launch(g); CUDA.record(b)
+    push!(t.bsamples,(a,b,h))
+    t.bn+=1
+    target_pairs=2
+    length(t.bsamples)<2*target_pairs && return nothing
+    CUDA.device_synchronize()
+    med_hi(hi)=(xs=sort!([CUDA.elapsed(s[1],s[2]) for s in t.bsamples if s[3]==hi]); xs[cld(length(xs),2)])
+    t.high=med_hi(true)<0.996*med_hi(false)
+    maxc=engine_config().max_cached_batches
+    empty!(e.batches)
+    for ((bk,bh),bg) in t.bcache
+        bh==t.high && length(e.batches)<maxc && (e.batches[bk]=bg)
+    end
+    _apply_mesh_tune_winner!(e,t)
+    return nothing
+end
+
 function _tuned_launch!(t::MeshTune,e)
     t.n+=1
     k=t.n-MESH_TUNE_WARM
     k<=0 && (CUDA.launch(e.fast); return nothing)
+    t.alt===nothing && (t.alt=capture_fast_graph(e.run;high=true))
     high=isodd(cld(k,MESH_TUNE_BLOCK))
     a=CUDA.CuEvent(); b=CUDA.CuEvent()
     CUDA.record(a); CUDA.launch(high ? t.alt : e.fast); CUDA.record(b)
@@ -62,19 +197,7 @@ function _tuned_launch!(t::MeshTune,e)
     CUDA.device_synchronize()
     med(h)=(x=sort([CUDA.elapsed(s[1],s[2]) for s in t.samples if s[3]==h]); x[cld(length(x),2)])
     t.high=med(true)<med(false)
-    if t.high
-        e.fast=t.alt
-        e.prune===nothing || (e.prune=capture_known_graph(e.run,:prune;high=true))
-        e.build===nothing || (e.build=capture_known_graph(e.run,:build;high=true))
-        e.event===nothing || (e.event=capture_event_graph(e.run;high=true))
-        e.virial===nothing || (e.virial=virial_trace_ok(e.run) ? capture_virial_graph(e.run;high=true) : capture_crescale_virial_graph(e.run;high=true,warm=false))
-        e.mc_step===nothing || (e.mc_step=capture_mc_step_graph(e.run;high=true,warm=false))
-        if _has_barostat(e.run)
-            bar=_baro_ctx(e.run).barostat
-            bar isa DeviceMonteCarloBarostat && (bar.mc_fast_graph[]=nothing)
-        end
-    end
-    t.alt=nothing; empty!(t.samples); t.decided=true
+    _apply_mesh_tune_winner!(e,t)
     return nothing
 end
 
@@ -161,6 +284,8 @@ the minimizer keep slot-indexed data), NVE features, and a fingerprint that neve
 matches a stepping spec, so the first `step!` captures a stepping engine."""
 function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluation::Bool=false) where {T}
     st.nonbonded_backend===:cluster && return _capture_cluster_engine(st,dt,spec;evaluation)
+    !evaluation && engine_config().mts_mesh_interval>1 && st.electrostatics!==nothing &&
+        throw(ArgumentError("mts_mesh_interval > 1 requires the :cluster nonbonded backend (set_nonbonded_backend!(st, :cluster))"))
     N=length(st.rx); box=_box(st); D=length(box); density=N/prod(Float64.(box))
     model,model_data,list_cutoff=pair_model(st)
     s=engine_settings(N,density;cutoff=list_cutoff,dims=D)
@@ -267,8 +392,9 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
     sync_ordering_state!(run,st)
     fp=evaluation ? _evaluation_fingerprint(st,dt) : _fingerprint(st,dt,spec)
     due=sortg===nothing ? 0 : status.step+run.ordering.interval
-    return StateEngine(run,plain,sampled,fp,evaluation ? nothing : spec,s,0,status.step,false,Int8[],0,box,false,false,false,event,nothing,nothing,
-        sortg,due,nothing,nothing,nothing,nothing,Dict{Any,Any}(),false)
+    flags=Int8[]; sizehint!(flags,BOUNDARY_LAUNCHES)
+    return StateEngine(run,plain,sampled,fp,evaluation ? nothing : spec,s,0,status.step,false,flags,0,box,false,false,false,event,nothing,nothing,
+        sortg,due,nothing,nothing,nothing,nothing,Dict{Any,Any}(),false,nothing)
 end
 
 """Cluster-pair runs: the cluster backend supplies pair (and mesh) forces; the ELL
@@ -290,8 +416,15 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
         DeviceCRescale(st,pc.control,pc.interval,dt)
     end
     meshed=st.electrostatics!==nothing || st.dispersion!==nothing
+    mts=(!evaluation && meshed) ? engine_config().mts_mesh_interval : 1
+    if mts>1
+        spec isa Union{SC.NVESpec,SC.BAOABSpec,SC.GSMSpec,SC.CSVRSpec,SC.NHCSpec} ||
+            throw(ArgumentError("mts_mesh_interval > 1 supports NVE, BAOAB, GSM, CSVR, and NHC integrators; got $(nameof(typeof(spec)))"))
+        pc!==nothing && (pc.interval%mts==0 ||
+            throw(ArgumentError("Barostat interval $(pc.interval) must be a multiple of mts_mesh_interval $(mts)")))
+    end
     backend=ClusterBackend(eng,st.electrostatics,st.charge,st.typeid,meshed ? st.virial_global : nothing;
-        barostat=baro,dsolver=st.dispersion,dw=st.dispersion===nothing ? nothing : SC.dispersion_weights(st))
+        barostat=baro,dsolver=st.dispersion,dw=st.dispersion===nothing ? nothing : SC.dispersion_weights(st),mts_interval=mts)
     thermostat=_thermostat(st,spec,dt)
     features=make_features(st,spec)
     host=any(host_forces,features)
@@ -349,23 +482,25 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
         combine()
     end
     CUDA.synchronize()
+    r_ev=_respa_default_role(run,:event); r_vi=_respa_default_role(run,:virial); r_f=_respa_default_role(run,:fast)
     plain,sampled=evaluation ? (nothing,nothing) : capture_graphs(run)
-    event=(!evaluation && !host && baro isa DeviceCRescale) ? capture_event_graph(run) : nothing
+    event=(!evaluation && !host && baro isa DeviceCRescale) ? capture_event_graph(run;respa_role=r_ev) : nothing
     virial=(!evaluation && !host && baro isa DeviceCRescale && st.external_potential===nothing) ?
-        (virial_trace_ok(run) ? capture_virial_graph(run) :
-         (_crescale_fast_virial_ok(run,st) ? capture_crescale_virial_graph(run) : nothing)) : nothing
-    mc_step=(!evaluation && !host && baro isa DeviceMonteCarloBarostat && _mc_fast_graph_eligible(run,st)) ?
+        (virial_trace_ok(run) ? capture_virial_graph(run;respa_role=r_vi) :
+         (_crescale_fast_virial_ok(run,st) && !_respa_active(backend) ? capture_crescale_virial_graph(run) : nothing)) : nothing
+    mc_step=(!evaluation && !host && baro isa DeviceMonteCarloBarostat && _mc_fast_graph_eligible(run,st) && !_respa_active(backend)) ?
         capture_mc_step_graph(run) : nothing
     status=NL.device_neighbor_status(run.neighbors)
     fp=evaluation ? _evaluation_fingerprint(st,dt) : _fingerprint(st,dt,spec)
-    fast=(evaluation || host || !host_scheduled(run)) ? nothing : capture_fast_graph(run)
-    tune=(fast===nothing || engine_config().mesh_priority || run.cluster.solver===nothing) ? nothing :
-        MeshTune(capture_fast_graph(run;high=true))
-    pruneg=fast!==nothing ? capture_known_graph(run,:prune) : nothing
-    buildg=fast!==nothing ? capture_known_graph(run,:build) : nothing
+    fast=(evaluation || host || !host_scheduled(run)) ? nothing : capture_fast_graph(run;respa_role=r_f)
+    tune=(fast===nothing || engine_config().mesh_priority || !_has_mesh(run.cluster)) ? nothing : MeshTune(nothing)
+    pruneg=fast!==nothing ? capture_known_graph(run,:prune;respa_role=r_f) : nothing
+    buildg=fast!==nothing ? capture_known_graph(run,:build;respa_role=r_f) : nothing
     s=(;build_lanes=1,force_lanes=1,skin=Float64(eng.skin),fused=false,cell_sub=1)
-    return StateEngine(run,plain,sampled,fp,evaluation ? nothing : spec,s,0,status.step,false,Int8[],0,box,false,false,false,event,virial,fast,
-        nothing,0,tune,pruneg,buildg,mc_step,Dict{Any,Any}(),false)
+    flags=Int8[]; sizehint!(flags,BOUNDARY_LAUNCHES)
+    rs=_respa_active(backend) ? Dict{Any,Any}() : nothing
+    return StateEngine(run,plain,sampled,fp,evaluation ? nothing : spec,s,0,status.step,false,flags,0,box,false,false,false,event,virial,fast,
+        nothing,0,tune,pruneg,buildg,mc_step,Dict{Any,Any}(),false,rs)
 end
 
 """Drop an engine whose device state latched an error (or that cannot follow a new
@@ -403,18 +538,20 @@ SC._engine_neighbor_rows(e::StateEngine)=(e.run.neighbors.list.neighbors_flat,e.
 """Recapture every step graph of `e` (regular, sampled and the pressure-event graph)."""
 function _recapture!(e;warm::Bool=true)
     hi=_fast_high(e)
+    r_ev=_respa_default_role(e.run,:event); r_vi=_respa_default_role(e.run,:virial); r_f=_respa_default_role(e.run,:fast)
     e.plain,e.sampled=capture_graphs(e.run;warm,high=hi)
-    e.event===nothing || (e.event=capture_event_graph(e.run;high=hi))
-    e.virial===nothing || (e.virial=virial_trace_ok(e.run) ? capture_virial_graph(e.run;high=hi) : capture_crescale_virial_graph(e.run;high=hi,warm))
-    e.fast===nothing || (e.fast=capture_fast_graph(e.run;high=hi))
+    e.event===nothing || (e.event=capture_event_graph(e.run;high=hi,respa_role=r_ev))
+    e.virial===nothing || (e.virial=virial_trace_ok(e.run) ? capture_virial_graph(e.run;high=hi,respa_role=r_vi) : capture_crescale_virial_graph(e.run;high=hi,warm))
+    e.fast===nothing || (e.fast=capture_fast_graph(e.run;high=hi,respa_role=r_f))
     if e.tune!==nothing && !e.tune.decided   # restart the choice on the new graphs
-        e.tune.alt=capture_fast_graph(e.run;high=true); e.tune.n=0; empty!(e.tune.samples)
+        e.tune.alt=nothing; e.tune.n=0; empty!(e.tune.samples); _clear_batch_tune!(e.tune)
     end
     e.sort===nothing || (e.sort=capture_sort_graph(e.run))
-    e.prune===nothing || (e.prune=capture_known_graph(e.run,:prune;high=hi))
-    e.build===nothing || (e.build=capture_known_graph(e.run,:build;high=hi))
+    e.prune===nothing || (e.prune=capture_known_graph(e.run,:prune;high=hi,respa_role=r_f))
+    e.build===nothing || (e.build=capture_known_graph(e.run,:build;high=hi,respa_role=r_f))
     e.mc_step===nothing || (e.mc_step=capture_mc_step_graph(e.run;high=hi,warm))
     empty!(e.batches)
+    e.respa_singles===nothing || empty!(e.respa_singles)
     if _has_barostat(e.run)
         bar=_baro_ctx(e.run).barostat
         if bar isa DeviceMonteCarloBarostat
@@ -530,9 +667,14 @@ function _dispose!(e::StateEngine)
             _safe_free!(s14.ce); _safe_free!(s14.static_ok)
             run.cluster.static14=nothing
         end
+        if run.cluster.f_slow!==nothing
+            foreach(_safe_free!,run.cluster.f_slow)
+            run.cluster.f_slow=nothing
+        end
     end
     empty!(e.batches)
-    e.tune===nothing || (e.tune.alt=nothing; empty!(e.tune.samples))
+    e.respa_singles===nothing || empty!(e.respa_singles)
+    e.tune===nothing || (e.tune.alt=nothing; empty!(e.tune.samples); _clear_batch_tune!(e.tune))
     e.plain=nothing; e.sampled=nothing; e.event=nothing; e.virial=nothing; e.fast=nothing; e.sort=nothing; e.tune=nothing
     e.prune=nothing; e.build=nothing; e.mc_step=nothing
     CUDA.device_synchronize()

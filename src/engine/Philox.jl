@@ -32,6 +32,34 @@ end
 @inline _open01(::Type{Float64},hi::UInt32,lo::UInt32)=
     (Float64((UInt64(hi)<<20)|(UInt64(lo)>>12))+0.5)*2.0^-52
 
+# Fast single-cycle PTX MUFU intrinsics for Float32 Box-Muller on GPU (exact IEEE on Float64
+# and on CPU host calls). `_open01(Float32, w)` spans [2^-24, 1 - 2^-24] (>= 5.96e-8), so
+# `ftz` never flushes a valid input and `2π * u2 ∈ (0, 2π)` stays inside primary SFU range.
+@inline _bm_lg2_f32(x::Float32)=log2(x)
+@inline _bm_sin_f32(x::Float32)=sin(x)
+@inline _bm_cos_f32(x::Float32)=cos(x)
+
+CUDA.CUDACore.@device_override @inline _bm_lg2_f32(x::Float32)=
+    ccall("llvm.nvvm.lg2.approx.ftz.f",llvmcall,Cfloat,(Cfloat,),x)
+CUDA.CUDACore.@device_override @inline _bm_sin_f32(x::Float32)=
+    ccall("llvm.nvvm.sin.approx.ftz.f",llvmcall,Cfloat,(Cfloat,),x)
+CUDA.CUDACore.@device_override @inline _bm_cos_f32(x::Float32)=
+    ccall("llvm.nvvm.cos.approx.ftz.f",llvmcall,Cfloat,(Cfloat,),x)
+
+const _BM_NEG2_LN2_F32 = Float32(-2.0 * log(2.0))
+const _BM_TWO_PI_F32   = Float32(2.0 * pi)
+
+@inline function _box_muller(u1::Float32,u2::Float32)
+    r=Base.sqrt_llvm(max(0.0f0,_BM_NEG2_LN2_F32*_bm_lg2_f32(u1)))
+    t=_BM_TWO_PI_F32*u2
+    return r*_bm_cos_f32(t),r*_bm_sin_f32(t)
+end
+
+@inline function _box_muller1(u1::Float32,u2::Float32)
+    r=Base.sqrt_llvm(max(0.0f0,_BM_NEG2_LN2_F32*_bm_lg2_f32(u1)))
+    return r*_bm_cos_f32(_BM_TWO_PI_F32*u2)
+end
+
 @inline function _box_muller(u1::T,u2::T) where {T}
     r=Base.sqrt_llvm(-T(2)*log(u1)); s,c=sincospi(T(2)*u2)
     return r*c,r*s

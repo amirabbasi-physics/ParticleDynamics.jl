@@ -185,7 +185,13 @@ def plot_yeh_hummer_scaling(data_dir: Path, out_path: Path) -> None:
             elinewidth=1.2,
             zorder=5,
         )
-        # Yeh & Hummer (2004) literature D_0 star at 1/L = 0
+        # Literature D_0 reference star at 1/L = 0
+        # Yeh & Hummer (2004) studied TIP3P (D_0 = 6.05); Tazi et al. (2012) is the SPC/E 1/L reference (~2.80 at 298 K)
+        lit_d0_label = (
+            f"SPC/E Tazi (2012, 298 K): $D_0={d0_lit:.2f}$"
+            if mid == "spce"
+            else f"TIP3P YH (2004): $D_0={d0_lit:.2f}$"
+        )
         ax_lin.scatter(
             [0.0],
             [d0_lit],
@@ -195,7 +201,7 @@ def plot_yeh_hummer_scaling(data_dir: Path, out_path: Path) -> None:
             edgecolor="#1E293B",
             linewidth=0.5,
             zorder=6,
-            label=f"{yh['model_name']} YH (2004): $D_0={d0_lit:.2f}$",
+            label=lit_d0_label,
         )
 
         # Label N_mol for SPC/E points cleanly without crossing the Exp. water line
@@ -375,7 +381,7 @@ def plot_yeh_hummer_scaling(data_dir: Path, out_path: Path) -> None:
     ax_col.legend(loc="lower right", fontsize=7.6, handlelength=1.8)
 
     # ------------------------------------------------------------------
-    # Panel (c): Extracted Shear Viscosity eta vs Yeh & Hummer (2004)
+    # Panel (c): Extracted Shear Viscosity eta vs Literature Benchmarks
     # ------------------------------------------------------------------
     style_axes(ax_eta)
     ax_eta.xaxis.grid(False)
@@ -416,9 +422,26 @@ def plot_yeh_hummer_scaling(data_dir: Path, out_path: Path) -> None:
         edgecolor="#475569",
         linewidth=0.9,
         hatch="///",
-        label="Yeh & Hummer (2004)",
+        label="González & Abascal (2010, GK)",
         zorder=3,
     )
+    # Also mark Yeh & Hummer (2004) TIP3P 1/L viscosity (0.31 ± 0.01 mPa·s)
+    if "tip3p" in yh_map:
+        tip3p_idx = categories.index(yh_map["tip3p"]["model_name"])
+        ax_eta.errorbar(
+            [tip3p_idx + width / 2],
+            [0.31],
+            yerr=[0.01],
+            fmt="*",
+            color=AMBER,
+            markeredgecolor="#1E293B",
+            markeredgewidth=0.6,
+            markersize=9.0,
+            capsize=2.8,
+            elinewidth=1.1,
+            zorder=5,
+            label="Yeh & Hummer (2004, TIP3P): 0.31±0.01",
+        )
     ax_eta.axhline(
         EXP_WATER_ETA,
         color=TEAL,
@@ -458,7 +481,7 @@ def plot_yeh_hummer_scaling(data_dir: Path, out_path: Path) -> None:
     ax_eta.legend(loc="upper right", fontsize=7.5)
 
     fig.suptitle(
-        "Hydrodynamic Finite-Size Scaling of Rigid Water Self-Diffusion (ParticleDynamics v1.0.0 GPU vs Yeh & Hummer 2004)",
+        "Hydrodynamic Finite-Size Scaling of Rigid Water Self-Diffusion (ParticleDynamics GPU vs. Literature)",
         fontsize=12.0,
         fontweight="bold",
         color=NAVY,
@@ -586,7 +609,7 @@ def plot_msd_unwrap_diagnostics(data_dir: Path, out_path: Path) -> None:
         linestyle="-.",
         linewidth=1.8,
         zorder=3,
-        label=r"Naive wrapped coordinates (periodic jumps!)",
+        label=r"Naive wrapped coordinates (periodic jumps)",
     )
 
     max_diff = float(gsd_pick["max_online_offline_nm2"])

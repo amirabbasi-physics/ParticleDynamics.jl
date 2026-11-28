@@ -21,50 +21,55 @@ end
 end
 @inline _cb_rsqrt(x::Float64)=CUDA.rsqrt(x)
 
+function _init_static_14_ok_kernel!(static_ok,counts,n_coul_exp::Int32,n_lj_exp::Int32,
+                                    ::Val{CHECK_COUL},::Val{CHECK_LJ}) where {CHECK_COUL,CHECK_LJ}
+    @inbounds begin
+        ok=(counts[CP.CL_ERR]==Int32(0)) &
+           (!CHECK_COUL || (counts[CP.CL_NP]==n_coul_exp)) &
+           (!CHECK_LJ || (counts[CP.CL_NLJ]==n_lj_exp))
+        static_ok[1]=ok ? Int32(1) : Int32(0)
+    end
+    return nothing
+end
+
+# Multi-block grid-stride static 1-4 validator (eliminates single-block serialization on large
+# biomolecules): only writes monotonic `static_ok[1] = Int32(0)` on mismatch (zero read-write
+# races, no device atomics).
 function _validate_static_14_kernel!(static_ok,counts,pc,ljin,
                                      n_coul_exp::Int32,n_lj_exp::Int32,
                                      ::Val{CHECK_COUL},::Val{CHECK_LJ}) where {CHECK_COUL,CHECK_LJ}
-    tid=threadIdx().x
-    bdim=blockDim().x
-    pc_c=CUDA.Const(pc); ljin_c=CUDA.Const(ljin)
     @inbounds begin
-        ok=counts[CP.CL_ERR]==Int32(0)
+        hdr_ok=(counts[CP.CL_ERR]==Int32(0)) &
+               (!CHECK_COUL || (counts[CP.CL_NP]==n_coul_exp)) &
+               (!CHECK_LJ || (counts[CP.CL_NLJ]==n_lj_exp))
+        hdr_ok || return nothing
+    end
+    tid0=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    stride=gridDim().x*blockDim().x
+    pc_c=CUDA.Const(pc); ljin_c=CUDA.Const(ljin)
+    ok=true
+    @inbounds begin
         if CHECK_COUL
-            ok&=(counts[CP.CL_NP]==n_coul_exp)
-        end
-        if CHECK_LJ
-            ok&=(counts[CP.CL_NLJ]==n_lj_exp)
-        end
-        if ok && CHECK_COUL
-            k=tid
+            k=tid0
             while k<=n_coul_exp
                 if !(pc_c[k]>zero(eltype(pc)))
                     ok=false; break
                 end
-                k+=bdim
+                k+=stride
             end
         end
         if ok && CHECK_LJ
-            k=tid
+            k=tid0
             while k<=n_lj_exp
                 if ljin_c[k]==UInt8(0)
                     ok=false; break
                 end
-                k+=bdim
+                k+=stride
             end
         end
-        sh=CuStaticSharedArray(Int32,32)
-        lane=(tid-Int32(1)) & Int32(31)
-        wid=(tid-Int32(1))>>Int32(5)
-        w_ok=CUDA.vote_all_sync(0xffffffff,ok)
-        lane==Int32(0) && (sh[wid+Int32(1)]=w_ok ? Int32(1) : Int32(0))
-        sync_threads()
-        if wid==Int32(0)
-            nwarps=(bdim+Int32(31))>>Int32(5)
-            v=lane<nwarps ? (sh[lane+Int32(1)]!=Int32(0)) : true
-            all_ok=CUDA.vote_all_sync(0xffffffff,v)
-            lane==Int32(0) && (static_ok[1]=all_ok ? Int32(1) : Int32(0))
-        end
+    end
+    if !CUDA.vote_all_sync(0xffffffff,ok)
+        ((threadIdx().x-Int32(1)) & Int32(31))==Int32(0) && (@inbounds static_ok[1]=Int32(0))
     end
     return nothing
 end
@@ -73,9 +78,16 @@ function _validate_static_14!(b::ClusterBackend)
     s14=b.static14
     s14===nothing && return nothing
     L=b.eng.list
-    @cuda threads=256 blocks=1 _validate_static_14_kernel!(
-        s14.static_ok,L.counts,L.pc,L.ljin,s14.n_coul_exp,s14.n_lj_exp,
+    @cuda threads=1 blocks=1 _init_static_14_ok_kernel!(
+        s14.static_ok,L.counts,s14.n_coul_exp,s14.n_lj_exp,
         Val(s14.check_coul),Val(s14.check_lj))
+    nmax=max(s14.check_coul ? Int(s14.n_coul_exp) : 0, s14.check_lj ? Int(s14.n_lj_exp) : 0)
+    if nmax>0
+        bl=min(cld(nmax,256),1024)
+        @cuda threads=256 blocks=bl _validate_static_14_kernel!(
+            s14.static_ok,L.counts,L.pc,L.ljin,s14.n_coul_exp,s14.n_lj_exp,
+            Val(s14.check_coul),Val(s14.check_lj))
+    end
     return nothing
 end
 
@@ -110,102 +122,117 @@ end
 function _fused_static_14_kernel!(fx,fy,fz,Epot,V,ij,c0,ce,static_ok,dyn,
                                   rx,ry,rz,box::Union{NTuple{3,T},AbstractVector{T}},counts,
                                   disp::DPL,ljsw::CP.LJClusterSwitch{T,VDWMOD},
-                                  ::Val{LJK},::Val{E},::Val{DISP},::Val{CHECK_COUL},::Val{CHECK_LJ},vtr) where {T,DPL,VDWMOD,LJK,E,DISP,CHECK_COUL,CHECK_LJ}
+                                  ::Val{LJK},::Val{EM},::Val{DISP},::Val{CHECK_COUL},::Val{CHECK_LJ},vtr) where {T,DPL,VDWMOD,LJK,EM,DISP,CHECK_COUL,CHECK_LJ}
+    E_FULL=(EM===true) || (EM===:full)
+    E_SC=(EM===:scalar)
+    E=E_FULL || E_SC
     @inbounds counts[CP.CL_ERR]!=Int32(0) && return nothing
     Lx,Ly,Lz=Definitions.box_lengths(box,Val(3))
     hx=T(0.5)*Lx; hy=T(0.5)*Ly; hz=T(0.5)*Lz
     rx_c=CUDA.Const(rx); ry_c=CUDA.Const(ry); rz_c=CUDA.Const(rz)
     tid0=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    lane=(threadIdx().x-Int32(1)) & Int32(31)
     if @inbounds static_ok[1]==Int32(1)
         M=length(ij)%Int32
-        tid0>M && return nothing
-        ij_c=CUDA.Const(ij); c0_c=CUDA.Const(c0); ce_c=CUDA.Const(ce)
-        @inbounds begin
-            pij=ij_c[tid0]
-            i=pij[1].value; j=pij[2].value
-            v4=c0_c[tid0]
-            qq=v4[1].value; c6_6=v4[2].value; c12_12=v4[3].value; lrc2=v4[4].value
-            dx=Definitions.periodic_delta(rx_c[i],rx_c[j],hx,Lx)
-            dy=Definitions.periodic_delta(ry_c[i],ry_c[j],hy,Ly)
-            dz=Definitions.periodic_delta(rz_c[i],rz_c[j],hz,Lz)
-            r2=fma(dx,dx,fma(dy,dy,dz*dz))
-            rinv=_cb_rsqrt(r2)
-            rinv2=rinv*rinv
-            f=qq*rinv2*rinv
-            u=E ? (qq*rinv) : zero(T)
-            if DISP
-                e4=ce_c[tid0]
-                c6_s=e4[1].value; c12_s=e4[2].value; c6m_s=e4[3].value; esh_s=e4[4].value
-                if c6_s!=zero(T) || c12_s!=zero(T) || c6m_s!=zero(T) || esh_s!=zero(T)
-                    ir6=rinv2*rinv2*rinv2
-                    if r2<lrc2
-                        flj=fma(c12_12,ir6,-T(6)*c6m_s)*ir6*rinv2
-                        E && (u+=(c12_s*ir6*ir6-esh_s)-c6m_s*ir6)
-                        if LJK!=CP.LJ_SEPARABLE && LJK!=CP.LJ_UNIFORM
-                            dc6_s=c6_s-c6m_s
-                            if dc6_s!=zero(T)
-                                t=clamp((r2*rinv-disp.rsw)*disp.inv_dw,zero(T),one(T))
-                                t2=t*t
-                                sw=one(T)+(t2*t)*muladd(t,muladd(T(-6),t,T(15)),T(-10))
-                                om=one(T)-t
-                                dsw=T(-30)*t2*om*om*disp.inv_dw
-                                u0_dc=-dc6_s*ir6
-                                f0_dc=-T(6)*dc6_s*ir6*rinv2
-                                flj+=sw*f0_dc-(dsw*rinv)*u0_dc
-                                E && (u+=sw*u0_dc)
+        if !E_SC && tid0>M
+            return nothing
+        end
+        u_acc=0.0
+        if tid0<=M
+            ij_c=CUDA.Const(ij); c0_c=CUDA.Const(c0); ce_c=CUDA.Const(ce)
+            @inbounds begin
+                pij=ij_c[tid0]
+                i=pij[1].value; j=pij[2].value
+                v4=c0_c[tid0]
+                qq=v4[1].value; c6_6=v4[2].value; c12_12=v4[3].value; lrc2=v4[4].value
+                dx=Definitions.periodic_delta(rx_c[i],rx_c[j],hx,Lx)
+                dy=Definitions.periodic_delta(ry_c[i],ry_c[j],hy,Ly)
+                dz=Definitions.periodic_delta(rz_c[i],rz_c[j],hz,Lz)
+                r2=fma(dx,dx,fma(dy,dy,dz*dz))
+                rinv=_cb_rsqrt(r2)
+                rinv2=rinv*rinv
+                f=qq*rinv2*rinv
+                u=E ? (qq*rinv) : zero(T)
+                if DISP
+                    e4=ce_c[tid0]
+                    c6_s=e4[1].value; c12_s=e4[2].value; c6m_s=e4[3].value; esh_s=e4[4].value
+                    if c6_s!=zero(T) || c12_s!=zero(T) || c6m_s!=zero(T) || esh_s!=zero(T)
+                        ir6=rinv2*rinv2*rinv2
+                        if r2<lrc2
+                            flj=fma(c12_12,ir6,-T(6)*c6m_s)*ir6*rinv2
+                            E && (u+=(c12_s*ir6*ir6-esh_s)-c6m_s*ir6)
+                            if LJK!=CP.LJ_SEPARABLE && LJK!=CP.LJ_UNIFORM
+                                dc6_s=c6_s-c6m_s
+                                if dc6_s!=zero(T)
+                                    t=clamp((r2*rinv-disp.rsw)*disp.inv_dw,zero(T),one(T))
+                                    t2=t*t
+                                    sw=one(T)+(t2*t)*muladd(t,muladd(T(-6),t,T(15)),T(-10))
+                                    om=one(T)-t
+                                    dsw=T(-30)*t2*om*om*disp.inv_dw
+                                    u0_dc=-dc6_s*ir6
+                                    f0_dc=-T(6)*dc6_s*ir6*rinv2
+                                    flj+=sw*f0_dc-(dsw*rinv)*u0_dc
+                                    E && (u+=sw*u0_dc)
+                                end
                             end
+                            f+=flj
+                        else
+                            f+=-T(6)*c6m_s*ir6*rinv2
+                            E && (u+=-c6m_s*ir6)
                         end
-                        f+=flj
-                    else
-                        f+=-T(6)*c6m_s*ir6*rinv2
-                        E && (u+=-c6m_s*ir6)
                     end
-                end
-            elseif r2<lrc2
-                ir6=rinv2*rinv2*rinv2
-                if VDWMOD==1
-                    r=r2*rinv
-                    xs=max(r-ljsw.rsw,zero(T))
-                    xs2=xs*xs; xs3=xs2*xs; xs4=xs2*xs2
-                    f0=fma(c12_12,ir6,-c6_6)*ir6*rinv2
-                    df=c12_12*muladd(ljsw.B12,xs3,ljsw.A12*xs2)-c6_6*muladd(ljsw.B6,xs3,ljsw.A6*xs2)
-                    f+=f0-df*rinv
-                    if E
+                elseif r2<lrc2
+                    ir6=rinv2*rinv2*rinv2
+                    if VDWMOD==1
+                        r=r2*rinv
+                        xs=max(r-ljsw.rsw,zero(T))
+                        xs2=xs*xs; xs3=xs2*xs; xs4=xs2*xs2
+                        f0=fma(c12_12,ir6,-c6_6)*ir6*rinv2
+                        df=c12_12*muladd(ljsw.B12,xs3,ljsw.A12*xs2)-c6_6*muladd(ljsw.B6,xs3,ljsw.A6*xs2)
+                        f+=f0-df*rinv
+                        if E
+                            e4=ce_c[tid0]
+                            c6_s=e4[1].value; c12_s=e4[2].value
+                            u0=c12_s*(ir6*ir6-ljsw.C12)-c6_s*(ir6-ljsw.C6)
+                            du=c12_12*muladd(ljsw.B12/T(4),xs4,(ljsw.A12/T(3))*xs3)-
+                               c6_6*muladd(ljsw.B6/T(4),xs4,(ljsw.A6/T(3))*xs3)
+                            u+=u0+du
+                        end
+                    elseif VDWMOD==2
+                        t=clamp((r2*rinv-ljsw.rsw)*ljsw.inv_d,zero(T),one(T))
+                        t2=t*t
+                        sw=one(T)+(t2*t)*muladd(t,muladd(T(-6),t,T(15)),T(-10))
+                        om=one(T)-t
+                        dsw=T(-30)*t2*om*om*ljsw.inv_d
                         e4=ce_c[tid0]
                         c6_s=e4[1].value; c12_s=e4[2].value
-                        u0=c12_s*(ir6*ir6-ljsw.C12)-c6_s*(ir6-ljsw.C6)
-                        du=c12_12*muladd(ljsw.B12/T(4),xs4,(ljsw.A12/T(3))*xs3)-
-                           c6_6*muladd(ljsw.B6/T(4),xs4,(ljsw.A6/T(3))*xs3)
-                        u+=u0+du
-                    end
-                elseif VDWMOD==2
-                    t=clamp((r2*rinv-ljsw.rsw)*ljsw.inv_d,zero(T),one(T))
-                    t2=t*t
-                    sw=one(T)+(t2*t)*muladd(t,muladd(T(-6),t,T(15)),T(-10))
-                    om=one(T)-t
-                    dsw=T(-30)*t2*om*om*ljsw.inv_d
-                    e4=ce_c[tid0]
-                    c6_s=e4[1].value; c12_s=e4[2].value
-                    f0=fma(c12_12,ir6,-c6_6)*ir6*rinv2
-                    u0=fma(c12_s,ir6,-c6_s)*ir6
-                    f+=sw*f0-(dsw*rinv)*u0
-                    E && (u+=sw*u0)
-                else
-                    f=fma(fma(c12_12,ir6,-c6_6),ir6*rinv2,f)
-                    if E
-                        e4=ce_c[tid0]
-                        c6_s=e4[1].value; c12_s=e4[2].value; esh_s=e4[4].value
-                        u+=fma(c12_s,ir6,-c6_s)*ir6-esh_s
+                        f0=fma(c12_12,ir6,-c6_6)*ir6*rinv2
+                        u0=fma(c12_s,ir6,-c6_s)*ir6
+                        f+=sw*f0-(dsw*rinv)*u0
+                        E && (u+=sw*u0)
+                    else
+                        f=fma(fma(c12_12,ir6,-c6_6),ir6*rinv2,f)
+                        if E
+                            e4=ce_c[tid0]
+                            c6_s=e4[1].value; c12_s=e4[2].value; esh_s=e4[4].value
+                            u+=fma(c12_s,ir6,-c6_s)*ir6-esh_s
+                        end
                     end
                 end
+                _emit_14_pair!(fx,fy,fz,Epot,V,vtr,i,j,dx,dy,dz,r2,f,u,Val(E_FULL))
+                E_SC && (u_acc=Float64(u))
             end
-            _emit_14_pair!(fx,fy,fz,Epot,V,vtr,i,j,dx,dy,dz,r2,f,u,Val(E))
+        end
+        if E_SC
+            e64=CP._warp_sum_f64(u_acc)
+            lane==Int32(0) && e64!=0.0 && (@inbounds Definitions.@red Epot[1]+=e64)
         end
         return nothing
     end
     # Rare out-of-list fallback: exact dynamic traversal over L.pi/pj/pc and L.lji/ljj/ljs/ljin
     pi_a,pj_a,pc_a,q_a,C_coul,li_a,lj_a,ls_a,lin_a,typ_a,s6t_a,ljp_a,ntypes=dyn
     stride=gridDim().x*blockDim().x
+    u_acc=0.0
     if CHECK_COUL
         n_sp=@inbounds counts[CP.CL_NP]
         k=tid0
@@ -220,7 +247,8 @@ function _fused_static_14_kernel!(fx,fy,fz,Epot,V,ij,c0,ce,static_ok,dyn,
                 s=pc_a[k]*C_coul*q_a[i]*q_a[j]
                 f=s*rinv*rinv*rinv
                 u=E ? (s*rinv) : zero(T)
-                _emit_14_pair!(fx,fy,fz,Epot,V,vtr,i,j,dx,dy,dz,r2,f,u,Val(E))
+                _emit_14_pair!(fx,fy,fz,Epot,V,vtr,i,j,dx,dy,dz,r2,f,u,Val(E_FULL))
+                E_SC && (u_acc+=Float64(u))
             end
             k+=stride
         end
@@ -275,7 +303,8 @@ function _fused_static_14_kernel!(fx,fy,fz,Epot,V,ij,c0,ce,static_ok,dyn,
                         f=T(6)*d*c6m*ir6*rinv2
                         E && (u=d*c6m*ir6)
                     end
-                    _emit_14_pair!(fx,fy,fz,Epot,V,vtr,i,j,dx,dy,dz,r2,f,u,Val(E))
+                    _emit_14_pair!(fx,fy,fz,Epot,V,vtr,i,j,dx,dy,dz,r2,f,u,Val(E_FULL))
+                    E_SC && (u_acc+=Float64(u))
                 elseif inl && r2<lrc2
                     rinv2=one(T)/r2
                     ir6=rinv2*rinv2*rinv2
@@ -308,11 +337,16 @@ function _fused_static_14_kernel!(fx,fy,fz,Epot,V,ij,c0,ce,static_ok,dyn,
                         f=sc*((T(12)*c12*ir6-T(6)*c6)*ir6*rinv2)
                         E && (u=sc*((c12*ir6-c6)*ir6-esh))
                     end
-                    _emit_14_pair!(fx,fy,fz,Epot,V,vtr,i,j,dx,dy,dz,r2,f,u,Val(E))
+                    _emit_14_pair!(fx,fy,fz,Epot,V,vtr,i,j,dx,dy,dz,r2,f,u,Val(E_FULL))
+                    E_SC && (u_acc+=Float64(u))
                 end
             end
             k+=stride
         end
+    end
+    if E_SC
+        e64=CP._warp_sum_f64(u_acc)
+        lane==Int32(0) && e64!=0.0 && (@inbounds Definitions.@red Epot[1]+=e64)
     end
     return nothing
 end
@@ -358,6 +392,54 @@ function _enqueue_exceptions!(eng::CP.ClusterPairEngine{T},rx,ry,rz,q,typ,fx,fy,
         th,bl=CP._launch1(length(c.coul_shift[1]))
         @cuda threads=th blocks=bl CP._coulomb_shift_kernel!(Epot,c.coul_shift...,rx,ry,rz,q,eng.coul.C,
                                                              eng.coul.rc2,eng.coul.eshift,L.geom,L.counts)
+    end
+    return nothing
+end
+
+function _enqueue_exceptions!(eng::CP.ClusterPairEngine{T},rx,ry,rz,q,typ,fx,fy,fz,Epot,V,
+                              ::Val{EM};trace::Bool=false,in_rlist::Bool=false,static14=nothing) where {T,EM}
+    EM===:none && return _enqueue_exceptions!(eng,rx,ry,rz,q,typ,fx,fy,fz,Epot,V,false;trace,in_rlist,static14)
+    EM===:full && return _enqueue_exceptions!(eng,rx,ry,rz,q,typ,fx,fy,fz,Epot,V,true;trace,in_rlist,static14)
+    EM===:scalar || throw(ArgumentError("Exception energy mode must be :none, :scalar or :full (got :$EM)."))
+    L=eng.list
+    charged=eng.coulomb && q!==nothing
+    need_coul,need_lj=_has_active_exceptions(eng,q,in_rlist)
+    c=eng.corrections
+    if static14!==nothing && (need_coul || need_lj)
+        s14=static14::Static14Table{T}
+        M=length(s14.ij)
+        th,bl=CP._launch1(max(M,256))
+        typ_arr=c!==nothing ? c.typ : L.ones
+        q_arg=charged ? q : L.qs
+        ljk_restore=eng.ljk==CP.LJ_LB_SHARED ? CP.LJ_TABLE_GLOBAL : eng.ljk
+        dyn=(L.pi,L.pj,L.pc,q_arg,eng.coul.C,L.lji,L.ljj,L.ljs,L.ljin,typ_arr,eng.s6t,eng.ljp,eng.ntypes)
+        @cuda threads=th blocks=bl _fused_static_14_kernel!(
+            fx,fy,fz,eng.E_scalar,V,s14.ij,s14.c0,s14.ce,s14.static_ok,dyn,
+            rx,ry,rz,L.geom,L.counts,eng.disp,eng.ljsw,
+            Val(ljk_restore),Val(:scalar),Val(eng.dispersion),
+            Val(s14.check_coul),Val(s14.check_lj),trace ? eng.vtrace : nothing)
+    else
+        if need_coul
+            th,bl=CP._launch1(min(L.npmax,max(Int(eng.n_coul_nz),256)))
+            @cuda threads=th blocks=bl CP._scaled_pairs_scalar_kernel!(fx,fy,fz,eng.E_scalar,L.pi,L.pj,L.pc,rx,ry,rz,q,
+                                                                       eng.coul.C,L.geom,L.counts,
+                                                                       trace ? eng.vtrace : nothing)
+        end
+        if need_lj
+            th,bl=CP._launch1(min(L.npmax,max(Int(eng.n_lj_nz),256)))
+            typ_arr=c!==nothing ? c.typ : L.ones
+            ljk_restore=eng.ljk==CP.LJ_LB_SHARED ? CP.LJ_TABLE_GLOBAL : eng.ljk
+            @cuda threads=th blocks=bl CP._lj_restore_scalar_kernel!(fx,fy,fz,eng.E_scalar,
+                                                                     L.lji,L.ljj,L.ljs,L.ljin,rx,ry,rz,
+                                                                     typ_arr,eng.s6t,eng.ljp,eng.ntypes,L.geom,L.counts,
+                                                                     eng.disp,eng.ljsw,Val(ljk_restore),
+                                                                     Val(eng.dispersion),trace ? eng.vtrace : nothing)
+        end
+    end
+    if c!==nothing && charged && c.coul_shift!==nothing && eng.coul.eshift!=zero(T)
+        th,bl=CP._launch1(length(c.coul_shift[1]))
+        @cuda threads=th blocks=bl CP._coulomb_shift_scalar_kernel!(eng.E_scalar,c.coul_shift...,rx,ry,rz,q,eng.coul.C,
+                                                                    eng.coul.rc2,eng.coul.eshift,L.geom,L.counts)
     end
     return nothing
 end
@@ -427,15 +509,17 @@ function _sync_mesh_perm!(b::ClusterBackend)
     return nothing
 end
 
-function _cluster_error_kernel!(state,counts)
+function _cluster_error_kernel!(state,counts,sec::Int64=Int64(0))
     @inbounds begin
         state[NL.DN_ERROR]!=Int64(0) && return nothing
         err=counts[CP.CL_ERR]
-        if err==CP.CL_ERR_CAPACITY
+        if err==CP.CL_ERR_CAPACITY || err==CP.CL_ERR_SLOW_CAPACITY
             state[NL.DN_ERROR]=NL.DN_CAPACITY_ERROR
             state[NL.DN_VALID]=0
-            state[NL.DN_REQUIRED]=Int64(counts[CP.CL_REQ])
-        elseif err!=Int32(0)
+            req=err==CP.CL_ERR_SLOW_CAPACITY ? max(counts[CP.CL_REQ],counts[CP.CL_NSLOW]) : counts[CP.CL_REQ]
+            state[NL.DN_REQUIRED]=Int64(req)
+            sec>Int64(0) && (state[NL.DN_SECTION]=sec)
+        elseif err!=Int32(0) && err!=CP.CL_ERR_FIXED64_OVERFLOW
             state[NL.DN_ERROR]=NL.DN_COORDINATE_ERROR
             state[NL.DN_VALID]=0
         end

@@ -1,8 +1,8 @@
 module DeviceEngine2DGPUChecks
 isdefined(Main, :GoldenFixtures) || Base.include(Main, joinpath(@__DIR__, "golden_fixtures.jl"))
 using Main.GoldenFixtures
-# 2D NVE through the public `step!` (serial row
-# builder, generic cooperative pair kernel, unfused steps). Checked against the
+# 2D NVE through the public `step!` (cooperative row
+# builder, generic cooperative pair kernel, fused steps). Checked against the
 # staged golden records (`engine_golden.jl` for mixed σ) and the
 # independent reference.
 using Test, CUDA, ParticleDynamics, TOML, SHA, LinearAlgebra
@@ -74,7 +74,7 @@ end
             B
         end
         e=A.engine
-        @test e isa DE.StateEngine && e.settings.build_lanes==1 && e.settings.fused==false
+        @test e isa DE.StateEngine && e.settings.build_lanes==8 && e.settings.fused==true
         tol=T===Float32 ? 1e-4 : 1e-11
         for n in (:rx,:ry,:vx,:vy,:fx,:fy,:Epot)
             @test relerr(ordered(A,getfield(A,n)),field(ref,n))<=tol
@@ -86,8 +86,11 @@ end
         obs=SC.collect_step_observables(A,spec) # boundary check passes
         @test A.step==50
     end
+    r2d=DE.Run((CUDA.zeros(Float32,4),CUDA.zeros(Float32,4)),(CUDA.zeros(Float32,4),CUDA.zeros(Float32,4)),
+        (12f0,12f0);cutoff=2.5,skin=0.3,cap=8,dt=0.001,build_lanes=8,rebuild_policy=:displacement,fused=true)
+    @test r2d.build_lanes==8 && r2d.fusion!==nothing
     @test_throws ArgumentError DE.Run((CUDA.zeros(Float32,4),CUDA.zeros(Float32,4)),(CUDA.zeros(Float32,4),CUDA.zeros(Float32,4)),
-        (12f0,12f0);cutoff=2.5,skin=0.3,cap=8,dt=0.001,build_lanes=8)
+        (12f0,12f0);cutoff=2.5,skin=0.3,cap=8,dt=0.001,build_lanes=3)
 end
 
 @testset "2D engine invariants without external goldens (LJ/WCA/soft/mixed-σ, conservation)" begin
@@ -100,7 +103,7 @@ end
         @test DE.engine_supported(st,spec)
         for _ in 1:25; SC.step!(st,spec,st.dt;compute_energy=true); end
         e=st.engine
-        @test e isa DE.StateEngine && e.settings.build_lanes==1 && e.settings.fused==false
+        @test e isa DE.StateEngine && e.settings.build_lanes>1 && e.settings.fused==true
         @test st.step==25 && all(isfinite,Array(st.rx)) && all(isfinite,Array(st.ry))
         ids=CuArray(Int32.(1:N))
         kind=pot===:lj ? 1 : pot===:wca ? 2 : 3
@@ -137,7 +140,10 @@ end
     end
     @test maximum(abs.(E.-E[1]))<=5e-4*(sum(K)/length(K))
     @test maximum(abs.([sum(Array(st.vx)),sum(Array(st.vy))].-P0))<=1e-9*144
+    r2d_sub=DE.Run((CUDA.zeros(Float32,4),CUDA.zeros(Float32,4)),(CUDA.zeros(Float32,4),CUDA.zeros(Float32,4)),
+        (16f0,16f0);cutoff=2.5,skin=0.3,cap=8,dt=0.001,build_lanes=8,rebuild_policy=:displacement,fused=true,cell_sub=2)
+    @test r2d_sub.build_lanes==8 && r2d_sub.fusion!==nothing && ParticleDynamics.NeighborLists._cell_sub(r2d_sub.neighbors.list)==2
     @test_throws ArgumentError DE.Run((CUDA.zeros(Float32,4),CUDA.zeros(Float32,4)),(CUDA.zeros(Float32,4),CUDA.zeros(Float32,4)),
-        (12f0,12f0);cutoff=2.5,skin=0.3,cap=8,dt=0.001,build_lanes=8)
+        (12f0,12f0);cutoff=2.5,skin=0.3,cap=8,dt=0.001,build_lanes=3)
 end
 end

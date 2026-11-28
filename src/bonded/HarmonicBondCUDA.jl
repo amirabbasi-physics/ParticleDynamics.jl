@@ -16,27 +16,40 @@
     Lx, Ly = @inbounds Definitions.box_lengths(box, Val(2))
     halfLx = T(0.5) * Lx
     halfLy = T(0.5) * Ly
+    kr0 = k * r0
+    rx_c = CUDA.Const(rx); ry_c = CUDA.Const(ry)
+    idx_c = CUDA.Const(index); flat_c = CUDA.Const(flat); cnt_c = CUDA.Const(counts)
     @inbounds begin
-        xi = rx[i]; yi = ry[i]
+        xi = rx_c[i]; yi = ry_c[i]
         accx = zero(T); accy = zero(T)
         eacc = zero(T)
         vxx = zero(T); vyy = zero(T); vxy = zero(T)
         row = _brow(i, tag)
-        base = index[row]
-        nb = counts[row]
+        base = idx_c[row]
+        nb = cnt_c[row]
         for t in 0:Int(nb - 1)
-            j = _bslot(flat[base + t + 1], slot_of)
-            dx = Definitions.periodic_delta(xi, rx[j], halfLx, Lx)
-            dy = Definitions.periodic_delta(yi, ry[j], halfLy, Ly)
+            j = _bslot(flat_c[base + t + 1], slot_of)
+            dx = Definitions.periodic_delta(xi, rx_c[j], halfLx, Lx)
+            dy = Definitions.periodic_delta(yi, ry_c[j], halfLy, Ly)
             r2 = muladd(dx, dx, dy * dy)
             if r2 > zero(T)
-                r = sqrt(r2)
-                if DO_E
+                if T === Float64
+                    r = sqrt(r2)
                     diff = r - r0
                     f_over_r = -k * diff / r
-                    eacc += T(0.5) * (T(0.5) * k * diff * diff)
+                    if DO_E
+                        eacc += T(0.25) * k * diff * diff
+                    end
                 else
-                    f_over_r = -k + k * (r0 / r)
+                    inv_r = _gpu_rsqrt(r2)
+                    if DO_E
+                        r = r2 * inv_r
+                        diff = r - r0
+                        f_over_r = -k * diff * inv_r
+                        eacc += T(0.25) * k * diff * diff
+                    else
+                        f_over_r = muladd(kr0, inv_r, -k)
+                    end
                 end
                 fxij = f_over_r * dx
                 fyij = f_over_r * dy
@@ -69,29 +82,42 @@ end
     halfLx = T(0.5) * Lx
     halfLy = T(0.5) * Ly
     halfLz = T(0.5) * Lz
+    kr0 = k * r0
+    rx_c = CUDA.Const(rx); ry_c = CUDA.Const(ry); rz_c = CUDA.Const(rz)
+    idx_c = CUDA.Const(index); flat_c = CUDA.Const(flat); cnt_c = CUDA.Const(counts)
     @inbounds begin
-        xi = rx[i]; yi = ry[i]; zi = rz[i]
+        xi = rx_c[i]; yi = ry_c[i]; zi = rz_c[i]
         accx = zero(T); accy = zero(T); accz = zero(T)
         eacc = zero(T)
         vxx = zero(T); vyy = zero(T); vzz = zero(T)
         vxy = zero(T); vxz = zero(T); vyz = zero(T)
         row = _brow(i, tag)
-        base = index[row]
-        nb = counts[row]
+        base = idx_c[row]
+        nb = cnt_c[row]
         for t in 0:Int(nb - 1)
-            j = _bslot(flat[base + t + 1], slot_of)
-            dx = Definitions.periodic_delta(xi, rx[j], halfLx, Lx)
-            dy = Definitions.periodic_delta(yi, ry[j], halfLy, Ly)
-            dz = Definitions.periodic_delta(zi, rz[j], halfLz, Lz)
+            j = _bslot(flat_c[base + t + 1], slot_of)
+            dx = Definitions.periodic_delta(xi, rx_c[j], halfLx, Lx)
+            dy = Definitions.periodic_delta(yi, ry_c[j], halfLy, Ly)
+            dz = Definitions.periodic_delta(zi, rz_c[j], halfLz, Lz)
             r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
             if r2 > zero(T)
-                r = sqrt(r2)
-                if DO_E
+                if T === Float64
+                    r = sqrt(r2)
                     diff = r - r0
                     f_over_r = -k * diff / r
-                    eacc += T(0.5) * (T(0.5) * k * diff * diff)
+                    if DO_E
+                        eacc += T(0.25) * k * diff * diff
+                    end
                 else
-                    f_over_r = -k + k * (r0 / r)
+                    inv_r = _gpu_rsqrt(r2)
+                    if DO_E
+                        r = r2 * inv_r
+                        diff = r - r0
+                        f_over_r = -k * diff * inv_r
+                        eacc += T(0.25) * k * diff * diff
+                    else
+                        f_over_r = muladd(kr0, inv_r, -k)
+                    end
                 end
                 fxij = f_over_r * dx
                 fyij = f_over_r * dy
