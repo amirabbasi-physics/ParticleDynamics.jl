@@ -1,0 +1,57 @@
+name: CI (Nightly GPU Sanitizers)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * *'
+
+jobs:
+  gpu-sanitizers:
+    runs-on: [self-hosted, linux, x64, gpu]
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Julia
+        uses: julia-actions/setup-julia@v2
+        with:
+          version: '1.12'
+
+      - name: Cache Julia artifacts
+        uses: julia-actions/cache@v2
+
+      - name: Instantiate package env
+        run: julia --project -e 'using Pkg; Pkg.instantiate()'
+
+      - name: Assert CUDA and compute-sanitizer availability
+        run: |
+          julia --project -e 'using CUDA; @assert CUDA.functional() "CUDA.functional() must be true"; CUDA.versioninfo()'
+          SANITIZER="$(command -v compute-sanitizer || true)"
+          if [ -z "$SANITIZER" ] && [ -x /usr/local/cuda/bin/compute-sanitizer ]; then
+            SANITIZER=/usr/local/cuda/bin/compute-sanitizer
+          fi
+          [ -n "$SANITIZER" ] || { echo "compute-sanitizer not found"; exit 1; }
+          echo "SANITIZER=$SANITIZER" >> "$GITHUB_ENV"
+
+      - name: compute-sanitizer memcheck (8 end-to-end graph subsystems)
+        run: |
+          timeout -k 10 600 "$SANITIZER" --tool memcheck --error-exitcode=99 \
+            julia --project --startup-file=no scripts/sanitizer_smoke.jl
+
+      - name: compute-sanitizer initcheck (8 end-to-end graph subsystems)
+        run: |
+          timeout -k 10 600 "$SANITIZER" --tool initcheck --error-exitcode=99 \
+            julia --project --startup-file=no scripts/sanitizer_smoke.jl
+
+      - name: compute-sanitizer synccheck (7 direct kernel subsystems)
+        run: |
+          timeout -k 10 600 "$SANITIZER" --tool synccheck --error-exitcode=99 \
+            julia --project --startup-file=no scripts/sanitizer_direct_kernels.jl
+
+      - name: compute-sanitizer racecheck (7 direct kernel subsystems, errors)
+        run: |
+          timeout -k 10 600 "$SANITIZER" --tool racecheck --racecheck-report analysis \
+            --print-level error --error-exitcode=99 \
+            julia --project --startup-file=no scripts/sanitizer_direct_kernels.jl

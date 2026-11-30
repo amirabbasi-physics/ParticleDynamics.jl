@@ -218,7 +218,9 @@ function _w2_snapshot(st)
     end
     return (arrs=arrs, step=st.step, box3=st.box3, launched=e.launched, dstep0=e.device_step0,
             fp=e.fingerprint, gbox=e.graph_box, nb_state=nb_state, nb_geom=nb_geom,
-            cl_list=cl_list, cl_eng=cl_eng, necap=(hasproperty(eng, :list) ? eng.list.necap : 0),
+            cl_list=cl_list, cl_eng=cl_eng,
+            necap=(hasproperty(eng, :list) ? eng.list.necap : 0),
+            slow_cap=(hasproperty(eng, :list) ? eng.list.slow_cap : 0),
             mesh_G=mesh_G, mesh_Vc=mesh_Vc,
             dmesh_G=dmesh_G, dmesh_Vc=dmesh_Vc, vglob=vglob, bar_buf=bar_buf,
             mc_snap=mc_snap, cr_snap=cr_snap,
@@ -243,8 +245,8 @@ function _w2_restore!(st, snap)
     recap = false
     if hasproperty(eng, :list)
         L = eng.list
-        if snap.necap > 0 && L.necap != snap.necap
-            CP._alloc_entries!(L, snap.necap)
+        if snap.necap > 0 && (L.necap != snap.necap || L.slow_cap != snap.slow_cap)
+            CP._alloc_entries!(L, snap.necap; slow_cap=snap.slow_cap)
             recap = true
         end
         for (f, v) in snap.cl_list; copyto!(getfield(L, f), v); end

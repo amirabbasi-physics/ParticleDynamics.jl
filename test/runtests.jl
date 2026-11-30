@@ -22,6 +22,9 @@ include("test_w1_runtime_cpu.jl")
 include("test_w2_autotune_dualrc_cpu.jl")
 include("test_w3_respa_cpu.jl")
 include("test_friction_rate_cpu.jl")
+include("test_public_exports_cpu.jl")
+include("test_static_hygiene_cpu.jl")
+include("test_coverage_gaps_cpu.jl")
 
 include("utils.jl")
 using .TestUtils
@@ -158,6 +161,9 @@ using .TestUtils
         include("test_p1e2_general_constr_gpu.jl")
         include("test_generalization_units_gpu.jl")
         include("test_constrained_baoab_gpu.jl")
+        include("test_public_exports_gpu.jl")
+        include("test_adversarial_edge_cases_gpu.jl")
+        include("test_coverage_gaps_gpu.jl")
         include("test_regressions.jl")
     end
 end
