@@ -2,6 +2,29 @@
 
 All notable user-visible changes to this project will be documented in this file.
 
+## 1.0.1 — 2026-11-30
+
+### GPU kernel, memory, capacity & engine bug fixes
+
+- **Closure-free GPU PBC wrapping (`Definitions.jl`):** Lifted `_wrap_pbc2_kernel!` and `_wrap_pbc3_kernel!` out of closures inside `wrap_pbc2!` and `wrap_pbc3!` to eliminate `Core.Box` captures that prevented GPU compilation, and added zero-`N` early returns and `DimensionMismatch` length guards.
+- **Zero-initialized `ClusterPairList` buffers (`ListTypes.jl`):** Initialized displacement reference arrays (`rx0`–`pz0`) and ordering buffers (`slot_of`, `order`) to eliminate 3,328 `compute-sanitizer --tool initcheck` uninitialized VRAM reads before first build.
+- **Split slow-tile capacity preservation & graph recapture (`ListTypes.jl`, `Engine.jl`):** Preserved `ClusterPairList.slow_cap` across outer-list reallocations in `_alloc_entries!` and added `slow_cap` to `engine_capacity_sig` so cached CUDA graphs recapture whenever `slow_tiles` grows during fallback or recovery.
+- **Live `MeshTune` convergence on rotating-phase NPT super-batches (`EngineBuild.jl`):** Honored `MeshTune.brepeat` in `_tuned_batch_launch!` so batch tuning converges within ~150 steps on NPT super-batches with `K % nstlist != 0` instead of stalling across multiple LCM cycles.
+- **Zero-`N` CUDA launch safety:** Guarded all unguarded `min(256, N)` / `cld(N, threads)` GPU launch sites (`SimulationCore`, `BondedGroupedKernels`, `CollisionAPI`, `EnergyAccumulation`, `Minimization`, `Virial`) against empty arrays.
+
+### Runtime, API & static-analysis fixes
+
+- **Cluster anchor hints for uniform bonds (`ClusterCoupling.jl`):** Fixed `_cluster_anchor_hints` reading `st.bonding.r0` instead of `st.bonding.params.r0` / `R0` (`FieldError` on `HarmonicBond` / `FENEBond`).
+- **Ideal-gas small-box construction (`SimulationBuild.jl`):** Passed zero neighbor cutoff to `AllPairsNeighbors` when `nonbonded === :none`, `pair_potential === nothing`, and `neighbor_cutoff === nothing`.
+- **Loose-tolerance `ESP` window shape (`ElectrostaticsSpecs.jl`):** Enforced `P <= Electrostatics.max_prolate_order(c)` in `esp_window_shape` (matching `c2_esp_window_shape`) so `ESP` with `tolerance > 3.5e-3` and `tune_electrostatics` succeed cleanly.
+- **Input validation & fallbacks:** Enforced positive finite `dt` across all `validate_integrator_inputs!` methods (`SimulationCore.jl`), added the missing `effective_settle_mode(::Type{T})` fallback (`WaterConstants.jl`), rejected `Bool` masks in `ParticleGroups.Indices` with `ArgumentError`, and threw `ArgumentError` (instead of `TypeError`) on invalid `evaluate_bonded!` mode symbols (`BondedTermsCore.jl`).
+- **Aqua & JET hygiene:** Eliminated all 10 method ambiguities (`FloatFloat.jl`, `BondedTermsCore.jl`), removed host `Core.Box` captures and type instabilities (`RigidWaterCoupling.jl`, `Minimization.jl`, `PairTableF32.jl`, `GSDFrameWrite.jl`, `Forces.jl`, `Barostats.jl`), and added `Printf` / `Random` stdlib `[compat]` entries in `Project.toml`.
+
+### Testing, coverage & CI hardening
+
+- Added zero-extra-dependency CPU static hygiene & export-coverage gates (`test_static_hygiene_cpu.jl`, `test_public_exports_cpu.jl`), GPU public-export and adversarial edge-case / 10k-step VRAM-stability suites (`test_public_exports_gpu.jl`, `test_adversarial_edge_cases_gpu.jl`), and targeted CPU/GPU coverage-gap suites (`test_coverage_gaps_cpu.jl`, `test_coverage_gaps_gpu.jl`).
+- Added 4-tool NVIDIA `compute-sanitizer` smoke & direct-kernel scripts (`scripts/sanitizer_smoke.jl`, `scripts/sanitizer_direct_kernels.jl`) and a nightly self-hosted GPU sanitizer workflow (`.github/workflows/ci-gpu-nightly-sanitizers.yml`), verified at `0` errors across `memcheck`, `initcheck`, `synccheck`, and `racecheck`.
+
 ## 1.0.0 — 2026-11-28
 
 ### Architecture consolidation, code hygiene & modularity
