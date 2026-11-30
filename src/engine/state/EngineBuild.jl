@@ -148,24 +148,26 @@ function _tuned_batch_launch!(t::MeshTune,e,key,kinds::AbstractVector{Symbol};wa
         t.bn+=1
         return nothing
     end
-    # Ensure both `(key, false)` and `(key, true)` execute at least once untimed on the matched
-    # workload before recording timed samples (eliminates first-launch graph cold bias).
-    if !haskey(t.bcache,(key,false))
-        g=capture_batch_steps(e.run,kinds;high=false,warm)
-        t.bcache[(key,false)]=g
-        CUDA.launch(g)
-        t.bn+=1
-        return nothing
-    elseif !haskey(t.bcache,(key,true))
-        g=capture_batch_steps(e.run,kinds;high=true,warm)
-        t.bcache[(key,true)]=g
-        CUDA.launch(g)
-        t.bn+=1
-        return nothing
+    if t.brepeat
+        # Ensure both `(key, false)` and `(key, true)` execute at least once untimed on the matched
+        # workload before recording timed samples (eliminates first-launch graph cold bias).
+        if !haskey(t.bcache,(key,false))
+            g=capture_batch_steps(e.run,kinds;high=false,warm)
+            t.bcache[(key,false)]=g
+            CUDA.launch(g)
+            t.bn+=1
+            return nothing
+        elseif !haskey(t.bcache,(key,true))
+            g=capture_batch_steps(e.run,kinds;high=true,warm)
+            t.bcache[(key,true)]=g
+            CUDA.launch(g)
+            t.bn+=1
+            return nothing
+        end
     end
     sidx=length(t.bsamples)+1
     h=iseven(sidx)
-    g=t.bcache[(key,h)]
+    g=get!(()->capture_batch_steps(e.run,kinds;high=h,warm),t.bcache,(key,h))
     a=CUDA.CuEvent(); b=CUDA.CuEvent()
     CUDA.record(a); CUDA.launch(g); CUDA.record(b)
     push!(t.bsamples,(a,b,h))

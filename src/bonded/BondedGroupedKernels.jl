@@ -105,6 +105,7 @@ function _evaluate_family!(fam::BondedFamily{P,K,C,T,FC,FP}, status, idx::Int,
     k1(fam.kind, fam.fast_coeffs, tbl.atoms, tbl.ptype, rx, ry, rz, L, Val(D),
        fam.lfx, fam.lfy, fam.lfz, fam.lE, fam.lW, status, idx, ev, nothing; threads, blocks=cld(n, threads))
     N = length(rx)
+    N == 0 && return nothing
     k2 = CUDA.@cuda launch=false _bonded_gather_kernel!(fx, fy, fz, E, V, tbl.offsets, tbl.entries,
         fam.lfx, fam.lfy, fam.lfz, fam.lE, fam.lW, Val(K), Val(D), ev, nothing)
     threads2 = min(256, N)

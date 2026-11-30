@@ -170,11 +170,13 @@ function _constraint_virial_components(st; accumulated::Bool=false)
     if st.rigid_water !== nothing
         v = _constraint_virial_buffer(st; accumulated)
         rw = ntuple(c -> CUDA.mapreduce(Float64, +, view(v, :, c)), 6)
-        comps = ntuple(c -> comps[c] + rw[c], 6)
+        c0 = comps
+        comps = ntuple(c -> c0[c] + rw[c], 6)
     end
     if st.constraint_clusters !== nothing
         cc = _cluster_virial_components(st; accumulated)
-        comps = ntuple(c -> comps[c] + cc[c], 6)
+        c0 = comps
+        comps = ntuple(c -> c0[c] + cc[c], 6)
     end
     return comps
 end

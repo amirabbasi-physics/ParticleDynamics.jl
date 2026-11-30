@@ -157,7 +157,7 @@ function ClusterPairList(N::Integer, box::NTuple{3,<:Real}, ::Type{T}) where {T}
                               CUDA.zeros(Int32, CL_LEN),
                               e(Int32), e(Int32), e(Int32), e(Int32), e(Int32), e(Int32), e(Int32), e(Int32),
                               e(Int32), e(Int32), e(Int32), e(Int32), e(T), e(Int32),
-                              e(Int32), CuVector{Int32}(undef, N), CuVector{Int32}(undef, N),
+                              e(Int32), CUDA.zeros(Int32, N), CuArray(Int32.(1:N)),
                               e(T), e(T), e(T), e(T), e(Int32),
                               e(T), e(T),
                               e(T), e(T), e(T), e(T), e(T), e(T), e(T), e(T), e(T), e(T), e(T), e(T),
@@ -167,8 +167,8 @@ function ClusterPairList(N::Integer, box::NTuple{3,<:Real}, ::Type{T}) where {T}
                               e(Int32), e(Int32), e(T),
                               e(Int32), e(Int32), e(T), e(UInt8),
                               es, es, es, es,
-                              CuVector{T}(undef, N), CuVector{T}(undef, N), CuVector{T}(undef, N),
-                              CuVector{T}(undef, N), CuVector{T}(undef, N), CuVector{T}(undef, N),
+                              CUDA.zeros(T, N), CUDA.zeros(T, N), CUDA.zeros(T, N),
+                              CUDA.zeros(T, N), CUDA.zeros(T, N), CUDA.zeros(T, N),
                               CUDA.zeros(UInt32, 2), CUDA.pin(zeros(UInt32, 2)), false, 0, 0, Int32(0), Int32(0),
                               e(NTuple{4,T}), e(T), e(T), e(T), e(NTuple{4,T}), e(NTuple{4,T}),
                               e(Int32), e(Int32), e(UInt8), e(NTuple{2,UInt64}), 0, e(Int32))
@@ -249,7 +249,7 @@ function setup!(L::ClusterPairList{T}, box::NTuple{3,<:Real}, rlist::Real, npmax
 end
 
 # Outer/working entry storage for capacity `necap`.
-function _alloc_entries!(L::ClusterPairList{T}, necap::Int; slow_cap::Int=0) where {T}
+function _alloc_entries!(L::ClusterPairList{T}, necap::Int; slow_cap::Int=L.slow_cap) where {T}
     L.necap = necap
     L.nexcap = L.npmax > 0 ? min(necap, L.npmax) : 1
     L.cjo = CUDA.zeros(UInt32, necap); L.xido = CUDA.zeros(Int32, necap)

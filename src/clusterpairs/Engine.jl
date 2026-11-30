@@ -179,4 +179,4 @@ end
     (eng.list.nstlist = Int32(nl); eng.list.nstprune = Int32(np); nothing)
 @inline request_rebuild!(eng::ClusterPairEngine) = request_build!(eng.list)
 @inline engine_counts(eng::ClusterPairEngine) = eng.list.counts
-@inline engine_capacity_sig(eng::ClusterPairEngine) = (eng.list.necap, 0, 0, 0)
+@inline engine_capacity_sig(eng::ClusterPairEngine) = (eng.list.necap, eng.list.slow_cap, 0, 0)

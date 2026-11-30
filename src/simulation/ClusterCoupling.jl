@@ -149,6 +149,10 @@ function _cluster_source(st::SimulationState)
             st.last_reorder_step)
 end
 
+_bonding_rest_length(b::Definitions.HarmonicBond) = Float64(b.params.r0)
+_bonding_rest_length(b::Definitions.FENEBond) = Float64(b.params.R0)
+_bonding_rest_length(::Nothing) = Inf
+
 function _cluster_anchor_hints(st::SimulationState, rmax::Float64, has_excl::Bool)
     N = length(st.rx)
     (N <= 0 || rmax <= 0.0) && return nothing
@@ -186,7 +190,7 @@ function _cluster_anchor_hints(st::SimulationState, rmax::Float64, has_excl::Boo
         end
         if st.bonds !== nothing
             idx = Array(st.bonds.index); flat = Array(st.bonds.flat); cnt = Array(st.bonds.counts)
-            short_u = st.bonding !== nothing && Float64(st.bonding.r0) <= rmax_b
+            short_u = _bonding_rest_length(st.bonding) <= rmax_b
             @inbounds for i in eachindex(cnt)
                 for k in 1:cnt[i]
                     j = Int(flat[idx[i] + k])

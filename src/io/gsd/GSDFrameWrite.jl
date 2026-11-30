@@ -43,17 +43,20 @@ function write_gsd_frame!(h, st; diameter=nothing, mass=nothing, charge=nothing,
 
     posM = st.rz === nothing ? _soa_to_posmat(u(st.rx), u(st.ry)) :
                                _soa_to_posmat(u(st.rx), u(st.ry), u(st.rz))
+    velM = nothing
     write_velocities = !(hasproperty(st, :last_integrator) && st.last_integrator == UInt8(2))
     if write_velocities
         velM = st.vz === nothing ? _soa_to_velmat(u(st.vx), u(st.vy)) :
                                    _soa_to_velmat(u(st.vx), u(st.vy), u(st.vz))
     end
 
+    frcM = nothing
     if write_forces
         frcM = st.fz === nothing ? _soa_to_frcmat(u(st.fx), u(st.fy)) :
                                    _soa_to_frcmat(u(st.fx), u(st.fy), u(st.fz))
     end
 
+    virialM = nothing
     if write_virial
         virialM = _soa_to_tensormat(u(st.virial_tensor))
     end

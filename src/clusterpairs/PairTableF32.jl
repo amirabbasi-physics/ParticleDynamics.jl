@@ -29,9 +29,9 @@ end
 # Infer splitting tolerance from the radial split so Float32 force polynomials
 # stay >= 500x finer than the splitting error without unnecessary Horner terms.
 _split_tolerance(sp::ES.GaussianSplit, ::Any, rc::Float64) = ES._host_erfc(sp.alpha * rc)
-_split_tolerance(::ES.ProlateSplit, src::ES.ProlateCorrection, ::Float64) =
+_split_tolerance(::ES.ProlateSplit, src::ES.ProlateCorrection{ES.ProlateFunction}, ::Float64) =
     abs(src.pf(1.0)) / ES.prolate_l2_norm(src.pf)
-_split_tolerance(::ES.C2ProlateSplit, src::ES.ProlateCorrection, ::Float64) =
+_split_tolerance(::ES.C2ProlateSplit, src::ES.ProlateCorrection{ES.GeneralizedProlateFunction}, ::Float64) =
     ES.generalized_prolate_sidelobe(src.pf)[1] / 0.30
 function _dispersion_split_tolerance(sp::ES.GaussianDispersionSplit, rc::Float64)
     z = (sp.beta * rc)^2

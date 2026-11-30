@@ -174,6 +174,7 @@ function _collisions_reinit_on_rebuild!(st; preserve_history::Bool=false)
     end
     # Initialize new rows at the last sampled physical contact coordinates.
     N = length(rx)
+    N == 0 && return nothing
     threads = min(256, N)
     blocks = cld(N, threads)
     if rz === nothing
@@ -212,6 +213,7 @@ function _collisions_update_after_positions!(st)
         throw(ArgumentError("Collision counting on the cluster backend runs on the device engine (step! with a supported integrator)"))
     nb = _collision_neighbor_matrix(st.nbh)
     N = length(st.rx)
+    N == 0 && return nothing
     threads = min(256, N)
     blocks = cld(N, threads)
     has_bonds = st.bonds !== nothing

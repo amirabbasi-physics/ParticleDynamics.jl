@@ -5,6 +5,7 @@
 struct FloatFloat <: AbstractFloat
     hi::Float32
     lo::Float32
+    @inline FloatFloat(hi::Float32, lo::Float32) = new(hi, lo)
 end
 
 @inline FloatFloat(x::FloatFloat) = x
@@ -15,6 +16,7 @@ end
     return FloatFloat(hi, lo)
 end
 @inline FloatFloat(x::Integer) = FloatFloat(Float64(x))
+@inline FloatFloat(x::Rational{S}) where {S} = FloatFloat(Float64(x))
 @inline FloatFloat(x::Real) = FloatFloat(Float64(x))
 
 @inline Base.Float32(x::FloatFloat) = x.hi + x.lo

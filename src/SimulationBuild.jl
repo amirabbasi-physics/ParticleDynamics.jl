@@ -308,10 +308,11 @@ function build_simulation(;N::Int,
         # First force evaluation (or explicit update) builds the actual rows.
         nbh = NeighborLists._alloc_neighbor_matrix(T, N, D, boxT, list_cutoff, T(skin), cap)
     else
+        ap_cutoff = (nonbonded === :none && pair_potential === nothing && neighbor_cutoff === nothing) ? zero(T) : list_cutoff
         if D == 2
-            nbh = NeighborLists.build_neighbors_allpairs!(rx, ry; box=boxT, cutoff=list_cutoff, cap, skin=T(skin))
+            nbh = NeighborLists.build_neighbors_allpairs!(rx, ry; box=boxT, cutoff=ap_cutoff, cap, skin=T(skin))
         else
-            nbh = NeighborLists.build_neighbors_allpairs!(rx, ry, rz; box=boxT, cutoff=list_cutoff, cap, skin=T(skin))
+            nbh = NeighborLists.build_neighbors_allpairs!(rx, ry, rz; box=boxT, cutoff=ap_cutoff, cap, skin=T(skin))
         end
     end
 

@@ -141,6 +141,27 @@ end
     return y
 end
 
+function _wrap_pbc2_kernel!(rx, ry, Lx, Ly)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    i > length(rx) && return
+    @inbounds begin
+        rx[i] = _wrap(rx[i], Lx)
+        ry[i] = _wrap(ry[i], Ly)
+    end
+    return
+end
+
+function _wrap_pbc3_kernel!(rx, ry, rz, Lx, Ly, Lz)
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    i > length(rx) && return
+    @inbounds begin
+        rx[i] = _wrap(rx[i], Lx)
+        ry[i] = _wrap(ry[i], Ly)
+        rz[i] = _wrap(rz[i], Lz)
+    end
+    return
+end
+
 """
     wrap_pbc2!(rx, ry, box)
 
@@ -149,17 +170,11 @@ Called after integrator updates to prevent coordinates from drifting too far
 before the next neighbor rebuild.
 """
 function wrap_pbc2!(rx::CuArray{T,1}, ry::CuArray{T,1}, box::Box2{T}) where {T<:AbstractFloat}
-    function kern(rx, ry, Lx, Ly)
-        i = (blockIdx().x-1)*blockDim().x + threadIdx().x
-        N = length(rx); if i > N; return; end
-        @inbounds begin
-            rx[i] = _wrap(rx[i], Lx)
-            ry[i] = _wrap(ry[i], Ly)
-        end
-        return
-    end
-    N = length(rx); threads = min(256,N); blocks = cld(N,threads)
-    k = CUDA.@cuda launch=false kern(rx, ry, box[1], box[2])
+    N = length(rx)
+    length(ry) == N || throw(DimensionMismatch("wrap_pbc2! requires length(rx) == length(ry)"))
+    N == 0 && return nothing
+    threads = min(256, N); blocks = cld(N, threads)
+    k = CUDA.@cuda launch=false _wrap_pbc2_kernel!(rx, ry, box[1], box[2])
     CUDA.@sync k(rx, ry, box[1], box[2]; threads, blocks)
     return nothing
 end
@@ -170,18 +185,11 @@ end
 3D variant of [`wrap_pbc2!`](@ref); keeps coordinates centered during long runs.
 """
 function wrap_pbc3!(rx::CuArray{T,1}, ry::CuArray{T,1}, rz::CuArray{T,1}, box::Box3{T}) where {T<:AbstractFloat}
-    function kern(rx, ry, rz, Lx, Ly, Lz)
-        i = (blockIdx().x-1)*blockDim().x + threadIdx().x
-        N = length(rx); if i > N; return; end
-        @inbounds begin
-            rx[i] = _wrap(rx[i], Lx)
-            ry[i] = _wrap(ry[i], Ly)
-            rz[i] = _wrap(rz[i], Lz)
-        end
-        return
-    end
-    N = length(rx); threads = min(256,N); blocks = cld(N,threads)
-    k = CUDA.@cuda launch=false kern(rx, ry, rz, box[1], box[2], box[3])
+    N = length(rx)
+    (length(ry) == N && length(rz) == N) || throw(DimensionMismatch("wrap_pbc3! requires length(rx) == length(ry) == length(rz)"))
+    N == 0 && return nothing
+    threads = min(256, N); blocks = cld(N, threads)
+    k = CUDA.@cuda launch=false _wrap_pbc3_kernel!(rx, ry, rz, box[1], box[2], box[3])
     CUDA.@sync k(rx, ry, rz, box[1], box[2], box[3]; threads, blocks)
     return nothing
 end

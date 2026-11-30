@@ -230,7 +230,8 @@ function _init_vel2!(vx::CuArray{T,1},
                      vy::CuArray{T,1},
                      temperature_vec::CuArray{T,1},
                      mass::T) where {T<:AbstractFloat}
-    N = length(vx); threads = min(256, N); blocks = cld(N, threads)
+    N = length(vx); N == 0 && return nothing
+    threads = min(256, N); blocks = cld(N, threads)
     inv_mass = mass > zero(T) ? inv(mass) : zero(T)
     k = CUDA.@cuda launch=false _init_vel2_kernel!(vx, vy, temperature_vec, inv_mass)
     CUDA.@sync k(vx, vy, temperature_vec, inv_mass; threads, blocks)
@@ -241,7 +242,8 @@ function _init_vel2!(vx::CuArray{T,1},
                      vy::CuArray{T,1},
                      temperature_vec::CuArray{T,1},
                      inv_mass_vec::CuArray{T,1}) where {T<:AbstractFloat}
-    N = length(vx); threads = min(256, N); blocks = cld(N, threads)
+    N = length(vx); N == 0 && return nothing
+    threads = min(256, N); blocks = cld(N, threads)
     k = CUDA.@cuda launch=false _init_vel2_kernel!(vx, vy, temperature_vec, inv_mass_vec)
     CUDA.@sync k(vx, vy, temperature_vec, inv_mass_vec; threads, blocks)
     return nothing
@@ -252,7 +254,8 @@ function _init_vel3!(vx::CuArray{T,1},
                      vz::CuArray{T,1},
                      temperature_vec::CuArray{T,1},
                      mass::T) where {T<:AbstractFloat}
-    N = length(vx); threads = min(256, N); blocks = cld(N, threads)
+    N = length(vx); N == 0 && return nothing
+    threads = min(256, N); blocks = cld(N, threads)
     inv_mass = mass > zero(T) ? inv(mass) : zero(T)
     k = CUDA.@cuda launch=false _init_vel3_kernel!(vx, vy, vz, temperature_vec, inv_mass)
     CUDA.@sync k(vx, vy, vz, temperature_vec, inv_mass; threads, blocks)
@@ -264,7 +267,8 @@ function _init_vel3!(vx::CuArray{T,1},
                      vz::CuArray{T,1},
                      temperature_vec::CuArray{T,1},
                      inv_mass_vec::CuArray{T,1}) where {T<:AbstractFloat}
-    N = length(vx); threads = min(256, N); blocks = cld(N, threads)
+    N = length(vx); N == 0 && return nothing
+    threads = min(256, N); blocks = cld(N, threads)
     k = CUDA.@cuda launch=false _init_vel3_kernel!(vx, vy, vz, temperature_vec, inv_mass_vec)
     CUDA.@sync k(vx, vy, vz, temperature_vec, inv_mass_vec; threads, blocks)
     return nothing
@@ -339,18 +343,26 @@ include("simulation/CSVRStepper.jl")
 
 using ..Definitions: _require_stochastic_dt!
 
+@inline function _require_positive_dt!(dt)
+    (isfinite(dt) && dt > 0) || throw(ArgumentError("dt must be finite and positive; got $(dt)."))
+    return nothing
+end
+
 function validate_integrator_inputs!(spec::VVSpec{T}, st::SimulationState{T}, dt) where {T<:AbstractFloat}
+    _require_positive_dt!(dt)
     _require_stochastic_dt!(spec.params, dt)
     _require_positive_inertial_mass!(st, string(integrator_name(spec)))
     return nothing
 end
 
 function validate_integrator_inputs!(spec::NVESpec{T}, st::SimulationState{T}, dt) where {T<:AbstractFloat}
+    _require_positive_dt!(dt)
     _require_positive_inertial_mass!(st, string(integrator_name(spec)))
     return nothing
 end
 
 function validate_integrator_inputs!(spec::Union{BAOABSpec,BAOASpec,GSMSpec}, st, dt)
+    _require_positive_dt!(dt)
     _require_stochastic_dt!(spec.params, dt)
     _require_positive_gamma!(spec.params.gamma, string(integrator_name(spec)))
     _require_positive_inertial_mass!(st, string(integrator_name(spec)))
@@ -358,18 +370,21 @@ function validate_integrator_inputs!(spec::Union{BAOABSpec,BAOASpec,GSMSpec}, st
 end
 
 function validate_integrator_inputs!(spec::BrownianSpec, st, dt)
+    _require_positive_dt!(dt)
     _require_stochastic_dt!(spec.params, dt)
     _require_positive_gamma!(spec.params.gamma, "Brownian midpoint")
     return nothing
 end
 
 function validate_integrator_inputs!(spec::EMSpec, st, dt)
+    _require_positive_dt!(dt)
     _require_stochastic_dt!(spec.params, dt)
     _require_positive_gamma!(spec.params.gamma, "Euler-Maruyama")
     return nothing
 end
 
 function validate_integrator_inputs!(spec::NHCSpec{T}, st, dt) where {T<:AbstractFloat}
+    _require_positive_dt!(dt)
     p = spec.params
     _require_positive_inertial_mass!(st, "NHC")
     p.substeps >= 1 || throw(ArgumentError("NHC requires substeps >= 1."))
@@ -399,6 +414,7 @@ function validate_integrator_inputs!(spec::NHCSpec{T}, st, dt) where {T<:Abstrac
 end
 
 function validate_integrator_inputs!(spec::CSVRSpec{T}, st, dt) where {T<:AbstractFloat}
+    _require_positive_dt!(dt)
     p = spec.params
     _require_positive_inertial_mass!(st, "CSVR")
     nbaths = length(p.target_temperature)

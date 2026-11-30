@@ -227,7 +227,7 @@ function _prepare_barostat!(sim)
     sim.state === nothing && throw(ArgumentError("Barostats require a built simulation state."))
     _validate_barostat_dynamics(sim, b)
 
-    st = sim.state
+    st = sim.state::SimulationState
     spec = sim.lowlevel_integrator
     old = get(sim.metadata, :barostat_context, nothing)
     if old !== nothing && get(sim.metadata, :barostat_descriptor, nothing) === b

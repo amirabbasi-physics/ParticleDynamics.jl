@@ -19,6 +19,7 @@ Call once per logging interval before computing entropy production.
 """
 function accumulate_energies!(st::SimulationState{T}) where {T<:AbstractFloat}
     N = length(st.Ekin)
+    N == 0 && return nothing
     threads = min(256, N)
     blocks  = cld(N, threads)
     k = CUDA.@cuda launch=false _accumulate_energies!(st.Ekin_accum, st.Epot_accum, st.Ekin, st.Epot)

@@ -137,6 +137,7 @@ end
 
 function _combine_virial!(st::SimulationState{T}) where {T<:AbstractFloat}
     N = length(st.virial)
+    N == 0 && return nothing
     threads = min(256, N)
     blocks = cld(N, threads)
     if st.rz === nothing
@@ -197,6 +198,7 @@ function accumulate_virial!(st::SimulationState{T}) where {T<:AbstractFloat}
         st.constraint_clusters === nothing || _cluster_virial_buffer(st)
     end
     N = length(st.virial)
+    N == 0 && return nothing
     threads = min(256, N)
     blocks  = cld(N, threads)
     if st.rz === nothing

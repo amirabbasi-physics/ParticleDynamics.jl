@@ -54,9 +54,15 @@ Select particles by explicit list of indices.
 """
 struct Indices{I<:Integer} <: ParticleSelection
     idx::Vector{I}
+    function Indices{I}(idx::Vector{I}) where {I<:Integer}
+        I === Bool && throw(ArgumentError("Indices expects integer particle IDs, not Bool masks; pass findall(mask)."))
+        return new{I}(idx)
+    end
 end
 
-Indices(idx::AbstractVector{<:Integer}) = Indices{Int}(Int.(idx))
+Indices(idx::AbstractVector{Bool}) = throw(ArgumentError("Indices expects integer particle IDs, not Bool masks; pass findall(mask)."))
+Indices(idx::AbstractVector{<:Integer}) = Indices{Int}(Int[Int(i) for i in idx])
+Indices(id::Bool) = throw(ArgumentError("Indices expects integer particle IDs, not Bool."))
 Indices(id::Integer) = Indices([Int(id)])
 
 # =============================================================================
@@ -114,7 +120,7 @@ function _slots_of_ids(idx::Vector{Int}, state)
 end
 
 function resolve(sel::Indices, state)
-    idx = Int.(sel.idx)
+    idx = Int[Int(i) for i in sel.idx]
     _validate_indices(idx, length(state.rx))
     return _slots_of_ids(idx, state)
 end

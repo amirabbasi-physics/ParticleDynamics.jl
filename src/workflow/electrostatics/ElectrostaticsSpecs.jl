@@ -203,17 +203,18 @@ except just below a width change (ε ≈ 3.3e-5–4.5e-5) and below ε ≈ 6e-6.
 """
 function esp_window_shape(eps::Real, P::Integer, ::Type{T}) where {T<:AbstractFloat}
     c1 = Electrostatics.prolate_shape_for_tolerance(Float64(eps) / 2)
-    Electrostatics.window_resolved(P, c1, T) && return c1
+    ok(c) = Electrostatics.window_resolved(P, c, T) && P <= Electrostatics.max_prolate_order(c)
+    ok(c1) && return c1
     lo = c1
     hi = c1 + 0.5
-    while !Electrostatics.window_resolved(P, hi, T)
+    while !ok(hi)
         lo = hi
         hi += 0.5
         hi < 80 || throw(ArgumentError("No prolate window of width $(P) is resolved in $(T)."))
     end
     while hi - lo > 1e-3
         mid = 0.5 * (lo + hi)
-        Electrostatics.window_resolved(P, mid, T) ? (hi = mid) : (lo = mid)
+        ok(mid) ? (hi = mid) : (lo = mid)
     end
     return hi
 end

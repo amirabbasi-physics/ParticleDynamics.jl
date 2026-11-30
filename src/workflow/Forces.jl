@@ -652,7 +652,7 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
                     real_space_modifier=disp_spec.real_space_modifier,
                     lb_switch_fraction=disp_spec.lb_switch_fraction)
                 exc = metadata[:electrostatic_exceptions]
-                q = copy(system.charges)
+                q = copy(system.charges::Vector{Float64})
                 # Replace the electrostatics attachment hook so the co-gridded spec is attached.
                 pop!(post_build_hooks)
                 push!(post_build_hooks, st -> SimulationCore.attach_electrostatics!(st, elec_spec; charges=q, exceptions=exc))

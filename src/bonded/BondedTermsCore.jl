@@ -282,23 +282,23 @@ end
     _local_forces_vecs(kind, coeffs, p, d12, Val(true))
 @inline _local_forces_vecs(kind, coeffs, p, d12, ::Val{DO_E}) where {DO_E} =
     _local_forces_vecs(kind, coeffs, p, d12)
-@inline function _local_forces_vecs(::HarmonicAngleKind, coeffs::Tuple, p, a, b)
+@inline function _local_forces_vecs(::HarmonicAngleKind, coeffs::Tuple, p, a, b::SVector)
     Fi, Fj, Fk, U, ok = _harmonic_angle_forces_rsqrt(_coeffs_at(coeffs, p), a, b, _gpu_rsqrt)
     return (Fi, Fj, Fk), U, ok
 end
-@inline function _local_forces_vecs(::HarmonicAngleKind, coeffs, p, a, b)
+@inline function _local_forces_vecs(::HarmonicAngleKind, coeffs, p, a, b::SVector)
     Fi, Fj, Fk, U, ok = _harmonic_angle_forces_rsqrt(_coeffs_at_packed(coeffs, p), a, b, _gpu_rsqrt)
     return (Fi, Fj, Fk), U, ok
 end
-@inline function _local_forces_vecs(::CosineSquaredAngleKind, coeffs::Tuple, p, a, b)
+@inline function _local_forces_vecs(::CosineSquaredAngleKind, coeffs::Tuple, p, a, b::SVector)
     Fi, Fj, Fk, U, ok = _cosine_angle_forces_rsqrt(_coeffs_at(coeffs, p), a, b, _gpu_rsqrt)
     return (Fi, Fj, Fk), U, ok
 end
-@inline function _local_forces_vecs(::CosineSquaredAngleKind, coeffs, p, a, b)
+@inline function _local_forces_vecs(::CosineSquaredAngleKind, coeffs, p, a, b::SVector)
     Fi, Fj, Fk, U, ok = _cosine_angle_forces_rsqrt(_coeffs_at_packed(coeffs, p), a, b, _gpu_rsqrt)
     return (Fi, Fj, Fk), U, ok
 end
-@inline function _local_forces_vecs(::UreyBradleyKind, coeffs, p, a, b)
+@inline function _local_forces_vecs(::UreyBradleyKind, coeffs, p, a, b::SVector)
     Fi, Fj, Fk, U, ok = _urey_bradley_forces_rsqrt(_coeffs_at(coeffs, p), a, b, _gpu_rsqrt)
     return (Fi, Fj, Fk), U, ok
 end
@@ -315,7 +315,7 @@ end
     F1, F2, F3, F4, U, ok = _torsion_forces_rsqrt(RyckaertBellemansKind(), _coeffs_at(coeffs, p), b1, b2, b3, _gpu_rsqrt)
     return (F1, F2, F3, F4), U, ok
 end
-@inline function _local_forces_vecs(::FourierTorsionKind, terms, fc::UInt32, b1, b2, b3)
+@inline function _local_forces_vecs(::FourierTorsionKind, terms::AbstractVector, fc::UInt32, b1, b2, b3)
     first = Int(fc >> UInt32(8))
     cnt = Int(fc & UInt32(0xff))
     F1, F2, F3, F4, U, ok = fourier_torsion_chebyshev_forces(CUDA.Const(terms), first, cnt, b1, b2, b3, _gpu_rsqrt)
@@ -349,6 +349,7 @@ end
 @inline _local_forces(kind, coeffs, p, pos::NTuple{4}) = _local_forces_vecs(kind, coeffs, p, pos[2] - pos[1], pos[3] - pos[2], pos[4] - pos[3])
 
 # Full tensor W = Σ_a p_a ⊗ F_a in virial_components order (statically unrolled up to K = 5).
+@inline _local_virial(::Tuple{}, ::Tuple{}) = ()
 @inline function _local_virial(pos::NTuple{K,SVector{2,T}}, F::NTuple{K,SVector{2,T}}) where {K,T}
     xx = zero(T); yy = zero(T); xy = zero(T)
     Base.Cartesian.@nexprs 5 a -> begin
@@ -412,7 +413,15 @@ function evaluate_bonded!(terms::BondedTerms, rx::CuVector{T}, ry::CuVector{T}, 
                           check::Bool=true, direct::Bool=false) where {T<:AbstractFloat,D}
     isempty(terms) && return nothing
     fill!(terms.status, typemax(Int32))
-    ev = compute_ev === :energy ? Val(:energy) : (compute_ev ? Val(true) : Val(false))
+    ev = if compute_ev === :energy
+        Val(:energy)
+    elseif compute_ev === true
+        Val(true)
+    elseif compute_ev === false
+        Val(false)
+    else
+        throw(ArgumentError("compute_ev must be Bool or :energy; got $(repr(compute_ev))"))
+    end
     if direct
         _evaluate_families_direct!(terms, rx, ry, rz, box, fx, fy, fz, E, V, ev)
     else

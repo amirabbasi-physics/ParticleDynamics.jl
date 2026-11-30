@@ -274,13 +274,14 @@ end
 
 # ---------------------------- host helpers ----------------------------
 
-@inline _launch1d(N) = (threads = min(256, N); (threads, cld(N, threads)))
+@inline _launch1d(N) = (threads = max(1, min(256, N)); (threads, cld(N, threads)))
 
 function _min_box(st::SimulationState{T}) where {T}
     return _is_3d(st) ? (st.box3::Definitions.Box3{T}) : (st.box2::Definitions.Box2{T})
 end
 
 function _min_displace!(st::SimulationState{T}, ws::MinimizerWorkspace{T}, p, scale) where {T}
+    N = length(st.rx); N == 0 && return nothing
     D = _is_3d(st) ? 3 : 2
     uw = st.rx_unwrap !== nothing
     px, py, pz = p
@@ -290,7 +291,7 @@ function _min_displace!(st::SimulationState{T}, ws::MinimizerWorkspace{T}, p, sc
     sz = D == 3 ? ws.sz : ws.sx
     sxu = uw ? ws.sxu : ws.sx; syu = uw ? ws.syu : ws.sy; szu = (uw && D == 3) ? ws.szu : sxu
     pzz = D == 3 ? pz : px
-    threads, blocks = _launch1d(length(st.rx))
+    threads, blocks = _launch1d(N)
     CUDA.@cuda threads=threads blocks=blocks _min_displace_kernel!(st.rx, st.ry, rz, rxu, ryu, rzu,
         ws.sx, ws.sy, sz, sxu, syu, szu, px, py, pzz, ws.mask, T(scale), _min_box(st), Val(D), Val(uw))
     invalidate_forces!(st)
@@ -298,9 +299,10 @@ function _min_displace!(st::SimulationState{T}, ws::MinimizerWorkspace{T}, p, sc
 end
 
 function _min_axpby!(st::SimulationState{T}, ws::MinimizerWorkspace{T}, a, b) where {T}
+    N = length(st.rx); N == 0 && return nothing
     D = _is_3d(st) ? 3 : 2
     uz = D == 3 ? ws.uz : ws.ux; fz = D == 3 ? st.fz : st.fx
-    threads, blocks = _launch1d(length(st.rx))
+    threads, blocks = _launch1d(N)
     CUDA.@cuda threads=threads blocks=blocks _min_axpby_kernel!(ws.ux, ws.uy, uz, st.fx, st.fy, fz,
         ws.mask, T(a), T(b), Val(D))
     return nothing
@@ -383,6 +385,7 @@ function _min_overlap_index(st::SimulationState, ws::MinimizerWorkspace)
     D = _is_3d(st) ? 3 : 2
     rz = D == 3 ? st.rz : st.rx
     N = length(st.rx)
+    N == 0 && return 0
     threads, blocks = _launch1d(N)
     nbh = st.nbh
     rows = _engine_neighbor_rows(st.engine)          # the engine's list when it owns the state
@@ -587,25 +590,26 @@ function _minimize!(st::SimulationState{T}, ws, m::FIRE, spring, ftol, maxdisp,
     fmax = sqrt(max(ws.fmax2, 0.0)); umax = 0.0
     zero_u!() = (fill!(ws.ux, zero(T)); fill!(ws.uy, zero(T)); d3 && fill!(ws.uz, zero(T)))
 
-    finish(conv, reason) = begin
-        if !conv && m.restore_best && best < U
+    finish(conv, reason, cur_iters, cur_evals, cur_best, cur_U, cur_last) = begin
+        ne = cur_evals
+        if !conv && m.restore_best && cur_best < cur_U
             _copy3!(_positions(st), (ws.bx, ws.by, ws.bz), d3)
             uw && _copy3!(_unwrapped(st), (ws.bxu, ws.byu, ws.bzu), d3)
             invalidate_forces!(st)
-            evals += 1
+            ne += 1
             _min_evaluate!(st, ws, spring)
         elseif !st.force_valid || !st.energy_valid
-            evals += 1
+            ne += 1
             _min_evaluate!(st, ws, spring)
         end
-        _min_result(conv, reason, iters, evals, E0, ws, best, last, t0)
+        _min_result(conv, reason, cur_iters, ne, E0, ws, cur_best, cur_last, t0)
     end
 
     while true
-        fmax <= ftol && return finish(true, :force_tolerance)
-        iters >= max_iter && return finish(false, :max_iterations)
-        evals >= max_eval && return finish(false, :max_evaluations)
-        h < hmin && return finish(false, :step_too_small)
+        fmax <= ftol && return finish(true, :force_tolerance, iters, evals, best, U, last)
+        iters >= max_iter && return finish(false, :max_iterations, iters, evals, best, U, last)
+        evals >= max_eval && return finish(false, :max_evaluations, iters, evals, best, U, last)
+        h < hmin && return finish(false, :step_too_small, iters, evals, best, U, last)
         # 1. one global step reduction so that no coordinate moves more than maxdisp
         acc = fmax * invm
         bound = h * umax + 0.5 * h * h * acc
@@ -646,7 +650,7 @@ function _minimize!(st::SimulationState{T}, ws, m::FIRE, spring, ftol, maxdisp,
             m.restore_best && (_copy3!((ws.bx, ws.by, ws.bz), _positions(st), d3);
                                uw && _copy3!((ws.bxu, ws.byu, ws.bzu), _unwrapped(st), d3))
         end
-        fmax <= ftol && return finish(true, :force_tolerance)
+        fmax <= ftol && return finish(true, :force_tolerance, iters, evals, best, U, last)
         # 4./5. FIRE mixing and timestep control
         if ws.P > 0
             ratio = sqrt(ws.usq / ws.fsq)
