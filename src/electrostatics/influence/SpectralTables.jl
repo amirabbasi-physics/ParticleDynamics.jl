@@ -182,11 +182,12 @@ function _build_influence_entry(s, box_ref::NTuple{3,Float64}, shrink_margin::Fl
         end
     else
         sp = spec.split::AnyProlateSplit
-        xq = CuArray(sp.xq); wchi = CuArray(sp.wchi)
+        lmin = ntuple(d -> min(box_ref[d], max(2.0 * sp.cutoff, shrink_margin * box_ref[d])), 3)
+        kmax = _spectral_kmax_for_box(s.ws.mesh, nmax, lmin)
+        xq_h, wchi_h = _prolate_quadrature(sp, kmax)
+        xq = CuArray(xq_h); wchi = CuArray(wchi_h)
         if T === Float32
             du = 0.05
-            lmin = ntuple(d -> min(box_ref[d], max(2.0 * sp.cutoff, shrink_margin * box_ref[d])), 3)
-            kmax = _spectral_kmax_for_box(s.ws.mesh, nmax, lmin)
             n = ceil(Int, sp.cutoff * kmax / du) + 4
             cd = CuVector{NTuple{2,Float32}}(undef, n); push!(keep, cd)
             @cuda threads=128 blocks=cld(n, 128) _prolate_table_f32_kernel!(cd, xq, wchi, du)

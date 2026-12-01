@@ -401,9 +401,9 @@ end
 @inline function _f32_eval_fast_lj(r2::Float32, rinv::Float32, ir2::Float32, x_c::Float32,
                                    ti_off::Int32, tyj::Int32, s6i::Float32,
                                    c6_u::Float32, c12_u::Float32, c6m_u::Float32,
-                                   sljp2, ss6t, disp::DPL,
+                                   sljp2, ss6t, disp::DPL, ljsw::LJClusterSwitch{Float32,VDWMOD},
                                    ::Val{LJK}, ::Val{DISP}, veo::Val{USE_EO},
-                                   vcx::Val{SHARE_X}) where {DPL,LJK,DISP,USE_EO,SHARE_X}
+                                   vcx::Val{SHARE_X}) where {DPL,VDWMOD,LJK,DISP,USE_EO,SHARE_X}
     ir6 = ir2 * ir2 * ir2
     if LJK == LJ_UNIFORM
         if DISP
@@ -411,7 +411,15 @@ end
             pf6 = _f32_eval_disp_pf(disp, r2, x_c, vcx, veo)
             return muladd(c12_u * ir6, ir8, -c6m_u * muladd(6.0f0, ir8, -pf6))
         else
-            return muladd(c12_u, ir6, -c6_u) * (ir6 * ir2)
+            flj = muladd(c12_u, ir6, -c6_u) * (ir6 * ir2)
+            if VDWMOD == 1
+                xs = max(muladd(r2, rinv, -ljsw.rsw), 0.0f0)
+                xs2 = xs * xs
+                df = muladd(c12_u, muladd(ljsw.B12, xs, ljsw.A12),
+                            -c6_u * muladd(ljsw.B6, xs, ljsw.A6)) * xs2
+                flj = muladd(-df, rinv, flj)
+            end
+            return flj
         end
     else
         c6, c12 = _read_sljp2(sljp2, ti_off + tyj)
@@ -430,9 +438,28 @@ end
             end
             return flj
         else
-            return muladd(c12, ir6, -c6) * (ir6 * ir2)
+            flj = muladd(c12, ir6, -c6) * (ir6 * ir2)
+            if VDWMOD == 1
+                xs = max(muladd(r2, rinv, -ljsw.rsw), 0.0f0)
+                xs2 = xs * xs
+                df = muladd(c12, muladd(ljsw.B12, xs, ljsw.A12),
+                            -c6 * muladd(ljsw.B6, xs, ljsw.A6)) * xs2
+                flj = muladd(-df, rinv, flj)
+            end
+            return flj
         end
     end
+end
+
+@inline function _f32_eval_fast_lj(r2::Float32, rinv::Float32, ir2::Float32, x_c::Float32,
+                                   ti_off::Int32, tyj::Int32, s6i::Float32,
+                                   c6_u::Float32, c12_u::Float32, c6m_u::Float32,
+                                   sljp2, ss6t, disp::DPL,
+                                   vlj::Val{LJK}, vd::Val{DISP}, veo::Val{USE_EO},
+                                   vcx::Val{SHARE_X}) where {DPL,LJK,DISP,USE_EO,SHARE_X}
+    return _f32_eval_fast_lj(r2, rinv, ir2, x_c, ti_off, tyj, s6i,
+                             c6_u, c12_u, c6m_u, sljp2, ss6t, disp, no_lj_switch(Float32),
+                             vlj, vd, veo, vcx)
 end
 
 # Inline fast-path pair evaluator for excluded / self-cluster tiles with `sh_id < 27` and
@@ -478,7 +505,8 @@ end
                                      ti_off::Int32, tyj::Int32, s6i::Float32,
                                      c6_u::Float32, c12_u::Float32, c6m_u::Float32,
                                      sljp2, ss6t, coul::CP, disp::DPL,
-                                     ::Val{LJK}, ::Val{LJEXCL}, ::Val{DISP}) where {CP,DPL,LJK,LJEXCL,DISP}
+                                     ljsw::LJClusterSwitch{Float32,VDWMOD},
+                                     ::Val{LJK}, ::Val{LJEXCL}, ::Val{DISP}) where {CP,DPL,VDWMOD,LJK,LJEXCL,DISP}
     pos = r2 > 0.0f0
     rinv = pos ? _rsqrt_ftz(r2) : 0.0f0
     ir2 = rinv * rinv
@@ -524,8 +552,26 @@ end
                 c6, c12 = _read_sljp2(sljp2, ti_off + tyj)
             end
             ir6 = ir2 * ir2 * ir2
-            f = muladd(muladd(c12, ir6, -c6), ir6 * ir2, f)
+            flj = muladd(c12, ir6, -c6) * (ir6 * ir2)
+            if VDWMOD == 1
+                xs = max(muladd(r2, rinv, -ljsw.rsw), 0.0f0)
+                xs2 = xs * xs
+                df = muladd(c12, muladd(ljsw.B12, xs, ljsw.A12),
+                            -c6 * muladd(ljsw.B6, xs, ljsw.A6)) * xs2
+                flj = muladd(-df, rinv, flj)
+            end
+            f += flj
         end
     end
     return f
+end
+
+@inline function _f32_eval_fast_slow(r2::Float32, qi::Float32, qj::Float32, excluded::Bool,
+                                     ti_off::Int32, tyj::Int32, s6i::Float32,
+                                     c6_u::Float32, c12_u::Float32, c6m_u::Float32,
+                                     sljp2, ss6t, coul::CP, disp::DPL,
+                                     vlj::Val{LJK}, vljx::Val{LJEXCL}, vd::Val{DISP}) where {CP,DPL,LJK,LJEXCL,DISP}
+    return _f32_eval_fast_slow(r2, qi, qj, excluded, ti_off, tyj, s6i,
+                               c6_u, c12_u, c6m_u, sljp2, ss6t, coul, disp, no_lj_switch(Float32),
+                               vlj, vljx, vd)
 end

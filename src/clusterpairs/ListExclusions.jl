@@ -256,19 +256,18 @@ function _build_cjf_fast_kernel!(cjf, m8f, cjo, counts, xido, scio, bcx, bcy, bc
                 bx = bcx_c[c]; by = bcy_c[c]; bz = bcz_c[c]
                 hcx = bhx_c[c]; hcy = bhy_c[c]; hcz = bhz_c[c]
             end
+            sx = _shift_of(cSx - bx, hx)
+            sy = _shift_of(cSy - by, hy)
+            sz = _shift_of(cSz - bz, hz)
+            dcx = abs((cSx - bx) - T(sx) * Lx)
+            dcy = abs((cSy - by) - T(sy) * Ly)
+            dcz = abs((cSz - bz) - T(sz) * Lz)
             safe = box_ok &
                    (hcx < T(0.35) * Lx) & (hcy < T(0.35) * Ly) & (hcz < T(0.35) * Lz) &
-                   (T(2) * (hSx + hcx) + safe_pad < Lx) &
-                   (T(2) * (hSy + hcy) + safe_pad < Ly) &
-                   (T(2) * (hSz + hcz) + safe_pad < Lz)
-            sh = if safe
-                ix = Int32(1) + _shift_of(cSx - bx, hx)
-                iy = Int32(1) + _shift_of(cSy - by, hy)
-                iz = Int32(1) + _shift_of(cSz - bz, hz)
-                UInt32(ix + Int32(3) * iy + Int32(9) * iz)
-            else
-                UInt32(27)
-            end
+                   (dcx + hSx + hcx + safe_pad < Lx) &
+                   (dcy + hSy + hcy + safe_pad < Ly) &
+                   (dcz + hSz + hcz + safe_pad < Lz)
+            sh = safe ? UInt32((Int32(1) + sx) + Int32(3) * (Int32(1) + sy) + Int32(9) * (Int32(1) + sz)) : UInt32(27)
             cjf[e] = (cj << Int32(6)) | (sh << Int32(1)) | hasx_bit
             _store_u16_aligned!(m8f, e, m | (m << Int32(8)))
             e += Int32(32)

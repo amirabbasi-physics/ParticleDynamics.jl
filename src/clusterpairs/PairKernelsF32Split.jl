@@ -263,7 +263,8 @@ function _cluster_pair_kernel_f32shift_fast_clean!(fc_data, fc_scale::Float32, f
                                                    box::Union{NTuple{3,Float32},AbstractVector{Float32}},
                                                    ljp2, s6t, lj_u::NTuple{4,Float32}, ntypes::Int32,
                                                    coul::CP, disp::DPL,
-                                                   ::Val{LJK}, ::Val{DISP}, ::Val{FIX64}) where {CP,DPL,LJK,DISP,FIX64}
+                                                   ljsw::LJClusterSwitch{Float32,VDWMOD},
+                                                   ::Val{LJK}, ::Val{DISP}, ::Val{FIX64}) where {CP,DPL,VDWMOD,LJK,DISP,FIX64}
     SHARE_CX = _has_coul_x(coul)
     S = blockIdx().y - Int32(1)
     part = blockIdx().x - Int32(1)
@@ -367,13 +368,13 @@ function _cluster_pair_kernel_f32shift_fast_clean!(fc_data, fc_scale::Float32, f
                             if ((ij_lj >> Int32(c - 1)) & UInt32(1)) != UInt32(0)
                                 if LJK == LJ_UNIFORM
                                     f += _f32_eval_fast_lj(r2, rinv, ir2, x_c, Int32(0), Int32(0), 0.0f0,
-                                                           c6_u, c12_u, c6m_u, ljp2, ss6t, disp,
+                                                           c6_u, c12_u, c6m_u, ljp2, ss6t, disp, ljsw,
                                                            Val(LJ_UNIFORM), Val(DISP), Val(false), Val(SHARE_CX))
                                 else
                                     ti_off = stb[ii]
                                     s6i = DISP ? ss6[ii] : 0.0f0
                                     f += _f32_eval_fast_lj(r2, rinv, ir2, x_c, ti_off, tyj, s6i,
-                                                           c6_u, c12_u, c6m_u, ljp2, ss6t, disp,
+                                                           c6_u, c12_u, c6m_u, ljp2, ss6t, disp, ljsw,
                                                            Val(LJ_TABLE_SHARED), Val(DISP), Val(false), Val(SHARE_CX))
                                 end
                             end
@@ -431,9 +432,10 @@ function _cluster_pair_kernel_f32shift_slow_flat!(fc_data, fc_scale::Float32, fc
                                                   posq, ts, s6, slow_tiles, counts,
                                                   box::Union{NTuple{3,Float32},AbstractVector{Float32}},
                                                   ljp2, s6t, lj_u::NTuple{4,Float32}, ntypes::Int32,
-                                                  coul::CP, disp::DPL, rp2::Float32,
+                                                  coul::CP, disp::DPL, ljsw::LJClusterSwitch{Float32,VDWMOD},
+                                                  rp2::Float32,
                                                   ::Val{LJK}, ::Val{LJEXCL}, ::Val{DISP},
-                                                  ::Val{FIX64}) where {CP,DPL,LJK,LJEXCL,DISP,FIX64}
+                                                  ::Val{FIX64}) where {CP,DPL,VDWMOD,LJK,LJEXCL,DISP,FIX64}
     @inbounds _list_invalid(counts) && return
     nslow = @inbounds counts[CL_NSLOW]
     tid = threadIdx().x - Int32(1)
@@ -476,7 +478,7 @@ function _cluster_pair_kernel_f32shift_slow_flat!(fc_data, fc_scale::Float32, fc
                     ti_off = tyi != Int32(0) ? (LJK == LJ_UNIFORM ? Int32(0) : (tyi - Int32(1)) * ntypes) : Int32(-1)
                     s6i = (DISP && LJK == LJ_TABLE_SHARED && ti_off >= Int32(0)) ? s6[ai] : 0.0f0
                     f = _f32_eval_fast_slow(r2, coul.C * ipq[4], jpq[4], excluded, ti_off, tyj, s6i,
-                                            c6_u, c12_u, c6m_u, ljp2, s6t, coul, disp,
+                                            c6_u, c12_u, c6m_u, ljp2, s6t, coul, disp, ljsw,
                                             Val(LJK), Val(LJEXCL), Val(DISP))
                     fxp = f * dx; fyp = f * dy; fzp = f * dz
                 end
@@ -517,7 +519,7 @@ function _cluster_pair_kernel_f32shift_slow_flat!(fc_data, fc_scale::Float32, fc
                     ti_off = tyi != Int32(0) ? (LJK == LJ_UNIFORM ? Int32(0) : (tyi - Int32(1)) * ntypes) : Int32(-1)
                     s6i = (DISP && LJK == LJ_TABLE_SHARED && ti_off >= Int32(0)) ? s6[ai] : 0.0f0
                     f = _f32_eval_fast_slow(r2, coul.C * ipq[4], jpq[4], excluded, ti_off, tyj, s6i,
-                                            c6_u, c12_u, c6m_u, ljp2, s6t, coul, disp,
+                                            c6_u, c12_u, c6m_u, ljp2, s6t, coul, disp, ljsw,
                                             Val(LJK), Val(LJEXCL), Val(DISP))
                     fxp = f * dx; fyp = f * dy; fzp = f * dz
                 end
@@ -543,29 +545,29 @@ end
 
 function _launch_f32shift_split_k!(fc_data, fc_scale::Float32, fc_stride::Int32,
                                    posq, ts, s6, sciw, cjw, m8w_fast, slow_tiles, counts, geom,
-                                   ljp2, s6t, lj_u, n_arg, coul, disp, rp2::Float32,
+                                   ljp2, s6t, lj_u, n_arg, coul, disp, ljsw, rp2::Float32,
                                    ns::Int, ks::Int, mr::Int, bl_slow::Int,
                                    vlj::Val{LJK}, vljx::Val{LJEXCL}, vd::Val{DISP},
                                    vf64::Val{FIX64}) where {LJK,LJEXCL,DISP,FIX64}
     if mr == 64
         @cuda threads=SUPER blocks=(ks, ns) maxregs=64 _cluster_pair_kernel_f32shift_fast_clean!(
             fc_data, fc_scale, fc_stride, posq, ts, s6, sciw, cjw, m8w_fast, counts, geom,
-            ljp2, s6t, lj_u, n_arg, coul, disp, vlj, vd, vf64)
+            ljp2, s6t, lj_u, n_arg, coul, disp, ljsw, vlj, vd, vf64)
     elseif mr == 72
         @cuda threads=SUPER blocks=(ks, ns) maxregs=72 _cluster_pair_kernel_f32shift_fast_clean!(
             fc_data, fc_scale, fc_stride, posq, ts, s6, sciw, cjw, m8w_fast, counts, geom,
-            ljp2, s6t, lj_u, n_arg, coul, disp, vlj, vd, vf64)
+            ljp2, s6t, lj_u, n_arg, coul, disp, ljsw, vlj, vd, vf64)
     elseif mr > 0
         @cuda threads=SUPER blocks=(ks, ns) maxregs=mr _cluster_pair_kernel_f32shift_fast_clean!(
             fc_data, fc_scale, fc_stride, posq, ts, s6, sciw, cjw, m8w_fast, counts, geom,
-            ljp2, s6t, lj_u, n_arg, coul, disp, vlj, vd, vf64)
+            ljp2, s6t, lj_u, n_arg, coul, disp, ljsw, vlj, vd, vf64)
     else
         @cuda threads=SUPER blocks=(ks, ns) _cluster_pair_kernel_f32shift_fast_clean!(
             fc_data, fc_scale, fc_stride, posq, ts, s6, sciw, cjw, m8w_fast, counts, geom,
-            ljp2, s6t, lj_u, n_arg, coul, disp, vlj, vd, vf64)
+            ljp2, s6t, lj_u, n_arg, coul, disp, ljsw, vlj, vd, vf64)
     end
     @cuda threads=128 blocks=bl_slow _cluster_pair_kernel_f32shift_slow_flat!(
         fc_data, fc_scale, fc_stride, posq, ts, s6, slow_tiles, counts, geom,
-        ljp2, s6t, lj_u, n_arg, coul, disp, rp2, vlj, vljx, vd, vf64)
+        ljp2, s6t, lj_u, n_arg, coul, disp, ljsw, rp2, vlj, vljx, vd, vf64)
     return nothing
 end

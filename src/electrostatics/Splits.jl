@@ -48,6 +48,7 @@ end
 function ProlateSplit(cutoff::Real, shape::Real; nquad::Integer=128)
     isfinite(cutoff) && cutoff > 0 || throw(ArgumentError("ESP cutoff must be finite and positive."))
     isfinite(shape) && shape > 0 || throw(ArgumentError("ESP split shape must be finite and positive."))
+    nquad >= 16 || throw(ArgumentError("Prolate split quadrature order nquad must be >= 16."))
     pf = ProlateFunction(shape)
     norm = prolate_integral(pf, 1.0)
     a(t) = prolate_integral(pf, t) / norm
@@ -81,6 +82,7 @@ end
 function C2ProlateSplit(cutoff::Real, shape::Real; nquad::Integer=128)
     isfinite(cutoff) && cutoff > 0 || throw(ArgumentError("C2ESP cutoff must be finite and positive."))
     isfinite(shape) && shape > 0 || throw(ArgumentError("C2ESP split shape must be finite and positive."))
+    nquad >= 16 || throw(ArgumentError("C2 prolate split quadrature order nquad must be >= 16."))
     pf = GeneralizedProlateFunction(shape, 2)
     norm = prolate_integral(pf, 1.0)
     a(t) = prolate_integral(pf, t) / norm
@@ -93,6 +95,23 @@ function C2ProlateSplit(cutoff::Real, shape::Real; nquad::Integer=128)
 end
 
 const AnyProlateSplit = Union{ProlateSplit,C2ProlateSplit}
+
+# Gauss-Legendre on [0, 1] integrates osc(u * x) accurately up to u ≈ π * n.
+# Keep a >= 1.5x margin (`u <= 2.4 * n`) so extreme manually forced fine meshes
+# never alias the default 128-point prolate spectral quadrature.
+@inline function _required_prolate_nquad(u_max::Float64, n_cur::Int)
+    (isfinite(u_max) && u_max > 2.4 * n_cur) || return n_cur
+    n_need = ceil(Int, 0.5 * u_max) + 16
+    return max(n_cur, cld(n_need, 32) * 32)
+end
+
+function _prolate_quadrature(sp::AnyProlateSplit, kmax::Float64)
+    n_need = _required_prolate_nquad(kmax * sp.cutoff, length(sp.xq))
+    n_need == length(sp.xq) && return sp.xq, sp.wchi
+    pf = sp isa ProlateSplit ? ProlateFunction(sp.shape) : GeneralizedProlateFunction(sp.shape, 2)
+    xq, wq = gauss_legendre(n_need; a=0.0, b=1.0)
+    return xq, wq .* (pf.(xq) .* sp.chi0)
+end
 
 """
     self_coefficient(split) -> χ(0)/r_c

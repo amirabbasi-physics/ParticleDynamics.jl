@@ -108,16 +108,20 @@ function compute_dispersion_influence!(G::CuArray{Float64}, Vc::CuArray{Float64,
     threads = 128
     blocks = cld(nmodes, threads)
     keep = Any[]
+    ewald = spec.influence in (:spme, :c2_esp_deconvolution)
+    nmax_q = ewald ? 0 : spec.alias_order
     spectral = if spec.split isa GaussianDispersionSplit
         GaussianDispersionSpectral(spec.split.beta)
     else
         sp = spec.split::C2ProlateDispersionSplit
-        rq = CuArray(sp.rq); wd = CuArray(sp.w_dphi)
+        kmax = _spectral_kmax_for_box(mesh, nmax_q, box)
+        rq_h, wd_h = _dispersion_quadrature(sp, kmax)
+        rq = CuArray(rq_h); wd = CuArray(wd_h)
         push!(keep, rq, wd)
         ProlateDispersionSpectral(sp.beta_ref, cudaconvert(rq), cudaconvert(wd))
     end
     # C = -1.0 because dispersion is attractive (-s6_i s6_j / r⁶)
-    if spec.influence in (:spme, :c2_esp_deconvolution)
+    if ewald
         D1 = CuArray(window_deconvolution(spec.window, K1))
         D2 = CuArray(window_deconvolution(spec.window, K2))
         D3 = CuArray(window_deconvolution(spec.window, K3))
@@ -150,19 +154,20 @@ function _build_dispersion_influence_entry(s::DispersionSolver{T}, box_ref::NTup
         GaussianDispersionSpectral(spec.split.beta)
     else
         sp = spec.split::C2ProlateDispersionSplit
-        rq = CuArray(sp.rq); wd = CuArray(sp.w_dphi)
+        lmin = ntuple(d -> min(box_ref[d], max(2.0 * sp.cutoff, shrink_margin * box_ref[d])), 3)
+        kmax = _spectral_kmax_for_box(s.ws.mesh, nmax, lmin)
+        rq_h, wd_h = _dispersion_quadrature(sp, kmax)
+        rq = CuArray(rq_h); wd = CuArray(wd_h)
         exact = ProlateDispersionSpectral(sp.beta_ref, cudaconvert(rq), cudaconvert(wd))
         if T === Float32
             du = 0.05
-            lmin = ntuple(d -> min(box_ref[d], max(2.0 * sp.cutoff, shrink_margin * box_ref[d])), 3)
-            kmax = _spectral_kmax_for_box(s.ws.mesh, nmax, lmin)
             n = ceil(Int, sp.cutoff * kmax / du) + 4
             gd = CuVector{NTuple{2,Float32}}(undef, n); push!(keep, gd)
             @cuda threads=128 blocks=cld(n, 128) _dispersion_table_f32_kernel!(gd, exact, sp.cutoff, du)
             CUDA.synchronize()
             CUDA.unsafe_free!(rq); CUDA.unsafe_free!(wd)
             gpk0 = _phi6_hat_gauss_host(0.0, sp.beta_ref)[2] -
-                   sum(sp.w_dphi[q] * (sp.rq[q]^2) for q in eachindex(sp.rq)) / 3.0
+                   sum(wd_h[q] * (rq_h[q]^2) for q in eachindex(rq_h)) / 3.0
             kmax_table = (n - 2) * du / sp.cutoff
             FastTabulatedDispersionSpectral32(Float32(sp.cutoff), Float32(1.0 / du),
                                               Float32(sp.cutoff / du), Float32(gpk0), cudaconvert(gd))

@@ -231,7 +231,7 @@ function _launch_f32shift_split!(eng::ClusterPairEngine{Float32}, rp2::Float32, 
     vf64 = eng.use_fixed64 ? Val(true) : Val(false)
     _launch_f32shift_split_k!(fc_data, fc_scale, fc_stride,
                               L.posq, L.ts, L.s6, L.sciw, L.cjw, L.m8w_fast, L.slow_tiles, L.counts, L.geom,
-                              eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, c_r2, d_r2, rp2,
+                              eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, c_r2, d_r2, eng.ljsw, rp2,
                               L.NSmax, ks_clean, mr_clean, bl_slow, vlj, vljx, vd, vf64)
     return nothing
 end
@@ -290,35 +290,40 @@ function _launch_f32shift_pairs!(eng::ClusterPairEngine{Float32}, lst, rp2::Floa
         n_arg = eng.ntypes
     end
 
-    # Ultra-lean dedicated production force path (`EM === :none`, `trace=false`, `same_rc`, `SWM=0`):
+    # Ultra-lean dedicated production force path (`EM === :none`, `trace=false`, `same_rc`,
+    # `SWM=0` or `:force_switch` `SWM=1` without lattice dispersion):
     # Tile-split clean fast kernel (`NWARP=2, maxregs=64`, `0 B` spill) + flat 1-warp/tile slow kernel
     # when running on the live working list (`m8w === L.m8w`); falls back to unified `f32shift_fast!`
-    # for scratch working lists.
-    if EM === :none && !trace && same_rc && eng.coulomb && _lj_switch_mode(eng.ljsw) == 0 &&
+    # for scratch working lists (`SWM=0`) or `v3!` (`SWM=1`).
+    swm = _lj_switch_mode(eng.ljsw)
+    if EM === :none && !trace && same_rc && eng.coulomb &&
+       (swm == 0 || (swm == 1 && !eng.dispersion)) &&
        (ljk_use == LJ_UNIFORM || ljk_use == LJ_TABLE_SHARED)
         sciw, cjw, m8w, xidw = lst
         if m8w === L.m8w && L.slow_cap > 0 && !(eng.dispersion && ljk_use == LJ_TABLE_SHARED)
             _launch_f32shift_split!(eng, rp2, mr, ljk_use, n_arg)
             return nothing
         end
-        fc = _slot_forces(eng)
-        c_fast = _fast_coul_arg(eng.coul)
-        d_fast = eng.dispersion ? _fast_disp_arg(eng.disp) : eng.disp
-        if ljk_use == LJ_UNIFORM
-            mr_fast = mr > 0 ? min(64, mr) : 0
-            ks_fast = Int(_split_factor_64(L.NSmax, mr_fast))
-            _launch_f32shift_fast_disp!(fc, L.posq, L.ts, L.s6, sciw, cjw, m8w, xidw, L.masks, L.counts, L.geom,
-                                        eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, c_fast, d_fast,
-                                        Int32(0), rp2, L.NSmax, ks_fast, mr_fast, false,
-                                        Val(LJ_UNIFORM), eng.lj_excluded, eng.dispersion, Val(256))
-        else
-            ks_fast = Int(_split_factor_128_interleaved(L.NSmax, mr))
-            _launch_f32shift_fast_disp!(fc, L.posq, L.ts, L.s6, sciw, cjw, m8w, xidw, L.masks, L.counts, L.geom,
-                                        eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, c_fast, d_fast,
-                                        Int32(0), rp2, L.NSmax, ks_fast, mr, false,
-                                        Val(LJ_TABLE_SHARED), eng.lj_excluded, eng.dispersion, Val(256))
+        if swm == 0
+            fc = _slot_forces(eng)
+            c_fast = _fast_coul_arg(eng.coul)
+            d_fast = eng.dispersion ? _fast_disp_arg(eng.disp) : eng.disp
+            if ljk_use == LJ_UNIFORM
+                mr_fast = mr > 0 ? min(64, mr) : 0
+                ks_fast = Int(_split_factor_64(L.NSmax, mr_fast))
+                _launch_f32shift_fast_disp!(fc, L.posq, L.ts, L.s6, sciw, cjw, m8w, xidw, L.masks, L.counts, L.geom,
+                                            eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, c_fast, d_fast,
+                                            Int32(0), rp2, L.NSmax, ks_fast, mr_fast, false,
+                                            Val(LJ_UNIFORM), eng.lj_excluded, eng.dispersion, Val(256))
+            else
+                ks_fast = Int(_split_factor_128_interleaved(L.NSmax, mr))
+                _launch_f32shift_fast_disp!(fc, L.posq, L.ts, L.s6, sciw, cjw, m8w, xidw, L.masks, L.counts, L.geom,
+                                            eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, c_fast, d_fast,
+                                            Int32(0), rp2, L.NSmax, ks_fast, mr, false,
+                                            Val(LJ_TABLE_SHARED), eng.lj_excluded, eng.dispersion, Val(256))
+            end
+            return nothing
         end
-        return nothing
     end
 
     if EM === :none && !trace && !same_rc && eng.coulomb && _lj_switch_mode(eng.ljsw) == 0 &&

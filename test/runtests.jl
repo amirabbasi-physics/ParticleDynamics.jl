@@ -25,6 +25,7 @@ include("test_friction_rate_cpu.jl")
 include("test_public_exports_cpu.jl")
 include("test_static_hygiene_cpu.jl")
 include("test_coverage_gaps_cpu.jl")
+include("test_v105_quadrature_cpu.jl")
 
 include("utils.jl")
 using .TestUtils
@@ -164,6 +165,7 @@ using .TestUtils
         include("test_public_exports_gpu.jl")
         include("test_adversarial_edge_cases_gpu.jl")
         include("test_coverage_gaps_gpu.jl")
+        include("test_v105_optimizations_gpu.jl")
         include("test_regressions.jl")
     end
 end

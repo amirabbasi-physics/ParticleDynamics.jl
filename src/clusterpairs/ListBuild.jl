@@ -648,7 +648,7 @@ function _launch_cluster_assign!(L::ClusterPairList{T}, rx, ry, rz, typ_arg, has
 end
 
 function build!(L::ClusterPairList{T}, rx, ry, rz; exo=nothing, exj=nothing, exs=nothing,
-                exlj=nothing, disp::Bool=false, coul::Bool=true, safe_pad::T=T(2.5) * L.rlist,
+                exlj=nothing, disp::Bool=false, coul::Bool=true, safe_pad::T=T(1.15) * L.rlist,
                 typ=nothing, has_lj_t=nothing, seg_zlj::Bool=false) where {T}
     _build_bin_and_cols!(L, rx, ry, rz)
     vpack = T === Float32 ? Val(true) : Val(false)

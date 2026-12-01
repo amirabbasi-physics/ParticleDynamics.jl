@@ -92,7 +92,7 @@ export default defineConfig({
       { icon: 'github', link: 'REPLACE_ME_DOCUMENTER_VITEPRESS' }
     ],
     footer: {
-      message: 'ParticleDynamics v1.0.1 — GPU-Native Molecular Dynamics in Pure Julia · Released under the MIT License.',
+      message: 'ParticleDynamics v1.0.5 — GPU-Native Molecular Dynamics in Pure Julia · Released under the MIT License.',
       copyright: `© ${new Date().getUTCFullYear()} Amir Abbasi`
     }
   }

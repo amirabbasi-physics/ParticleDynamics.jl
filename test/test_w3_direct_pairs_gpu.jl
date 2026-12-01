@@ -368,6 +368,11 @@ end
                 cjw_h[e] = (cjw_h[e] & ~UInt32(31 << 1)) | UInt32(27 << 1)
             end
             copyto!(eng_14.list.cjw, cjw_h)
+            if 16 * nw > eng_14.list.slow_cap
+                eng_14.list.slow_cap = 16 * nw
+                eng_14.list.slow_tiles = CuVector{NTuple{2,UInt64}}(undef, eng_14.list.slow_cap)
+            end
+            CP.rebuild_split_from_wlist!(eng_14.list)
             fx1 = CUDA.zeros(Float32, N); fy1 = CUDA.zeros(Float32, N); fz1 = CUDA.zeros(Float32, N)
             CP.enqueue_pairs!(eng_14, Val(:none), Val(false))
             CP.enqueue_scatter!(eng_14, rx, ry, rz, qg, fx1, fy1, fz1, Ep, V, Val(:none))

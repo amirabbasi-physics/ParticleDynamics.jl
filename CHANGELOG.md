@@ -2,6 +2,23 @@
 
 All notable user-visible changes to this project will be documented in this file.
 
+## 1.0.5 — 2026-12-01
+
+### Direct-space performance & small-box kernel optimizations
+
+- **Small-box F32-shift path relaxation & exact per-tile safety check (`EngineTypes.jl`, `ListExclusions.jl`, `ListBuild.jl`):** Relaxed `_use_f32_shift_active` from the conservative `min(L) >= 3 * rlist` threshold to the true minimum-image regime (`min(L) > 2 * rlist` with `skin < 0.25 * min(L)`), unlocking both the `F32-shift` tile-split pair kernels and fused SETTLE+`posq` packing / `use_posq_mesh` for compact boxes with large cutoffs (e.g., 4,096-water `4.967³ nm` at $r_c = 1.50\text{–}2.00\text{ nm}$). Replaced the overly conservative worst-case tile check `2*(hSx + hcx) + safe_pad < L` (`safe_pad ≈ 2.1*rlist + 1.1*prune_buffer`) with the exact per-tile center-separation bound `dcx + hSx + hcx + safe_pad < L` (`safe_pad = 1.1 * (rmax + skin + prune_buffer)`), preserving full NPT/MC box-compression safety while routing only genuine half-box straddling tiles to `sh_id == 27`.
+- **Lean tile-split fast/slow kernels for `:force_switch` (`EngineLaunch.jl`, `PairKernelsF32Split.jl`, `PairKernelsF32Eval.jl`):** Added compile-time `VDWMOD == 1` (`:force_switch`, `!DISP`) support to `_cluster_pair_kernel_f32shift_fast_clean!` and `_cluster_pair_kernel_f32shift_slow_flat!` for both `LJ_UNIFORM` and `LJ_TABLE_SHARED` with zero overhead on `VDWMOD == 0` and **`0 B` PTX local-memory spills** at `maxregs=64` (`62–63` registers).
+
+### Spectral quadrature accuracy & numerical stability
+
+- **Dynamic high-$k$ prolate quadrature scaling (`Splits.jl`, `DispersionSplits.jl`, `DispersionSolver.jl`, `Refresh.jl`, `SpectralTables.jl`):** Added `_required_prolate_nquad` / `_dispersion_quadrature` / `_prolate_quadrature` so manually forced ultra-fine custom meshes reaching $k_{\max} r_c > 300$ automatically scale Gauss–Legendre quadrature order beyond the default `nquad = 128` (eliminating oscillatory aliasing above $k r_c \approx 400$ for both `C2ProlateDispersionSplit` and Coulomb `ProlateSplit` / `C2ProlateSplit`), while reusing default buffers with zero overhead on auto-tuned meshes. Added `nquad >= 16` constructor validation.
+- **Small-$z$ cancellation fix in `_phi6_gauss_host` and `_pf6_gauss_host` (`DispersionSplits.jl`):** Extended the 29-term Taylor branch from `z < 1e-3` to `z < 0.5`, eliminating a `~2.6e-7` catastrophic-cancellation discontinuity at `z = 1e-3` in `1 - g_ess(z)` during `C2ProlateDispersionSplit` spectral quadrature construction.
+
+### Testing & verification
+
+- Added CPU high-$k$ spectral quadrature tests (`test/test_v105_quadrature_cpu.jl`, 47 assertions) and GPU optimization parity, NPT compression safety, rigid-water NVE stability, `0 B` PTX spill gates, and high-$k$ GPU solver tests (`test/test_v105_optimizations_gpu.jl`, 74 assertions), registered in `test/runtests.jl`.
+- Updated `test/test_w3_direct_pairs_gpu.jl` to re-split `m8w_fast`/`slow_tiles` after manually forcing `sh_id == 27` in `cjw` now that compact boxes activate fast-shift tiles.
+
 ## 1.0.1 — 2026-11-30
 
 ### GPU kernel, memory, capacity & engine bug fixes

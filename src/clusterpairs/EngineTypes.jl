@@ -625,11 +625,12 @@ end
     rl = L.rlist
     rl > zero(T) || return false
     Lx, Ly, Lz = L.box
-    return (min(Lx, Ly, Lz) >= T(3) * rl) && (max(Lx, Ly, Lz) <= T(40) * rl)
+    lmin = min(Lx, Ly, Lz)
+    return (lmin > T(2) * rl) && (eng.skin < T(0.25) * lmin) && (max(Lx, Ly, Lz) <= T(40) * rl)
 end
 
 @inline _safe_pad(eng::ClusterPairEngine{T}) where {T} =
-    (eng.rmax + eng.skin) + T(1.1) * (eng.skin + eng.rmax + eng.prune_buffer)
+    T(1.1) * (eng.rmax + eng.skin + eng.prune_buffer)
 
 """Slot force accumulator of the pair kernel: Float32/Float64 `fc`, or the deterministic Int64
 fixed-point `fc_i64` wrapped with per-engine scale and error status (`force_accumulation = :fixed64`)."""

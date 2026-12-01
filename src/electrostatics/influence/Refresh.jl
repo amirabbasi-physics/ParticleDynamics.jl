@@ -17,15 +17,19 @@ function compute_influence!(G::CuArray{Float64}, Vc::CuArray{Float64,2},
     threads = 128
     blocks = cld(nmodes, threads)
     keep = Any[]                       # device arrays referenced by the launched kernel
+    ewald = spec.influence in (:spme, :esp_deconvolution, :c2_esp_deconvolution)
+    nmax_q = ewald ? 0 : spec.alias_order
     spectral = if spec.split isa GaussianSplit
         GaussianSpectral(spec.split.alpha)
     else
         sp = spec.split::AnyProlateSplit
-        xq = CuArray(sp.xq); wchi = CuArray(sp.wchi)
+        kmax = _spectral_kmax_for_box(mesh, nmax_q, box)
+        xq_h, wchi_h = _prolate_quadrature(sp, kmax)
+        xq = CuArray(xq_h); wchi = CuArray(wchi_h)
         push!(keep, xq, wchi)
         ProlateSpectral(sp.cutoff, cudaconvert(xq), cudaconvert(wchi))
     end
-    if spec.influence in (:spme, :esp_deconvolution, :c2_esp_deconvolution)
+    if ewald
         D1 = CuArray(window_deconvolution(spec.window, K1))
         D2 = CuArray(window_deconvolution(spec.window, K2))
         D3 = CuArray(window_deconvolution(spec.window, K3))

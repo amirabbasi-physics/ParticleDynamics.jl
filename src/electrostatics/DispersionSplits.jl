@@ -51,7 +51,7 @@ end
 
 function _phi6_gauss_host(s::Float64, beta::Float64)
     z = beta * beta * s
-    if z < 1e-3
+    if z < 0.5
         acc = 0.0
         term = 1.0
         for m in 0:28
@@ -65,7 +65,7 @@ end
 
 function _pf6_gauss_host(s::Float64, beta::Float64)
     z = beta * beta * s
-    if z < 1e-3
+    if z < 0.5
         acc = 0.0
         term = 1.0
         for n in 0:28
@@ -88,9 +88,32 @@ function _phi6_hat_gauss_host(k::Float64, beta::Float64)
     return g, gpk
 end
 
+function _c2_dispersion_spectral_quad(rc::Float64, pf::GeneralizedProlateFunction,
+                                      inv_m5::Float64, beta_ref::Float64,
+                                      u::Vector{Float64}, wu::Vector{Float64}, nquad::Int)
+    rc6 = rc^6
+    rq, wrq = gauss_legendre(nquad; a=0.0, b=rc)
+    w_dphi = Vector{Float64}(undef, nquad)
+    @inbounds for q in 1:nquad
+        r = rq[q]
+        t = r / rc
+        phi_r = (inv_m5 / rc6) * sum(wu[j] * (u[j]^5) * pf(t * u[j]) for j in eachindex(u))
+        dphi = phi_r - _phi6_gauss_host(r * r, beta_ref)
+        w_dphi[q] = 4.0 * pi * wrq[q] * (r * r) * dphi
+    end
+    return rq, w_dphi
+end
+
+function _dispersion_quadrature(sp::C2ProlateDispersionSplit, kmax::Float64)
+    n_need = _required_prolate_nquad(kmax * sp.cutoff, length(sp.rq))
+    n_need == length(sp.rq) && return sp.rq, sp.w_dphi
+    return _c2_dispersion_spectral_quad(sp.cutoff, sp.pf, 1.0 / sp.m5, sp.beta_ref, sp.u, sp.wu, n_need)
+end
+
 function C2ProlateDispersionSplit(cutoff::Real, shape::Real; nquad::Integer=128)
     isfinite(cutoff) && cutoff > 0 || throw(ArgumentError("Dispersion cutoff must be finite and positive."))
     isfinite(shape) && shape > 0 || throw(ArgumentError("Dispersion split shape must be finite and positive."))
+    nquad >= 16 || throw(ArgumentError("Dispersion split quadrature order nquad must be >= 16."))
     rc = Float64(cutoff)
     pf = GeneralizedProlateFunction(shape, 2)
     u, wu = gauss_legendre(nquad; a=0.0, b=1.0)
@@ -99,15 +122,7 @@ function C2ProlateDispersionSplit(cutoff::Real, shape::Real; nquad::Integer=128)
     rc6 = rc^6
     phi0 = inv_m5 / (6.0 * rc6)
     beta_ref = 7.0 / rc
-    rq, wrq = gauss_legendre(nquad; a=0.0, b=rc)
-    w_dphi = Vector{Float64}(undef, nquad)
-    for q in 1:nquad
-        r = rq[q]
-        t = r / rc
-        phi_r = (inv_m5 / rc6) * sum(wu[j] * (u[j]^5) * pf(t * u[j]) for j in 1:nquad)
-        dphi = phi_r - _phi6_gauss_host(r * r, beta_ref)
-        w_dphi[q] = 4.0 * pi * wrq[q] * (r * r) * dphi
-    end
+    rq, w_dphi = _c2_dispersion_spectral_quad(rc, pf, inv_m5, beta_ref, u, wu, Int(nquad))
     phi6_hat0 = _phi6_hat_gauss_host(0.0, beta_ref)[1] + sum(w_dphi)
     return C2ProlateDispersionSplit(rc, Float64(shape), pf, m5, phi0, phi6_hat0, beta_ref, rq, w_dphi, u, wu)
 end
