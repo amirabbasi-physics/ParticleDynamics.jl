@@ -36,12 +36,15 @@ function DispersionSpec(; real_cutoff::Real,
     isfinite(real_cutoff) && real_cutoff > 0 || throw(ArgumentError("Dispersion real_cutoff must be finite and positive."))
     influence in DISPERSION_INFLUENCE_KINDS || throw(ArgumentError("Unknown dispersion influence kind $(influence)."))
     if influence === :c2_esp || influence === :c2_esp_deconvolution
-        split isa C2ProlateDispersionSplit && window isa C2ProlateWindow ||
-            throw(ArgumentError("DispersionESP requires C2ProlateDispersionSplit and C2ProlateWindow."))
+        split isa AnyProlateDispersionSplit &&
+            (window isa C2ProlateWindow || window isa B2ProlateWindow) ||
+            throw(ArgumentError("DispersionESP requires a C2 prolate dispersion split and a C2 prolate window."))
         isapprox(split.cutoff, real_cutoff; rtol=1e-12) ||
             throw(ArgumentError("Dispersion split cutoff $(split.cutoff) does not match real_cutoff $(real_cutoff)."))
-        window.order <= max_c2_prolate_order(window.shape) ||
-            throw(ArgumentError("C2 prolate window width $(window.order) exceeds bandlimit bound $(max_c2_prolate_order(window.shape))."))
+        if window isa C2ProlateWindow
+            window.order <= max_c2_prolate_order(window.shape) ||
+                throw(ArgumentError("C2 prolate window width $(window.order) exceeds bandlimit bound $(max_c2_prolate_order(window.shape))."))
+        end
     else
         split isa GaussianDispersionSplit && window isa BSplineWindow ||
             throw(ArgumentError("DispersionPME requires GaussianDispersionSplit and BSplineWindow."))
@@ -113,7 +116,7 @@ function compute_dispersion_influence!(G::CuArray{Float64}, Vc::CuArray{Float64,
     spectral = if spec.split isa GaussianDispersionSplit
         GaussianDispersionSpectral(spec.split.beta)
     else
-        sp = spec.split::C2ProlateDispersionSplit
+        sp = spec.split::AnyProlateDispersionSplit
         kmax = _spectral_kmax_for_box(mesh, nmax_q, box)
         rq_h, wd_h = _dispersion_quadrature(sp, kmax)
         rq = CuArray(rq_h); wd = CuArray(wd_h)
@@ -153,7 +156,7 @@ function _build_dispersion_influence_entry(s::DispersionSolver{T}, box_ref::NTup
     spectral = if spec.split isa GaussianDispersionSplit
         GaussianDispersionSpectral(spec.split.beta)
     else
-        sp = spec.split::C2ProlateDispersionSplit
+        sp = spec.split::AnyProlateDispersionSplit
         lmin = ntuple(d -> min(box_ref[d], max(2.0 * sp.cutoff, shrink_margin * box_ref[d])), 3)
         kmax = _spectral_kmax_for_box(s.ws.mesh, nmax, lmin)
         rq_h, wd_h = _dispersion_quadrature(sp, kmax)
@@ -427,12 +430,19 @@ dispersion_zero_mode_energy(s::DispersionSolver) = -s.zcoef * (s.s6total^2) / pr
 
 const _DISP_METHOD_CODE = Dict(:spme => 1.0, :p3m_ad => 2.0, :c2_esp => 3.0, :c2_esp_deconvolution => 4.0)
 
+function _disp_settings_method_code(spec::DispersionSpec)
+    if spec.split isa FewestPSWFC2DispersionSplit || spec.window isa B2ProlateWindow
+        return spec.influence === :c2_esp ? 5.0 : 6.0
+    end
+    return _DISP_METHOD_CODE[spec.influence]
+end
+
 function dispersion_settings_record(s::DispersionSolver{T}) where {T}
     spec = s.spec
     shape = spec.split isa GaussianDispersionSplit ? spec.split.beta : spec.split.shape
-    wshape = spec.window isa AnyProlateWindow ? spec.window.shape : 0.0
+    wshape = (spec.window isa AnyProlateWindow || spec.window isa B2ProlateWindow) ? spec.window.shape : 0.0
     mesh = s.ws.mesh
-    return Float64[1.0, _DISP_METHOD_CODE[spec.influence], spec.real_cutoff, shape,
+    return Float64[1.0, _disp_settings_method_code(spec), spec.real_cutoff, shape,
                    spec.window.order, wshape, mesh[1], mesh[2], mesh[3], spec.alias_order,
                    8 * sizeof(T), spec.real_space_modifier === :potential_shift ? 1.0 : 0.0,
                    spec.lb_switch_fraction]

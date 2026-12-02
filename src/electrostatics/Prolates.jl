@@ -323,3 +323,263 @@ function generalized_prolate_shape_for_tolerance(eps::Real, alpha::Integer)
     end
     return 0.5 * (lo + hi)
 end
+
+# ==============================================================================
+#   Fewest-PSWF C² Splitting Profiles (Jiang, Liang & Lu, arXiv:2611.23737 §3.3)
+# ==============================================================================
+# Constructs exact C² splits of 1/r^ν (ν = 1 Coulomb: 3 even PSWFs via Theorem 3.3;
+# ν = 6 dispersion: 4 even PSWFs via R₆(1) = R₆'(1) = R₆''(1) = 0) directly from
+# the symmetric tridiagonal Bouwkamp matrix for any continuous bandlimit c > 0.
+
+"""
+    prolate_even_basis(c, count; nterms) -> (basis::Matrix{Float64}, gammas::Vector{Float64})
+
+Compute the first `count` even prolate spheroidal wave functions `ψ₀ᶜ, ψ₂ᶜ, …, ψ_{2(count-1)}ᶜ`
+on `[-1, 1]` and their eigenvalues `γ₀ < γ₂ < …` of `-((1-x²)ψ')' + c²x²ψ`.
+Row `i` of `basis` holds the full Legendre coefficients (zeros at odd indices) of `ψ_{2(i-1)}ᶜ`
+with unit L² norm on `[-1, 1]`.
+"""
+function prolate_even_basis(c::Real, count::Integer;
+                            nterms::Integer=max(ceil(Int, Float64(c)) + 48, 2 * Int(count) + 32))
+    cf = Float64(c)
+    cf > 0 || throw(ArgumentError("Prolate bandlimit c must be positive."))
+    m = Int(count)
+    1 <= m <= nterms || throw(ArgumentError("count must lie in 1..nterms."))
+    cc = cf * cf
+    diag = Vector{Float64}(undef, nterms)
+    off = Vector{Float64}(undef, nterms - 1)
+    @inbounds for k in 1:nterms
+        n = 2 * (k - 1)
+        diag[k] = n * (n + 1) + cc * (2.0 * n * (n + 1) - 1.0) / ((2 * n + 3) * (2 * n - 1))
+        if k < nterms
+            off[k] = cc * (n + 2) * (n + 1) / ((2 * n + 3) * sqrt((2.0 * n + 1) * (2.0 * n + 5)))
+        end
+    end
+    F = eigen(SymTridiagonal(diag, off), 1:m)
+    gammas = Vector{Float64}(F.values)
+    basis = zeros(Float64, m, 2 * nterms - 1)
+    @inbounds for i in 1:m
+        v = @view F.vectors[:, i]
+        for k in 1:nterms
+            basis[i, 2 * (k - 1) + 1] = v[k] * sqrt(2.0 * (k - 1) + 0.5)
+        end
+    end
+    return basis, gammas
+end
+
+"""
+    fewest_pswf_c2_coulomb_profile(c) -> Vector{Float64}
+
+Legendre coefficients of the unique window `w(t)` in `span{ψ₀ᶜ, ψ₂ᶜ, ψ₄ᶜ}` satisfying
+`w(0) = 1`, `w(1) = w'(1) = 0` (Theorem 3.3 of Jiang, Liang & Lu, arXiv:2611.23737).
+"""
+function fewest_pswf_c2_coulomb_profile(c::Real)
+    basis, gammas = prolate_even_basis(c, 3)
+    end_vals = [_leg_eval(@view(basis[i, :]), 1.0) for i in 1:3]
+    a = Vector{Float64}(undef, 3)
+    for i in 1:3
+        prod_g = 1.0
+        for k in 1:3
+            k == i && continue
+            prod_g *= (gammas[i] - gammas[k])
+        end
+        a[i] = 1.0 / (end_vals[i] * prod_g)
+    end
+    w = vec(a' * basis)
+    w ./= _leg_eval(w, 0.0)
+    return _leg_trim(w; atol=1e-18)
+end
+
+# Exact residual R_ν from even profile w: R_2 = w, R_{k+2} = R_k - (t/k) R_k'.
+function _fewest_pswf_residual(w::AbstractVector{Float64}, nu::Int)
+    R = Vector{Float64}(w)
+    k = 2
+    while k < nu
+        R = _leg_sub(R, _leg_mulx(_leg_der(R)) ./ Float64(k))
+        k += 2
+    end
+    return R
+end
+
+"""
+    fewest_pswf_c2_dispersion_profile(c) -> (w_leg, R6_leg, s6_leg, ds6_leg)
+
+Legendre coefficients of the 4-PSWF `C²` `1/r⁶` dispersion split of bandlimit `c`:
+- `w_leg`: window `w ∈ span{ψ₀ᶜ, ψ₂ᶜ, ψ₄ᶜ, ψ₆ᶜ}` with `w(0) = 1` and `R₆(1) = R₆'(1) = R₆''(1) = 0`,
+- `R6_leg`: local fraction `R₆(t)` (`L₆(r) = R₆(r/r_c)/r⁶`),
+- `s6_leg`: smooth part `s₆(t) = (1 - R₆(t))/t⁶` (exact, cancellation-free at `t = 0`),
+- `ds6_leg`: smooth force factor `-(1/t) ds₆/dt` (even Legendre series, finite at `t = 0`).
+"""
+function fewest_pswf_c2_dispersion_profile(c::Real)
+    basis, _ = prolate_even_basis(c, 4)
+    E = Matrix{Float64}(undef, 3, 4)
+    for i in 1:4
+        R6i = _fewest_pswf_residual(@view(basis[i, :]), 6)
+        d1 = _leg_der(R6i)
+        d2 = _leg_der(d1)
+        E[1, i] = _leg_eval(R6i, 1.0)
+        E[2, i] = _leg_eval(d1, 1.0)
+        E[3, i] = _leg_eval(d2, 1.0)
+    end
+    # Row-normalize E before SVD for uniform numerical conditioning across derivatives.
+    for r in 1:3
+        rn = norm(@view(E[r, :]))
+        rn > 0 && (E[r, :] ./= rn)
+    end
+    a = svd(E; full=true).V[:, 4]
+    w = vec(a' * basis)
+    w ./= _leg_eval(w, 0.0)
+    # Keep high-order terms through Legendre division, then trim.
+    R6 = _fewest_pswf_residual(w, 6)
+    s2 = _leg_div_x2(_leg_sub([1.0], w))
+    s4 = _leg_div_x(_leg_der(s2)) .* (-0.5)
+    s6 = _leg_div_x(_leg_der(s4)) .* (-0.25)
+    ds6 = _leg_div_x(_leg_der(s6)) .* (-1.0)
+    return _leg_trim(w; atol=1e-18), _leg_trim(R6; atol=1e-18),
+           _leg_trim(s6; atol=1e-18), _leg_trim(ds6; atol=1e-18)
+end
+
+# Relative force truncation error of the 3-PSWF C² Coulomb split outside |ξ| ≤ c (r_c = 1).
+function _fewest_c2_coulomb_trunc_err(c::Float64)
+    w = fewest_pswf_c2_coulomb_profile(c)
+    t, wt = gauss_legendre(max(128, ceil(Int, 4 * c) + 48); a=0.0, b=1.0)
+    inv_norm = 0.5 / w[1]
+    wchi = wt .* [_leg_eval(w, x) * inv_norm for x in t]
+    # 4π ∫_c^∞ |Ŝ(ξ)|² ξ⁴ dξ / total; with Ŝ = 4π χ̂/ξ², numerator integrand is 16π² χ̂(ξ)².
+    # Integrate on [c, 16c] over 6 log-spaced panels (|χ̂(ξ)| decays as O(ξ^{-4}) beyond c).
+    gq, gw = gauss_legendre(24; a=-1.0, b=1.0)
+    edges = exp.(range(log(c), log(16.0 * c); length=7))
+    num = 0.0
+    for p in 1:6
+        a_e, b_e = edges[p], edges[p + 1]
+        mid = 0.5 * (a_e + b_e); half = 0.5 * (b_e - a_e)
+        for j in eachindex(gq)
+            xi = mid + half * gq[j]
+            chat = 2.0 * sum(wchi[q] * cos(xi * t[q]) for q in eachindex(t))
+            num += (half * gw[j]) * (chat * chat)
+        end
+    end
+    # Total force energy (2π)³ · 4π ∫_0^∞ |ds₁/dr|² r² dr = 64π³ ∫_0^∞ χ̂(ξ)² dξ
+    # Using Parseval: ∫_0^∞ χ̂(ξ)² dξ = π ∫_0^1 χ(t)² dt · 2  -> wait: χ̂(ξ)=2∫_0^1 χ cos(ξt)dt,
+    # so ∫_0^∞ χ̂(ξ)² dξ = 2π ∫_0^1 χ(t)² dt!
+    # Check: num = ∫_c^∞ χ̂(ξ)² dξ; den = ∫_0^∞ χ̂(ξ)² dξ = 2π ∫_0^1 χ(t)² dt!
+    # Wait: Ŝ(ξ) = 4π χ̂(ξ)/ξ² -> ξ⁴ Ŝ² = 16π² χ̂², so ratio is IDENTICALLY ∫_c^∞ χ̂² dξ / (2π ∫_0^1 χ² dt)!
+    chi2_int = sum(wt[q] * (_leg_eval(w, t[q]) * inv_norm)^2 for q in eachindex(t))
+    den = 2.0 * pi * chi2_int
+    return sqrt(max(num / den, 0.0))
+end
+
+# Relative force truncation error of the 4-PSWF C² dispersion (ν = 6) split outside |ξ| ≤ c (r_c = 1).
+function _fewest_c2_dispersion_trunc_err(c::Float64)
+    _, _, s6, ds6 = fewest_pswf_c2_dispersion_profile(c)
+    nq = max(128, ceil(Int, 4 * c) + 48)
+    r, wr = gauss_legendre(nq; a=0.0, b=1.0)
+    beta_ref = 7.0
+    pref_g = (pi^1.5) * (beta_ref^3) / 3.0
+    w_dphi = Vector{Float64}(undef, nq)
+    @inbounds for q in 1:nq
+        rq = r[q]
+        z = (beta_ref * rq)^2
+        phi_g = z < 0.5 ? begin
+            acc = 0.0; term = 1.0
+            for m in 0:24
+                acc += term / (m + 3.0)
+                term *= -z / (m + 1.0)
+            end
+            0.5 * (beta_ref^6) * acc
+        end : (1.0 - exp(-z) * (1.0 + z + 0.5 * z * z)) / (rq^6)
+        dphi = _leg_eval(s6, rq) - phi_g
+        w_dphi[q] = 4.0 * pi * wr[q] * (rq * rq) * dphi
+    end
+    function s6_hat(xi::Float64)
+        u = xi / (2.0 * beta_ref)
+        u2 = u * u
+        g0 = pref_g * ((1.0 - 2.0 * u2) * exp(-u2) + 2.0 * (u2 * u) * sqrt(pi) * _host_erfc(u))
+        dg = 0.0
+        @inbounds for q in 1:nq
+            kr = xi * r[q]
+            dg += w_dphi[q] * (kr < 1e-4 ? (1.0 - kr * kr / 6.0) : sin(kr) / kr)
+        end
+        return g0 + dg
+    end
+    gq, gw = gauss_legendre(24; a=-1.0, b=1.0)
+    edges = exp.(range(log(c), log(12.0 * c); length=7))
+    num = 0.0
+    for p in 1:6
+        a_e, b_e = edges[p], edges[p + 1]
+        mid = 0.5 * (a_e + b_e); half = 0.5 * (b_e - a_e)
+        for j in eachindex(gq)
+            xi = mid + half * gq[j]
+            sh = s6_hat(xi)
+            num += (half * gw[j]) * (xi^4) * (sh * sh)
+        end
+    end
+    num *= 4.0 * pi
+    # Total force energy (2π)³ · 4π (∫_0^1 |s₆'(r)|² r² dr + 36/11), with s₆'(r) = -r · ds6(r).
+    inside = sum(wr[q] * (r[q] * _leg_eval(ds6, r[q]))^2 * (r[q]^2) for q in 1:nq)
+    total = (2.0 * pi)^3 * 4.0 * pi * (inside + 36.0 / 11.0)
+    return sqrt(max(num / total, 0.0))
+end
+
+const _FEWEST_C2_COUL_SHAPE_CACHE = Dict{Float64,Float64}()
+const _FEWEST_C2_DISP_SHAPE_CACHE = Dict{Float64,Float64}()
+
+"""
+    fewest_pswf_c2_coulomb_shape(ε) -> c_s
+
+Bandlimit `c_s` for the 3-PSWF `C²` Coulomb split meeting relative force truncation error `≤ ε`:
+matches `c2_bandwidth(ε)` of Jiang, Liang & Lu (arXiv:2611.23737) — `prolate_shape_for_tolerance(ε)`,
+raised slightly only where the 3-PSWF truncation error exceeds `ε` (e.g. `1e-3 → 9.50`, `1e-4 → 12.02`,
+`1e-5 → 14.52`).
+"""
+function fewest_pswf_c2_coulomb_shape(eps::Real)
+    ef = Float64(eps)
+    0 < ef < 1 || throw(ArgumentError("Tolerance must lie in (0, 1); got $(eps)."))
+    return get!(_FEWEST_C2_COUL_SHAPE_CACHE, ef) do
+        c0 = prolate_shape_for_tolerance(ef)
+        _fewest_c2_coulomb_trunc_err(c0) <= ef && return c0
+        lo = c0
+        hi = c0 + 1.0
+        while _fewest_c2_coulomb_trunc_err(hi) > ef && hi < 80.0
+            lo = hi
+            hi += 1.0
+        end
+        for _ in 1:28
+            mid = 0.5 * (lo + hi)
+            _fewest_c2_coulomb_trunc_err(mid) > ef ? (lo = mid) : (hi = mid)
+            hi - lo < 1e-6 * hi && break
+        end
+        return hi
+    end
+end
+
+"""
+    fewest_pswf_c2_dispersion_shape(ε) -> c_s
+
+Bandlimit `c_s` for the 4-PSWF `C²` `1/r⁶` dispersion split calibrated directly to true
+`ν = 6` relative force truncation error `≤ ε` (e.g. `1e-4 → ≈ 14.3`, `1e-5 → ≈ 16.8`).
+"""
+function fewest_pswf_c2_dispersion_shape(eps::Real)
+    ef = Float64(eps)
+    0 < ef < 1 || throw(ArgumentError("Tolerance must lie in (0, 1); got $(eps)."))
+    return get!(_FEWEST_C2_DISP_SHAPE_CACHE, ef) do
+        # Initial bracket around the empirical ν=6 scaling (~prolate_shape(eps / 8)).
+        c_guess = prolate_shape_for_tolerance(clamp(ef / 8.0, 1e-12, 0.5))
+        lo = max(3.0, c_guess - 2.5)
+        hi = min(75.0, c_guess + 2.5)
+        while _fewest_c2_dispersion_trunc_err(lo) <= ef && lo > 2.0
+            hi = lo
+            lo = max(2.0, lo - 2.0)
+        end
+        while _fewest_c2_dispersion_trunc_err(hi) > ef && hi < 75.0
+            lo = hi
+            hi = min(75.0, hi + 2.0)
+        end
+        for _ in 1:28
+            mid = 0.5 * (lo + hi)
+            _fewest_c2_dispersion_trunc_err(mid) > ef ? (lo = mid) : (hi = mid)
+            hi - lo < 1e-5 * hi && break
+        end
+        return hi
+    end
+end

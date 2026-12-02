@@ -45,6 +45,106 @@ function _legendre_derivs(P::Vector{Float64}, nmax::Int)
     return dP
 end
 
+# -------------------------
+# Exact Legendre series algebra on [-1, 1] (host setup only)
+# -------------------------
+# Series `c` represents Σ_{k=0}^{length(c)-1} c[k+1] P_k(x).
+
+function _leg_trim(c::Vector{Float64}; atol::Float64=0.0)
+    n = length(c)
+    while n > 1 && abs(c[n]) <= atol
+        n -= 1
+    end
+    return n == length(c) ? c : c[1:n]
+end
+
+function _leg_eval(c::AbstractVector{Float64}, x::Float64)
+    n = length(c)
+    n == 0 && return 0.0
+    n == 1 && return c[1]
+    b1 = 0.0
+    b2 = 0.0
+    @inbounds for k in (n - 1):-1:1
+        b0 = c[k + 1] + ((2 * k + 1) / (k + 1)) * x * b1 - ((k + 1) / (k + 2)) * b2
+        b2 = b1
+        b1 = b0
+    end
+    @inbounds return c[1] + x * b1 - 0.5 * b2
+end
+
+function _leg_der(c::AbstractVector{Float64})
+    n = length(c)
+    n <= 1 && return [0.0]
+    w = copy(c)
+    d = zeros(Float64, n - 1)
+    @inbounds for k in (n - 1):-1:1
+        wk = w[k + 1]
+        d[k] = (2 * k - 1) * wk
+        if k >= 3
+            w[k - 1] += wk
+        end
+    end
+    return _leg_trim(d)
+end
+
+function _leg_int(c::AbstractVector{Float64}; lbnd::Float64=-1.0)
+    n = length(c)
+    n == 0 && return [0.0]
+    out = zeros(Float64, n + 1)
+    @inbounds out[2] = c[1]
+    @inbounds for k in 1:(n - 1)
+        s = c[k + 1] / (2 * k + 1)
+        out[k + 2] += s
+        out[k] -= s
+    end
+    out[1] -= _leg_eval(out, lbnd)
+    return _leg_trim(out)
+end
+
+function _leg_mulx(c::AbstractVector{Float64})
+    n = length(c)
+    n == 0 && return [0.0]
+    out = zeros(Float64, n + 1)
+    @inbounds out[2] = c[1]
+    @inbounds for k in 1:(n - 1)
+        ck = c[k + 1]
+        inv2 = 1.0 / (2 * k + 1)
+        out[k + 2] += ck * (k + 1) * inv2
+        out[k] += ck * k * inv2
+    end
+    return _leg_trim(out)
+end
+
+function _leg_sub(a::AbstractVector{Float64}, b::AbstractVector{Float64})
+    n = max(length(a), length(b))
+    out = zeros(Float64, n)
+    @inbounds for i in eachindex(a)
+        out[i] += a[i]
+    end
+    @inbounds for i in eachindex(b)
+        out[i] -= b[i]
+    end
+    return _leg_trim(out)
+end
+
+# Exact division of a Legendre series vanishing at x = 0 by x.
+function _leg_div_x(c::AbstractVector{Float64})
+    n = length(c)
+    n <= 1 && return [0.0]
+    r = copy(c)
+    q = zeros(Float64, n - 1)
+    @inbounds for k in (n - 2):-1:0
+        qk = r[k + 2] * (2 * k + 1) / (k + 1)
+        q[k + 1] = qk
+        if k >= 1
+            r[k] -= qk * k / (2 * k + 1)
+        end
+    end
+    return _leg_trim(q)
+end
+
+_leg_div_x2(c::AbstractVector{Float64}) = _leg_div_x(_leg_div_x(c))
+
 # Symmetric Jacobi polynomials P_0^{(a,a)}..P_{nmax}^{(a,a)} at x (DLMF 18.9.2).
 function _jacobi_sym_all(x::Float64, nmax::Int, a::Int)
     P = Vector{Float64}(undef, nmax + 1)

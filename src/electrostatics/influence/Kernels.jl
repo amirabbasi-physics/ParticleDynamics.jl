@@ -287,9 +287,48 @@ end
     return st
 end
 
+@inline function _c2fast_face4_x(st, u1sq::Float32, q1::Float32,
+                                 u2_0sq::Float32, u2_msq::Float32, ky::Float32, q2n::Float32,
+                                 u3_0sq::Float32, u3_msq::Float32, q30::Float32, q3m::Float32,
+                                 spectral, ::Val{VMODE}) where {VMODE}
+    q1sq = q1 * q1
+    q20sq = muladd(ky, ky, q1sq); q2nsq = muladd(q2n, q2n, q1sq)
+    st = _c2fast_term(st, u1sq * u2_0sq * u3_0sq, q1, ky,  q30, muladd(q30, q30, q20sq), spectral, Val(VMODE))
+    st = _c2fast_term(st, u1sq * u2_0sq * u3_msq, q1, ky,  q3m, muladd(q3m, q3m, q20sq), spectral, Val(VMODE))
+    st = _c2fast_term(st, u1sq * u2_msq * u3_0sq, q1, q2n, q30, muladd(q30, q30, q2nsq), spectral, Val(VMODE))
+    st = _c2fast_term(st, u1sq * u2_msq * u3_msq, q1, q2n, q3m, muladd(q3m, q3m, q2nsq), spectral, Val(VMODE))
+    return st
+end
+
+@inline function _c2fast_face4_y(st, u2sq::Float32, q2::Float32,
+                                 u1_0sq::Float32, u1_msq::Float32, kx::Float32, q1n::Float32,
+                                 u3_0sq::Float32, u3_msq::Float32, q30::Float32, q3m::Float32,
+                                 spectral, ::Val{VMODE}) where {VMODE}
+    q2sq = q2 * q2
+    q10sq = muladd(kx, kx, q2sq); q1nsq = muladd(q1n, q1n, q2sq)
+    st = _c2fast_term(st, u1_0sq * u2sq * u3_0sq, kx,  q2, q30, muladd(q30, q30, q10sq), spectral, Val(VMODE))
+    st = _c2fast_term(st, u1_0sq * u2sq * u3_msq, kx,  q2, q3m, muladd(q3m, q3m, q10sq), spectral, Val(VMODE))
+    st = _c2fast_term(st, u1_msq * u2sq * u3_0sq, q1n, q2, q30, muladd(q30, q30, q1nsq), spectral, Val(VMODE))
+    st = _c2fast_term(st, u1_msq * u2sq * u3_msq, q1n, q2, q3m, muladd(q3m, q3m, q1nsq), spectral, Val(VMODE))
+    return st
+end
+
+@inline function _c2fast_face4_z(st, u3sq::Float32, q3::Float32,
+                                 u1_0sq::Float32, u1_msq::Float32, kx::Float32, q1n::Float32,
+                                 u2_0sq::Float32, u2_msq::Float32, ky::Float32, q2n::Float32,
+                                 spectral, ::Val{VMODE}) where {VMODE}
+    q3sq = q3 * q3
+    q10sq = muladd(kx, kx, q3sq); q1nsq = muladd(q1n, q1n, q3sq)
+    st = _c2fast_term(st, u1_0sq * u2_0sq * u3sq, kx,  ky,  q3, muladd(ky,  ky,  q10sq), spectral, Val(VMODE))
+    st = _c2fast_term(st, u1_0sq * u2_msq * u3sq, kx,  q2n, q3, muladd(q2n, q2n, q10sq), spectral, Val(VMODE))
+    st = _c2fast_term(st, u1_msq * u2_0sq * u3sq, q1n, ky,  q3, muladd(ky,  ky,  q1nsq), spectral, Val(VMODE))
+    st = _c2fast_term(st, u1_msq * u2_msq * u3sq, q1n, q2n, q3, muladd(q2n, q2n, q1nsq), spectral, Val(VMODE))
+    return st
+end
+
 # Fast Float32 C²-ESP AD alias kernel (non-negative octant): preloaded U1/U2/U3 in registers,
-# unrolled 27-term {-1,0,+1}³ core + gated 12-term symmetric Nyquist-partner |n|=2 faces (zero
-# divisions in :none and :trace, < 5e-7 relative error vs exact Float64 alias_order = 2 on all meshes).
+# unrolled 27-term {-1,0,+1}³ core + relative-gated Nyquist-partner |n|=2 faces (n = -2 and +2;
+# zero divisions in :none and :trace, matches full Float32 alias_order = 2 to < 1e-7).
 function _influence_alias_c2fast_kernel!(G, Vc, U1t, U2t, U3t, K1::Int32, K2::Int32, K3::Int32,
                                          box, C::Float64, spectral, ::Val{VMODE}) where {VMODE}
     L1, L2, L3 = map(Float32, Definitions.box_lengths(box, Val(3)))
@@ -311,7 +350,6 @@ function _influence_alias_c2fast_kernel!(G, Vc, U1t, U2t, U3t, K1::Int32, K2::In
         kx = inv1 * Float32(m1);  ky = inv2 * Float32(m2);  kz = inv3 * Float32(m3)
 
         # U tables have nmax = 2: row 1->n=-2, 2->n=-1, 3->n=0, 4->n=+1, 5->n=+2.
-        # In the non-negative octant (m1,m2,m3 >= 0), the nearest |n|=2 partner is always n=-2 (row 1).
         c1i = m1 + Int32(1); c2i = m2 + Int32(1); c3i = m3 + Int32(1)
         u1_m = U1t[Int32(2), c1i]; u1_0 = U1t[Int32(3), c1i]; u1_p = U1t[Int32(4), c1i]
         u2_m = U2t[Int32(2), c2i]; u2_0 = U2t[Int32(3), c2i]; u2_p = U2t[Int32(4), c2i]
@@ -320,11 +358,14 @@ function _influence_alias_c2fast_kernel!(G, Vc, U1t, U2t, U3t, K1::Int32, K2::In
         u2_msq = u2_m * u2_m; u2_0sq = u2_0 * u2_0; u2_psq = u2_p * u2_p
         u3_msq = u3_m * u3_m; u3_0sq = u3_0 * u3_0; u3_psq = u3_p * u3_p
 
-        u1_ex = U1t[Int32(1), c1i]; u2_ex = U2t[Int32(1), c2i]; u3_ex = U3t[Int32(1), c3i]
-        u1_exsq = u1_ex * u1_ex; u2_exsq = u2_ex * u2_ex; u3_exsq = u3_ex * u3_ex
-        B = (u1_msq + u1_0sq + u1_psq + u1_exsq) *
-            (u2_msq + u2_0sq + u2_psq + u2_exsq) *
-            (u3_msq + u3_0sq + u3_psq + u3_exsq)
+        B = begin
+            e1 = U1t[Int32(1), c1i]; p1 = U1t[Int32(5), c1i]
+            e2 = U2t[Int32(1), c2i]; p2 = U2t[Int32(5), c2i]
+            e3 = U3t[Int32(1), c3i]; p3 = U3t[Int32(5), c3i]
+            (u1_msq + u1_0sq + u1_psq + e1 * e1 + p1 * p1) *
+            (u2_msq + u2_0sq + u2_psq + e2 * e2 + p2 * p2) *
+            (u3_msq + u3_0sq + u3_psq + e3 * e3 + p3 * p3)
+        end
 
         st = if VMODE === :none
             (0.0f0, 0.0f0)
@@ -349,31 +390,35 @@ function _influence_alias_c2fast_kernel!(G, Vc, U1t, U2t, U3t, K1::Int32, K2::In
             end
         end
 
-        # Gated symmetric Nyquist-partner |n| = 2 faces (only active near Brillouin boundary)
+        # Relative-gated Nyquist-partner |n| = 2 faces (only active near Brillouin boundary;
+        # reloaded from L1 cache after the core loop to avoid extending register live ranges)
         q1n = kx - dk1; q2n = ky - dk2
-        if u1_exsq > 1.0f-9
-            q1e = kx - 2.0f0 * dk1; q1esq = q1e * q1e
-            q20sq = muladd(ky, ky, q1esq); q2nsq = muladd(q2n, q2n, q1esq)
-            st = _c2fast_term(st, u1_exsq * u2_0sq * u3_0sq, q1e, ky,  q30, muladd(q30, q30, q20sq), spectral, Val(VMODE))
-            st = _c2fast_term(st, u1_exsq * u2_0sq * u3_msq, q1e, ky,  q3m, muladd(q3m, q3m, q20sq), spectral, Val(VMODE))
-            st = _c2fast_term(st, u1_exsq * u2_msq * u3_0sq, q1e, q2n, q30, muladd(q30, q30, q2nsq), spectral, Val(VMODE))
-            st = _c2fast_term(st, u1_exsq * u2_msq * u3_msq, q1e, q2n, q3m, muladd(q3m, q3m, q2nsq), spectral, Val(VMODE))
+        t1 = 1.0f-11 * (u1_0sq + u1_msq)
+        u1_ex = U1t[Int32(1), c1i]; u1_exsq = u1_ex * u1_ex
+        if u1_exsq > t1
+            st = _c2fast_face4_x(st, u1_exsq, kx - 2.0f0 * dk1, u2_0sq, u2_msq, ky, q2n, u3_0sq, u3_msq, q30, q3m, spectral, Val(VMODE))
         end
-        if u2_exsq > 1.0f-9
-            q2e = ky - 2.0f0 * dk2; q2esq = q2e * q2e
-            q10sq = muladd(kx, kx, q2esq); q1nsq = muladd(q1n, q1n, q2esq)
-            st = _c2fast_term(st, u1_0sq * u2_exsq * u3_0sq, kx,  q2e, q30, muladd(q30, q30, q10sq), spectral, Val(VMODE))
-            st = _c2fast_term(st, u1_0sq * u2_exsq * u3_msq, kx,  q2e, q3m, muladd(q3m, q3m, q10sq), spectral, Val(VMODE))
-            st = _c2fast_term(st, u1_msq * u2_exsq * u3_0sq, q1n, q2e, q30, muladd(q30, q30, q1nsq), spectral, Val(VMODE))
-            st = _c2fast_term(st, u1_msq * u2_exsq * u3_msq, q1n, q2e, q3m, muladd(q3m, q3m, q1nsq), spectral, Val(VMODE))
+        u1_pp = U1t[Int32(5), c1i]; u1_ppsq = u1_pp * u1_pp
+        if u1_ppsq > t1
+            st = _c2fast_face4_x(st, u1_ppsq, kx + 2.0f0 * dk1, u2_0sq, u2_msq, ky, q2n, u3_0sq, u3_msq, q30, q3m, spectral, Val(VMODE))
         end
-        if u3_exsq > 1.0f-9
-            q3e = kz - 2.0f0 * dk3; q3esq = q3e * q3e
-            q10sq = muladd(kx, kx, q3esq); q1nsq = muladd(q1n, q1n, q3esq)
-            st = _c2fast_term(st, u1_0sq * u2_0sq * u3_exsq, kx,  ky,  q3e, muladd(ky,  ky,  q10sq), spectral, Val(VMODE))
-            st = _c2fast_term(st, u1_0sq * u2_msq * u3_exsq, kx,  q2n, q3e, muladd(q2n, q2n, q10sq), spectral, Val(VMODE))
-            st = _c2fast_term(st, u1_msq * u2_0sq * u3_exsq, q1n, ky,  q3e, muladd(ky,  ky,  q1nsq), spectral, Val(VMODE))
-            st = _c2fast_term(st, u1_msq * u2_msq * u3_exsq, q1n, q2n, q3e, muladd(q2n, q2n, q1nsq), spectral, Val(VMODE))
+        t2 = 1.0f-11 * (u2_0sq + u2_msq)
+        u2_ex = U2t[Int32(1), c2i]; u2_exsq = u2_ex * u2_ex
+        if u2_exsq > t2
+            st = _c2fast_face4_y(st, u2_exsq, ky - 2.0f0 * dk2, u1_0sq, u1_msq, kx, q1n, u3_0sq, u3_msq, q30, q3m, spectral, Val(VMODE))
+        end
+        u2_pp = U2t[Int32(5), c2i]; u2_ppsq = u2_pp * u2_pp
+        if u2_ppsq > t2
+            st = _c2fast_face4_y(st, u2_ppsq, ky + 2.0f0 * dk2, u1_0sq, u1_msq, kx, q1n, u3_0sq, u3_msq, q30, q3m, spectral, Val(VMODE))
+        end
+        t3 = 1.0f-11 * (u3_0sq + u3_msq)
+        u3_ex = U3t[Int32(1), c3i]; u3_exsq = u3_ex * u3_ex
+        if u3_exsq > t3
+            st = _c2fast_face4_z(st, u3_exsq, kz - 2.0f0 * dk3, u1_0sq, u1_msq, kx, q1n, u2_0sq, u2_msq, ky, q2n, spectral, Val(VMODE))
+        end
+        u3_pp = U3t[Int32(5), c3i]; u3_ppsq = u3_pp * u3_pp
+        if u3_ppsq > t3
+            st = _c2fast_face4_z(st, u3_ppsq, kz + 2.0f0 * dk3, u1_0sq, u1_msq, kx, q1n, u2_0sq, u2_msq, ky, q2n, spectral, Val(VMODE))
         end
 
         if VMODE === :none

@@ -183,7 +183,7 @@ forces and `1e-8` for energies in Float32, `1e-11` in Float64). Non-geometric
 """
 function dispersion_polynomial(split::ES.AbstractDispersionSplit; T::Type=Float32, cutoff=nothing,
                                lb_switch_fraction::Real=0.85, tol=nothing, energy_tol=nothing)
-    rc = cutoff === nothing ? (split isa ES.C2ProlateDispersionSplit ? split.cutoff :
+    rc = cutoff === nothing ? (split isa ES.AnyProlateDispersionSplit ? split.cutoff :
                                throw(ArgumentError("cutoff required for a Gaussian dispersion split"))) : Float64(cutoff)
     ftol = tol === nothing ? (T === Float64 ? 1e-11 : _float32_poly_tol(_dispersion_split_tolerance(split, rc))) :
            Float64(tol)

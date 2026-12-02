@@ -222,13 +222,14 @@ function _cached_esp_tune_params(method::Symbol, P::Int, tol::Float64, ::Type{T}
     return get!(_ESP_TUNE_PARAM_CACHE, key) do
         is_c2 = method === :c2_esp
         if is_c2
-            c_split = P == 4 ?
-                Electrostatics.generalized_prolate_shape_for_tolerance(min(5.0 * tol, 0.1), 2) :
-                Electrostatics.generalized_prolate_shape_for_tolerance(tol, 2)
-            c_win = c2_esp_window_shape(tol, P, T)
-            u0 = Electrostatics.generalized_prolate_bandlimit(Electrostatics.GeneralizedProlateFunction(c_split, 2))
-            ov = P == 4 ? (1.52 * max(1.0, (3.0e-4 / tol)^0.25)) : 1.0
-            u_mesh = ov * u0
+            c_split = Electrostatics.fewest_pswf_c2_coulomb_shape(tol)
+            if 4 <= P <= 10
+                c_win = c2_esp_window_shape(tol, P, T)
+                u_mesh = c_split * Electrostatics._si_s_star(P, tol)
+            else
+                c_win = _slepian_c2_window_shape(tol, P, T)
+                u_mesh = c_split
+            end
         else
             c_split = Electrostatics.prolate_shape_for_tolerance(tol)
             c_win = max(esp_window_shape(tol, P, T), 0.5 * pi * (Float64(P) + 0.55))
@@ -238,11 +239,15 @@ function _cached_esp_tune_params(method::Symbol, P::Int, tol::Float64, ::Type{T}
         c_win_d = c_win
         u_disp_eff = 0.0
         if dispersion
-            c_disp = Electrostatics.generalized_prolate_shape_for_tolerance(tol, 2)
-            c_win_d = c2_esp_window_shape(tol, P, T)
-            u_disp = Electrostatics.c2_dispersion_bandlimit(Electrostatics.GeneralizedProlateFunction(c_disp, 2))
-            ov_d = P == 4 ? max(1.0, (3.0e-4 / tol)^0.25) : 1.0
-            u_disp_eff = ov_d * u_disp
+            c_disp = Electrostatics.fewest_pswf_c2_dispersion_shape(tol)
+            tol_d = clamp(tol / 8.0, 1e-10, 0.5)
+            if 4 <= P <= 10
+                c_win_d = c2_esp_window_shape(tol_d, P, T)
+                u_disp_eff = c_disp * Electrostatics._si_s_star(P, tol_d)
+            else
+                c_win_d = _slepian_c2_window_shape(tol, P, T)
+                u_disp_eff = c_disp / 0.78
+            end
         end
         (c_split, c_win, u_mesh, c_disp, c_win_d, u_disp_eff)
     end

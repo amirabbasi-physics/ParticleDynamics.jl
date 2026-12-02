@@ -32,7 +32,11 @@ function electrostatics_from_settings(rec::AbstractVector{<:Real}, exceptions=()
     elseif method == 6 || method == 7
         return ESP(; common..., tolerance=nothing, split_shape=Float64(rec[6]), order=Int(rec[7]),
                    window_shape=Float64(rec[8]), alias_order=Int(rec[12]),
-                   continuity=:c2, influence=method == 6 ? :optimal : :deconvolution)
+                   continuity=:c2, kernel=:slepian, influence=method == 6 ? :optimal : :deconvolution)
+    elseif method == 8 || method == 9
+        return ESP(; common..., tolerance=nothing, split_shape=Float64(rec[6]), order=Int(rec[7]),
+                   window_shape=Float64(rec[8]), alias_order=Int(rec[12]),
+                   continuity=:c2, kernel=:b2, influence=method == 8 ? :optimal : :deconvolution)
     end
     throw(ArgumentError("Unknown electrostatics method code $(method)."))
 end

@@ -637,7 +637,8 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
                 K = max.(Kq, Kd)
                 P = max(elec_spec.window.order, disp_spec.window.order)
                 c1 = max(elec_spec.window.shape, disp_spec.window.shape)
-                win = Electrostatics.C2ProlateWindow(P, c1)
+                win = (elec_spec.window isa Electrostatics.B2ProlateWindow && disp_spec.window isa Electrostatics.B2ProlateWindow) ?
+                      Electrostatics.b2_window_for_precision(P, c1, T) : Electrostatics.C2ProlateWindow(P, c1)
                 elec_spec = Electrostatics.ElectrostaticsSpec(;
                     coulomb_prefactor=elec_spec.coulomb_prefactor,
                     relative_permittivity=elec_spec.relative_permittivity,

@@ -157,7 +157,8 @@ end
 # For C²-ESP prolate windows (P ≥ 4) in Float32, use the specialized 27-core + gated 12-partner
 # symmetric alias kernel (matches exact Float64 alias_order = 2 to < 5e-7 in G and < 5e-6 in Vc).
 @inline function _use_c2fast_alias(spec, ::Type{R}) where {R}
-    return R === Float32 && spec.influence === :c2_esp && spec.window isa C2ProlateWindow &&
+    return R === Float32 && spec.influence === :c2_esp &&
+           (spec.window isa C2ProlateWindow || spec.window isa B2ProlateWindow) &&
            spec.window.order >= 4 && spec.alias_order >= 2
 end
 

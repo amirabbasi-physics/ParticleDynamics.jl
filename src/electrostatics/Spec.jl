@@ -74,12 +74,15 @@ function ElectrostaticsSpec(; coulomb_prefactor::Real,
         window.order <= max_prolate_order(window.shape) ||
             throw(ArgumentError("A prolate window of shape $(round(window.shape; digits=3)) supports at most $(max_prolate_order(window.shape)) grid points (P ≤ 2c/π − ½); got $(window.order). Use a larger window shape (tighter tolerance) or a narrower window."))
     elseif influence === :c2_esp || influence === :c2_esp_deconvolution
-        split isa C2ProlateSplit && window isa C2ProlateWindow ||
-            throw(ArgumentError("C2 ESP requires a C2ProlateSplit and a C2ProlateWindow."))
+        (split isa C2ProlateSplit || split isa FewestPSWFC2Split) &&
+            (window isa C2ProlateWindow || window isa B2ProlateWindow) ||
+            throw(ArgumentError("C2 ESP requires a C2 prolate split and a C2 prolate window."))
         isapprox(split.cutoff, real_cutoff; rtol=1e-12) ||
             throw(ArgumentError("The C2 prolate split is defined for cutoff $(split.cutoff), not $(real_cutoff)."))
-        window.order <= max_c2_prolate_order(window.shape) ||
-            throw(ArgumentError("A C2 prolate window of shape $(round(window.shape; digits=3)) supports at most $(max_c2_prolate_order(window.shape)) grid points; got $(window.order). Use a larger window shape or a narrower window."))
+        if window isa C2ProlateWindow
+            window.order <= max_c2_prolate_order(window.shape) ||
+                throw(ArgumentError("A C2 prolate window of shape $(round(window.shape; digits=3)) supports at most $(max_c2_prolate_order(window.shape)) grid points; got $(window.order). Use a larger window shape or a narrower window."))
+        end
     else
         split isa GaussianSplit && window isa BSplineWindow ||
             throw(ArgumentError("PME/PPPM require a Gaussian split and a B-spline window."))

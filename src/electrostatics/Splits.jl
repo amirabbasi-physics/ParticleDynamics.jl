@@ -94,7 +94,51 @@ function C2ProlateSplit(cutoff::Real, shape::Real; nquad::Integer=128)
     return C2ProlateSplit(Float64(cutoff), Float64(shape), es, des, 1.0 / norm, m2, xq, wq .* chi)
 end
 
-const AnyProlateSplit = Union{ProlateSplit,C2ProlateSplit}
+"""
+    FewestPSWFC2Split(cutoff, shape; nquad=128)
+
+Optimal `C²`-continuous prolate Ewald split built from the fewest even PSWFs
+`span{ψ₀ᶜ, ψ₂ᶜ, ψ₄ᶜ}` (`w(1) = w'(1) = 0`, Theorem 3.3 of Jiang, Liang & Lu,
+arXiv:2611.23737). Achieves exact `V_s(r_c) = V_s'(r_c) = V_s''(r_c) = 0` with
+a ~14–16% narrower spectral bandlimit than the Jacobi-weighted `Φ₂ᶜ` split.
+"""
+struct FewestPSWFC2Split <: AbstractSplit
+    cutoff::Float64
+    shape::Float64
+    es::Vector{Float64}
+    des::Vector{Float64}
+    chi0::Float64
+    m2::Float64
+    xq::Vector{Float64}
+    wchi::Vector{Float64}
+    w_leg::Vector{Float64}
+    tol_est::Float64
+end
+
+function FewestPSWFC2Split(cutoff::Real, shape::Real; nquad::Integer=128)
+    isfinite(cutoff) && cutoff > 0 || throw(ArgumentError("FewestPSWFC2Split cutoff must be finite and positive."))
+    isfinite(shape) && shape > 0 || throw(ArgumentError("FewestPSWFC2Split shape must be finite and positive."))
+    nquad >= 16 || throw(ArgumentError("Prolate split quadrature order nquad must be >= 16."))
+    cf = Float64(shape)
+    w_leg = fewest_pswf_c2_coulomb_profile(cf)
+    W_int = _leg_int(w_leg; lbnd=0.0)
+    norm = _leg_eval(W_int, 1.0)
+    inv_norm = 1.0 / norm
+    es = chebyshev_fit_adaptive(s -> 1.0 - _leg_eval(W_int, 0.5 * (s + 1.0)) * inv_norm)
+    des = 2.0 .* chebyshev_derivative(es)
+    xq, wq = gauss_legendre(nquad; a=0.0, b=1.0)
+    chi = [_leg_eval(w_leg, x) * inv_norm for x in xq]
+    m2 = sum(wq .* (xq .^ 2) .* chi)
+    tol_est = _fewest_c2_coulomb_trunc_err(cf)
+    return FewestPSWFC2Split(Float64(cutoff), cf, es, des, inv_norm, m2, xq, wq .* chi, w_leg, tol_est)
+end
+
+struct _LegendreProfile
+    coeffs::Vector{Float64}
+end
+(p::_LegendreProfile)(x::Real) = _leg_eval(p.coeffs, Float64(x))
+
+const AnyProlateSplit = Union{ProlateSplit,C2ProlateSplit,FewestPSWFC2Split}
 
 # Gauss-Legendre on [0, 1] integrates osc(u * x) accurately up to u ≈ π * n.
 # Keep a >= 1.5x margin (`u <= 2.4 * n`) so extreme manually forced fine meshes
@@ -108,8 +152,11 @@ end
 function _prolate_quadrature(sp::AnyProlateSplit, kmax::Float64)
     n_need = _required_prolate_nquad(kmax * sp.cutoff, length(sp.xq))
     n_need == length(sp.xq) && return sp.xq, sp.wchi
-    pf = sp isa ProlateSplit ? ProlateFunction(sp.shape) : GeneralizedProlateFunction(sp.shape, 2)
     xq, wq = gauss_legendre(n_need; a=0.0, b=1.0)
+    if sp isa FewestPSWFC2Split
+        return xq, [wq[k] * _leg_eval(sp.w_leg, xq[k]) * sp.chi0 for k in eachindex(xq)]
+    end
+    pf = sp isa ProlateSplit ? ProlateFunction(sp.shape) : GeneralizedProlateFunction(sp.shape, 2)
     return xq, wq .* (pf.(xq) .* sp.chi0)
 end
 
@@ -235,6 +282,11 @@ function ProlateCorrection(sp::C2ProlateSplit; nquad::Integer=96)
     pf = GeneralizedProlateFunction(sp.shape, 2)
     u, w = gauss_legendre(nquad; a=0.0, b=1.0)
     return ProlateCorrection(sp.cutoff, pf, 1.0 / prolate_integral(pf, 1.0), u, w)
+end
+
+function ProlateCorrection(sp::FewestPSWFC2Split; nquad::Integer=96)
+    u, w = gauss_legendre(nquad; a=0.0, b=1.0)
+    return ProlateCorrection(sp.cutoff, _LegendreProfile(sp.w_leg), sp.chi0, u, w)
 end
 
 function long_range_correction(pc::ProlateCorrection, s::Float64)

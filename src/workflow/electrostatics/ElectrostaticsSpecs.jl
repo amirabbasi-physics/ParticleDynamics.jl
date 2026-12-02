@@ -141,6 +141,7 @@ window. `influence=:deconvolution` uses the plain window deconvolution
     window_shape = nothing
     order = nothing
     continuity::Symbol = :c0
+    kernel::Symbol = :b2
     influence::Symbol = :optimal
     alias_order::Int = 2
     mesh = nothing
@@ -253,7 +254,7 @@ end
 
 electrostatics_spec(f::ElectrostaticsForce, ::Type{<:AbstractFloat}) = electrostatics_spec(f)
 
-function c2_esp_order_for_tolerance(eps::Real)
+function _slepian_c2_order_for_tolerance(eps::Real)
     d = -log10(Float64(eps))
     d <= 3.55 && return 4
     d <= 3.85 && return 5
@@ -264,11 +265,8 @@ function c2_esp_order_for_tolerance(eps::Real)
     return clamp(Electrostatics.max_c2_prolate_order(c1) - 1, 8, 16)
 end
 
-function c2_esp_window_shape(eps::Real, P::Integer, ::Type{T}) where {T<:AbstractFloat}
+function _slepian_c2_window_shape(eps::Real, P::Integer, ::Type{T}) where {T<:AbstractFloat}
     c_tol = Electrostatics.generalized_prolate_shape_for_tolerance(Float64(eps) / 2, 3)
-    # At fixed stencil width P <= 8, tightening c₁ to 2P − 0.5 narrows the window's alias
-    # passband (halving force error at P = 5..7) while keeping Nyquist attenuation well above
-    # Float32 resolution and sidelobes below ε/2.
     c1 = P <= 8 ? min(c_tol, 2.0 * Float64(P) - 0.5) : c_tol
     Electrostatics.c2_window_resolved(P, c1, T) && P <= Electrostatics.max_c2_prolate_order(c1) && return c1
     lo = c1
@@ -286,10 +284,30 @@ function c2_esp_window_shape(eps::Real, P::Integer, ::Type{T}) where {T<:Abstrac
     return hi
 end
 
+function c2_esp_order_for_tolerance(eps::Real)
+    d = -log10(Float64(eps))
+    d <= 2.55 && return 4
+    d <= 4.35 && return 5
+    d <= 5.35 && return 6
+    d <= 6.35 && return 7
+    d <= 7.35 && return 8
+    d <= 8.35 && return 9
+    return 10
+end
+
+function c2_esp_window_shape(eps::Real, P::Integer, ::Type{T}) where {T<:AbstractFloat}
+    if 4 <= P <= 10
+        return Electrostatics.b2_window_for_precision(P, Float64(eps), T).shape
+    end
+    return _slepian_c2_window_shape(eps, P, T)
+end
+
 function electrostatics_spec(f::ESP, ::Type{T}=Float64) where {T<:AbstractFloat}
     pref, rc = _require_common(f)
     f.continuity in (:c0, :c2) ||
         throw(ArgumentError("ESP continuity must be :c0 or :c2; got :$(f.continuity)."))
+    f.kernel in (:b2, :slepian) ||
+        throw(ArgumentError("ESP kernel must be :b2 or :slepian; got :$(f.kernel)."))
     if f.split_shape === nothing || f.window_shape === nothing || f.order === nothing
         f.tolerance === nothing &&
             throw(ArgumentError("ESP needs `tolerance`, or explicit `split_shape`, `window_shape` and `order`."))
@@ -309,19 +327,37 @@ function electrostatics_spec(f::ESP, ::Type{T}=Float64) where {T<:AbstractFloat}
             mesh=f.mesh, mesh_spacing=spacing,
             influence=f.influence === :optimal ? :esp : :esp_deconvolution, alias_order=f.alias_order,
             net_charge=f.net_charge, boundary=f.boundary, real_space_modifier=f.real_space_modifier)
-    else
+    elseif f.kernel === :b2
         P = f.order === nothing ? c2_esp_order_for_tolerance(eps) : Int(f.order)
+        c = f.split_shape === nothing ? Electrostatics.fewest_pswf_c2_coulomb_shape(eps) : Float64(f.split_shape)
+        if 4 <= P <= 10
+            win = f.window_shape === nothing ?
+                  Electrostatics.b2_window_for_precision(P, eps, T) :
+                  Electrostatics.b2_window_for_precision(P, Float64(f.window_shape), T)
+            s_star = eps === nothing ? win.s_star : Electrostatics._si_s_star(P, eps)
+            spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? pi * rc / (c * s_star) : f.mesh_spacing
+        else
+            c1 = f.window_shape === nothing ? _slepian_c2_window_shape(eps, P, T) : Float64(f.window_shape)
+            win = Electrostatics.C2ProlateWindow(P, c1)
+            spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? pi * rc / c : f.mesh_spacing
+        end
+        return Electrostatics.ElectrostaticsSpec(; coulomb_prefactor=pref,
+            relative_permittivity=f.relative_permittivity, real_cutoff=rc,
+            split=Electrostatics.FewestPSWFC2Split(rc, c),
+            window=win,
+            mesh=f.mesh, mesh_spacing=spacing,
+            influence=f.influence === :optimal ? :c2_esp : :c2_esp_deconvolution, alias_order=f.alias_order,
+            net_charge=f.net_charge, boundary=f.boundary, real_space_modifier=f.real_space_modifier)
+    else
+        P = f.order === nothing ? _slepian_c2_order_for_tolerance(eps) : Int(f.order)
         c = if f.split_shape !== nothing
             Float64(f.split_shape)
         elseif P == 4
-            # At P = 4 the mesh oversamples the split bandlimit (u_Nyq = 1.52 u₀),
-            # attenuating the reciprocal tail beyond u_Nyq so a 5ε split keeps meshes
-            # compact while meeting the target force tolerance ε.
             Electrostatics.generalized_prolate_shape_for_tolerance(min(5.0 * Float64(eps), 0.1), 2)
         else
             Electrostatics.generalized_prolate_shape_for_tolerance(eps, 2)
         end
-        c1 = f.window_shape === nothing ? c2_esp_window_shape(eps, P, T) : Float64(f.window_shape)
+        c1 = f.window_shape === nothing ? _slepian_c2_window_shape(eps, P, T) : Float64(f.window_shape)
         u0 = Electrostatics.generalized_prolate_bandlimit(Electrostatics.GeneralizedProlateFunction(c, 2))
         u_mesh = P == 4 ? 1.52 * u0 : u0
         spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? pi * rc / u_mesh : f.mesh_spacing

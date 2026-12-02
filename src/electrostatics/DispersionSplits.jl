@@ -127,17 +127,75 @@ function C2ProlateDispersionSplit(cutoff::Real, shape::Real; nquad::Integer=128)
     return C2ProlateDispersionSplit(rc, Float64(shape), pf, m5, phi0, phi6_hat0, beta_ref, rq, w_dphi, u, wu)
 end
 
+"""
+    FewestPSWFC2DispersionSplit(cutoff, shape; nquad=128)
+
+Optimal 4-PSWF `C²`-continuous `1/r⁶` dispersion split (Jiang, Liang & Lu,
+arXiv:2611.23737 §3.3): `w ∈ span{ψ₀ᶜ, ψ₂ᶜ, ψ₄ᶜ, ψ₆ᶜ}` with `R₆(1) = R₆'(1) = R₆''(1) = 0`,
+`L₆(r) = R₆(r/r_c)/r⁶`, and exact cancellation-free smooth part `Φ₆(r) = s₆(r/r_c)/r_c⁶`.
+"""
+struct FewestPSWFC2DispersionSplit <: AbstractDispersionSplit
+    cutoff::Float64
+    shape::Float64
+    w_leg::Vector{Float64}
+    s6_leg::Vector{Float64}
+    ds6_leg::Vector{Float64}
+    phi0::Float64             # Φ₆(0) = s₆(0) / r_c⁶
+    phi6_hat0::Float64        # Φ̂₆(0)
+    beta_ref::Float64
+    rq::Vector{Float64}
+    w_dphi::Vector{Float64}
+    tol_est::Float64
+end
+
+const AnyProlateDispersionSplit = Union{C2ProlateDispersionSplit,FewestPSWFC2DispersionSplit}
+
+function _fewest_dispersion_spectral_quad(rc::Float64, s6_leg::Vector{Float64},
+                                          beta_ref::Float64, nquad::Int)
+    inv_rc6 = 1.0 / (rc^6)
+    rq, wrq = gauss_legendre(nquad; a=0.0, b=rc)
+    w_dphi = Vector{Float64}(undef, nquad)
+    @inbounds for q in 1:nquad
+        r = rq[q]
+        phi_r = _leg_eval(s6_leg, r / rc) * inv_rc6
+        dphi = phi_r - _phi6_gauss_host(r * r, beta_ref)
+        w_dphi[q] = 4.0 * pi * wrq[q] * (r * r) * dphi
+    end
+    return rq, w_dphi
+end
+
+function _dispersion_quadrature(sp::FewestPSWFC2DispersionSplit, kmax::Float64)
+    n_need = _required_prolate_nquad(kmax * sp.cutoff, length(sp.rq))
+    n_need == length(sp.rq) && return sp.rq, sp.w_dphi
+    return _fewest_dispersion_spectral_quad(sp.cutoff, sp.s6_leg, sp.beta_ref, n_need)
+end
+
+function FewestPSWFC2DispersionSplit(cutoff::Real, shape::Real; nquad::Integer=128)
+    isfinite(cutoff) && cutoff > 0 || throw(ArgumentError("Dispersion cutoff must be finite and positive."))
+    isfinite(shape) && shape > 0 || throw(ArgumentError("Dispersion split shape must be finite and positive."))
+    nquad >= 16 || throw(ArgumentError("Dispersion split quadrature order nquad must be >= 16."))
+    rc = Float64(cutoff)
+    cf = Float64(shape)
+    w_leg, _, s6_leg, ds6_leg = fewest_pswf_c2_dispersion_profile(cf)
+    phi0 = _leg_eval(s6_leg, 0.0) / (rc^6)
+    beta_ref = 7.0 / rc
+    rq, w_dphi = _fewest_dispersion_spectral_quad(rc, s6_leg, beta_ref, Int(nquad))
+    phi6_hat0 = _phi6_hat_gauss_host(0.0, beta_ref)[1] + sum(w_dphi)
+    tol_est = _fewest_c2_dispersion_trunc_err(cf)
+    return FewestPSWFC2DispersionSplit(rc, cf, w_leg, s6_leg, ds6_leg, phi0, phi6_hat0, beta_ref, rq, w_dphi, tol_est)
+end
+
 dispersion_self_coefficient(sp::GaussianDispersionSplit) = (sp.beta^6) / 6.0
-dispersion_self_coefficient(sp::C2ProlateDispersionSplit) = sp.phi0
+dispersion_self_coefficient(sp::AnyProlateDispersionSplit) = sp.phi0
 
 dispersion_zero_mode_coefficient(sp::GaussianDispersionSplit) = 0.5 * (pi^1.5) * (sp.beta^3) / 3.0
-dispersion_zero_mode_coefficient(sp::C2ProlateDispersionSplit) = 0.5 * sp.phi6_hat0
+dispersion_zero_mode_coefficient(sp::AnyProlateDispersionSplit) = 0.5 * sp.phi6_hat0
 
 function dispersion_cutoff_energy(sp::GaussianDispersionSplit, rc::Real)
     rc2 = Float64(rc)^2
     return _g_ess_host((sp.beta^2) * rc2) / (rc2^3)
 end
-dispersion_cutoff_energy(::C2ProlateDispersionSplit, ::Real) = 0.0
+dispersion_cutoff_energy(::AnyProlateDispersionSplit, ::Real) = 0.0
 
 """
     dispersion_long_range_correction(split, s) -> (phi6, pf6)
@@ -147,6 +205,14 @@ at `s = r² ∈ [0, r_c²]`, fitted by `ClusterPairs.dispersion_polynomial`.
 """
 function dispersion_long_range_correction(sp::GaussianDispersionSplit, s::Float64)
     return _phi6_gauss_host(s, sp.beta), _pf6_gauss_host(s, sp.beta)
+end
+
+function dispersion_long_range_correction(sp::FewestPSWFC2DispersionSplit, s::Float64)
+    rc = sp.cutoff
+    t = min(sqrt(max(s, 0.0)) / rc, 1.0)
+    rc2 = rc * rc
+    rc6 = rc2 * rc2 * rc2
+    return _leg_eval(sp.s6_leg, t) / rc6, _leg_eval(sp.ds6_leg, t) / (rc6 * rc2)
 end
 
 function dispersion_long_range_correction(sp::C2ProlateDispersionSplit, s::Float64)

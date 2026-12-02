@@ -536,23 +536,31 @@ background_energy(s::ElectrostaticsSolver) =
 const _METHOD_CODE = Dict(:spme => 1.0, :p3m_ad => 2.0, :p3m_ik => 3.0, :esp => 4.0, :esp_deconvolution => 5.0,
                           :c2_esp => 6.0, :c2_esp_deconvolution => 7.0)
 
+function _settings_method_code(spec::ElectrostaticsSpec)
+    if spec.split isa FewestPSWFC2Split || spec.window isa B2ProlateWindow
+        return spec.influence === :c2_esp ? 8.0 : 9.0
+    end
+    return _METHOD_CODE[spec.influence]
+end
+
 """
     settings_record(solver) -> Vector{Float64}
 
 Numeric record of every setting needed to rebuild the solver exactly (stored
 in GSD frames as `log/electrostatics/settings`):
 `[version, method (1 SPME, 2 P3M-AD, 3 P3M-ik, 4 ESP, 5 ESP with plain
-  deconvolution, 6 C2-ESP, 7 C2-ESP with plain deconvolution), coulomb_prefactor,
-  relative_permittivity, real_cutoff, alpha_or_split_shape, order,
-  window_shape, K₁, K₂, K₃, alias_order, net_charge (0 error, 1 background),
+  deconvolution, 6 legacy Slepian C2-ESP, 7 legacy Slepian C2-ESP deconvolution,
+  8 fewest-PSWF/B2 C2-ESP, 9 fewest-PSWF/B2 C2-ESP deconvolution),
+  coulomb_prefactor, relative_permittivity, real_cutoff, alpha_or_split_shape,
+  order, window_shape, K₁, K₂, K₃, alias_order, net_charge (0 error, 1 background),
   precision bits, real_space_modifier (0 none, 1 potential shift)]`.
 """
 function settings_record(s::ElectrostaticsSolver{T}) where {T}
     spec = s.spec
     shape = spec.split isa GaussianSplit ? spec.split.alpha : spec.split.shape
-    wshape = spec.window isa AnyProlateWindow ? spec.window.shape : 0.0
+    wshape = (spec.window isa AnyProlateWindow || spec.window isa B2ProlateWindow) ? spec.window.shape : 0.0
     mesh = s.ws.mesh
-    return Float64[1.0, _METHOD_CODE[spec.influence], spec.coulomb_prefactor, spec.relative_permittivity,
+    return Float64[1.0, _settings_method_code(spec), spec.coulomb_prefactor, spec.relative_permittivity,
                    spec.real_cutoff, shape, spec.window.order, wshape, mesh[1], mesh[2], mesh[3],
                    spec.alias_order, spec.net_charge === :background ? 1.0 : 0.0, 8 * sizeof(T),
                    spec.real_space_modifier === :potential_shift ? 1.0 : 0.0]

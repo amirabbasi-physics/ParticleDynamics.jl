@@ -288,7 +288,7 @@ end
                                   cap=Int32(256), precision=T === Float64 ? :f64 : :f32, spatial_reorder=false,
                                   use_neighborlist=false, nonbonded_backend=:cluster, charges=qT, dt=1e-4)
             copyto!(st.rx, T.(R[1, :])); copyto!(st.ry, T.(R[2, :])); copyto!(st.rz, T.(R[3, :]))
-            ef = ESP(coulomb_prefactor=138.935, real_cutoff=rc, tolerance=5e-4, continuity=:c2, mesh=mesh)
+            ef = ESP(coulomb_prefactor=138.935, real_cutoff=rc, tolerance=5e-4, continuity=:c2, order=4, mesh=mesh)
             sp = electrostatics_spec(ef, T)
             @test sp.window.order == 4
             attach_electrostatics!(st, sp)

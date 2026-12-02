@@ -33,6 +33,7 @@ _split_tolerance(::ES.ProlateSplit, src::ES.ProlateCorrection{ES.ProlateFunction
     abs(src.pf(1.0)) / ES.prolate_l2_norm(src.pf)
 _split_tolerance(::ES.C2ProlateSplit, src::ES.ProlateCorrection{ES.GeneralizedProlateFunction}, ::Float64) =
     ES.generalized_prolate_sidelobe(src.pf)[1] / 0.30
+_split_tolerance(sp::ES.FewestPSWFC2Split, ::Any, ::Float64) = sp.tol_est
 function _dispersion_split_tolerance(sp::ES.GaussianDispersionSplit, rc::Float64)
     z = (sp.beta * rc)^2
     return exp(-z) * (1.0 + z + 0.5 * z * z)
@@ -40,6 +41,7 @@ end
 _split_tolerance(::ES.AbstractSplit, ::Any, ::Float64) = 5e-5
 _dispersion_split_tolerance(sp::ES.C2ProlateDispersionSplit, ::Float64) =
     ES.generalized_prolate_sidelobe(sp.pf)[1] / 0.30
+_dispersion_split_tolerance(sp::ES.FewestPSWFC2DispersionSplit, ::Float64) = sp.tol_est
 _dispersion_split_tolerance(::ES.AbstractDispersionSplit, ::Float64) = 5e-5
 
 # Cancellation-free Float64 force-correction evaluator for host polynomial & cubic-table fitting.

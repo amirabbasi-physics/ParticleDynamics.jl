@@ -22,11 +22,12 @@ using LinearAlgebra
 using ..Definitions
 using ..NeighborLists
 
-export ElectrostaticsSpec, GaussianSplit, ProlateSplit, C2ProlateSplit,
-       BSplineWindow, ProlateWindow, C2ProlateWindow,
+export ElectrostaticsSpec, GaussianSplit, ProlateSplit, C2ProlateSplit, FewestPSWFC2Split,
+       BSplineWindow, ProlateWindow, C2ProlateWindow, B2ProlateWindow,
        ElectrostaticsSolver, ProlateFunction, GeneralizedProlateFunction,
        prolate_shape_for_tolerance, generalized_prolate_shape_for_tolerance,
-       DispersionSpec, GaussianDispersionSplit, C2ProlateDispersionSplit,
+       fewest_pswf_c2_coulomb_shape, fewest_pswf_c2_dispersion_shape,
+       DispersionSpec, GaussianDispersionSplit, C2ProlateDispersionSplit, FewestPSWFC2DispersionSplit,
        DispersionSolver, dispersion_beta_from_tolerance
 
 include("electrostatics/Quadrature.jl")
@@ -36,6 +37,8 @@ include("electrostatics/DispersionSplits.jl")
 
 include("electrostatics/windows/BSplineWindows.jl")
 include("electrostatics/windows/KaiserESWindows.jl")
+include("electrostatics/windows/SIKernelData.jl")
+include("electrostatics/windows/SIWindows.jl")
 
 include("electrostatics/Spec.jl")
 
@@ -49,6 +52,7 @@ include("electrostatics/mesh/Common.jl")
 include("electrostatics/mesh/LineKernels.jl")
 include("electrostatics/mesh/SpreadSmem.jl")
 include("electrostatics/mesh/GatherSmem.jl")
+include("electrostatics/mesh/PiecewiseMeshOps.jl")
 
 include("electrostatics/fft/Radices.jl")
 include("electrostatics/fft/Plan.jl")

@@ -34,6 +34,7 @@ well inside the window's alias-free band.
     split_shape = nothing
     window_shape = nothing
     order = nothing
+    kernel::Symbol = :b2
     mesh = nothing
     mesh_spacing = nothing
     influence::Symbol = :optimal
@@ -64,23 +65,50 @@ function _dispersion_cutoff(f::DispersionForce)
     return Float64(f.real_cutoff)
 end
 
+c2_dispersion_order_for_tolerance(eps::Real) =
+    c2_esp_order_for_tolerance(clamp(Float64(eps) / 8.0, 1e-10, 0.5))
+
 """
     dispersion_spec(force, T=Float64) -> Electrostatics.DispersionSpec
 """
 function dispersion_spec(f::DispersionESP, ::Type{T}=Float64) where {T<:AbstractFloat}
     rc = _dispersion_cutoff(f)
+    f.kernel in (:b2, :slepian) ||
+        throw(ArgumentError("DispersionESP kernel must be :b2 or :slepian; got :$(f.kernel)."))
     if f.split_shape === nothing || f.window_shape === nothing || f.order === nothing
         f.tolerance === nothing &&
             throw(ArgumentError("DispersionESP needs `tolerance`, or explicit `split_shape`, `window_shape` and `order`."))
     end
     eps = f.tolerance === nothing ? nothing : Float64(f.tolerance)
-    c = f.split_shape === nothing ? Electrostatics.generalized_prolate_shape_for_tolerance(eps, 2) : Float64(f.split_shape)
-    P = f.order === nothing ? c2_esp_order_for_tolerance(eps) : Int(f.order)
-    c1 = f.window_shape === nothing ? c2_esp_window_shape(eps, P, T) : Float64(f.window_shape)
-    u0 = Electrostatics.c2_dispersion_bandlimit(Electrostatics.GeneralizedProlateFunction(c, 2))
-    spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? pi * rc / u0 : f.mesh_spacing
     f.influence in (:optimal, :deconvolution) ||
         throw(ArgumentError("DispersionESP influence must be :optimal or :deconvolution; got $(f.influence)."))
+    if f.kernel === :b2
+        P = f.order === nothing ? c2_dispersion_order_for_tolerance(eps) : Int(f.order)
+        c = f.split_shape === nothing ? Electrostatics.fewest_pswf_c2_dispersion_shape(eps) : Float64(f.split_shape)
+        eps_eff = eps === nothing ? nothing : clamp(eps / 8.0, 1e-10, 0.5)
+        if 4 <= P <= 10
+            win = f.window_shape === nothing ?
+                  Electrostatics.b2_window_for_precision(P, eps_eff, T) :
+                  Electrostatics.b2_window_for_precision(P, Float64(f.window_shape), T)
+            s_star = eps_eff === nothing ? win.s_star : Electrostatics._si_s_star(P, eps_eff)
+            spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? pi * rc / (c * s_star) : f.mesh_spacing
+        else
+            c1 = f.window_shape === nothing ? _slepian_c2_window_shape(eps, P, T) : Float64(f.window_shape)
+            win = Electrostatics.C2ProlateWindow(P, c1)
+            spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? pi * rc / (c / 0.78) : f.mesh_spacing
+        end
+        return Electrostatics.DispersionSpec(; real_cutoff=rc,
+            split=Electrostatics.FewestPSWFC2DispersionSplit(rc, c),
+            window=win,
+            mesh=f.mesh, mesh_spacing=spacing,
+            influence=f.influence === :optimal ? :c2_esp : :c2_esp_deconvolution, alias_order=f.alias_order,
+            lb_switch_fraction=f.lb_switch_fraction)
+    end
+    c = f.split_shape === nothing ? Electrostatics.generalized_prolate_shape_for_tolerance(eps, 2) : Float64(f.split_shape)
+    P = f.order === nothing ? _slepian_c2_order_for_tolerance(eps) : Int(f.order)
+    c1 = f.window_shape === nothing ? _slepian_c2_window_shape(eps, P, T) : Float64(f.window_shape)
+    u0 = Electrostatics.c2_dispersion_bandlimit(Electrostatics.GeneralizedProlateFunction(c, 2))
+    spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? pi * rc / u0 : f.mesh_spacing
     return Electrostatics.DispersionSpec(; real_cutoff=rc,
         split=Electrostatics.C2ProlateDispersionSplit(rc, c),
         window=Electrostatics.C2ProlateWindow(P, c1),
@@ -123,8 +151,13 @@ function dispersion_from_settings(rec::AbstractVector{<:Real}, exceptions=())
                              mesh=mesh, order=Int(rec[5]), scaled_pairs=pairs)
     elseif method == 3 || method == 4
         return DispersionESP(; real_cutoff=rc, tolerance=nothing, split_shape=Float64(rec[4]), order=Int(rec[5]),
-                             window_shape=Float64(rec[6]), mesh=mesh, alias_order=Int(rec[10]),
+                             window_shape=Float64(rec[6]), kernel=:slepian, mesh=mesh, alias_order=Int(rec[10]),
                              influence=method == 3 ? :optimal : :deconvolution,
+                             lb_switch_fraction=Float64(rec[13]), scaled_pairs=pairs)
+    elseif method == 5 || method == 6
+        return DispersionESP(; real_cutoff=rc, tolerance=nothing, split_shape=Float64(rec[4]), order=Int(rec[5]),
+                             window_shape=Float64(rec[6]), kernel=:b2, mesh=mesh, alias_order=Int(rec[10]),
+                             influence=method == 5 ? :optimal : :deconvolution,
                              lb_switch_fraction=Float64(rec[13]), scaled_pairs=pairs)
     end
     throw(ArgumentError("Unknown dispersion method code $(method)."))

@@ -198,8 +198,10 @@ function _tune_for_time(st::SimulationState{T}, force::ElectrostaticsForce; targ
                 P >= 3 || continue
                 for eps in eps_list
                     if is_c2
-                        shape = Electrostatics.generalized_prolate_shape_for_tolerance(eps / 2, 3)
-                        P <= Electrostatics.max_c2_prolate_order(shape) || continue
+                        if force.kernel === :slepian || !(4 <= P <= 10)
+                            shape = Electrostatics.generalized_prolate_shape_for_tolerance(eps / 2, 3)
+                            P <= Electrostatics.max_c2_prolate_order(shape) || continue
+                        end
                     else
                         shape = Electrostatics.prolate_shape_for_tolerance(eps / 2)
                         P <= Electrostatics.max_prolate_order(shape) || continue

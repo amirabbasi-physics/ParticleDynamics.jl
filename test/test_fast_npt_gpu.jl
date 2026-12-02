@@ -164,7 +164,9 @@ end
             @test ES._use_c2fast_alias(dspec, Float32)
             @test !ES._use_c2fast_alias(dspec, Float64)
 
-            # Reference exact Float64 (alias_order = 2, octant layout)
+            # Reference exact Float64 (alias_order = 2, octant layout). For B2ProlateWindow(5)
+            # (φ̂(π) = 0.065, 1/B_nyq ≈ 1.7e6), 0.5 ULP Float32 roundoff in k at the Nyquist
+            # corner maps to ~3e-6 in G (~2e-12 in reciprocal energy, weighted by |ρ̂|² ~ B_nyq).
             noct = ES._octant_modes(mesh...)
             G64 = CUDA.zeros(Float64, noct)
             V64 = CUDA.zeros(Float64, 6, noct)
@@ -182,7 +184,7 @@ end
             fill!(s.ws.G, 0.0f0); fill!(s.ws.Vc, 0.0f0)
             ES.device_dispersion_influence!(s, geom; virial_mode=:full)
             G_full = Float64.(Array(s.ws.G)); V_full = Float64.(Array(s.ws.Vc))
-            @test maximum(abs.(G_full .- Gref)) / maximum(abs.(Gref)) < 1e-6
+            @test maximum(abs.(G_full .- Gref)) / maximum(abs.(Gref)) < 4e-6
             @test maximum(abs.(V_full .- Vref)) / maximum(abs.(Vref)) < 8e-6
 
             # :trace (Vc[1]+Vc[2]+Vc[3] == tr_ref)
@@ -190,14 +192,14 @@ end
             ES.device_dispersion_influence!(s, geom; virial_mode=:trace)
             G_tr = Float64.(Array(s.ws.G)); V_tr = Float64.(Array(s.ws.Vc))
             tr_dev = vec(V_tr[1, :] .+ V_tr[2, :] .+ V_tr[3, :])
-            @test maximum(abs.(G_tr .- Gref)) / maximum(abs.(Gref)) < 1e-6
+            @test maximum(abs.(G_tr .- Gref)) / maximum(abs.(Gref)) < 4e-6
             @test maximum(abs.(tr_dev .- tr_ref)) / maximum(abs.(tr_ref)) < 8e-6
 
             # :none (G exact, Vc completely untouched)
             fill!(s.ws.G, 0.0f0); fill!(s.ws.Vc, 7.25f0)
             ES.device_dispersion_influence!(s, geom; virial_mode=:none)
             G_no = Float64.(Array(s.ws.G)); V_no = Array(s.ws.Vc)
-            @test maximum(abs.(G_no .- Gref)) / maximum(abs.(Gref)) < 1e-6
+            @test maximum(abs.(G_no .- Gref)) / maximum(abs.(Gref)) < 4e-6
             @test all(==(7.25f0), V_no)
 
             @info "Disp $(mesh) c2fast vs f64(a2)" relG_full=maximum(abs.(G_full .- Gref))/maximum(abs.(Gref)) relV_full=maximum(abs.(V_full .- Vref))/maximum(abs.(Vref)) relTr=maximum(abs.(tr_dev .- tr_ref))/maximum(abs.(tr_ref))
