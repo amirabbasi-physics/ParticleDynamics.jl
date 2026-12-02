@@ -4,7 +4,7 @@
 
 # ParticleDynamics
 
-[![Documentation](https://img.shields.io/badge/docs-v1.0.5-blue.svg)](https://amirabbasi-physics.github.io/ParticleDynamics.jl/)
+[![Documentation](https://img.shields.io/badge/docs-v1.1.0-blue.svg)](https://amirabbasi-physics.github.io/ParticleDynamics.jl/)
 [![CI](https://github.com/amirabbasi-physics/ParticleDynamics.jl/actions/workflows/ci-cpu.yml/badge.svg)](https://github.com/amirabbasi-physics/ParticleDynamics.jl/actions/workflows/ci-cpu.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -24,7 +24,7 @@ rescaling).
 
 ## Version & Benchmarks
 
-The current version is **1.0.5**.
+The current version is **1.1.0**.
 For details, see the [changelog](CHANGELOG.md),
 [architecture overview](ARCHITECTURE.md),
 [verification & benchmarking guide](docs/src/developer/testing_and_benchmarking.md),

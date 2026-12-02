@@ -6,7 +6,7 @@ The script uses reduced units with particle mass and diameter equal to one.
 
 ## Before you start
 
-These documentation pages describe **v1.0.5**. Install `ParticleDynamics` in a
+These documentation pages describe **v1.1.0**. Install `ParticleDynamics` in a
 Julia 1.11+ environment with a working NVIDIA GPU:
 
 ```julia

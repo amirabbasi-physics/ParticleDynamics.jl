@@ -2,6 +2,20 @@
 
 All notable user-visible changes to this project will be documented in this file.
 
+## 1.1.0 — 2026-12-02
+
+### Fewest-PSWF $C^2$ radial splits & charge+dipole-conserving $B_2 * g$ windows
+
+- **Fewest-PSWF $C^2$ radial splits (`Prolates.jl`, `Splits.jl`, `DispersionSplits.jl`, `Quadrature.jl`):** Added `FewestPSWFC2Split` (3 even PSWFs for $\nu = 1$ Coulomb via Theorem 3.3 of Jiang, Liang & Lu, [arXiv:2611.23737](https://arxiv.org/abs/2611.23737)) and `FewestPSWFC2DispersionSplit` (4 even PSWFs for $\nu = 6$ dispersion, calibrated directly to true $1/r^6$ truncation error via `fewest_pswf_c2_dispersion_shape` with cancellation-free Legendre series), achieving narrower reciprocal-space bandwidths with $C^2$ continuity at $r_c$.
+- **Charge+dipole-conserving $B_2 * g$ spreading/interpolation windows (`SIKernelData.jl`, `SIWindows.jl`, `PiecewiseMeshOps.jl`, `si_kernels_even.bin`):** Embedded all 43 `flatironinstitute/pme_kernels` $\phi_P^* = B_2 * g$ kernels ($P = 4..10$, $\varepsilon = 10^{-2}..10^{-8}$, Apache-2.0) as `B2ProlateWindow` with GPU `ProlatePiecewiseStencil` evaluation via uniform sub-interval quintic $C^2$-Hermite LUTs (`6×T` in `CUDA.Const`, `M = 32` in `Float32`, `M = 128` in `Float64`; `0 B` extra PTX `.local` spill) and branchless half-kernel adapters across all single-mesh and dual-mesh SMEM/strided kernels.
+- **Upgraded `ESP(continuity=:c2)` and `DispersionESP` defaults (`ElectrostaticsSpecs.jl`, `Dispersion.jl`, `AutoTune.jl`, `Forces.jl`, `Solver.jl`, `DispersionSolver.jl`, `ElectrostaticsGSD.jl`):** Promoted `kernel = :b2` as the default for `ESP(continuity=:c2)` and `DispersionESP` while keeping `kernel = :slepian` selectable for legacy workflows and preserving full GSD round-trip backward compatibility (new method codes `8/9` Coulomb and `5/6` Dispersion alongside legacy `6/7` and `3/4`).
+- **Measured RTX 3090 gains (`Float32`):** On 24,000-atom rigid SPC/E liquid water (`tol = 1e-4`, `dt = 2 fs`), end-to-end throughput rises **+28.6%** (`1,275.8 → 1,640.6 ns/day`) while force error drops **2.66×** (`1.72e-4 → 6.46e-5`, using $P = 5$ instead of $P = 6$); co-gridded `ESP + DispersionESP` speeds up **+13.0%** (`898.6 → 1,015.4 ns/day`). Dipole conservation eliminates $O(L)$ large-box drift (**11.3×** lower error at $L = 20\text{ nm}$) and reduces 10,000-step rigid SPC/E NVE energy drift **60.7×** (`1.13e-4 → 1.86e-6`). On $1/r^6$ `DispersionESP` (`tol = 1e-4`), two-Argon 2.5 nm force error drops **9.5×** (`47.25% → 4.99%`) while interfacial slab MD throughput rises **+10.8%** (`6,481 → 7,184 ns/day`).
+
+### Reciprocal influence-function accuracy & verification
+
+- **Exact $n = +2$ alias row & relative Nyquist gating in `c2fast` (`Kernels.jl`):** Extended `_influence_alias_c2fast_kernel!` with the $n = +2$ alias row and relative Nyquist gating (`1.0f-11 * (u_0sq + u_msq)`), reloading `|n| = 2` entries from L1 after the 27-term core loop to preserve `<= 32 B` local memory while dropping `Float32` Coulomb `c2fast` error to `7.1e-8` (`< 1 ULP`).
+- **Testing & sanitizer verification:** Added CPU (`test/test_pme_kernels_cpu.jl`, 12,856 assertions) and GPU (`test/test_pme_kernels_gpu.jl`, 52 assertions) suites registered in `test/runtests.jl`, verified at `0` errors under `compute-sanitizer --tool memcheck --error-exitcode=99`, alongside `test_static_hygiene_cpu.jl` (`11/11`) and `test_fast_npt_gpu.jl` (`76/76`).
+
 ## 1.0.5 — 2026-12-01
 
 ### Direct-space performance & small-box kernel optimizations
