@@ -5,8 +5,9 @@ function _accumulate_energies!(Ekin_accum, Epot_accum, Ekin, Epot)
     i = (blockIdx().x-1)*blockDim().x + threadIdx().x
     N = length(Ekin); if i > N; return; end
     @inbounds begin
-        Ekin_accum[i] += Ekin[i]
-        Epot_accum[i] += Epot[i]
+        TA = eltype(Ekin_accum)
+        Ekin_accum[i] += TA(Ekin[i])
+        Epot_accum[i] += TA(Epot[i])
     end
     return
 end

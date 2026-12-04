@@ -1,6 +1,6 @@
 # Tutorial T01: Equation of State & Transport of the Lennard-Jones Fluid
 # ======================================================================
-# Showcases the ParticleDynamics v1.0.0 high-level Workflow API:
+# Exercises the ParticleDynamics v1.2.0 high-level Workflow API:
 #   - `ParticleSystem`, `LennardJones` (`vdw_modifier=:none` vs `:potential_shift`)
 #   - `:ell` fused `VelocityVerlet()` NVE + `CSVR()` equilibration + `step_many!`
 #   - `ThermodynamicObservable`, `VirialObservable`, `PressureObservable`
@@ -182,7 +182,7 @@ function build_and_equilibrate_nve(;
     step_many!(state(sim), sim.lowlevel_integrator, dt, eq_steps; compute_energy=false)
     zero_com_and_shift_ke!(sim)
 
-    # Stage 2: Switch seamlessly to microcanonical `:ell` fused VelocityVerlet NVE
+    # Stage 2: Switch to microcanonical `:ell` fused VelocityVerlet NVE
     sim.integrator = Integrator(
         dt=dt,
         scheme=VelocityVerlet(),

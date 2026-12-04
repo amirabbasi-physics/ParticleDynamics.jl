@@ -87,7 +87,8 @@ const NL = ParticleDynamics.NeighborLists
     end
 
     @testset "Compact FFT fallback rules, compact_fft kwarg & cold CUDA graph capture" begin
-        @test ES.maybe_compact_fft_plan(Float32, (144, 144, 144)) === nothing
+        @test ES.maybe_compact_fft_plan(Float32, (144, 144, 144)) !== nothing
+        @test ES.maybe_compact_fft_plan(Float32, (288, 288, 288)) === nothing
         @test ES.maybe_compact_fft_plan(Float32, (22, 22, 22)) === nothing
         @test ES.maybe_compact_fft_plan(Float32, (3, 32, 32)) === nothing
         ws_ik = ES.MeshWorkspace(Float32, (32, 32, 32), true)

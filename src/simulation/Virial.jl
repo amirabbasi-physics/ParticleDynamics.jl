@@ -150,35 +150,35 @@ function _combine_virial!(st::SimulationState{T}) where {T<:AbstractFloat}
     return nothing
 end
 
-function _accumulate_virial2!(virial_accum::CuDeviceVector{T},
+function _accumulate_virial2!(virial_accum::CuDeviceVector{TA},
                               virial::CuDeviceVector{T},
-                              virial_tensor_accum::CuDeviceMatrix{T},
-                              virial_tensor::CuDeviceMatrix{T}) where {T<:AbstractFloat}
+                              virial_tensor_accum::CuDeviceMatrix{TA},
+                              virial_tensor::CuDeviceMatrix{T}) where {TA<:AbstractFloat,T<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(virial); if i > N; return; end
     @inbounds begin
-        virial_accum[i] += virial[i]
-        virial_tensor_accum[i, 1] += virial_tensor[i, 1]
-        virial_tensor_accum[i, 2] += virial_tensor[i, 2]
-        virial_tensor_accum[i, 3] += virial_tensor[i, 3]
+        virial_accum[i] += TA(virial[i])
+        virial_tensor_accum[i, 1] += TA(virial_tensor[i, 1])
+        virial_tensor_accum[i, 2] += TA(virial_tensor[i, 2])
+        virial_tensor_accum[i, 3] += TA(virial_tensor[i, 3])
     end
     return
 end
 
-function _accumulate_virial3!(virial_accum::CuDeviceVector{T},
+function _accumulate_virial3!(virial_accum::CuDeviceVector{TA},
                               virial::CuDeviceVector{T},
-                              virial_tensor_accum::CuDeviceMatrix{T},
-                              virial_tensor::CuDeviceMatrix{T}) where {T<:AbstractFloat}
+                              virial_tensor_accum::CuDeviceMatrix{TA},
+                              virial_tensor::CuDeviceMatrix{T}) where {TA<:AbstractFloat,T<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(virial); if i > N; return; end
     @inbounds begin
-        virial_accum[i] += virial[i]
-        virial_tensor_accum[i, 1] += virial_tensor[i, 1]
-        virial_tensor_accum[i, 2] += virial_tensor[i, 2]
-        virial_tensor_accum[i, 3] += virial_tensor[i, 3]
-        virial_tensor_accum[i, 4] += virial_tensor[i, 4]
-        virial_tensor_accum[i, 5] += virial_tensor[i, 5]
-        virial_tensor_accum[i, 6] += virial_tensor[i, 6]
+        virial_accum[i] += TA(virial[i])
+        virial_tensor_accum[i, 1] += TA(virial_tensor[i, 1])
+        virial_tensor_accum[i, 2] += TA(virial_tensor[i, 2])
+        virial_tensor_accum[i, 3] += TA(virial_tensor[i, 3])
+        virial_tensor_accum[i, 4] += TA(virial_tensor[i, 4])
+        virial_tensor_accum[i, 5] += TA(virial_tensor[i, 5])
+        virial_tensor_accum[i, 6] += TA(virial_tensor[i, 6])
     end
     return
 end

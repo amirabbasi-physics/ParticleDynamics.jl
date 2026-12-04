@@ -35,7 +35,7 @@ end
     return k0, _pw_eval_val(s.tab, k, ifelse(left, v, vr))
 end
 
-# Fused single-floor cell + local offset for P = 4 and P = 5 tpa1/tpa2 SMEM fast paths.
+# Fused single-floor cell + local offset for P = 4, 5, 6 and general tpa1/tpa2 SMEM fast paths.
 @inline function _grid_cell_p4(::ProlatePiecewiseStencil{4,T,M}, x::T, inv_L::T, K::Int32) where {T,M}
     fr = x * inv_L
     fr -= floor(fr)
@@ -57,9 +57,140 @@ end
     return _wrap_node(k0, K), u - fl
 end
 
+@inline function _grid_cell_p6(::ProlatePiecewiseStencil{6,T,M}, x::T, inv_L::T, K::Int32) where {T,M}
+    fr = x * inv_L
+    fr -= floor(fr)
+    u = fr * T(K)
+    u = isfinite(u) ? (u >= T(K) ? u - T(K) : u) : zero(T)
+    fl = floor(u)
+    k0 = unsafe_trunc(Int32, fl) - Int32(2)
+    return _wrap_node(k0, K), (u - fl) - T(0.5)
+end
+
+@inline function _grid_cell_p6(::ProlatePolyStencil{6,T,D,3}, x::T, inv_L::T, K::Int32) where {T,D}
+    fr = x * inv_L
+    fr -= floor(fr)
+    u = fr * T(K)
+    u = isfinite(u) ? (u >= T(K) ? u - T(K) : u) : zero(T)
+    fl = floor(u)
+    k0 = unsafe_trunc(Int32, fl) - Int32(2)
+    return _wrap_node(k0, K), (u - fl) - T(0.5)
+end
+
+@inline function _grid_cell_p6(s, x::T, inv_L::T, K::Int32) where {T}
+    u = _grid_coordinate_inv(x, inv_L, K)
+    return _wrap_node(_window_base(s, u), K), u
+end
+
+# Unified fused single-floor grid cell + local offset for any stencil order P.
+@inline function _grid_cell_tpa1(s::ProlatePiecewiseStencil{P,T,M}, x::T, inv_L::T, K::Int32) where {P,T,M}
+    fr = x * inv_L
+    fr -= floor(fr)
+    u = fr * T(K)
+    u = isfinite(u) ? (u >= T(K) ? u - T(K) : u) : zero(T)
+    if iseven(P)
+        fl = floor(u)
+        k0 = unsafe_trunc(Int32, fl) - Int32(P ÷ 2 - 1)
+        return _wrap_node(k0, K), (u - fl) - T(0.5)
+    else
+        fl = floor(u + T(0.5))
+        k0 = unsafe_trunc(Int32, fl) - Int32((P - 1) ÷ 2)
+        return _wrap_node(k0, K), u - fl
+    end
+end
+
+@inline function _grid_cell_tpa1(s::ProlatePolyStencil{P,T,D,H}, x::T, inv_L::T, K::Int32) where {P,T,D,H}
+    fr = x * inv_L
+    fr -= floor(fr)
+    u = fr * T(K)
+    u = isfinite(u) ? (u >= T(K) ? u - T(K) : u) : zero(T)
+    if iseven(P)
+        fl = floor(u)
+        k0 = unsafe_trunc(Int32, fl) - Int32(P ÷ 2 - 1)
+        return _wrap_node(k0, K), (u - fl) - T(0.5)
+    else
+        fl = floor(u + T(0.5))
+        k0 = unsafe_trunc(Int32, fl) - Int32((P - 1) ÷ 2)
+        return _wrap_node(k0, K), u - fl
+    end
+end
+
+@inline function _grid_cell_tpa1(s, x::T, inv_L::T, K::Int32) where {T}
+    u = _grid_coordinate_inv(x, inv_L, K)
+    return _wrap_node(_window_base(s, u), K), u
+end
+
 @inline _weights_p4_tpa1(s::ProlatePiecewiseStencil{4,T,M}, tau::T) where {T,M} = _pw_weights_tau(s, tau)
 @inline _weights_p5_tpa1(s::ProlatePiecewiseStencil{5,T,M}, tau::T) where {T,M} = _pw_weights_tau(s, tau)
+@inline _weights_p6_tpa1(s::ProlatePiecewiseStencil{6,T,M}, tau::T) where {T,M} = _pw_weights_tau(s, tau)
+@inline function _weights_p6_tpa1(s::ProlatePolyStencil{6,T,D,3}, tau::T) where {T,D}
+    p0, p5 = _node_poly_val_pair(s.c, tau, Val(1))
+    p1, p4 = _node_poly_val_pair(s.c, tau, Val(2))
+    p2, p3 = _node_poly_val_pair(s.c, tau, Val(3))
+    return (p0, p1, p2, p3, p4, p5)
+end
+@inline _weights_p6_tpa1(s, u::T) where {T} = window_weights(s, u)[2]
+
 @inline _stencil_p4_tpa1(s::ProlatePiecewiseStencil{4,T,M}, tau::T) where {T,M} = _pw_stencil_tau(s, tau)
+
+@generated function _weights_poly_tau(s::ProlatePolyStencil{P,T,D,H}, tau::T) where {P,T,D,H}
+    ex = Expr(:block, Expr(:meta, :inline))
+    ws = Vector{Symbol}(undef, P)
+    np = P ÷ 2
+    for j in 0:(np - 1)
+        jm = P - 1 - j
+        pa, pb = Symbol(:p, j), Symbol(:p, jm)
+        push!(ex.args, :(($pa, $pb) = _node_poly_val_pair(s.c, tau, Val($(j + 1)))))
+        ws[j + 1] = pa; ws[jm + 1] = pb
+    end
+    if isodd(P)
+        pc = Symbol(:p, np)
+        push!(ex.args, :($pc = _node_poly_val(s.c, tau, Val($(np + 1)))))
+        ws[np + 1] = pc
+    end
+    push!(ex.args, :(return $(Expr(:tuple, ws...))))
+    return ex
+end
+
+@generated function _stencil_poly_tau(s::ProlatePolyStencil{P,T,D,H}, tau::T) where {P,T,D,H}
+    ex = Expr(:block, Expr(:meta, :inline))
+    ws = Vector{Symbol}(undef, P)
+    ds = Vector{Symbol}(undef, P)
+    np = P ÷ 2
+    for j in 0:(np - 1)
+        jm = P - 1 - j
+        pa, da, pb, db = Symbol(:p, j), Symbol(:d, j), Symbol(:p, jm), Symbol(:d, jm)
+        push!(ex.args, :(($pa, $da, $pb, $db) = _node_poly_pair(s.c, tau, Val($(j + 1)))))
+        ws[j + 1] = pa; ds[j + 1] = da
+        ws[jm + 1] = pb; ds[jm + 1] = db
+    end
+    if isodd(P)
+        pc, dc = Symbol(:p, np), Symbol(:d, np)
+        push!(ex.args, :(($pc, $dc) = _node_poly(s.c, tau, Val($(np + 1)))))
+        ws[np + 1] = pc; ds[np + 1] = dc
+    end
+    push!(ex.args, :(return $(Expr(:tuple, ws...)), $(Expr(:tuple, ds...))))
+    return ex
+end
+
+@inline _weights_tpa1(s::ProlatePiecewiseStencil{P,T,M}, tau::T) where {P,T,M} = _pw_weights_tau(s, tau)
+@inline _weights_tpa1(s::ProlatePolyStencil{P,T,D,H}, tau::T) where {P,T,D,H} = _weights_poly_tau(s, tau)
+@inline _weights_tpa1(s, u::T) where {T} = window_weights(s, u)[2]
+
+@inline _stencil_tpa1(s::ProlatePiecewiseStencil{P,T,M}, tau::T) where {P,T,M} = _pw_stencil_tau(s, tau)
+@inline _stencil_tpa1(s::ProlatePolyStencil{P,T,D,H}, tau::T) where {P,T,D,H} = _stencil_poly_tau(s, tau)
+@inline function _stencil_tpa1(s, u::T) where {T}
+    _, w, dw = window_stencil(s, u)
+    return w, dw
+end
+
+# Cyclic 6-tuple rotation by r in 0..5 (branchless 3-stage select, 0 B local spill).
+@inline function _rot6(t::NTuple{6,T}, r::Int32) where {T}
+    t = (r & Int32(1)) != Int32(0) ? (t[2], t[3], t[4], t[5], t[6], t[1]) : t
+    t = (r & Int32(2)) != Int32(0) ? (t[3], t[4], t[5], t[6], t[1], t[2]) : t
+    t = (r & Int32(4)) != Int32(0) ? (t[5], t[6], t[1], t[2], t[3], t[4]) : t
+    return t
+end
 
 # Lockstep branchless P = 4 tpa2 (2 threads/atom) for DualSpread / DualGather:
 # sub=0 evaluates outer mirror pair (0, 3) at bin offset M + {b, br};

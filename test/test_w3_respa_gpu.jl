@@ -103,14 +103,22 @@ if CUDA.functional()
             # 1c. Zero PTX .local spill for Float32 f_scale != 1 gather kernels
             if T === Float32
                 K1, K2, K3 = Int32.(sq.ws.mesh)
+                P_st = ES._stencil_order(sq.stencil)
                 fx = CUDA.zeros(Float32, N); fy = CUDA.zeros(Float32, N); fz = CUDA.zeros(Float32, N); ep = CUDA.zeros(Float32, N)
                 k_sg = @cuda launch=false ES._gather_ad_lines_smem_kernel!(
                     fx, fy, fz, ep, st.rx, st.ry, st.rz, st.charge, perm, nsup, sq.ws.grid_flat, geom,
                     K1, K2, K3, sq.stencil, 0.0, Val(1280), Val(false), Val(true), 2.0f0)
-                k_dg = @cuda launch=false ES._gather_dual_p4_ad_lines_smem_kernel!(
-                    fx, fy, fz, ep, st.rx, st.ry, st.rz, st.charge, s6, perm, nsup,
-                    dw.grid_q_flat, dw.grid_d_flat, geom, K1, K2, K3, sq.stencil, 0.0, 0.0,
-                    Val(1728), Val(false), Val(true), 2.0f0)
+                k_dg = if P_st == 4
+                    @cuda launch=false ES._gather_dual_p4_ad_lines_smem_kernel!(
+                        fx, fy, fz, ep, st.rx, st.ry, st.rz, st.charge, s6, perm, nsup,
+                        dw.grid_q_flat, dw.grid_d_flat, geom, K1, K2, K3, sq.stencil, 0.0, 0.0,
+                        Val(1728), Val(false), Val(true), 2.0f0)
+                else
+                    @cuda launch=false ES._gather_dual_seq_ad_lines_smem_kernel!(
+                        fx, fy, fz, ep, st.rx, st.ry, st.rz, st.charge, s6, perm, nsup,
+                        dw.grid_q_flat, dw.grid_d_flat, geom, K1, K2, K3, sq.stencil, 0.0, 0.0,
+                        Val(P_st), Val(1728), Val(false), Val(true), 2.0f0)
+                end
                 @test CUDA.memory(k_sg).local == 0
                 @test CUDA.memory(k_dg).local == 0
                 if posq !== nothing
@@ -119,9 +127,15 @@ if CUDA.functional()
                         K1, K2, K3, sq.stencil, 0.0, nothing, Val(1280), Val(false), Val(true), 2.0f0)
                     @test CUDA.memory(k_spq).local == 0
                     if s6_slot !== nothing
-                        k_dpq = @cuda launch=false ES._gather_dual_p4_posq_ad_lines_smem_kernel!(
-                            fx, fy, fz, ep, posq, s6_slot, perm, nsup, dw.grid_q_flat, dw.grid_d_flat, geom,
-                            K1, K2, K3, sq.stencil, 0.0, 0.0, nothing, Val(1728), Val(false), Val(true), 2.0f0)
+                        k_dpq = if P_st == 4
+                            @cuda launch=false ES._gather_dual_p4_posq_ad_lines_smem_kernel!(
+                                fx, fy, fz, ep, posq, s6_slot, perm, nsup, dw.grid_q_flat, dw.grid_d_flat, geom,
+                                K1, K2, K3, sq.stencil, 0.0, 0.0, nothing, Val(1728), Val(false), Val(true), 2.0f0)
+                        else
+                            @cuda launch=false ES._gather_dual_seq_posq_ad_lines_smem_kernel!(
+                                fx, fy, fz, ep, posq, s6_slot, perm, nsup, dw.grid_q_flat, dw.grid_d_flat, geom,
+                                K1, K2, K3, sq.stencil, 0.0, 0.0, nothing, Val(P_st), Val(1728), Val(false), Val(true), 2.0f0)
+                        end
                         @test CUDA.memory(k_dpq).local == 0
                     end
                 end

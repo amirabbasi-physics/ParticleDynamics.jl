@@ -1,7 +1,7 @@
 # Tutorial T13: Biomolecular Force Fields & 4 fs HMR —
 #               Alanine Dipeptide Ramachandran Free Energy Landscape
 # ======================================================================
-# Showcases the complete ParticleDynamics v1.0.0 all-atom biomolecular
+# Showcases the complete ParticleDynamics v1.2.0 all-atom biomolecular
 # Workflow stack with ZERO external files or downloads:
 #   - Self-contained all-atom AMBER ff99SB-ILDN Alanine Dipeptide
 #     (Ace–Ala–Nme, 22 atoms, verified L-chirality) solvated in explicit

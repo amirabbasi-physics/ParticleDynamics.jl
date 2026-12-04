@@ -135,15 +135,17 @@ const MESH_LANES = 16
 @inline _stencil_order(::ProlateStencil{P}) where {P} = P
 @inline _stencil_order(::ProlatePolyStencil{P}) where {P} = P
 
-# Element j (0-based, lane-dependent) of a tuple by an unrolled select: a dynamic tuple
-# index would place the tuple in local memory (96 bytes per thread in the gather).
-@inline function _tsel(t::NTuple{K,T}, j) where {K,T}
-    r = t[1]
+# Element j (0-based, lane-dependent) of a tuple by a compile-time unrolled select:
+# literal tuple indices guarantee LLVM lowers to register-only `selp` with 0 B `.local` spill.
+@generated function _tsel(t::NTuple{K,T}, j::Int32) where {K,T}
+    ex = Expr(:block, Expr(:meta, :inline), :(r = t[1]))
     for k in 2:K
-        r = ifelse(j == k - 1, t[k], r)
+        push!(ex.args, :(r = ifelse(j == Int32($(k - 1)), t[$k], r)))
     end
-    return r
+    push!(ex.args, :(return r))
+    return ex
 end
+@inline _tsel(t::NTuple{K,T}, j::Integer) where {K,T} = _tsel(t, Int32(j))
 
 @inline _window_base(::BSplineStencil{P}, u::T) where {P,T} = unsafe_trunc(Int32, floor(u)) - Int32(P - 1)
 @inline _window_base(::ProlateStencil{P}, u::T) where {P,T} =
@@ -156,30 +158,35 @@ end
 const SPREAD_SMEM_THREADS = 256
 const SPREAD_P4_SMEM_THREADS = 128        # tpa2 (2 threads/atom, 4 warps/block; dual-mesh & compat)
 const SPREAD_P4_SINGLE_SMEM_THREADS = 64  # tpa1 (1 thread/atom, 2 warps/block; single-mesh P=4)
-const SPREAD_TILE_CAP_F32 = 2197          # 13³ (8.6 KiB Float32)
+const SPREAD_TILE_CAP_F32 = 2197          # 13³ (8.6 KiB Float32; P=5 max tier)
+const SPREAD_P6_TILE_CAP_F32 = 2560       # 10.0 KiB Float32 (P>=6 dense meshes)
 const SPREAD_TILE_CAP_F64 = 1331          # 11³ (10.4 KiB Float64)
 const SPREAD_P4_SMALL_TILE_CAP_F32 = 1280 # 5.0 KiB Float32 (max active blocks/SM on standard P=4 meshes)
 const SPREAD_P4_TILE_CAP_F32 = 1536       # 6.0 KiB Float32 (medium-density P=4 meshes)
 const SPREAD_P4_LARGE_TILE_CAP_F32 = 1792 # 7.0 KiB Float32 (dense P=4 meshes up to 12³ = 1728 voxels)
 const SPREAD_P4_TILE_CAP_F64 = 1331       # 11³ (10.4 KiB Float64)
-const SPREAD_DUAL_TILE_CAP_F32 = 1728     # 12³ × 2 (13.5 KiB Float32)
-const SPREAD_DUAL_TILE_CAP_F64 = 1000     # 10³ × 2 (15.6 KiB Float64)
-const SPREAD_P4_DUAL_SMALL_TILE_CAP_F32 = 1024 # 8.0 KiB Float32 (compact LJPME meshes)
-const SPREAD_P4_DUAL_MED_TILE_CAP_F32 = 1280   # 10.0 KiB Float32 (medium-density LJPME meshes)
-const SPREAD_P4_DUAL_TILE_CAP_F32 = 1728  # 12³ × 2 (13.5 KiB Float32, covers 80³ tiles)
+const SPREAD_DUAL_TILE_CAP_F32 = 2197     # 13³ single-tile sequential (8.6 KiB Float32; covers P=5)
+const SPREAD_DUAL_LARGE_TILE_CAP_F32 = 2560 # 10.0 KiB Float32 single-tile sequential (covers P=6)
+const SPREAD_DUAL_TILE_CAP_F64 = 1331     # 11³ single-tile sequential (10.4 KiB Float64)
+const SPREAD_P4_DUAL_SMALL_TILE_CAP_F32 = 1024 # 4.0 KiB single-tile / 8.0 KiB compat (compact LJPME)
+const SPREAD_P4_DUAL_MED_TILE_CAP_F32 = 1280   # 5.0 KiB single-tile / 10.0 KiB compat (medium LJPME)
+const SPREAD_P4_DUAL_TILE_CAP_F32 = 1728  # 12³ (6.8 KiB single-tile / 13.5 KiB compat; covers 80³ tiles)
 const SPREAD_P4_DUAL_TILE_CAP_F64 = 1000
 
 const GATHER_SMEM_THREADS = 64
-const GATHER_P4_SMEM_THREADS = 128        # tpa2 (2 threads/atom, 4 warps/block; dual-mesh P=4)
+const GATHER_P4_SMEM_THREADS = 128        # tpa2 (2 threads/atom, 4 warps/block; dual-mesh P=4 compat)
 const GATHER_P4_SMALL_TILE_CAP_F32 = 1280 # 5.0 KiB Float32 (max active blocks/SM on standard P=4 meshes)
-const GATHER_TILE_CAP_F32 = 1536          # 6.0 KiB Float32 (medium-density P=4 & generic meshes)
-const GATHER_P4_LARGE_TILE_CAP_F32 = 1792 # 7.0 KiB Float32 (dense P=4 meshes up to 12³ = 1728 voxels)
+const GATHER_TILE_CAP_F32 = 1536          # 6.0 KiB Float32 (medium-density P=4 / small P=5)
+const GATHER_P4_LARGE_TILE_CAP_F32 = 1792 # 7.0 KiB Float32 (dense P=4 / med P=5 / small P=6)
+const GATHER_LARGE_TILE_CAP_F32 = 2197    # 13³ (8.6 KiB Float32; dense P=5 / med P=6)
+const GATHER_P6_TILE_CAP_F32 = 2560       # 10.0 KiB Float32 (dense P>=6 meshes)
 const GATHER_TILE_CAP_F64 = 1331          # 11³ = 10.4 KiB Float64
-const GATHER_DUAL_TILE_CAP_F32 = 1331     # 2 × 11³ × 4 = 10.4 KiB Float32
-const GATHER_P4_DUAL_SMALL_TILE_CAP_F32 = 1024 # 8.0 KiB Float32 (compact LJPME meshes)
-const GATHER_P4_DUAL_MED_TILE_CAP_F32 = 1280   # 10.0 KiB Float32 (medium-density LJPME meshes)
-const GATHER_P4_DUAL_TILE_CAP_F32 = 1728  # 12³ × 2 × 4 = 13.5 KiB Float32 (covers 80³ tiles)
-const GATHER_DUAL_TILE_CAP_F64 = 1152     # 2 × 1152 × 8 = 18.0 KiB Float64
+const GATHER_DUAL_TILE_CAP_F32 = 2197     # 13³ single-tile sequential (8.6 KiB Float32; covers P=5)
+const GATHER_DUAL_LARGE_TILE_CAP_F32 = 2560 # 10.0 KiB Float32 single-tile sequential (covers P=6)
+const GATHER_P4_DUAL_SMALL_TILE_CAP_F32 = 1024 # 4.0 KiB single-tile / 8.0 KiB compat
+const GATHER_P4_DUAL_MED_TILE_CAP_F32 = 1280   # 5.0 KiB single-tile / 10.0 KiB compat
+const GATHER_P4_DUAL_TILE_CAP_F32 = 1728  # 12³ (6.8 KiB single-tile / 13.5 KiB compat)
+const GATHER_DUAL_TILE_CAP_F64 = 1331     # 11³ single-tile sequential (10.4 KiB Float64)
 
 @inline _spread_tile_cap(::Type{Float32}) = Val(SPREAD_TILE_CAP_F32)
 @inline _spread_tile_cap(::Type{Float64}) = Val(SPREAD_TILE_CAP_F64)
@@ -193,7 +200,7 @@ const GATHER_DUAL_TILE_CAP_F64 = 1152     # 2 × 1152 × 8 = 18.0 KiB Float64
 @inline _spread_dual_tile_cap(::Type{Float64}, ::Val{4}) = Val(SPREAD_P4_DUAL_TILE_CAP_F64)
 @inline _spread_dual_tile_cap(::Type{T}, ::Val{P}) where {T,P} = _spread_dual_tile_cap(T)
 
-@inline _gather_tile_cap(::Type{Float32}) = Val(GATHER_TILE_CAP_F32)
+@inline _gather_tile_cap(::Type{Float32}) = Val(GATHER_LARGE_TILE_CAP_F32)
 @inline _gather_tile_cap(::Type{Float64}) = Val(GATHER_TILE_CAP_F64)
 @inline _gather_tile_cap(::Type{T}, ::Val{P}) where {T,P} = _gather_tile_cap(T)
 
@@ -204,19 +211,23 @@ const GATHER_DUAL_TILE_CAP_F64 = 1152     # 2 × 1152 × 8 = 18.0 KiB Float64
 
 @inline _spread_tile_cap_int(::Type{Float32}) = SPREAD_TILE_CAP_F32
 @inline _spread_tile_cap_int(::Type{Float64}) = SPREAD_TILE_CAP_F64
-@inline _spread_tile_cap_int(::Type{Float32}, P::Integer) = P == 4 ? SPREAD_P4_LARGE_TILE_CAP_F32 : SPREAD_TILE_CAP_F32
+@inline _spread_tile_cap_int(::Type{Float32}, P::Integer) =
+    P == 4 ? SPREAD_P4_LARGE_TILE_CAP_F32 : (P == 5 ? SPREAD_TILE_CAP_F32 : SPREAD_P6_TILE_CAP_F32)
 @inline _spread_tile_cap_int(::Type{Float64}, P::Integer) = P == 4 ? SPREAD_P4_TILE_CAP_F64 : SPREAD_TILE_CAP_F64
 @inline _spread_dual_tile_cap_int(::Type{Float32}) = SPREAD_DUAL_TILE_CAP_F32
 @inline _spread_dual_tile_cap_int(::Type{Float64}) = SPREAD_DUAL_TILE_CAP_F64
-@inline _spread_dual_tile_cap_int(::Type{Float32}, P::Integer) = P == 4 ? SPREAD_P4_DUAL_TILE_CAP_F32 : SPREAD_DUAL_TILE_CAP_F32
+@inline _spread_dual_tile_cap_int(::Type{Float32}, P::Integer) =
+    P == 4 ? SPREAD_P4_DUAL_TILE_CAP_F32 : (P == 5 ? SPREAD_DUAL_TILE_CAP_F32 : SPREAD_DUAL_LARGE_TILE_CAP_F32)
 @inline _spread_dual_tile_cap_int(::Type{Float64}, P::Integer) = P == 4 ? SPREAD_P4_DUAL_TILE_CAP_F64 : SPREAD_DUAL_TILE_CAP_F64
-@inline _gather_tile_cap_int(::Type{Float32}) = GATHER_TILE_CAP_F32
+@inline _gather_tile_cap_int(::Type{Float32}) = GATHER_LARGE_TILE_CAP_F32
 @inline _gather_tile_cap_int(::Type{Float64}) = GATHER_TILE_CAP_F64
-@inline _gather_tile_cap_int(::Type{Float32}, P::Integer) = P == 4 ? GATHER_P4_LARGE_TILE_CAP_F32 : GATHER_TILE_CAP_F32
+@inline _gather_tile_cap_int(::Type{Float32}, P::Integer) =
+    P == 4 ? GATHER_P4_LARGE_TILE_CAP_F32 : (P == 5 ? GATHER_LARGE_TILE_CAP_F32 : GATHER_P6_TILE_CAP_F32)
 @inline _gather_tile_cap_int(::Type{T}, ::Integer) where {T} = _gather_tile_cap_int(T)
 @inline _gather_dual_tile_cap_int(::Type{Float32}) = GATHER_DUAL_TILE_CAP_F32
 @inline _gather_dual_tile_cap_int(::Type{Float64}) = GATHER_DUAL_TILE_CAP_F64
-@inline _gather_dual_tile_cap_int(::Type{Float32}, P::Integer) = P == 4 ? GATHER_P4_DUAL_TILE_CAP_F32 : GATHER_DUAL_TILE_CAP_F32
+@inline _gather_dual_tile_cap_int(::Type{Float32}, P::Integer) =
+    P == 4 ? GATHER_P4_DUAL_TILE_CAP_F32 : (P == 5 ? GATHER_DUAL_TILE_CAP_F32 : GATHER_DUAL_LARGE_TILE_CAP_F32)
 @inline _gather_dual_tile_cap_int(::Type{Float64}, ::Integer) = GATHER_DUAL_TILE_CAP_F64
 
 # Mesh-density tier for single-mesh P = 4 Float32 static SMEM tile capacity (100% hardware-general).
@@ -362,7 +373,7 @@ end
                                 ::Val{NWARPS}) where {NWARPS}
     sref = CuStaticSharedArray(Int32, (3, NWARPS))
     mask = vote_ballot_sync(0xffffffff, pred)
-    src = ifelse(mask != UInt32(0), Int32(trailing_zeros(mask)) + Int32(1), Int32(1))
+    src = ifelse(mask != UInt32(0), (trailing_zeros(mask) % UInt32) + UInt32(1), UInt32(1))
     wb1 = shfl_sync(0xffffffff, b1, src)
     wb2 = shfl_sync(0xffffffff, b2, src)
     wb3 = shfl_sync(0xffffffff, b3, src)
@@ -510,6 +521,17 @@ end
 # Periodic-aware tight super-cluster bounding box + optional Float32 max-abs reduction
 # (`NMAX` = 0: bbox only, 1: bbox + qmax, 2: bbox + qmax & dmax).
 # Inactive threads use sentinel ±_BBOX_INF so the box stays tight around active atoms even with centroid ref.
+@inline function _warp_bbox_step(mn1::Int32, mx1::Int32, mn2::Int32, mx2::Int32,
+                                 mn3::Int32, mx3::Int32, qm::Float32, dm::Float32,
+                                 off::UInt32, ::Val{NMAX}) where {NMAX}
+    mn1 = min(mn1, shfl_down_sync(0xffffffff, mn1, off)); mx1 = max(mx1, shfl_down_sync(0xffffffff, mx1, off))
+    mn2 = min(mn2, shfl_down_sync(0xffffffff, mn2, off)); mx2 = max(mx2, shfl_down_sync(0xffffffff, mx2, off))
+    mn3 = min(mn3, shfl_down_sync(0xffffffff, mn3, off)); mx3 = max(mx3, shfl_down_sync(0xffffffff, mx3, off))
+    NMAX >= 1 && (qm = max(qm, shfl_down_sync(0xffffffff, qm, off)))
+    NMAX >= 2 && (dm = max(dm, shfl_down_sync(0xffffffff, dm, off)))
+    return mn1, mx1, mn2, mx2, mn3, mx3, qm, dm
+end
+
 @inline function _smem_tile_bbox(b1::Int32, b2::Int32, b3::Int32,
                                  ref1::Int32, ref2::Int32, ref3::Int32,
                                  active::Bool, K1::Int32, K2::Int32, K3::Int32, P::Int32,
@@ -521,18 +543,14 @@ end
     mn1 = active ? d1 : _BBOX_INF; mx1 = active ? d1 : -_BBOX_INF
     mn2 = active ? d2 : _BBOX_INF; mx2 = active ? d2 : -_BBOX_INF
     mn3 = active ? d3 : _BBOX_INF; mx3 = active ? d3 : -_BBOX_INF
-    offs = TPA == 1 ? (Int32(16), Int32(8), Int32(4), Int32(2), Int32(1)) :
-           TPA == 2 ? (Int32(16), Int32(8), Int32(4), Int32(2)) :
-                      (Int32(16), Int32(8), Int32(4))
-    for off in offs
-        mn1 = min(mn1, shfl_down_sync(0xffffffff, mn1, off))
-        mx1 = max(mx1, shfl_down_sync(0xffffffff, mx1, off))
-        mn2 = min(mn2, shfl_down_sync(0xffffffff, mn2, off))
-        mx2 = max(mx2, shfl_down_sync(0xffffffff, mx2, off))
-        mn3 = min(mn3, shfl_down_sync(0xffffffff, mn3, off))
-        mx3 = max(mx3, shfl_down_sync(0xffffffff, mx3, off))
-        NMAX >= 1 && (qm = max(qm, shfl_down_sync(0xffffffff, qm, off)))
-        NMAX >= 2 && (dm = max(dm, shfl_down_sync(0xffffffff, dm, off)))
+    mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(16), Val(NMAX))
+    mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(8),  Val(NMAX))
+    mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(4),  Val(NMAX))
+    if TPA <= 2
+        mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(2), Val(NMAX))
+    end
+    if TPA == 1
+        mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(1), Val(NMAX))
     end
     dmin1, dmax1, dmin2, dmax2, dmin3, dmax3, qmax, dmax = _smem_block_reduce_bbox(
         mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, lane, warp_id, Val(NWARPS), Val(NMAX))
@@ -614,15 +632,10 @@ end
     mn3 = active ? d3 : _BBOX_INF; mx3 = active ? d3 : -_BBOX_INF
     wflags = (vote_any_sync(0xffffffff, has_q) ? Int32(1) : Int32(0)) |
              (vote_any_sync(0xffffffff, has_d) ? Int32(2) : Int32(0))
-    for off in (Int32(16), Int32(8), Int32(4), Int32(2))
-        mn1 = min(mn1, shfl_down_sync(0xffffffff, mn1, off)); mx1 = max(mx1, shfl_down_sync(0xffffffff, mx1, off))
-        mn2 = min(mn2, shfl_down_sync(0xffffffff, mn2, off)); mx2 = max(mx2, shfl_down_sync(0xffffffff, mx2, off))
-        mn3 = min(mn3, shfl_down_sync(0xffffffff, mn3, off)); mx3 = max(mx3, shfl_down_sync(0xffffffff, mx3, off))
-        if NMAX == 2
-            qm = max(qm, shfl_down_sync(0xffffffff, qm, off))
-            dm = max(dm, shfl_down_sync(0xffffffff, dm, off))
-        end
-    end
+    mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(16), Val(NMAX))
+    mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(8),  Val(NMAX))
+    mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(4),  Val(NMAX))
+    mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(2),  Val(NMAX))
     dmin1, dmax1, dmin2, dmax2, dmin3, dmax3, block_has_q, block_has_d, qmax, dmax = _smem_dual_block_reduce(
         mn1, mx1, mn2, mx2, mn3, mx3, wflags, qm, dm, lane, warp_id, Val(NMAX))
     nx = (dmax1 - dmin1) + P

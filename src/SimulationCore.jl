@@ -632,6 +632,9 @@ function ensure_integrator_workspace!(spec::CSVRSpec{T},
     end
     if length(ws.cumulative_energy_exchange_per_bath) != B
         ws.cumulative_energy_exchange_per_bath = CUDA.zeros(T, B)
+        ws.cumulative_energy_exchange_f64 = T === Float64 ? ws.cumulative_energy_exchange_per_bath : CUDA.zeros(Float64, B)
+    elseif T !== Float64 && length(ws.cumulative_energy_exchange_f64) != B
+        ws.cumulative_energy_exchange_f64 = CuArray(Float64.(Array(ws.cumulative_energy_exchange_per_bath)))
     end
     if length(ws.last_velocity_scale_per_bath) != B
         ws.last_velocity_scale_per_bath = CUDA.fill(one(T), B)

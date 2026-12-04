@@ -118,7 +118,7 @@ where nonbonded repulsion also acts between bonded beads.
 
 ## External potentials and GPU MLIPs
 
-[`AbstractExternalPotential`](@ref) provides a first-class protocol for both
+[`AbstractExternalPotential`](@ref) provides a direct protocol for both
 machine-learned interatomic potentials (MLIPs) and custom external fields
 (confining walls, optical traps, biasing potentials, electric fields). Attach
 one inside any workflow integrator with [`ExternalPotentialForce`](@ref), or on

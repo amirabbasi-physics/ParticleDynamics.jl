@@ -201,20 +201,36 @@ end
 # ============================================================================
 
 # All 256 threads participate, including threads beyond the particle count.
-# A shared-memory tree avoids depending on CUDA's private reduction helpers.
+# Two-stage warp-shuffle reduction (1 sync_threads instead of 8).
+@inline function _warp_max_val(v::T) where {T}
+    v = max(v, CUDA.shfl_down_sync(0xffffffff, v, UInt32(16)))
+    v = max(v, CUDA.shfl_down_sync(0xffffffff, v, UInt32(8)))
+    v = max(v, CUDA.shfl_down_sync(0xffffffff, v, UInt32(4)))
+    v = max(v, CUDA.shfl_down_sync(0xffffffff, v, UInt32(2)))
+    v = max(v, CUDA.shfl_down_sync(0xffffffff, v, UInt32(1)))
+    return v
+end
+
 @inline function _displacement_block_max(value::T) where {T}
-    partial = CUDA.CuStaticSharedArray(T, 256)
-    tid = threadIdx().x
-    @inbounds partial[tid] = value
-    sync_threads()
-    offset = 128
-    while offset > 0
-        if tid <= offset
-            @inbounds partial[tid] = max(partial[tid], partial[tid + offset])
-        end
-        sync_threads()
-        offset ÷= 2
+    partial = CUDA.CuStaticSharedArray(T, 8)
+    tid = threadIdx().x - Int32(1)
+    lane = tid & Int32(31)
+    wid = tid >> Int32(5)
+    v = _warp_max_val(value)
+    if lane == Int32(0)
+        @inbounds partial[wid + Int32(1)] = v
     end
+    sync_threads()
+    if wid == Int32(0)
+        w = lane < Int32(8) ? (@inbounds partial[lane + Int32(1)]) : zero(T)
+        w = max(w, CUDA.shfl_down_sync(0xffffffff, w, UInt32(4)))
+        w = max(w, CUDA.shfl_down_sync(0xffffffff, w, UInt32(2)))
+        w = max(w, CUDA.shfl_down_sync(0xffffffff, w, UInt32(1)))
+        if lane == Int32(0)
+            @inbounds partial[1] = w
+        end
+    end
+    sync_threads()
     @inbounds return partial[1]
 end
 

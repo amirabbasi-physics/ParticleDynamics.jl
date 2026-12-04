@@ -62,9 +62,11 @@ function coulomb_polynomial(split::ES.AbstractSplit, C::Real; T::Type=Float32, c
     etol = energy_tol === nothing ? (T === Float64 ? f64tol : 1e-8) : Float64(energy_tol)
     fe(x) = -ES.long_range_correction(src, s_of(x))[1]
     ff(x) = ES.long_range_correction(src, s_of(x))[2]
+    pe_rc2 = -ES.long_range_correction(src, rc2)[1]
     cp = if T === Float32
-        me = _fit_float32_monomial(fe, etol)
         mf = _fit_float32_monomial(ff, ftol)
+        me = mf !== nothing ? _integrate_monomial_pe_f32(mf, rc2, pe_rc2, 1.0, fe, etol) : nothing
+        me === nothing && (me = _fit_float32_monomial(fe, etol))
         if me !== nothing && mf !== nothing
             CoulombPolynomial{Float32,length(me),length(mf),true}(
                 Float32(C), Float32(rc2), Float32(2 / rc2), Float32(eshift), true,
@@ -85,7 +87,8 @@ function coulomb_polynomial(split::ES.AbstractSplit, C::Real; T::Type=Float32, c
                                                              Tuple(T.(pe)), Tuple(T.(pf)))
     end
     if T === Float32 && length(cp.pf) >= CUBIC_TABLE_MIN_COEFFS
-        tbl = fit_piecewise_cubic_f32(s -> ES.long_range_correction(src, s)[2], rc2, min(ftol, 2e-7))
+        tbl = fit_piecewise_cubic_f32(s -> ES.long_range_correction(src, s)[2], rc2, min(ftol, 2e-7);
+                                      pe_rc2=pe_rc2, energy_sign=1.0)
         tbl !== nothing && _register_cubic_cache!(_COUL_CUBIC_CACHE, cp, tbl)
     end
     return cp
@@ -194,9 +197,11 @@ function dispersion_polynomial(split::ES.AbstractDispersionSplit; T::Type=Float3
     s_of(x) = (x + 1.0) * rc2 / 2
     fe(x) = ES.dispersion_long_range_correction(split, s_of(x))[1]
     ff(x) = _exact_disp_pf(split, s_of(x))
+    pe_rc2 = ES.dispersion_long_range_correction(split, rc2)[1]
     dp = if T === Float32
-        me = _fit_float32_monomial(fe, etol)
         mf = _fit_float32_monomial(ff, ftol)
+        me = mf !== nothing ? _integrate_monomial_pe_f32(mf, rc2, pe_rc2, -1.0, fe, etol) : nothing
+        me === nothing && (me = _fit_float32_monomial(fe, etol))
         if me !== nothing && mf !== nothing
             DispersionPolynomial{Float32,length(me),length(mf),true}(
                 Float32(rc2), Float32(2 / rc2), Float32(rsw), Float32(inv_dw), true,
@@ -217,7 +222,8 @@ function dispersion_polynomial(split::ES.AbstractDispersionSplit; T::Type=Float3
                                                                 Tuple(T.(pe)), Tuple(T.(pf)))
     end
     if T === Float32 && length(dp.pf) >= CUBIC_TABLE_MIN_COEFFS
-        tbl = fit_piecewise_cubic_f32(s -> _exact_disp_pf(split, s), rc2, min(ftol, 2e-7))
+        tbl = fit_piecewise_cubic_f32(s -> _exact_disp_pf(split, s), rc2, min(ftol, 2e-7);
+                                      pe_rc2=pe_rc2, energy_sign=-1.0)
         tbl !== nothing && _register_cubic_cache!(_DISP_CUBIC_CACHE, dp, tbl)
     end
     return dp
@@ -319,19 +325,19 @@ end
     f = zero(T)
     e = zero(T)
     pos = r2 > zero(T)
-    rinv2 = rinv * rinv
+    rinv2 = (!COUL && VDWMOD == 0 && !DISP) ? (pos ? (one(T) / r2) : zero(T)) : (rinv * rinv)
     # Share rinv3 = rinv * rinv2 across LJ (ir6 = rinv3²) and Coulomb (saves 1 FMUL when both active)
     rinv3 = (COUL && LJK != LJ_NONE) ? (rinv * rinv2) : zero(T)
     inr_c = (COUL && SAME_RC) ? (pos & (r2 < coul.rc2)) : false
     x_shared = zero(T)
     if LJK != LJ_NONE
         exl = LJEXCL & excluded
-        use = pos & (SAME_RC ? inr_c : (r2 < lrc2)) & !exl
+        use = pos & ((COUL && SAME_RC) ? inr_c : (r2 < lrc2)) & !exl
         ir6 = COUL ? (rinv3 * rinv3) : (rinv2 * rinv2 * rinv2)
         if DISP
-            inr6 = SAME_RC ? (r2 < coul.rc2) : (r2 < disp.rc2)
+            inr6 = (COUL && SAME_RC) ? (r2 < coul.rc2) : (r2 < disp.rc2)
             inr6_pos = pos & inr6
-            x6 = SAME_RC ? muladd(r2, coul.sx, -one(T)) : muladd(r2, disp.sx, -one(T))
+            x6 = (COUL && SAME_RC) ? muladd(r2, coul.sx, -one(T)) : muladd(r2, disp.sx, -one(T))
             x_shared = x6
             if (c6m != zero(T)) | (c12 != zero(T)) | (c6 != zero(T))
                 pf6 = poly_eval(disp, disp.pf, x6, Val(true))
@@ -420,6 +426,8 @@ end
     SHARE_X ? x_c : muladd(r2, disp.sx, -one(T))
 @inline _disp_pf_eval(disp::DispersionPolynomial{T}, ::T, x6::T, vf::Val{F}) where {T,F} =
     poly_eval(disp, disp.pf, x6, vf)
+@inline _disp_pe_eval(disp::DispersionPolynomial{T}, ::T, x6::T) where {T} =
+    poly_eval(disp, disp.pe, x6, Val(false))
 
 # LJ/dispersion-only force (and optional scalar energy) for non-excluded active LJ pairs,
 # sharing `rinv`, `rinv2`, and (when `SAME_RC && COUL`) `x_c` already computed for Coulomb.
@@ -447,7 +455,7 @@ end
                 pf6 = _disp_pf_eval(disp, r2, x6, Val(!E))
                 f = muladd(-c6m, muladd(T(6), ir8, -pf6), f)
                 if E
-                    pe6 = poly_eval(disp, disp.pe, x6, Val(false))
+                    pe6 = _disp_pe_eval(disp, r2, x6)
                     en += -c6m * (ir6 - pe6)
                 end
             end

@@ -138,6 +138,19 @@ struct _LegendreProfile
 end
 (p::_LegendreProfile)(x::Real) = _leg_eval(p.coeffs, Float64(x))
 
+function prolate_second_derivative_zero(p::_LegendreProfile)
+    # Odd Legendre polynomials satisfy P_{2m+1}''(0) = 0; even satisfy P_{2m}''(0) = -2m(2m+1) P_{2m}(0).
+    p0 = 1.0
+    d2 = 0.0
+    @inbounds for k in 3:2:length(p.coeffs)
+        n = k - 1
+        m = n >> 1
+        p0 *= -(2 * m - 1) / (2 * m)
+        d2 -= p.coeffs[k] * (n * (n + 1)) * p0
+    end
+    return d2
+end
+
 const AnyProlateSplit = Union{ProlateSplit,C2ProlateSplit,FewestPSWFC2Split}
 
 # Gauss-Legendre on [0, 1] integrates osc(u * x) accurately up to u ≈ π * n.
@@ -303,9 +316,8 @@ function long_range_correction(pc::ProlateCorrection, s::Float64)
     end
     corr = ic / rc
     if t < 1e-4
-        # limit: ∫₀¹ (χ(tu) − χ(t)) du / r² → χ''(0) (1/3 − 1)/2 / r_c²
-        h = 1e-3
-        d2 = (pc.pf(h) - 2 * pc.pf(0.0) + pc.pf(-h)) * pc.inv_norm / h^2
+        # Exact analytical limit: ∫₀¹ (χ(tu) − χ(t)) du / r² → χ''(0) (1/3 − 1)/2 / r_c²
+        d2 = prolate_second_derivative_zero(pc.pf) * pc.inv_norm
         return corr, d2 * (1 / 3 - 1) / 2 / rc^3
     end
     return corr, id / (rc * r^2)

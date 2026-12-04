@@ -75,10 +75,10 @@ function _rw_baoab_solute_drift_kernel!(state,solute_ids,solute_imass,r,v,f,unwr
                 rx[j]=p1; ry[j]=p2; rz[j]=p3
                 vx[j]=T(v2[1]); vy[j]=T(v2[2]); vz[j]=T(v2[3])
                 if UNWRAP
-                    d=trial-old64
-                    unwrap[1][j]=T(Float64(unwrap[1][j])+d[1])
-                    unwrap[2][j]=T(Float64(unwrap[2][j])+d[2])
-                    unwrap[3][j]=T(Float64(unwrap[3][j])+d[3])
+                    d=trial-old64; TU=eltype(unwrap[1])
+                    unwrap[1][j]+=TU(d[1])
+                    unwrap[2][j]+=TU(d[2])
+                    unwrap[3][j]+=TU(d[3])
                 end
             else
                 imj=solute_imass[idx]
@@ -171,6 +171,24 @@ function _rw_baoab_solute_kick_kernel!(solute_ids,solute_imass,v,f,dt::T,dU,Ekin
     return nothing
 end
 
+function _rw_baoab_solute_post_rattle_kernel!(solute_ids,solute_imass,v,f,dU,Ekin,
+                                              ::Val{WRITE_EKIN},::Val{TRACK}) where {WRITE_EKIN,TRACK}
+    vx,vy,vz=v; fx,fy,fz=f
+    idx=(blockIdx().x-1)*blockDim().x+threadIdx().x
+    idx>length(solute_ids) && return nothing
+    @inbounds begin
+        j=solute_ids[idx]
+        ux=vx[j]; uy=vy[j]; uz=vz[j]
+        if TRACK
+            dU[j]+=fma(ux,fx[j],fma(uy,fy[j],uz*fz[j]))
+        end
+        if WRITE_EKIN
+            Ekin[j]=_half_mass_from_inv(solute_imass[idx])*muladd(ux,ux,muladd(uy,uy,uz*uz))
+        end
+    end
+    return nothing
+end
+
 # ==============================================================================
 # Constrained-BAOAB star ConstraintClusters helpers (shared by k=1..3 & k=4)
 # ==============================================================================
@@ -179,27 +197,30 @@ end
     PER_MASS ? (@inbounds im_arr[j]) : scalar_im
 
 @inline function _cc_load_v_f(::Type{P},vx,vy,vz,f_rw,imj::T,dtT::T,h64::Float64,j::Int32,
-                              ::Val{DO_B2},::Val{SOL_F64},::Val{TRACK}) where {P,T,DO_B2,SOL_F64,TRACK}
+                              ::Val{KICK_MULT},::Val{SOL_F64}) where {P,T,KICK_MULT,SOL_F64}
     @inbounds begin
         fxj,fyj,fzj=_rw_load_force!(T,f_rw,j,Val(true))
         fT=CC.SVector{3,T}(fxj,fyj,fzj)
-        if DO_B2
+        if KICK_MULT > 0
             if SOL_F64
                 im64=Float64(imj)
-                u1=T(Float64(vx[j])+(h64*im64)*Float64(fxj))
-                u2=T(Float64(vy[j])+(h64*im64)*Float64(fyj))
-                u3=T(Float64(vz[j])+(h64*im64)*Float64(fzj))
+                hm=(KICK_MULT == 2 ? 2.0 : 1.0)*h64*im64
+                u1=T(Float64(vx[j])+hm*Float64(fxj))
+                u2=T(Float64(vy[j])+hm*Float64(fyj))
+                u3=T(Float64(vz[j])+hm*Float64(fzj))
             else
-                ci=(dtT*T(0.5))*imj
+                ci=(KICK_MULT == 2 ? dtT : dtT*T(0.5))*imj
                 u1=fma(ci,fxj,vx[j]); u2=fma(ci,fyj,vy[j]); u3=fma(ci,fzj,vz[j])
             end
-            du=TRACK ? fma(u1,fxj,fma(u2,fyj,u3*fzj)) : zero(T)
-            return CC.SVector{3,P}(P(u1),P(u2),P(u3)),fT,du
+            return CC.SVector{3,P}(P(u1),P(u2),P(u3)),fT
         else
-            return CC.SVector{3,P}(P(vx[j]),P(vy[j]),P(vz[j])),fT,zero(T)
+            return CC.SVector{3,P}(P(vx[j]),P(vy[j]),P(vz[j])),fT
         end
     end
 end
+
+@inline _cc_du_post(::Type{T},u::CC.SVector{3,P},fT::CC.SVector{3,T},::Val{TRACK}) where {P,T,TRACK}=
+    TRACK ? fma(T(u[1]),fT[1],fma(T(u[2]),fT[2],T(u[3])*fT[3])) : zero(T)
 
 @inline function _cc_b1_kick(::Type{P},u_p::CC.SVector{3,P},fT::CC.SVector{3,T},imj::T,
                              dtT::T,h64::Float64,::Val{SOL_F64}) where {P,T,SOL_F64}
@@ -259,11 +280,11 @@ end
         p2=_rw_wrap_box(T(trial64[2]),box[2],inv_boxT[2])
         p3=_rw_wrap_box(T(trial64[3]),box[3],inv_boxT[3])
         if UNWRAP
-            d=trial64-old64
+            d=trial64-old64; TU=eltype(unwrap[1])
             @inbounds begin
-                unwrap[1][j]=T(Float64(unwrap[1][j])+d[1])
-                unwrap[2][j]=T(Float64(unwrap[2][j])+d[2])
-                unwrap[3][j]=T(Float64(unwrap[3][j])+d[3])
+                unwrap[1][j]+=TU(d[1])
+                unwrap[2][j]+=TU(d[2])
+                unwrap[3][j]+=TU(d[3])
             end
         end
     else
@@ -303,9 +324,10 @@ end
             _rw_pack_posq!(posq_cfg,j,p1,p2,p3,box[1],box[2],box[3],inv_boxT[1],inv_boxT[2],inv_boxT[3],Val(true),Val(CHARGED))
         end
         if UNWRAP
-            unwrap[1][j]=T(P(unwrap[1][j])+dx[1])
-            unwrap[2][j]=T(P(unwrap[2][j])+dx[2])
-            unwrap[3][j]=T(P(unwrap[3][j])+dx[3])
+            TU=eltype(unwrap[1])
+            unwrap[1][j]+=TU(dx[1])
+            unwrap[2][j]+=TU(dx[2])
+            unwrap[3][j]+=TU(dx[3])
         end
         if FIXED
             bad|=!(isfinite(p1) & isfinite(p2) & isfinite(p3))
@@ -364,7 +386,9 @@ end
             step=state[NL.DN_STEP]%UInt64
             rcT=CC.SVector{3,T}(rx[ic],ry[ic],rz[ic])
             oc=CC.SVector{3,P}(P(rcT[1]),P(rcT[2]),P(rcT[3]))
-            uc0,fcT,duc_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,imc,dtT,h64,ic,Val(DO_B2),Val(SOL_F64),Val(TRACK))
+            FUSE_B21=DO_B2 && !TRACK
+            KICK0=Val(FUSE_B21 ? 2 : (DO_B2 ? 1 : 0))
+            uc0,fcT=_cc_load_v_f(P,vx,vy,vz,f_rw,imc,dtT,h64,ic,KICK0,Val(SOL_F64))
             z3P=CC.SVector{3,P}(zero(P),zero(P),zero(P))
             if k==Int32(1)
                 j1=h1[i]; w1=P(inv_mh1[i])
@@ -373,11 +397,18 @@ end
                 r1P=CC.SVector{3,P}(P(r1T[1]),P(r1T[2]),P(r1T[3]))
                 d1=CC._mic3_inv(oc-r1P,LP,invLP)
                 oh1=CC._mic3_inv(r1P-oc,LP,invLP)
-                u10,f1T,du1_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,Val(DO_B2),Val(SOL_F64),Val(TRACK))
-                uc,u1,ok0=DO_B2 ? CC.rattle_star1(d1,uc0,u10,wc,w1) : (uc0,u10,true)
-                v1c0=_cc_b1_kick(P,uc,fcT,imc,dtT,h64,Val(SOL_F64))
-                v110=_cc_b1_kick(P,u1,f1T,im1,dtT,h64,Val(SOL_F64))
-                v1c,v11,ok1=CC.rattle_star1(d1,v1c0,v110,wc,w1)
+                u10,f1T=_cc_load_v_f(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,KICK0,Val(SOL_F64))
+                if FUSE_B21
+                    v1c,v11,ok1=CC.rattle_star1(d1,uc0,u10,wc,w1)
+                    duc_b2=zero(T); du1_b2=zero(T); ok0=true
+                else
+                    uc,u1,ok0=DO_B2 ? CC.rattle_star1(d1,uc0,u10,wc,w1) : (uc0,u10,true)
+                    duc_b2=DO_B2 ? _cc_du_post(T,uc,fcT,Val(TRACK)) : zero(T)
+                    du1_b2=DO_B2 ? _cc_du_post(T,u1,f1T,Val(TRACK)) : zero(T)
+                    v1c0=_cc_b1_kick(P,uc,fcT,imc,dtT,h64,Val(SOL_F64))
+                    v110=_cc_b1_kick(P,u1,f1T,im1,dtT,h64,Val(SOL_F64))
+                    v1c,v11,ok1=CC.rattle_star1(d1,v1c0,v110,wc,w1)
+                end
                 v2c0,btc=_cc_o_kick(P,v1c,lcfg_cc,step,ic,T,Val(SOL_F64))
                 v210,bt1=_cc_o_kick(P,v11,lcfg_cc,step,j1,T,Val(SOL_F64))
                 v2cp,v21p,ok2=CC.rattle_star1(d1,v2c0,v210,wc,w1)
@@ -408,13 +439,21 @@ end
                 r2T=CC.SVector{3,T}(rx[j2],ry[j2],rz[j2]); r2P=CC.SVector{3,P}(P(r2T[1]),P(r2T[2]),P(r2T[3]))
                 d1=CC._mic3_inv(oc-r1P,LP,invLP); d2=CC._mic3_inv(oc-r2P,LP,invLP)
                 oh1=CC._mic3_inv(r1P-oc,LP,invLP); oh2=CC._mic3_inv(r2P-oc,LP,invLP)
-                u10,f1T,du1_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,Val(DO_B2),Val(SOL_F64),Val(TRACK))
-                u20,f2T,du2_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,im2,dtT,h64,j2,Val(DO_B2),Val(SOL_F64),Val(TRACK))
-                uc,u1,u2,ok0=DO_B2 ? CC.rattle_star2(d1,d2,uc0,u10,u20,wc,w1,w2) : (uc0,u10,u20,true)
-                v1c0=_cc_b1_kick(P,uc,fcT,imc,dtT,h64,Val(SOL_F64))
-                v110=_cc_b1_kick(P,u1,f1T,im1,dtT,h64,Val(SOL_F64))
-                v120=_cc_b1_kick(P,u2,f2T,im2,dtT,h64,Val(SOL_F64))
-                v1c,v11,v12,ok1=CC.rattle_star2(d1,d2,v1c0,v110,v120,wc,w1,w2)
+                u10,f1T=_cc_load_v_f(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,KICK0,Val(SOL_F64))
+                u20,f2T=_cc_load_v_f(P,vx,vy,vz,f_rw,im2,dtT,h64,j2,KICK0,Val(SOL_F64))
+                if FUSE_B21
+                    v1c,v11,v12,ok1=CC.rattle_star2(d1,d2,uc0,u10,u20,wc,w1,w2)
+                    duc_b2=zero(T); du1_b2=zero(T); du2_b2=zero(T); ok0=true
+                else
+                    uc,u1,u2,ok0=DO_B2 ? CC.rattle_star2(d1,d2,uc0,u10,u20,wc,w1,w2) : (uc0,u10,u20,true)
+                    duc_b2=DO_B2 ? _cc_du_post(T,uc,fcT,Val(TRACK)) : zero(T)
+                    du1_b2=DO_B2 ? _cc_du_post(T,u1,f1T,Val(TRACK)) : zero(T)
+                    du2_b2=DO_B2 ? _cc_du_post(T,u2,f2T,Val(TRACK)) : zero(T)
+                    v1c0=_cc_b1_kick(P,uc,fcT,imc,dtT,h64,Val(SOL_F64))
+                    v110=_cc_b1_kick(P,u1,f1T,im1,dtT,h64,Val(SOL_F64))
+                    v120=_cc_b1_kick(P,u2,f2T,im2,dtT,h64,Val(SOL_F64))
+                    v1c,v11,v12,ok1=CC.rattle_star2(d1,d2,v1c0,v110,v120,wc,w1,w2)
+                end
                 v2c0,btc=_cc_o_kick(P,v1c,lcfg_cc,step,ic,T,Val(SOL_F64))
                 v210,bt1=_cc_o_kick(P,v11,lcfg_cc,step,j1,T,Val(SOL_F64))
                 v220,bt2=_cc_o_kick(P,v12,lcfg_cc,step,j2,T,Val(SOL_F64))
@@ -453,15 +492,24 @@ end
                 r3T=CC.SVector{3,T}(rx[j3],ry[j3],rz[j3]); r3P=CC.SVector{3,P}(P(r3T[1]),P(r3T[2]),P(r3T[3]))
                 d1=CC._mic3_inv(oc-r1P,LP,invLP); d2=CC._mic3_inv(oc-r2P,LP,invLP); d3=CC._mic3_inv(oc-r3P,LP,invLP)
                 oh1=CC._mic3_inv(r1P-oc,LP,invLP); oh2=CC._mic3_inv(r2P-oc,LP,invLP); oh3=CC._mic3_inv(r3P-oc,LP,invLP)
-                u10,f1T,du1_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,Val(DO_B2),Val(SOL_F64),Val(TRACK))
-                u20,f2T,du2_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,im2,dtT,h64,j2,Val(DO_B2),Val(SOL_F64),Val(TRACK))
-                u30,f3T,du3_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,im3,dtT,h64,j3,Val(DO_B2),Val(SOL_F64),Val(TRACK))
-                uc,u1,u2,u3,ok0=DO_B2 ? CC.rattle_star3(d1,d2,d3,uc0,u10,u20,u30,wc,w1,w2,w3) : (uc0,u10,u20,u30,true)
-                v1c0=_cc_b1_kick(P,uc,fcT,imc,dtT,h64,Val(SOL_F64))
-                v110=_cc_b1_kick(P,u1,f1T,im1,dtT,h64,Val(SOL_F64))
-                v120=_cc_b1_kick(P,u2,f2T,im2,dtT,h64,Val(SOL_F64))
-                v130=_cc_b1_kick(P,u3,f3T,im3,dtT,h64,Val(SOL_F64))
-                v1c,v11,v12,v13,ok1=CC.rattle_star3(d1,d2,d3,v1c0,v110,v120,v130,wc,w1,w2,w3)
+                u10,f1T=_cc_load_v_f(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,KICK0,Val(SOL_F64))
+                u20,f2T=_cc_load_v_f(P,vx,vy,vz,f_rw,im2,dtT,h64,j2,KICK0,Val(SOL_F64))
+                u30,f3T=_cc_load_v_f(P,vx,vy,vz,f_rw,im3,dtT,h64,j3,KICK0,Val(SOL_F64))
+                if FUSE_B21
+                    v1c,v11,v12,v13,ok1=CC.rattle_star3(d1,d2,d3,uc0,u10,u20,u30,wc,w1,w2,w3)
+                    duc_b2=zero(T); du1_b2=zero(T); du2_b2=zero(T); du3_b2=zero(T); ok0=true
+                else
+                    uc,u1,u2,u3,ok0=DO_B2 ? CC.rattle_star3(d1,d2,d3,uc0,u10,u20,u30,wc,w1,w2,w3) : (uc0,u10,u20,u30,true)
+                    duc_b2=DO_B2 ? _cc_du_post(T,uc,fcT,Val(TRACK)) : zero(T)
+                    du1_b2=DO_B2 ? _cc_du_post(T,u1,f1T,Val(TRACK)) : zero(T)
+                    du2_b2=DO_B2 ? _cc_du_post(T,u2,f2T,Val(TRACK)) : zero(T)
+                    du3_b2=DO_B2 ? _cc_du_post(T,u3,f3T,Val(TRACK)) : zero(T)
+                    v1c0=_cc_b1_kick(P,uc,fcT,imc,dtT,h64,Val(SOL_F64))
+                    v110=_cc_b1_kick(P,u1,f1T,im1,dtT,h64,Val(SOL_F64))
+                    v120=_cc_b1_kick(P,u2,f2T,im2,dtT,h64,Val(SOL_F64))
+                    v130=_cc_b1_kick(P,u3,f3T,im3,dtT,h64,Val(SOL_F64))
+                    v1c,v11,v12,v13,ok1=CC.rattle_star3(d1,d2,d3,v1c0,v110,v120,v130,wc,w1,w2,w3)
+                end
                 v2c0,btc=_cc_o_kick(P,v1c,lcfg_cc,step,ic,T,Val(SOL_F64))
                 v210,bt1=_cc_o_kick(P,v11,lcfg_cc,step,j1,T,Val(SOL_F64))
                 v220,bt2=_cc_o_kick(P,v12,lcfg_cc,step,j2,T,Val(SOL_F64))
@@ -529,10 +577,10 @@ end
                     rx[j]=p1; ry[j]=p2; rz[j]=p3
                     vx[j]=T(v2_64[1]); vy[j]=T(v2_64[2]); vz[j]=T(v2_64[3])
                     if UNWRAP
-                        d=trial64-old64
-                        unwrap[1][j]=T(Float64(unwrap[1][j])+d[1])
-                        unwrap[2][j]=T(Float64(unwrap[2][j])+d[2])
-                        unwrap[3][j]=T(Float64(unwrap[3][j])+d[3])
+                        d=trial64-old64; TU=eltype(unwrap[1])
+                        unwrap[1][j]+=TU(d[1])
+                        unwrap[2][j]+=TU(d[2])
+                        unwrap[3][j]+=TU(d[3])
                     end
                 else
                     hT=dtT*T(0.5); ci=hT*imj
@@ -572,21 +620,7 @@ end
             end
         end
     end
-    if FIXED
-        if CUDA.vote_any_sync(0xffffffff,bad) && ((threadIdx().x-Int32(1)) & Int32(31))==Int32(0)
-            infu=reinterpret(UInt32,Inf32)
-            CUDA.atomic_max!(pointer(flags,1),infu)
-            CUDA.atomic_max!(pointer(flags,2),infu)
-        end
-    else
-        sh=CuStaticSharedArray(UInt32,2)
-        ra=_rw_block_max(max(rb,rp),sh,1)
-        rbb=_rw_block_max(rb,sh,2)
-        if threadIdx().x==1
-            ra!=UInt32(0) && CUDA.atomic_max!(pointer(flags,1),ra)
-            rbb!=UInt32(0) && CUDA.atomic_max!(pointer(flags,2),rbb)
-        end
-    end
+    _reduce_flags_T!(state,flags,rb,rp,bad,(threadIdx().x-Int32(1)) & Int32(31),Val(FIXED))
     return nothing
 end
 

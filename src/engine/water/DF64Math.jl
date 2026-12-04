@@ -11,9 +11,11 @@
 @inline function _rw_block_sum(x::Float64,sh,slot::Int)
     threadIdx().x==1 && (@inbounds sh[slot]=0.0)
     sync_threads()
-    for off in (16,8,4,2,1)
-        x+=CUDA.shfl_down_sync(0xffffffff,x,off)
-    end
+    x+=CUDA.shfl_down_sync(0xffffffff,x,UInt32(16))
+    x+=CUDA.shfl_down_sync(0xffffffff,x,UInt32(8))
+    x+=CUDA.shfl_down_sync(0xffffffff,x,UInt32(4))
+    x+=CUDA.shfl_down_sync(0xffffffff,x,UInt32(2))
+    x+=CUDA.shfl_down_sync(0xffffffff,x,UInt32(1))
     ((threadIdx().x-1)&31)==0 && x!=0.0 && Definitions.@red sh[slot]+=x
     sync_threads()
     return @inbounds sh[slot]
@@ -22,9 +24,11 @@ end
 @inline function _rw_block_max(x::Float32,sh,slot::Int)
     threadIdx().x==1 && (@inbounds sh[slot]=UInt32(0))
     sync_threads()
-    for off in (16,8,4,2,1)
-        x=max(x,CUDA.shfl_down_sync(0xffffffff,x,off))
-    end
+    x=max(x,CUDA.shfl_down_sync(0xffffffff,x,UInt32(16)))
+    x=max(x,CUDA.shfl_down_sync(0xffffffff,x,UInt32(8)))
+    x=max(x,CUDA.shfl_down_sync(0xffffffff,x,UInt32(4)))
+    x=max(x,CUDA.shfl_down_sync(0xffffffff,x,UInt32(2)))
+    x=max(x,CUDA.shfl_down_sync(0xffffffff,x,UInt32(1)))
     ((threadIdx().x-1)&31)==0 && CUDA.atomic_max!(pointer(sh,slot),reinterpret(UInt32,x))
     sync_threads()
     return @inbounds sh[slot]
@@ -200,6 +204,11 @@ end
     return abs(dx)<=0.499f0*L ? dx : Float32(RWC._mic_ff(a,b,L,invL))
 end
 
+@inline function _rw_mic_ff(a::Float32,b::Float32,L::Float32,invL::Float32)
+    dx=a-b
+    return abs(dx)<=0.499f0*L ? RWC.two_diff(a,b) : RWC._mic_ff(a,b,L,invL)
+end
+
 # True 16-byte aligned 128-bit vector global store (NVPTX STG.E.128) for packed Float32 `posq`.
 @inline function _rw_stg_v4f32!(a,idx::Int32,x::Float32,y::Float32,z::Float32,w::Float32)
     p=pointer(a,idx)
@@ -267,4 +276,86 @@ end
     end
     sync_threads()
     return nothing
+end
+
+@inline function _reduce_flags_T!(state,flags,rb::Float32,rp::Float32,bad::Bool,lane::Int32,::Val{FIXED}) where {FIXED}
+    if FIXED
+        if CUDA.vote_any_sync(0xffffffff,bad) && lane==Int32(0)
+            infu=reinterpret(UInt32,Inf32)
+            CUDA.atomic_max!(pointer(flags,1),infu)
+            CUDA.atomic_max!(pointer(flags,2),infu)
+            @inbounds state[NL.DN_ERROR]=NL.DN_COORDINATE_ERROR
+        end
+    else
+        sh=CuStaticSharedArray(UInt32,2)
+        ra=_rw_block_max(max(rb,rp),sh,1)
+        rbb=_rw_block_max(rb,sh,2)
+        if threadIdx().x==1
+            ra!=UInt32(0) && CUDA.atomic_max!(pointer(flags,1),ra)
+            rbb!=UInt32(0) && CUDA.atomic_max!(pointer(flags,2),rbb)
+        end
+    end
+    return nothing
+end
+
+# Compile-time dispatch between real Dekker-Knuth FloatFloat (`:df64`, `Val(true)`) and
+# native Float32 (`:f32`, `Val(false)`) 3-lane warp-cooperative SETTLE + RATTLE.
+@inline _rw_local_old(r::Float32,o::Float32,L::Float32,iL::Float32,sub::Int32,::Val{true})=
+    sub==Int32(0) ? RWC.FloatFloat(0.0f0,0.0f0) : _rw_mic_ff(r,o,L,iL)
+@inline _rw_local_old(r::Float32,o::Float32,L::Float32,iL::Float32,sub::Int32,::Val{false})=
+    sub==Int32(0) ? 0.0f0 : _rw_mic_f32(r,o,L,iL)
+@inline _rw_rattle_bonds(ox,oy,oz,sub::Int32,L0::Int32,::Val{true})=
+    RWC.rattle_water_warp_df64_bonds(ox,oy,oz,sub,L0)
+@inline _rw_rattle_bonds(ox,oy,oz,sub::Int32,L0::Int32,::Val{false})=
+    RWC.rattle_water_warp_f32_bonds(ox,oy,oz,sub,L0)
+@inline _rw_rattle_d(dax,day,daz,ux::Float32,uy::Float32,uz::Float32,sc_df,sub::Int32,L0::Int32,::Val{true})=
+    RWC.rattle_water_warp_df64_d(dax,day,daz,ux,uy,uz,sc_df,sub,L0)
+@inline _rw_rattle_d(dax,day,daz,ux::Float32,uy::Float32,uz::Float32,sc_df,sub::Int32,L0::Int32,::Val{false})=
+    RWC.rattle_water_warp_f32_d(dax,day,daz,ux,uy,uz,sc_df,sub,L0)
+@inline _rw_rattle_s(ox,oy,oz,ux::Float32,uy::Float32,uz::Float32,sc_df,sub::Int32,L0::Int32,::Val{true})=
+    RWC.rattle_water_warp_df64_s(ox,oy,oz,ux,uy,uz,sc_df,sub,L0)
+@inline _rw_rattle_s(ox,oy,oz,ux::Float32,uy::Float32,uz::Float32,sc_df,sub::Int32,L0::Int32,::Val{false})=
+    RWC.rattle_water_warp_f32_s(ox,oy,oz,ux,uy,uz,sc_df,sub,L0)
+
+@inline function _rw_settle_vv_step(ox::Float32,oy::Float32,oz::Float32,oldx,oldy,oldz,
+                                    vhx::Float32,vhy::Float32,vhz::Float32,
+                                    dt_df::RWC.FloatFloat,dtT::Float32,sc_df::RWC.SettleDF64,
+                                    sub::Int32,L0::Int32,::Val{true})
+    tx=oldx+dt_df*RWC.FloatFloat(vhx,0.0f0)
+    ty=oldy+dt_df*RWC.FloatFloat(vhy,0.0f0)
+    tz=oldz+dt_df*RWC.FloatFloat(vhz,0.0f0)
+    nx,ny,nz,dxx,dxy,dxz,ok=RWC.settle_water_warp_df64_s(oldx,oldy,oldz,tx,ty,tz,sc_df,sub,L0)
+    p1=Float32(RWC.FloatFloat(ox,0.0f0)+nx); p2=Float32(RWC.FloatFloat(oy,0.0f0)+ny); p3=Float32(RWC.FloatFloat(oz,0.0f0)+nz)
+    return p1,p2,p3,Float32(nx-oldx),Float32(ny-oldy),Float32(nz-oldz),dxx,dxy,dxz,ok
+end
+@inline function _rw_settle_vv_step(ox::Float32,oy::Float32,oz::Float32,oldx::Float32,oldy::Float32,oldz::Float32,
+                                    vhx::Float32,vhy::Float32,vhz::Float32,
+                                    ::RWC.FloatFloat,dtT::Float32,sc_df::RWC.SettleDF64,
+                                    sub::Int32,L0::Int32,::Val{false})
+    tx=fma(dtT,vhx,oldx); ty=fma(dtT,vhy,oldy); tz=fma(dtT,vhz,oldz)
+    nx,ny,nz,dxx,dxy,dxz,ok=RWC.settle_water_warp_f32_s(oldx,oldy,oldz,tx,ty,tz,sc_df,sub,L0)
+    return ox+nx,oy+ny,oz+nz,nx-oldx,ny-oldy,nz-oldz,dxx,dxy,dxz,ok
+end
+
+@inline function _rw_settle_baoab_step(ox::Float32,oy::Float32,oz::Float32,oldx,oldy,oldz,
+                                       v1x::Float32,v1y::Float32,v1z::Float32,
+                                       v2x::Float32,v2y::Float32,v2z::Float32,
+                                       h_df::RWC.FloatFloat,dtT::Float32,sc_df::RWC.SettleDF64,
+                                       sub::Int32,L0::Int32,::Val{true})
+    tx=oldx+h_df*RWC.two_sum(v1x,v2x)
+    ty=oldy+h_df*RWC.two_sum(v1y,v2y)
+    tz=oldz+h_df*RWC.two_sum(v1z,v2z)
+    nx,ny,nz,dxx,dxy,dxz,ok=RWC.settle_water_warp_df64_s(oldx,oldy,oldz,tx,ty,tz,sc_df,sub,L0)
+    p1=Float32(RWC.FloatFloat(ox,0.0f0)+nx); p2=Float32(RWC.FloatFloat(oy,0.0f0)+ny); p3=Float32(RWC.FloatFloat(oz,0.0f0)+nz)
+    return p1,p2,p3,Float32(nx-oldx),Float32(ny-oldy),Float32(nz-oldz),dxx,dxy,dxz,ok
+end
+@inline function _rw_settle_baoab_step(ox::Float32,oy::Float32,oz::Float32,oldx::Float32,oldy::Float32,oldz::Float32,
+                                       v1x::Float32,v1y::Float32,v1z::Float32,
+                                       v2x::Float32,v2y::Float32,v2z::Float32,
+                                       ::RWC.FloatFloat,dtT::Float32,sc_df::RWC.SettleDF64,
+                                       sub::Int32,L0::Int32,::Val{false})
+    h32=0.5f0*dtT
+    tx=fma(h32,v1x+v2x,oldx); ty=fma(h32,v1y+v2y,oldy); tz=fma(h32,v1z+v2z,oldz)
+    nx,ny,nz,dxx,dxy,dxz,ok=RWC.settle_water_warp_f32_s(oldx,oldy,oldz,tx,ty,tz,sc_df,sub,L0)
+    return ox+nx,oy+ny,oz+nz,nx-oldx,ny-oldy,nz-oldz,dxx,dxy,dxz,ok
 end

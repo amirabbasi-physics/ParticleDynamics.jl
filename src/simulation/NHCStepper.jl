@@ -48,10 +48,55 @@ function _nhc_finalize_dof_kernel!(dof_per_bath::CuDeviceVector{T},
     return nothing
 end
 
+function _add_com_dof_per_bath!(c::AbstractVector, st::SimulationState, ids::AbstractVector{Int32}, B::Int)
+    _com_removal_active(st) || return c
+    dim = _is_3d(st) ? 3 : 2
+    counts = zeros(Int, B)
+    @inbounds for id in ids
+        b = Int(id)
+        1 <= b <= B && (counts[b] += 1)
+    end
+    tot = sum(counts)
+    tot > 1 || return c
+    if B == 1
+        max_sub = max(0, dim * counts[1] - Int(round(c[1])) - 1)
+        c[1] += min(dim, max_sub)
+        return c
+    end
+    rem = dim
+    shares = zeros(Int, B)
+    fracs = Vector{Float64}(undef, B)
+    @inbounds for b in 1:B
+        raw = dim * (counts[b] / tot)
+        cap = max(0, dim * counts[b] - Int(round(c[b])) - 1)
+        s = min(floor(Int, raw), cap)
+        shares[b] = s
+        fracs[b] = raw - s
+        rem -= s
+    end
+    while rem > 0
+        best_b = 0; best_f = -1.0
+        @inbounds for b in 1:B
+            cap = max(0, dim * counts[b] - Int(round(c[b])) - 1)
+            if shares[b] < cap && fracs[b] > best_f
+                best_f = fracs[b]; best_b = b
+            end
+        end
+        best_b == 0 && break
+        shares[best_b] += 1
+        fracs[best_b] = -1.0
+        rem -= 1
+    end
+    @inbounds for b in 1:B
+        c[b] += shares[b]
+    end
+    return c
+end
+
 function _bath_constraint_dof(st::SimulationState,
                               particle_bath_id::CuArray{Int32,1},
                               B::Int)
-    (st.rigid_water === nothing && st.constraint_clusters === nothing) && return nothing
+    (st.rigid_water === nothing && st.constraint_clusters === nothing && !_com_removal_active(st)) && return nothing
     c = zeros(Int32, B)
     ids = Array(particle_bath_id)
     if st.rigid_water !== nothing
@@ -81,6 +126,7 @@ function _bath_constraint_dof(st::SimulationState,
             1 <= b <= B && (c[b] += Int32(length(gc.e1)))
         end
     end
+    _add_com_dof_per_bath!(c, st, ids, B)
     return CuArray(c)
 end
 

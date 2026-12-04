@@ -4,7 +4,7 @@
 
 function _rebuild!(eng::ClusterPairEngine{T}, rx, ry, rz, box) where {T}
     L = eng.list
-    setup!(eng, box)
+    setup!(eng, box; rz=rz)
     n = L.nbuild
     spad = _safe_pad(eng)
     build!(L, rx, ry, rz; exo=eng.exo, exj=eng.exj, exs=eng.exs, exlj=eng.exlj, disp=eng.dispersion, coul=eng.coulomb,

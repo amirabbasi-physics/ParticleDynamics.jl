@@ -620,24 +620,22 @@ function dual_mesh_gather!(dw::DualMeshWorkspace{T}, sq::ElectrostaticsSolver{T}
     if sq.smem_mesh && sd.smem_mesh && perm !== nothing && nsup !== nothing && P <= 8 && _smem_mesh_dense(length(rx), K1, K2, K3, P, _gather_dual_tile_cap_int(T, P))
         nsmax = length(perm) ÷ 64
         if nsmax > 0
+            use_posq = posq !== nothing && s6_slot !== nothing && eltype(posq) === NTuple{4,T} && eltype(s6_slot) === T &&
+                       length(posq) >= length(perm) && length(s6_slot) >= length(perm)
+            posq_u = use_posq ? posq : nothing
+            s6_u = use_posq ? s6_slot : nothing
             if P == 4
-                use_posq = posq !== nothing && s6_slot !== nothing && eltype(posq) === NTuple{4,T} && eltype(s6_slot) === T &&
-                           length(posq) >= length(perm) && length(s6_slot) >= length(perm)
-                posq_u = use_posq ? posq : nothing
-                s6_u = use_posq ? s6_slot : nothing
-                if T === Float32
-                    tier = _p4_dual_tile_tier(length(rx), K1, K2, K3)
-                    cap_v = tier == 1 ? Val(GATHER_P4_DUAL_SMALL_TILE_CAP_F32) :
-                            (tier == 2 ? Val(GATHER_P4_DUAL_MED_TILE_CAP_F32) : Val(GATHER_P4_DUAL_TILE_CAP_F32))
-                    _launch_gather_dual_p4_cap!(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup,
-                        dw.grid_q_flat, dw.grid_d_flat, Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v, nsmax,
-                        cap_v, Val(compute_energy), Val(set); posq=posq_u, s6_slot=s6_u, bc=bc, f_scale=fs, launch)
-                else
-                    _launch_gather_dual_p4_cap!(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup,
-                        dw.grid_q_flat, dw.grid_d_flat, Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v, nsmax,
-                        _gather_dual_tile_cap(T, Val(4)), Val(compute_energy), Val(set);
-                        posq=posq_u, s6_slot=s6_u, bc=bc, f_scale=fs, launch)
-                end
+                _launch_gather_dual_seq!(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup,
+                    dw.grid_q_flat, dw.grid_d_flat, Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v, nsmax,
+                    Val(4), Val(compute_energy), Val(set); posq=posq_u, s6_slot=s6_u, bc=bc, f_scale=fs, launch)
+            elseif P == 5
+                _launch_gather_dual_seq!(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup,
+                    dw.grid_q_flat, dw.grid_d_flat, Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v, nsmax,
+                    Val(5), Val(compute_energy), Val(set); posq=posq_u, s6_slot=s6_u, bc=bc, f_scale=fs, launch)
+            elseif P == 6
+                _launch_gather_dual_seq!(fx, fy, fz, Epot, rx, ry, rz, q, s6, perm, nsup,
+                    dw.grid_q_flat, dw.grid_d_flat, Lb, K1, K2, K3, sq.stencil, bgq_v, bgd_v, nsmax,
+                    Val(6), Val(compute_energy), Val(set); posq=posq_u, s6_slot=s6_u, bc=bc, f_scale=fs, launch)
             else
                 cap = _gather_dual_tile_cap(T)
                 k = @cuda launch=false _gather_dual_ad_lines_smem_kernel!(

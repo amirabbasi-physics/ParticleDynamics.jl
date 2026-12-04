@@ -25,6 +25,7 @@ by every kernel variant.
 module ClusterPairs
 
 using CUDA
+import LinearAlgebra
 using ..Definitions
 using ..Definitions: periodic_delta, force_coordinate
 using ..Electrostatics

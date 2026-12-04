@@ -1,7 +1,7 @@
 # Tutorial T04: Rigid Water Benchmark — SPC/E vs TIP3P Bulk Structure,
 #               Thermodynamics & Dielectric Constant
 # ======================================================================
-# Showcases the ParticleDynamics v1.0.0 high-level biomolecular/aqueous
+# Exercises the ParticleDynamics v1.2.0 biomolecular/aqueous
 # Workflow stack in GROMACS units (nm / kJ·mol⁻¹ / u / ps / e), Float32
 # with deterministic fixed-point force accumulation:
 #   - `ClusterPairList(force_accumulation=:fixed64)` + `PairTable`
@@ -730,7 +730,7 @@ function main()
 
     # Step 2: Execute 2x2 Truncated Matrix (SPC/E & TIP3P × C-rescale & MC) + SPC/E DispersionESP (LJPME)
     # Use identical thermostat within each model pair so barostat parity tests C-rescale vs MC
-    # equivalence on the same Hamiltonian, while showcasing CSVR (SPC/E), BAOABFast (TIP3P), and LJPME.
+    # equivalence on the same Hamiltonian with CSVR (SPC/E), BAOABFast (TIP3P), and LJPME.
     specs = [
         (id="spce_crescale",       model=SPCE_MODEL,  baro=:crescale, thermo=:csvr,  ljpme=false, steps=prod_long,   dip_rdf=true,  seed=UInt64(401)),
         (id="spce_mc",             model=SPCE_MODEL,  baro=:mc,       thermo=:csvr,  ljpme=false, steps=prod_parity, dip_rdf=false, seed=UInt64(402)),

@@ -34,17 +34,17 @@ function _scan_tiles_warp_kernel!(values, totals, input)
     input_c = CUDA.Const(input)
     @inbounds begin
         x = i <= length(input_c) ? input_c[i] : Int32(0)
-        for off in (1, 2, 4, 8, 16)
+        for off in (UInt32(1), UInt32(2), UInt32(4), UInt32(8), UInt32(16))
             y = shfl_up_sync(0xffffffff, x, off)
-            lane >= Int32(off) && (x += y)
+            lane >= unsafe_trunc(Int32, off) && (x += y)
         end
         lane == Int32(31) && (wtot[wid + Int32(1)] = x)
         sync_threads()
         if wid == Int32(0)
             w = lane < Int32(8) ? wtot[lane + Int32(1)] : Int32(0)
-            for off in (1, 2, 4)
+            for off in (UInt32(1), UInt32(2), UInt32(4))
                 y = shfl_up_sync(0xffffffff, w, off)
-                lane >= Int32(off) && (w += y)
+                lane >= unsafe_trunc(Int32, off) && (w += y)
             end
             lane < Int32(8) && (wtot[lane + Int32(1)] = w)
         end
@@ -101,9 +101,9 @@ function _scan_sciw_1block_kernel!(sciw, cntc, nsmax::Int32)
             p2 = p1 + a2
             p3 = p2 + a3
             x = p3
-            for off in (1, 2, 4, 8, 16)
+            for off in (UInt32(1), UInt32(2), UInt32(4), UInt32(8), UInt32(16))
                 y = shfl_up_sync(0xffffffff, x, off)
-                lane >= Int32(off) && (x += y)
+                lane >= unsafe_trunc(Int32, off) && (x += y)
             end
             ewarp = x - p3
             wbase = ping * Int32(8)
@@ -111,9 +111,9 @@ function _scan_sciw_1block_kernel!(sciw, cntc, nsmax::Int32)
             sync_threads()
             if wid == Int32(0)
                 w = lane < Int32(8) ? wtot[wbase + lane + Int32(1)] : Int32(0)
-                for off in (1, 2, 4)
+                for off in (UInt32(1), UInt32(2), UInt32(4))
                     y = shfl_up_sync(0xffffffff, w, off)
-                    lane >= Int32(off) && (w += y)
+                    lane >= unsafe_trunc(Int32, off) && (w += y)
                 end
                 lane < Int32(8) && (wtot[wbase + lane + Int32(1)] = w)
             end

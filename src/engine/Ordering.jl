@@ -44,14 +44,17 @@ end
 @inline _ordering_requested(state,order)=NL._device_rebuild_requested(state) && (@inbounds order[1]!=0)
 
 function _ordering_gather_kernel!(state,order,perm,cells,fields,scratch,
-                                  virial,virial_scratch,tags,tag_scratch,cell_scratch)
+                                  virial,virial_scratch,tags,tag_scratch,cell_scratch,
+                                  ::Val{LIVE_ONLY}=Val(false)) where {LIVE_ONLY}
     _ordering_requested(state,order) || return
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     if i<=length(tags)
         @inbounds begin
             j=perm[i]
             for d in 1:length(fields); scratch[d][i]=fields[d][j]; end
-            for d in 1:size(virial,2); virial_scratch[i,d]=virial[j,d]; end
+            if !LIVE_ONLY
+                for d in 1:size(virial,2); virial_scratch[i,d]=virial[j,d]; end
+            end
             tag_scratch[i]=tags[j]
             cell_scratch[i]=cells[j]
         end
@@ -60,13 +63,16 @@ function _ordering_gather_kernel!(state,order,perm,cells,fields,scratch,
 end
 
 function _ordering_copyback_kernel!(state,order,perm,cells,fields,scratch,
-                                    virial,virial_scratch,tags,tag_scratch,cell_scratch)
+                                    virial,virial_scratch,tags,tag_scratch,cell_scratch,
+                                    ::Val{LIVE_ONLY}=Val(false)) where {LIVE_ONLY}
     _ordering_requested(state,order) || return
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     if i<=length(tags)
         @inbounds begin
             for d in 1:length(fields); fields[d][i]=scratch[d][i]; end
-            for d in 1:size(virial,2); virial[i,d]=virial_scratch[i,d]; end
+            if !LIVE_ONLY
+                for d in 1:size(virial,2); virial[i,d]=virial_scratch[i,d]; end
+            end
             tags[i]=tag_scratch[i]
             cells[i]=cell_scratch[i]
             perm[i]=Int32(i) # storage now has the cell-sorted order
@@ -139,11 +145,11 @@ function _ordering_commit_kernel!(state,order)
     return
 end
 
-function enqueue_ordering!(run,ow::OrderingWorkspace;always::Bool=false)
+function enqueue_ordering!(run,ow::OrderingWorkspace;always::Bool=false,live_only::Bool=false)
     ws=run.neighbors; nb=ws.list
-    fields=(run.r...,run.v...,run.f...,run.energy)
+    fields=live_only ? (run.r...,run.v...) : (run.r...,run.v...,run.f...,run.energy)
     args=(ws.state,ow.state,nb.particle_ids_sorted,nb.cell_of_particle,fields,
-        ow.scratch,run.virial,ow.virial_scratch,ow.tags,ow.tag_scratch,ow.cell_scratch)
+        ow.scratch,run.virial,ow.virial_scratch,ow.tags,ow.tag_scratch,ow.cell_scratch,Val(live_only))
     @cuda threads=1 blocks=1 _ordering_decide_kernel!(ws.state,ow.state,always ? zero(ow.interval) : ow.interval)
     N=length(run.r[1])
     @cuda threads=256 blocks=cld(N,256) _ordering_gather_kernel!(args...)
@@ -157,7 +163,7 @@ function enqueue_ordering!(run,ow::OrderingWorkspace;always::Bool=false)
     return nothing
 end
 
-enqueue_ordering!(run,::Nothing;always::Bool=false)=nothing
+enqueue_ordering!(run,::Nothing;always::Bool=false,live_only::Bool=false)=nothing
 
 """Explicit boundary readback; never called from graph replay."""
 function ordering_status(run)

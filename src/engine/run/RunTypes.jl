@@ -175,7 +175,7 @@ _kick_kernel(::Val{2})=SC._nve_kick2_kernel!
 function enqueue_rebuild!(run::Run{T,G,L,D};reorder::Bool=true,always::Bool=false) where {T,G,L,D}
     ws=run.neighbors; nb=ws.list
     NL._device_bin!(ws,run.r)
-    reorder && enqueue_ordering!(run,run.ordering;always)   # evaluations outside step! never sort
+    reorder && enqueue_ordering!(run,run.ordering;always,live_only=true)   # evaluations outside step! never sort
     refs=_refs(nb,Val(D))
     if run.build_lanes==1
         NL._device_finish_rebuild!(ws,run.r,refs)
@@ -287,6 +287,10 @@ function enqueue_drift!(run::Run{T,G,L,D};csvr::Bool=true,pack_posq::Bool=false,
         if cc!==nothing && th isa LangevinData && th.scheme==LANGEVIN_BAOAB
             enqueue_rw_drift!(run;bath=csvr,solute=false,pack_posq)
             enqueue_cc_baoab_drift!(run,cc;pack_posq)
+        elseif cc!==nothing && (th===nothing || th isa CSVRData) && _cc_vv_fast_ok(run,cc)
+            enqueue_rw_drift!(run;bath=false,solute=false,pack_posq)
+            enqueue_cc_vv_step!(run,cc;do_b2=false,pack_posq)
+            th isa CSVRData && csvr && enqueue_rw_bath!(run)
         else
             enqueue_rw_drift!(run;bath=csvr,pack_posq)   # fused rigid-water (+ optional solute) drift
             cc!==nothing && after_position!(run,cc)
@@ -326,7 +330,14 @@ function enqueue_kick!(run::Run{T,G,L,D};advance::Bool=false,report::Bool=true,
     ws=run.neighbors; N=length(run.r[1]); c=(run.dt/T(2))/run.mass
     th=run.thermostat
     w=advance ? NL._device_if_valid_advance! : NL._device_if_valid!
-    rw_fast_path(run) && return enqueue_rw_kick!(run;advance,write_ekin=opts.write_ekin)    # fused rigid-water kick
+    if rw_fast_path(run)
+        cc=_cc_feature(run)
+        if cc!==nothing && th isa CSVRData
+            enqueue_rw_kick!(run;advance=false,solute=false,report,emit_report=false)
+            return enqueue_cc_csvr_kick!(run,cc;advance,report)
+        end
+        return enqueue_rw_kick!(run;advance,write_ekin=opts.write_ekin,report)    # fused rigid-water kick
+    end
     if th===nothing && _generic_kick(run)
         @cuda threads=256 blocks=cld(N,256) w(ws.state,_kick_generic_kernel!,run.v,run.f,c,run.dt,run.fx,run.mass)
         return advance
@@ -339,6 +350,8 @@ function enqueue_kick!(run::Run{T,G,L,D};advance::Bool=false,report::Bool=true,
         _nhc_kick!(run,th)
     elseif th isa BrownianData
         # overdamped: no velocity update after the force
+    elseif _constrained_baoa(run,th)
+        enqueue_constrained_b2_kick!(run,th)
     else
         @cuda threads=256 blocks=cld(N,256) NL._device_if_valid!(ws.state,_b2_kernel(th),_kick_args(run,th)...)
     end
@@ -379,24 +392,48 @@ function compile_integration!(run::Run{T,G,L,D}) where {T,G,L,D}
     else
         @cuda launch=false NL._device_if_valid!(ws.state,_drift_kernel(th),_drift_args(run,th)...)
         @cuda launch=false NL._device_if_valid!(ws.state,_b2_kernel(th),_kick_args(run,th)...)
-        _constrained_baoa(run,th) && enqueue_constrained_baoa_drift!(run,th;launch=false)
+        if _constrained_baoa(run,th)
+            enqueue_constrained_baoa_drift!(run,th;launch=false)
+            enqueue_constrained_b2_kick!(run,th;launch=false)
+        end
     end
     if rw_fast_path(run)
+        fp=_can_fuse_posq(run,run.cluster)
+        cc=_cc_feature(run)
         enqueue_rw_drift!(run;launch=false)
-        if _cc_feature(run)===nothing && _can_fuse_posq(run,run.cluster)
+        if cc===nothing && fp
             enqueue_rw_drift!(run;launch=false,pack_posq=true)
         end
         enqueue_rw_kick!(run;launch=false,write_ekin=true)
         enqueue_rw_kick!(run;launch=false,write_ekin=false)
         enqueue_rw_kick!(run;launch=false,advance=true,write_ekin=false)
-        if _cc_feature(run)!==nothing
+        if th isa CSVRData
+            enqueue_rw_kick!(run;launch=false,report=false)
+            enqueue_rw_kick!(run;launch=false,advance=true,report=false)
+        end
+        if cc!==nothing
             enqueue_rw_drift!(run;launch=false,solute=false)
+            fp && enqueue_rw_drift!(run;launch=false,solute=false,pack_posq=true)
             enqueue_rw_solute_drift!(run;launch=false)
             enqueue_rw_kick!(run;launch=false,advance=true,solute=false,write_ekin=false)
             enqueue_rw_solute_kick!(run;launch=false,write_ekin=false)
             if th isa LangevinData && th.scheme==LANGEVIN_BAOAB
-                enqueue_cc_baoab_drift!(run,_cc_feature(run);launch=false)
-                _can_fuse_posq(run,run.cluster) && enqueue_cc_baoab_drift!(run,_cc_feature(run);launch=false,pack_posq=true)
+                enqueue_cc_baoab_drift!(run,cc;launch=false)
+                fp && enqueue_cc_baoab_drift!(run,cc;launch=false,pack_posq=true)
+            elseif (th===nothing || th isa CSVRData) && _cc_vv_fast_ok(run,cc)
+                enqueue_rw_drift!(run;launch=false,bath=false,solute=false)
+                fp && enqueue_rw_drift!(run;launch=false,bath=false,solute=false,pack_posq=true)
+                enqueue_cc_vv_step!(run,cc;do_b2=false,launch=false)
+                fp && enqueue_cc_vv_step!(run,cc;do_b2=false,launch=false,pack_posq=true)
+                if th isa CSVRData
+                    for rep in (false,true)
+                        enqueue_rw_kick!(run;launch=false,advance=false,solute=false,report=rep,emit_report=false)
+                        enqueue_cc_csvr_kick!(run,cc;launch=false,advance=false,report=rep,emit_report=false)
+                        enqueue_cc_csvr_kick!(run,cc;launch=false,advance=false,report=rep)
+                        enqueue_cc_csvr_kick!(run,cc;launch=false,advance=true,report=rep)
+                    end
+                    @cuda launch=false NL._device_if_valid_advance!(ws.state,_csvr_report_kernel!,th.kfull,th.nfull,th.kinetic)
+                end
             end
         end
         run.thermostat isa CSVRData && enqueue_rw_bath!(run;launch=false)

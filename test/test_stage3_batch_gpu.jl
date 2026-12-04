@@ -228,9 +228,19 @@ end
                 @test s1 == s2 == 61
                 @test b1 == b2
                 @test !isempty(st.engine.batches)
-                if T === Float32
+                if T === Float32 && thermo === :baoab
                     for f in (:rx,:ry,:rz,:vx,:vy,:vz,:fx,:fy,:fz,:Ekin,:dU,:dq)
                         @test _s3_max_ulp(res1[f], res2[f]) == 0
+                    end
+                elseif T === Float32
+                    # Algebraic Leapfrog-SETTLE/SHAKE fused VV omits redundant Float32
+                    # velocity rounding + intermediate RATTLE between steps (exact in R).
+                    for f in (:rx,:ry,:rz)
+                        @test maximum(abs.(res1[f] .- res2[f])) < 1e-5
+                    end
+                    for f in (:vx,:vy,:vz,:fx,:fy,:fz,:Ekin,:dU,:dq)
+                        scale = max(maximum(abs.(res1[f])), 1.0f0)
+                        @test maximum(abs.(res1[f] .- res2[f])) / scale < 1e-4
                     end
                 else
                     for f in (:rx,:ry,:rz)

@@ -472,34 +472,25 @@ function dual_mesh_transform!(dw::DualMeshWorkspace{T}, sq::ElectrostaticsSolver
     P = _stencil_order(sq.stencil)
     nref = perm !== nothing ? length(perm) : (posq !== nothing ? length(posq) : 0)
     use_posq = posq !== nothing && s6_slot !== nothing && eltype(posq) === NTuple{4,T} && eltype(s6_slot) === T &&
-               P == 4 && nref >= 64 && length(posq) >= nref && length(s6_slot) >= nref
+               (P == 4 || P == 5 || P == 6) && nref >= 64 && length(posq) >= nref && length(s6_slot) >= nref
     if sq.smem_mesh && sd.smem_mesh && nsup !== nothing && (perm !== nothing || use_posq) &&
        _smem_mesh_dense(N, K1, K2, K3, P, _spread_dual_tile_cap_int(T, P))
         nsmax = nref ÷ 64
         if nsmax > 0
+            posq_u = use_posq ? posq : nothing
+            s6_u = use_posq ? s6_slot : nothing
             if P == 4
-                posq_u = use_posq ? posq : nothing
-                s6_u = use_posq ? s6_slot : nothing
-                if T === Float32
-                    tier = _p4_dual_tile_tier(N, K1, K2, K3)
-                    if tier == 1
-                        _launch_spread_dual_p4_cap!(dw.grid_q_flat, dw.grid_d_flat, rx, ry, rz, q, s6, perm, nsup,
-                                                    Lb, K1, K2, K3, sq.stencil, nsmax, Val(SPREAD_P4_DUAL_SMALL_TILE_CAP_F32);
-                                                    posq=posq_u, s6_slot=s6_u, bc=bc)
-                    elseif tier == 2
-                        _launch_spread_dual_p4_cap!(dw.grid_q_flat, dw.grid_d_flat, rx, ry, rz, q, s6, perm, nsup,
-                                                    Lb, K1, K2, K3, sq.stencil, nsmax, Val(SPREAD_P4_DUAL_MED_TILE_CAP_F32);
-                                                    posq=posq_u, s6_slot=s6_u, bc=bc)
-                    else
-                        _launch_spread_dual_p4_cap!(dw.grid_q_flat, dw.grid_d_flat, rx, ry, rz, q, s6, perm, nsup,
-                                                    Lb, K1, K2, K3, sq.stencil, nsmax, Val(SPREAD_P4_DUAL_TILE_CAP_F32);
-                                                    posq=posq_u, s6_slot=s6_u, bc=bc)
-                    end
-                else
-                    _launch_spread_dual_p4_cap!(dw.grid_q_flat, dw.grid_d_flat, rx, ry, rz, q, s6, perm, nsup,
-                                                Lb, K1, K2, K3, sq.stencil, nsmax, _spread_dual_tile_cap(T, Val(4));
-                                                posq=posq_u, s6_slot=s6_u, bc=bc)
-                end
+                _launch_spread_dual_seq!(dw.grid_q_flat, dw.grid_d_flat, rx, ry, rz, q, s6, perm, nsup,
+                                         Lb, K1, K2, K3, sq.stencil, nsmax, Val(4);
+                                         posq=posq_u, s6_slot=s6_u, bc=bc)
+            elseif P == 5
+                _launch_spread_dual_seq!(dw.grid_q_flat, dw.grid_d_flat, rx, ry, rz, q, s6, perm, nsup,
+                                         Lb, K1, K2, K3, sq.stencil, nsmax, Val(5);
+                                         posq=posq_u, s6_slot=s6_u, bc=bc)
+            elseif P == 6
+                _launch_spread_dual_seq!(dw.grid_q_flat, dw.grid_d_flat, rx, ry, rz, q, s6, perm, nsup,
+                                         Lb, K1, K2, K3, sq.stencil, nsmax, Val(6);
+                                         posq=posq_u, s6_slot=s6_u, bc=bc)
             else
                 cap = _spread_dual_tile_cap(T)
                 k = @cuda launch=false _spread_dual_supercluster_kernel!(

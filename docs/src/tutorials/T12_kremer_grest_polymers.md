@@ -1,10 +1,10 @@
-# Tutorial T12: Kremer–Grest Polymer Melts — Rouse Dynamics, Entanglement Onset & Checkpoint Restarts
+# Tutorial T12: Kremer–Grest Polymer Melts: Rouse Dynamics, Entanglement Onset, and Checkpoint Restarts
 
 **Scripts:** [`tutorials/T12_kremer_grest_polymers/run.jl`](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/tutorials/T12_kremer_grest_polymers/run.jl) · [`analyze.jl`](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/tutorials/T12_kremer_grest_polymers/analyze.jl) · [`plot.py`](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/tutorials/T12_kremer_grest_polymers/plot.py)
 
-Dense melts of linear polymers provide a stringent benchmark for macromolecular dynamics because topological non-crossability progressively slows chain motion as the degree of polymerization ``N`` approaches and exceeds the entanglement length ``N_e``. In the **Kremer & Grest (1990)** bead–spring model, short melts (``N \ll N_e``) follow **Rouse dynamics**: monomer mean-square displacement grows as ``g_1(t) \sim t^{1/2}`` up to the Rouse time ``\tau_R \propto N^2`` before crossing directly into Fickian center-of-mass diffusion ``g_1(t) \sim g_3(t) \sim t^1``. While Kremer & Grest (1990) gave an early dynamic estimate ``N_e \approx 35``, modern primitive-path analysis (PPA) and large-melt studies (**Everaers et al. 2004**; **Sukumaran et al. 2005**; **Hoy, Foteinopoulou & Kröger 2009**; **Hsu & Kremer 2016**) establish ``N_{e,\mathrm{ppa}} \approx 85\text{–}87`` for flexible Kremer–Grest melts. Consequently, chains of length ``N = 100`` carry only ``Z = N / N_{e,\mathrm{ppa}} \approx 1.15`` entanglements per chain: they sit in the **entanglement-onset / weakly entangled crossover** regime, displaying sub-Rouse slowing down (``\alpha_{\min} = 0.362 \pm 0.005 < 0.5``) rather than an asymptotic **Doi–Edwards / de Gennes** ``t^{1/4}`` reptation regime.
+Dense melts of linear polymers test macromolecular dynamics because topological non-crossability progressively slows chain motion as the degree of polymerization ``N`` approaches and exceeds the entanglement length ``N_e``. In the **Kremer & Grest (1990)** bead–spring model, short melts (``N \ll N_e``) follow **Rouse dynamics**: monomer mean-square displacement grows as ``g_1(t) \sim t^{1/2}`` up to the Rouse time ``\tau_R \propto N^2`` before crossing into Fickian center-of-mass diffusion ``g_1(t) \sim g_3(t) \sim t^1``. While Kremer & Grest (1990) gave an early dynamic estimate ``N_e \approx 35``, primitive-path analysis (PPA) and large-melt studies (**Everaers et al. 2004**; **Sukumaran et al. 2005**; **Hoy, Foteinopoulou & Kröger 2009**; **Hsu & Kremer 2016**) establish ``N_{e,\mathrm{ppa}} \approx 85\text{–}87`` for flexible Kremer–Grest melts. Chains of length ``N = 100`` carry only ``Z = N / N_{e,\mathrm{ppa}} \approx 1.15`` entanglements per chain: they sit in the **entanglement-onset / weakly entangled crossover** regime, displaying sub-Rouse slowing down (``\alpha_{\min} = 0.362 \pm 0.005 < 0.5``) rather than an asymptotic **Doi–Edwards / de Gennes** ``t^{1/4}`` reptation regime.
 
-This tutorial exercises the **polymer topology, bending stiffness, and multi-stage checkpoint/restart stack** of ParticleDynamics v1.0.0:
+This tutorial covers polymer topology, bending stiffness, and multi-stage checkpoint restarts in ParticleDynamics v1.2.0:
 
 1. **Canonical Kremer–Grest melt via the high-level Workflow API:** `WCA(epsilon=1.0, sigma=1.0, exclude_bonded_pairs=false)` paired with `FENEBondForce(k=30.0, R0=1.5)` on `Topology(bonds=...)`, integrated with `BAOABFast()` + `Langevin(gamma=0.5, kT=1.0)` at timestep ``\Delta t = 0.005\,\tau``.
 2. **Auhl-style rapid melt equilibration (`Auhl et al. 2003`):** Correlated non-reversing chains sampled from the isolated-triplet 1–3 WCA + bending Boltzmann distribution, rigid-chain center-of-mass Monte Carlo pre-packing, and a staged `SoftRepulsive` ``\to`` `WCA` push-off for rapid conformational equilibration.
@@ -36,7 +36,7 @@ All quantities are reported in reduced Lennard-Jones units (``\sigma = 1``, ``\v
 
 ### Canonical Kremer–Grest & Semi-Flexible Potentials
 
-Every pair of beads—**including covalently bonded neighbors** (`exclude_bonded_pairs=false`)—interacts via the purely repulsive Weeks–Chandler–Andersen (WCA) potential:
+Every pair of beads, including covalently bonded neighbors (`exclude_bonded_pairs=false`), interacts via the purely repulsive Weeks–Chandler–Andersen (WCA) potential:
 
 ```math
 U_{\mathrm{WCA}}(r) = \begin{cases} 4\varepsilon\left[\left(\dfrac{\sigma}{r}\right)^{12} - \left(\dfrac{\sigma}{r}\right)^6\right] + \varepsilon, & r < r_c = 2^{1/6}\sigma, \\ 0, & r \ge r_c. \end{cases}
@@ -90,7 +90,7 @@ and the Markovian Freely Rotating Chain (FRC) model relates a nearest-neighbor c
 
 ---
 
-## 2. ParticleDynamics v1.0.0 Polymer & Checkpoint API Walkthrough
+## 2. ParticleDynamics v1.2.0 Polymer and Checkpoint API Walkthrough
 
 ### Canonical Kremer–Grest & Semi-Flexible Forces
 
@@ -120,7 +120,7 @@ forces = k_bend > 0.0 ? Force[wca, fene, CosineSquaredAngleForce(k=k_bend, theta
 
 ### Dual-Schedule Unwrapped Trajectories (`Every` + `Between`)
 
-To resolve ``g_1(t), g_2(t), g_3(t)`` over more than **four decades of lag time** (``t \in [0.4, 19{,}000]\,\tau``) without writing gigabytes of short-interval frames, Stage 1 attaches two `GSDWriter(..., write_unwrapped=true)` writers simultaneously—a coarse `Every(8_000)` writer for the full ``15{,}000\,\tau`` trajectory and a short-time `Between(0, 32_000; every=80)` burst writer that automatically shuts off after ``160\,\tau``, allowing `run!` to batch full `8_000`-step `step_many!` GPU chunks thereafter:
+To resolve ``g_1(t), g_2(t), g_3(t)`` over more than four decades of lag time (``t \in [0.4, 19{,}000]\,\tau``) without writing excessive short-interval frames, Stage 1 attaches two `GSDWriter(..., write_unwrapped=true)` writers concurrently: a coarse `Every(8_000)` writer for the full ``15{,}000\,\tau`` trajectory and a short-time `Between(0, 32_000; every=80)` burst writer that stops after ``160\,\tau``, letting `run!` batch full `8_000`-step `step_many!` GPU chunks thereafter:
 
 ```julia
 sim_s1 = Simulation(
@@ -147,7 +147,7 @@ run!(sim_s1, Stage(:ent_stage1, steps=3_000_000; reset_step=0, progress=false))
 
 ### GSD Checkpoint Restart Idiom (`ParticleSystem.from_gsd` + Unwrapped Continuity)
 
-`ParticleSystem.from_gsd(stage1_gsd; frame=-1)` automatically restores the wrapped positions, velocities, periodic box, masses, bond topology, `metadata[:step]`, and the stored `particles/position_unwrapped` and `particles/image` chunks. Note one crucial subtlety: during `prepare!(sim_s2)`, ParticleDynamics initializes `state(sim_s2).r{x,y,z}_unwrap` via `initialize_unwrapped_from_bonds!`, which makes every chain contiguous but resets each chain's root periodic image to `(0, 0, 0)`. Copying the checkpoint's stored `position_unwrapped` array into `state(sim_s2)` immediately after `prepare!(sim_s2)` preserves periodic-image history and continuous unwrapped MSDs across the restart boundary:
+`ParticleSystem.from_gsd(stage1_gsd; frame=-1)` restores wrapped positions, velocities, periodic box, masses, bond topology, `metadata[:step]`, and the stored `particles/position_unwrapped` and `particles/image` chunks. During `prepare!(sim_s2)`, ParticleDynamics initializes `state(sim_s2).r{x,y,z}_unwrap` via `initialize_unwrapped_from_bonds!`, which makes each chain contiguous but resets its root periodic image to `(0, 0, 0)`. Copying the stored `position_unwrapped` array into `state(sim_s2)` immediately after `prepare!(sim_s2)` preserves periodic-image history and continuous unwrapped MSDs across the restart boundary. In ParticleDynamics v1.2.0, `rx_unwrap`, `ry_unwrap`, and `rz_unwrap` are always stored in `Float64` even when `precision=Float32`, preserving unwrapped-coordinate and MSD precision across long entangled trajectories:
 
 ```julia
 sys_ckpt = ParticleSystem.from_gsd(stage1_gsd; frame=-1)
@@ -221,7 +221,7 @@ Production parameters (`NVIDIA RTX A5000`, `Float32`, `BAOABFast()`, ``\rho^* = 
 
 ### Software & Checkpoint Regression Checks
 
-| Software / Regression Check | Measured (ParticleDynamics v1.0.0) | Expected | Status |
+| Software / Regression Check | Measured (ParticleDynamics) | Expected | Status |
 |---|---|---|---|
 | Global max bond length ``\max l_b`` across all runs | ``1.191\,\sigma`` | ``< 1.38\,\sigma \ll R_0 = 1.5\,\sigma`` | CHECK_OK |
 | GSD checkpoint reload (`ParticleSystem.from_gsd`) | ``\max\lvert\Delta\mathbf{r}\rvert = \max\lvert\Delta\mathbf{v}\rvert = \max\lvert\Delta\mathbf{r}_u\rvert = 0.0`` | `0.0`, identical `step`, `bonds`, `image` | CHECK_OK |
@@ -230,7 +230,7 @@ Production parameters (`NVIDIA RTX A5000`, `Float32`, `BAOABFast()`, ``\rho^* = 
 
 ### Physical Validation & Quantitative Diagnostics
 
-| Physical Metric / Diagnostic | Measured (ParticleDynamics v1.0.0) | Reference / Context | Category |
+| Physical Metric / Diagnostic | Measured (ParticleDynamics) | Reference / Context | Category |
 |---|---|---|---|
 | Mean FENE+WCA bond length ``\langle l_b\rangle`` (``N = 100``) | ``0.96467 \pm 0.00001\,\sigma`` | ``0.962\text{–}0.978\,\sigma`` (KG 1990: ``\approx 0.97\,\sigma``) | Validation (PASS) |
 | Gaussian coil ratio ``\langle R_{\mathrm{ee}}^2\rangle/\langle R_g^2\rangle`` (``N = 20`` / ``100``) | ``6.010 \pm 0.023`` (``+0.43\sigma``) / ``6.035 \pm 0.062`` (``+0.56\sigma``) | Ideal Gaussian ``= 6.0`` | Validation (PASS) |

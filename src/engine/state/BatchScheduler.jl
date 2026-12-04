@@ -16,10 +16,13 @@ function _get_respa_single_graph!(e::StateEngine,kind::Int8,role::Symbol,fast::B
     rs=e.respa_singles::Dict{Any,Any}
     key=(kind,role,fast,known,hi)
     return get!(rs,key) do
-        if kind==Int8(2)
+        if kind==Int8(5)
+            capture_mc_step_graph(e.run;high=hi,warm=false,respa_role=role)
+        elseif kind==Int8(2)
             capture_step(e.run;conditional=true,energy=false,warm=false,event=true,high=hi,respa_role=role)
         elseif kind==Int8(3)
-            capture_step(e.run;conditional=true,energy=false,warm=false,virial=true,high=hi,respa_role=role)
+            virial_trace_ok(e.run) ? capture_step(e.run;conditional=true,energy=false,warm=false,virial=true,high=hi,respa_role=role) :
+                capture_crescale_virial_graph(e.run;high=hi,warm=false,respa_role=role)
         elseif kind==Int8(1) || kind==Int8(6)
             capture_step(e.run;conditional=true,energy=true,warm=false,high=hi,respa_role=role)
         else
@@ -112,7 +115,7 @@ function _engine_step!(st::SC.SimulationState{T},spec,dt::Real,compute_energy::B
     # device Monte Carlo barostat: attempt one volume move at completed step boundaries
     if _is_mc_barostat(st.pressure_control) && (st.step+1)%st.pressure_control.interval==0
         device_mc_barostat_attempt!(e,st;use_fast=(kind==Int8(5)))
-        M>1 && _respa_sync_f_slow_after_mc!(e.run,e.run.cluster)
+        M>1 && kind!=Int8(5) && _respa_sync_f_slow_after_mc!(e.run,e.run.cluster)
     end
     all_after_step!(st)
     st.step+=1
@@ -178,6 +181,10 @@ function _plain_batch_limit(st,e::StateEngine,limit::Int)
         dstep=e.device_step0+e.launched
         cap=min(cap,max(0,e.sort_due-dstep))
     end
+    if SC._com_removal_active(st)
+        ivc=st.com_remove_interval
+        cap=min(cap,ivc-(st.step%ivc))
+    end
     pc=st.pressure_control
     if pc!==nothing && (_is_mc_barostat(pc) || e.event!==nothing)
         iv=pc.interval
@@ -209,18 +216,24 @@ end
 # in one CUDA graph.
 function _select_super_batch_plan(st,e::StateEngine,rem::Int;need_kinds::Bool=false)
     run=e.run
-    (run.cluster!==nothing && !e.build_pending && _engine_respa_interval(e)==1) || return nothing
+    M=_engine_respa_interval(e)
+    (run.cluster!==nothing && !e.build_pending && (M==1 || run.cluster.respa_phase==0)) || return nothing
     pc=st.pressure_control
     pc===nothing && return nothing
     cfg=engine_config()
     iv=pc.interval
-    (2<=iv<=cfg.max_super_batch_steps && rem>=iv && (st.step%iv)==0) || return nothing
+    (2<=iv<=cfg.max_super_batch_steps && rem>=iv && (st.step%iv)==0 && iv%M==0) || return nothing
     avail_ev=rem
     if st.freeze_mode!=SC.FREEZE_NONE && st.freeze_until>=0
         avail_ev=min(avail_ev,max(0,st.freeze_until-st.step))
     end
     if e.sort!==nothing
         avail_ev=min(avail_ev,max(0,e.sort_due-(e.device_step0+e.launched)))
+    end
+    if SC._com_removal_active(st)
+        ivc=st.com_remove_interval
+        ivc<iv && return nothing
+        avail_ev=min(avail_ev,ivc-(st.step%ivc))
     end
     avail_ev<iv && return nothing
     ncyc=need_kinds ? 1 : min(cfg.max_super_batch_steps÷iv,avail_ev÷iv)
@@ -237,7 +250,8 @@ function _select_super_batch_plan(st,e::StateEngine,rem::Int;need_kinds::Bool=fa
         nl=Int(CP.engine_nstlist(eng)); np=Int(CP.engine_nstprune(eng))
         dstep=e.device_step0+e.launched
         pl=dstep%nl; known=e.prune!==nothing
-        key=is_mc ? (:npt_mc_cycle,K,iv,pl,nl,np,known) : (:npt_cr_cycle,K,iv,pl,nl,np,known)
+        key=M==1 ? (is_mc ? (:npt_mc_cycle,K,iv,pl,nl,np,known) : (:npt_cr_cycle,K,iv,pl,nl,np,known)) :
+                   (is_mc ? (:npt_mc_cycle,K,iv,pl,nl,np,known,M) : (:npt_cr_cycle,K,iv,pl,nl,np,known,M))
         if !need_kinds
             g=get(e.batches,key,nothing)
             g!==nothing && return (key,K,mode,nothing,g)
@@ -274,7 +288,8 @@ function _select_super_batch_plan(st,e::StateEngine,rem::Int;need_kinds::Bool=fa
         end
         return (key,K,mode,kinds,nothing)
     end
-    key=is_mc ? (:npt_mc_plain,K,iv) : (:npt_cr_plain,K,iv)
+    key=M==1 ? (is_mc ? (:npt_mc_plain,K,iv) : (:npt_cr_plain,K,iv)) :
+               (is_mc ? (:npt_mc_plain,K,iv,M) : (:npt_cr_plain,K,iv,M))
     if !need_kinds
         g=get(e.batches,key,nothing)
         g!==nothing && return (key,K,mode,nothing,g)

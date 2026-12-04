@@ -2,6 +2,40 @@
 
 All notable user-visible changes to this project will be documented in this file.
 
+## 1.2.0 — 2026-12-04
+
+### Reciprocal-space (`P >= 5`) & dual-mesh LJPME acceleration
+
+- **Single-tile sequential SMEM dual-mesh spread & gather for `P ∈ {4, 5, 6}` (`DualSpreadP56.jl`, `DualGatherP56.jl`, `DualSpread.jl`, `DualGather.jl`):** Reuses one shared tile across Coulomb (`q`) and dispersion (`s6`) passes (halving SMEM footprint for 100% SMEM hit on `P = 5, 6`) and compacts dispersion-active heavy atoms (`s6 != 0`) via warp ballot + `POPC` prefix sum (`tpa2` split z-planes when `1 <= nd <= 32`) so hydrogens do zero dispersion work.
+- **Single-mesh `P = 6` SMEM spread & `posq` / `bc` wiring (`SpreadP6.jl`, `SpreadSmem.jl`, `GatherSmem.jl`):** Added dedicated `P = 6` SMEM spread kernels and extended packed `posq`, `s6_slot`, and supercluster-center (`bc`) fast paths across `P = 5` and `P = 6`.
+- **Expanded shared-memory 3D `CompactFFT` (`Plan.jl`):** Raised `_COMPACT_FFT_MAX_DIM` from `128` to `256` with mixed-radix support covering large cubic and elongated slab meshes.
+
+### Direct-space tables, pure-LJ path & slab geometry
+
+- **Uniform-`r²` piecewise cubic direct-space tables (`PairTableF32.jl`, `PairKernelsF32Eval.jl`):** Added `PiecewiseCubicTableF32` (`LDG.128` + 3 FMAs, with exact integrated energy table) for `Float32` Coulomb and dispersion splittings (`NF >= 7`), replacing high-degree Horner polynomial evaluation on hot direct-space kernels.
+- **Pure-LJ `DIRECT_IR2` fast path & zero-spill enforcement (`PairKernelsF32.jl`, `PairKernelsF32Fast.jl`, `ListPrune.jl`):** Eliminated `rsqrt` on uncharged unshifted LJ pairs, hardened Warp 2 branchless shift-vector loading in `ListPrune.jl`, converted remaining `shfl_*_sync` offsets to `UInt32`, and routed per-warp `Float64` accumulators on `DISP && (E_SC || VT)` to SMEM so all hot `Float32` pair kernels maintain **`0 B` PTX + SASS local memory**.
+- **Slab-aware cluster gridding (`ListCluster.jl`, `EngineBuild.jl`):** Improved cluster cell aspect ratios on elongated liquid–vapor slab boxes.
+
+### Numerical accuracy & precision hardening
+
+- **Default `DF64` precision for `ConstraintClusters` (`ConstraintClusters.jl`, `FloatFloat.jl`, `SoluteConstraintDF64.jl`, `WaterPolicy.jl`):** Upgraded `ConstraintClusters` (`ConstraintClusterSpec`, `HBondConstraints`) to `constraint_mode = :df64` by default on `Float32` states (`:f64` for `Float64` or `constraint_f64=true`, `:f32` opt-in), matching `RigidWaterConstraint(settle_mode = :df64)`.
+- **Composition-weighted Rank-1 SVD Lorentz–Berthelot dispersion charges (`PairTableF32.jl`, `DispersionCoupling.jl`, `ClusterCoupling.jl`):** Computes optimal nonnegative mesh weights `s6_a >= 0` minimizing composition-weighted `(c6_ab - s6_a s6_b)²` for non-geometric LJ tables, cutting heterogeneous LB cross-term reciprocal error **15.6×** (`36.53%` → `2.35%`) and Frobenius error **4.3×** (`10.37%` → `2.40%`) at zero runtime cost.
+- **Consistent `eps_mesh = eps / 8` dispersion mesh margin (`Dispersion.jl`):** Applied `eps / 8` consistently across both `c2_dispersion_order_for_tolerance` and `b2_window_for_precision`.
+- **`Float64` unwrapped coordinates (`SimulationState.jl`, `CellUpdates.jl`, `Unwrap.jl`):** Upgraded `rx_unwrap`, `ry_unwrap`, and `rz_unwrap` to `Float64` even on `Float32` states, eliminating `Float32` displacement stagnation at large cumulative displacements (`1.000 nm` lost at $10^4\text{ nm}$ → `4.75e-8 nm` error).
+- **`Float64` shadow box in `DeviceCRescale` (`CRescale.jl`, `BarostatTypes.jl`):** Prevents cumulative `Float32` box rounding drift during long NPT runs.
+- **Periodic COM linear momentum removal (`COMRemover.jl`, `Thermostats.jl`, `Integrator.jl`):** Added `nstcomm` (default `100` in workflow `CSVR` and `NoseHooverChain`, subtracting $D$ translational DOF; `0` disables; automatically bypassed when `FreezeGroup` or `AbstractExternalPotential` is active; opt-in on low-level `SimulationState` via `set_com_removal!`).
+
+### Engine, integrator, bonded & barostat throughput
+
+- **Algebraic Leapfrog-SETTLE/SHAKE fused VV kernels (`WaterNveCsvrKernels.jl`, `SoluteVVWarpKernels.jl`):** Eliminates redundant intermediate RATTLE solves and `Float32` velocity rounding between steps on `CSVR` and `NVE` (`+40.9%` on DHFR CSVR, `+15.7%` on ApoA1 CSVR).
+- **RESPA `M > 1` inner scatter fusion & NPT super-batches (`ClusterSchedule.jl`, `BatchCapture.jl`, `BatchScheduler.jl`, `BarostatGraphs.jl`):** Enabled inner-step `scatter = 1` fusion, dry+bonded `scatter = 1`, and full `BAOAB-RESPA` NPT-MC and NPT-CR super-batches (`+30.9%` on BACE NPT-MC `M=2`, `+15.3%` on BACE NPT-CR `M=2`).
+- **Out-of-place MC scaling & `Val(:vtrace)` grouped bonded virial trace (`MCOutOfPlace.jl`, `MCScaleKernels.jl`, `PairKernelsF32MC.jl`, `BondedGroupedKernels.jl`, `Bonded.jl`):** Lowered MC barostat and C-rescale virial-trace overhead, and upgraded `MeshTune` to a 3-pair true median.
+
+### Verified RTX 3090 throughput & validation (`v1.2.0` vs. `v1.1.0`)
+
+- **21 / 21 benchmark configurations faster (`+3.5%` to `+40.9%`, 0 regressions):** DHFR `LJPME 0.70 nm` `P=5` M1 `3,071 ns/day` (`+12.8%`), `RESPA M=2` `3,332 ns/day` (`+8.3%`), `P=6 1e-4` `2,819 ns/day` (`+40.0%`), `ESP CSVR` `3,161 ns/day` (`+40.9%`); BACE `70k` NPT-MC `M=2` `1,338 ns/day` (`+30.9%`), NPT-CR `M=2` `1,381 ns/day` (`+15.3%`); ApoA1 `92k` `LJPME` `939 ns/day` (`+13.4%`), `CSVR` `982 ns/day` (`+15.7%`); Water `100k` `LJPME` `1,097 ns/day` (`+16.2%`); Planar Water Slab `2,700` `1e-4` `2,624 ns/day` (`+34.8%`).
+- **Full verification:** All 145 test files (`54,947` CPU assertions + 132 GPU suites including `test_v12_accuracy_and_speed_gpu.jl` `106/106`) pass with `0` failures and `0` errors; all 4 NVIDIA `compute-sanitizer` tools (`memcheck`, `initcheck`, `synccheck`, `racecheck`) pass with `0` errors; strict `Documenter.jl` build and static hygiene gates pass.
+
 ## 1.1.0 — 2026-12-02
 
 ### Fewest-PSWF $C^2$ radial splits & charge+dipole-conserving $B_2 * g$ windows
@@ -20,7 +54,7 @@ All notable user-visible changes to this project will be documented in this file
 
 ### Direct-space performance & small-box kernel optimizations
 
-- **Small-box F32-shift path relaxation & exact per-tile safety check (`EngineTypes.jl`, `ListExclusions.jl`, `ListBuild.jl`):** Relaxed `_use_f32_shift_active` from the conservative `min(L) >= 3 * rlist` threshold to the true minimum-image regime (`min(L) > 2 * rlist` with `skin < 0.25 * min(L)`), unlocking both the `F32-shift` tile-split pair kernels and fused SETTLE+`posq` packing / `use_posq_mesh` for compact boxes with large cutoffs (e.g., 4,096-water `4.967³ nm` at $r_c = 1.50\text{–}2.00\text{ nm}$). Replaced the overly conservative worst-case tile check `2*(hSx + hcx) + safe_pad < L` (`safe_pad ≈ 2.1*rlist + 1.1*prune_buffer`) with the exact per-tile center-separation bound `dcx + hSx + hcx + safe_pad < L` (`safe_pad = 1.1 * (rmax + skin + prune_buffer)`), preserving full NPT/MC box-compression safety while routing only genuine half-box straddling tiles to `sh_id == 27`.
+- **Small-box F32-shift path relaxation & exact per-tile safety check (`EngineTypes.jl`, `ListExclusions.jl`, `ListBuild.jl`):** Relaxed `_use_f32_shift_active` from the conservative `min(L) >= 3 * rlist` threshold to the true minimum-image regime (`min(L) > 2 * rlist` with `skin < 0.25 * min(L)`), enabling both the `F32-shift` tile-split pair kernels and fused SETTLE+`posq` packing / `use_posq_mesh` for compact boxes with large cutoffs (e.g., 4,096-water `4.967³ nm` at $r_c = 1.50\text{–}2.00\text{ nm}$). Replaced the overly conservative worst-case tile check `2*(hSx + hcx) + safe_pad < L` (`safe_pad ≈ 2.1*rlist + 1.1*prune_buffer`) with the exact per-tile center-separation bound `dcx + hSx + hcx + safe_pad < L` (`safe_pad = 1.1 * (rmax + skin + prune_buffer)`), preserving full NPT/MC box-compression safety while routing only genuine half-box straddling tiles to `sh_id == 27`.
 - **Lean tile-split fast/slow kernels for `:force_switch` (`EngineLaunch.jl`, `PairKernelsF32Split.jl`, `PairKernelsF32Eval.jl`):** Added compile-time `VDWMOD == 1` (`:force_switch`, `!DISP`) support to `_cluster_pair_kernel_f32shift_fast_clean!` and `_cluster_pair_kernel_f32shift_slow_flat!` for both `LJ_UNIFORM` and `LJ_TABLE_SHARED` with zero overhead on `VDWMOD == 0` and **`0 B` PTX local-memory spills** at `maxregs=64` (`62–63` registers).
 
 ### Spectral quadrature accuracy & numerical stability
@@ -82,14 +116,14 @@ All notable user-visible changes to this project will be documented in this file
 - Converted `Workflow.Writer` and `Workflow.Observable` dispatch to open
   multiple-dispatch protocols (`WriterProtocol.jl`, `ObservableProtocol.jl`).
 
-### First-class extensibility & high-level `Workflow` completeness
+### Extensibility & high-level `Workflow` completeness
 
 - **Native-Julia GPU external potentials (`AbstractExternalPotential`):**
   Added `:additive` composition mode (alongside `:replace`), optional virial
   reporting (`provides_virial`), energy-only queries (`external_energy`),
   CUDA-graph-capturable device kernels (`is_device_capturable` +
   `enqueue_external_forces!`, zero host callbacks per step), optional neighbor
-  list requests (`needs_neighbor_list`), and seamless `FIRE` minimization and
+  list requests (`needs_neighbor_list`), and direct `FIRE` minimization and
   NPT barostat (`DeviceCRescale` & `MonteCarloBarostat`) integration.
 - **Zero-overhead custom 2D/3D GPU pair potentials (`AbstractPairPotential`):**
   New `MorsePotential` and `YukawaPotential` built-ins and user-extensible
@@ -171,7 +205,7 @@ All notable user-visible changes to this project will be documented in this file
   `#1` single-frame force accuracy parity (`0` NaNs) against an exact `128³ Float64`
   Ewald reference.
 
-### Measured GPU throughput (RTX 3090 `monty`, `Float32`, `:fixed64`, `steps/s`)
+### Measured GPU throughput (RTX 3090, `Float32`, `:fixed64`, `steps/s`)
 
 - **Truncated-LJ `PME 0.90 nm` biomolecular & `100k`-water (`4 fs` HMR, `M=1` zero-MTS & opt-in `M=2` RESPA):**
   - `dhfr` (`23.6k`): NVT **`9,916`** (`1.076×` `OPcuPO`), NPT-MC **`8,961`** (`1.074×`), NPT-CR **`9,308`** (`1.115×`), NVT `M=2` **`9,892`** (`1.073×`)
@@ -218,7 +252,7 @@ All notable user-visible changes to this project will be documented in this file
 
 - New exported `step_many!(st, spec, dt, nsteps; compute_energy=false)` and
   automatic `K`-step unconditional batched CUDA graphs inside `Workflow.run!`
-  across un-sampled intervals (splitting seamlessly at barostat, observable,
+  across un-sampled intervals (splitting cleanly at barostat, observable,
   and host-hook boundaries with bit-exact parity relative to single-step
   `step!`).
 - Precomputed rigid-water BAOAB/SETTLE constants with reduced-register

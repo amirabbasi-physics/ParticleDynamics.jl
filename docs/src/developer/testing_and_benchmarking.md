@@ -9,7 +9,7 @@ This guide documents the test suite architecture, first-principles physics verif
 The test entrypoint is `test/runtests.jl`, which sets `CUDA.allowscalar(false)` globally so any accidental scalar GPU indexing fails immediately.
 
 ### Host-Only (CPU) Tests (`.github/workflows/ci-cpu.yml`)
-Without a CUDA device, `test/runtests.jl` still validates `41,620` checks across pure mathematics, configuration/API invariants, and static source audits:
+Without a CUDA device, `test/runtests.jl` validates `54,947` checks across 13 CPU test files covering host mathematics, `B2ProlateWindow` / fewest-PSWF quadrature, configuration/API invariants, public exports, and static source audits:
 - `test/test_neighbor_reference.jl` (against `test/neighbor_reference.jl`)
 - `test/test_rigid_water_math.jl` (SETTLE/RATTLE algebra & double-float math)
 - `test/test_periodic_displacement_math.jl` (minimum-image displacement identities)
@@ -18,6 +18,7 @@ Without a CUDA device, `test/runtests.jl` still validates `41,620` checks across
 - `test/test_w2_autotune_dualrc_cpu.jl` (`verlet_buffer_skin`, `tune_pme_parameters`, `P = 5` stencil math & static LOC/hygiene audit)
 - `test/test_w3_respa_cpu.jl` (`check_respa_stability`, `respa_engine_config`, symplectic impulse-RESPA algebra & static audit)
 - `test/test_friction_rate_cpu.jl` (uniform `friction_rate` / `tau` Langevin & barostat API validation)
+- `test/test_public_exports_cpu.jl`, `test/test_static_hygiene_cpu.jl`, `test/test_coverage_gaps_cpu.jl`, `test/test_v105_quadrature_cpu.jl`, `test/test_pme_kernels_cpu.jl`
 
 When `gpu_required()` is false, the GPU `@testset` skips cleanly so hosted CPU CI validates package loading, host algebra, and documentation builds (`docs/make.jl`).
 
@@ -139,7 +140,29 @@ Use NVTX ranges around the timed window (`CUDA.@profile` or `NVTX.@range "produc
 
 ---
 
-## 4. Verified `v1.0.0` Benchmarks & Exact-Ewald Accuracy (`NVIDIA GeForce RTX 3090`)
+## 4. Verified `v1.2.0` vs. `v1.1.0` Benchmarks & Numerical Accuracy (`NVIDIA GeForce RTX 3090`)
+
+Measured head-to-head on an isolated NVIDIA GeForce RTX 3090 (`Float32`, `:fixed64` force accumulation, `:df64` rigid-water and solute constraints, Julia 1.13.4, clock-locked warmup, median of 3 replicates; identical fixtures and dependencies across `v1.1.0` and `v1.2.0`):
+
+| System | Atoms | Configuration | $P$ | Mesh | `v1.1.0` (ns/day) | `v1.2.0` (ns/day) | `v1.2.0` (ms/step) | Gain |
+|---|---:|---|---:|---|---:|---:|---:|---:|
+| **DHFR** | 23,558 | LJPME `0.70 nm` `5e-4`, BAOAB (4 fs HMR) | 5 | `36³` | 2,722.4 | **3,071.0** | 0.1125 | **+12.8%** |
+| **DHFR** | 23,558 | LJPME `0.70 nm` `5e-4`, RESPA `M=2` (4 fs HMR) | 5 | `36³` | 3,075.9 | **3,331.5** | 0.1037 | **+8.3%** |
+| **DHFR** | 23,558 | LJPME `0.70 nm` `1e-4`, BAOAB (4 fs HMR) | 6 | `36³` | 2,013.3 | **2,818.9** | 0.1226 | **+40.0%** |
+| **DHFR** | 23,558 | ESP `0.90 nm` `5e-4`, CSVR (4 fs HMR) | 5 | `27³` | 2,243.4 | **3,161.3** | 0.1093 | **+40.9%** |
+| **BACE** | 69,983 | LJPME `0.70 nm` `5e-4`, NPT-MC `M=1` / `M=2` | 5 | `48³` | 1,088.7 / 1,022.0 | **1,222.1 / 1,338.3** | 0.2828 / 0.2582 | **+12.3% / +30.9%** |
+| **BACE** | 69,983 | LJPME `0.70 nm` `5e-4`, NPT-CR `M=1` / `M=2` | 5 | `48³` | 1,128.8 / 1,197.6 | **1,273.9 / 1,381.2** | 0.2713 / 0.2502 | **+12.9% / +15.3%** |
+| **ApoA1** | 92,224 | LJPME `0.70 nm` `5e-4`, BAOAB / RESPA `M=2` | 5 | `60³` | 828.0 / 991.5 | **939.3 / 1,037.4** | 0.3679 / 0.3331 | **+13.4% / +4.6%** |
+| **ApoA1** | 92,224 | ESP `0.90 nm` `5e-4`, CSVR (4 fs HMR) | 5 | `48³` | 849.2 | **982.2** | 0.3519 | **+15.7%** |
+| **Water 100k** | 100,002 | LJPME `0.70 nm` `5e-4`, BAOAB / NPT-CR (4 fs) | 5 | `54³` | 944.5 / 934.2 | **1,097.3 / 1,078.9** | 0.3149 / 0.3203 | **+16.2% / +15.5%** |
+| **Water Slab** | 8,100 | LJPME `1.00 nm` `1e-4` (2 fs, `4.5×4.5×16 nm`) | 5 | `24×24×84` | 1,946.5 | **2,623.8** | 0.0659 | **+34.8%** |
+| **Water 24k** | 24,000 | LJPME `0.90 nm` `1e-4`, BAOAB / CSVR (2 fs) | 5 | `36³` | 1,399.7 / 1,377.0 | **1,504.4 / 1,488.2** | 0.1149 / 0.1161 | **+7.5% / +8.1%** |
+
+Across all 21 tested configurations, `v1.2.0` improved throughput by `+3.5%` to `+40.9%` with `0` regressions, while Rank-1 SVD Lorentz–Berthelot dispersion charges cut heterogeneous $C_6$ cross-term reciprocal error **15.6×** (`36.53%` → `2.35%`) and `Float64` unwrapped coordinates reduced displacement drift at $10^4\text{ nm}$ from `1.000 nm` to `4.75e-8 nm`.
+
+---
+
+## 5. Cross-Engine Baseline Comparison (`v1.0.0` vs. `OPcuPO` & `GROMACS 2026.2`, `NVIDIA GeForce RTX 3090`)
 
 All throughput results below were measured on an isolated NVIDIA GeForce RTX 3090 (`Float32`, deterministic `:fixed64` force accumulation, median of 3 repeats, `steps/s`, higher is faster) following the exact `NVIDIA/cuPotential` (`nv-openmm-plugin 0.3.5`, denoted `OPcuPO`) biomolecular protocol (`4 fs` HMR `1.5 amu`, rigid TIP3P `SETTLE`, `HBonds` `ConstraintClusters`, AMBER 1–4 scaling, barostat `interval = 25`) and the general-purpose `2 fs` SPC/E water & `5 M NaCl` protocol (`298 K`).
 

@@ -70,11 +70,14 @@ integrator = Integrator(
   integrator across NVE, CSVR, BAOAB, and BAOABFast runs — including mixed
   solute + water systems. `settle_mode` selects `:df64` (default double-float
   precision with exact COM impulse conservation), `:f32`, or `:f64`.
-- **[`ConstraintClusterSpec`](@ref)`(pairs; tolerance=nothing, maxiter=100, project_initial=false, constraint_f64=false)`**:
+- **[`ConstraintClusterSpec`](@ref)`(pairs; tolerance=nothing, maxiter=100, project_initial=false, constraint_mode=:df64, constraint_f64=false)`**:
   attaches explicit `(i, j, d)` holonomic distance constraints, partitioned into
   independent analytical register-resident clusters (`X–H`, `X–H₂`, `X–H₃`,
   `X–H₄`, plus shared-memory general fallback clusters) that overlap
-  concurrently with rigid-water integration inside CUDA graphs.
+  concurrently with rigid-water integration inside CUDA graphs. `constraint_mode`
+  defaults to `:df64` (Dekker–Knuth double-float precision with `0 B` local
+  spill) on `Float32` states, `:f64` on `Float64` states (or when
+  `constraint_f64=true`), and `:f32` as an opt-in fast mode.
 - **[`HBondConstraints`](@ref)`(; pairs=nothing, hydrogen_types=nothing, mass_cutoff=1.5, bond_lengths=nothing, ...)`**:
   automatically selects non-water hydrogen-involving bonds from
   `system.topology.bonds` by `hydrogen_types` or atomic mass `<= mass_cutoff`

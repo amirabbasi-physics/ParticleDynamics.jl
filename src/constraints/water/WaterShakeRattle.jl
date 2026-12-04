@@ -196,12 +196,12 @@ end
 
 # 3-lane warp reduction helpers shared by warp-cooperative SETTLE and RATTLE.
 @inline _warp_sum3_f32(v::Float32, L0::Int32, L1::Int32, L2::Int32) =
-    CUDA.shfl_sync(0xffffffff, v, L0) + CUDA.shfl_sync(0xffffffff, v, L1) + CUDA.shfl_sync(0xffffffff, v, L2)
+    CUDA.shfl_sync(0xffffffff, v, L0 % UInt32) + CUDA.shfl_sync(0xffffffff, v, L1 % UInt32) + CUDA.shfl_sync(0xffffffff, v, L2 % UInt32)
 
 @inline _warp_all3(ok_l::Bool, L0::Int32, L1::Int32, L2::Int32) =
-    (CUDA.shfl_sync(0xffffffff, Int32(ok_l), L0) &
-     CUDA.shfl_sync(0xffffffff, Int32(ok_l), L1) &
-     CUDA.shfl_sync(0xffffffff, Int32(ok_l), L2)) != Int32(0)
+    (CUDA.shfl_sync(0xffffffff, Int32(ok_l), L0 % UInt32) &
+     CUDA.shfl_sync(0xffffffff, Int32(ok_l), L1 % UInt32) &
+     CUDA.shfl_sync(0xffffffff, Int32(ok_l), L2 % UInt32)) != Int32(0)
 
 @inline function _project_zero_com_impulse_warp(nx0::Float32, ny0::Float32, nz0::Float32,
                                                 dx0::Float32, dy0::Float32, dz0::Float32,

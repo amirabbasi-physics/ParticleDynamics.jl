@@ -156,13 +156,16 @@ end
                                      ::Type{T},
                                      nbaths::Int,
                                      nparticles::Int) where {T<:AbstractFloat}
+    ex = Backends.zeros_vector(backend, T, nbaths)
+    ex64 = T === Float64 ? ex : Backends.zeros_vector(backend, Float64, nbaths)
     return CSVRWorkspace{T}(Backends.zeros_vector(backend, T, nbaths),
                             Backends.zeros_vector(backend, T, nbaths),
                             Backends.fill_vector(backend, Int32(1), nparticles),
                             Backends.zeros_vector(backend, Int32, nbaths),
                             Backends.zeros_vector(backend, T, nbaths),
                             Backends.zeros_vector(backend, T, nbaths),
-                            Backends.zeros_vector(backend, T, nbaths),
+                            ex,
+                            ex64,
                             Backends.fill_vector(backend, one(T), nbaths),
                             true,
                             false,

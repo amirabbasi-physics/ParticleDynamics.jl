@@ -182,18 +182,43 @@ sizes change) and request a rebuild. Returns whether storage was reallocated
 (graphs that captured it must be recaptured; a box change needs a fresh capture
 of its geometry scalars either way).
 """
-function setup!(L::ClusterPairList{T}, box::NTuple{3,<:Real}, rlist::Real, npmax::Integer) where {T}
+function _estimate_z_extent(rz, Lz::Float64)
+    rz === nothing && return Lz
+    N = length(rz)
+    N == 0 && return Lz
+    rz_h = rz isa Array ? rz : Array(rz)
+    nb = 32
+    bins = zeros(Int, nb)
+    inv_L = 1.0 / Lz
+    @inbounds for i in 1:N
+        z = Float64(rz_h[i])
+        isfinite(z) || continue
+        u = z * inv_L
+        u -= floor(u)
+        b = clamp(unsafe_trunc(Int, u * nb) + 1, 1, nb)
+        bins[b] += 1
+    end
+    thresh = max(1, N ÷ 256)
+    ndense = count(>=(thresh), bins)
+    ndense == 0 && return Lz
+    return clamp(Lz * (ndense + 1) / nb, 0.2 * Lz, Lz)
+end
+
+function setup!(L::ClusterPairList{T}, box::NTuple{3,<:Real}, rlist::Real, npmax::Integer;
+                z_extent::Union{Nothing,Real}=nothing) where {T}
     N = L.N
     Lx, Ly, Lz = T.(box)
     min(Lx, Ly, Lz) > 2 * rlist ||
         throw(ArgumentError("cluster-pair list radius $(rlist) needs every box length above $(2rlist)."))
-    same = getfield(L, :nslot) > 0 && L.box == (Lx, Ly, Lz) && L.rlist == T(rlist) && L.npmax == max(Int(npmax), 0)
-    same && return false
-    rho = N / (Float64(Lx) * Float64(Ly) * Float64(Lz))
+    z_eff = z_extent === nothing ? Float64(Lz) : clamp(Float64(z_extent), 0.2 * Float64(Lz), Float64(Lz))
+    rho = N / (Float64(Lx) * Float64(Ly) * z_eff)
     b = cbrt(SUPER / rho)
-    ncx = Int32(max(1, floor(Int, Lx / b))); ncy = Int32(max(1, floor(Int, Ly / b)))
+    ncx = Int32(max(1, round(Int, Float64(Lx) / b))); ncy = Int32(max(1, round(Int, Float64(Ly) / b)))
     ncol = Int(ncx) * Int(ncy)
     nzb = Int32(max(1, round(Int, Float64(Lz) * rho * (Float64(Lx) / ncx) * (Float64(Ly) / ncy) / 4)))
+    same = getfield(L, :nslot) > 0 && L.box == (Lx, Ly, Lz) && L.rlist == T(rlist) &&
+           L.npmax == max(Int(npmax), 0) && (ncx, ncy, nzb) == (L.ncx, L.ncy, L.nzb)
+    same && return false
     nbin = ncol * Int(nzb)
     nbin < typemax(Int32) || throw(ArgumentError("cluster-pair binning exceeds Int32 range."))
     NSmax = cld(N, SUPER) + ncol

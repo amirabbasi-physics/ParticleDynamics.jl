@@ -21,6 +21,7 @@ module ConstraintClusters
 using CUDA
 using StaticArrays
 import ..Definitions
+import ..RigidWaterConstraints: FloatFloat, two_diff, two_sum, ff_dot3, ff_mul_sub2, ff_mul_add2, shfl_ff, shfl_ff3
 
 include("clusters/LinearSolvers.jl")
 include("clusters/StarSolvers.jl")

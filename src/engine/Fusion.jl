@@ -145,7 +145,7 @@ function _fused_prefix_kernel!(state,handle::UInt64,r::NTuple{D},v::NTuple{D},f:
                     ci=kick_coef(feats,c,dt,c,i)   # c, or dt/(2m_i) with per-particle masses (charged runs)
                     u=_fused_tmuladd(ci,_fused_load(f,i),_fused_load(v,i))
                     _tstore!(v,i,u)
-                    csvr===nothing || (ek=0.5*Float64(mass_of(feats,csvr[12],i))*Float64(_fused_dot(u,u)))
+                    csvr===nothing || (ek=0.5*Float64(mass_of(feats,csvr[13],i))*Float64(_fused_dot(u,u)))
                     coords=_fused_drift_wrap!(r,i,u,dt,box)
                 end
             else
@@ -202,8 +202,8 @@ function _fused_prefix_kernel!(state,handle::UInt64,r::NTuple{D},v::NTuple{D},f:
             end
             _set_condition(handle,NL._device_rebuild_requested(state),Val(SET))
             if csvr!==nothing   # every block's K is in: the Bussi update (bath 1, precomputed draws)
-                kacc,nacc,target,tau,kinetic,exchange,scale,dof,seed,dtA,cdof,_,dr,iv=csvr
-                _csvr_bath_update_precomputed!(1,kacc,nacc,target,tau,kinetic,exchange,scale,dof,state,seed,dtA,Float64(D),cdof,dr,iv)
+                kacc,nacc,target,tau,kinetic,exchange,exchange_f64,scale,dof,seed,dtA,cdof,_,dr,iv=csvr
+                _csvr_bath_update_precomputed!(1,kacc,nacc,target,tau,kinetic,exchange,exchange_f64,scale,dof,state,seed,dtA,Float64(D),cdof,dr,iv)
                 @inbounds dr[5]=Float64(state[NL.DN_STEP]+1)   # the side kernel draws for the next step
             end
         end
@@ -248,7 +248,7 @@ end
 
 # charged (mesh) runs: CSVR in its own branch (`fused_mesh_graph`), not in the prefix
 _fused_csvr(run)=(run.thermostat isa CSVRData && run.mesh===nothing) ? (th=run.thermostat; T=eltype(run.r[1]);
-    (th.kacc,th.nacc,th.target,th.tau,th.kinetic,th.exchange,th.scale,th.dof,th.seed,Float64(run.dt),th.cdof,run.mass,
+    (th.kacc,th.nacc,th.target,th.tau,th.kinetic,th.exchange,th.exchange_f64,th.scale,th.dof,th.seed,Float64(run.dt),th.cdof,run.mass,
      run.fusion.draws,th.interval)) : nothing
 
 function _fused_baoab(run)

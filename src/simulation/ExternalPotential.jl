@@ -370,12 +370,7 @@ end
     y = _ext_rsqrt_approx_f32(x)
     return y * fma(-0.5f0 * (x * y), y, 1.5f0)
 end
-@inline function _gpu_rsqrt(x::Float64)
-    y = CUDA.rsqrt(x)
-    y = y * fma(-0.5 * (x * y), y, 1.5)
-    y = y * fma(-0.5 * (x * y), y, 1.5)
-    return y
-end
+@inline _gpu_rsqrt(x::Float64) = CUDA.rsqrt(x)
 
 """
     MorsePotential(; D0, alpha, r0, rcut, shift=true, T=Float64)

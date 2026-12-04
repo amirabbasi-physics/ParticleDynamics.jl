@@ -6,15 +6,16 @@
 # - `LJ_UNIFORM`: 64-thread (2-warp) CTA, `maxregs=64`, `1.5 KB` aliased SMEM (`0 B` spill)
 # - `LJ_TABLE_SHARED`: 128-thread (4-warp) CTA, `maxregs=72`, L1/RO `LDG.64` `ljp2`, `4.8 KB` 1-sync SMEM (`0 B` spill)
 
-function _cluster_pair_kernel_f32shift_fast!(fc, posq, ts, s6, sci, cjl, m8, xid, masks, counts,
+@inline function _cluster_pair_kernel_f32shift_fast!(fc, posq, ts, s6, sci, cjl, m8, xid, masks, counts,
                                              box::Union{NTuple{3,Float32},AbstractVector{Float32}},
                                              ljp2, s6t, lj_u::NTuple{4,Float32}, ntypes::Int32,
                                              coul::CP, disp::DPL, _nsplit_shift::Int32, rp2::Float32,
                                              ::Val{LJK}, ::Val{LJEXCL}, ::Val{DISP},
-                                             ::Val{SLJP_CAP}) where {CP,DPL,LJK,LJEXCL,DISP,SLJP_CAP}
+                                             ::Val{SLJP_CAP}, ::Val{HAS_DC6}=Val(true)) where {CP,DPL,LJK,LJEXCL,DISP,SLJP_CAP,HAS_DC6}
     NWARP = (LJK == LJ_UNIFORM) ? 2 : 4
-    USE_EO = (NWARP == 2) ? DISP : !DISP
+    USE_EO = (coul isa _FastCoulTab) ? false : ((NWARP == 2) ? DISP : !DISP)
     SHARE_CX = _has_coul_x(coul)
+    NEED_SS6 = DISP && HAS_DC6 && (LJK == LJ_TABLE_SHARED)
 
     S = blockIdx().y - Int32(1)
     part = blockIdx().x - Int32(1)
@@ -41,8 +42,8 @@ function _cluster_pair_kernel_f32shift_fast!(fc, posq, ts, s6, sci, cjl, m8, xid
     OFF_SSH  = 16 * SUPER
     OFF_STB  = OFF_SSH + 16 * 29
     OFF_SS6  = OFF_STB + (LJK == LJ_UNIFORM ? 0 : 4 * SUPER)
-    OFF_SS6T = OFF_SS6 + ((DISP && LJK == LJ_TABLE_SHARED) ? 4 * SUPER : 0)
-    PAIR_BYTES = OFF_SS6T + ((DISP && LJK == LJ_TABLE_SHARED) ? 4 * 32 : 0)
+    OFF_SS6T = OFF_SS6 + (NEED_SS6 ? 4 * SUPER : 0)
+    PAIR_BYTES = OFF_SS6T + (NEED_SS6 ? 4 * 32 : 0)
     OFF_SF   = (NWARP == 2) ? 0 : cld(PAIR_BYTES, 16) * 16
     TOTAL_U128 = cld(max(PAIR_BYTES, OFF_SF + 3 * NWARP * SUPER * 4), 16)
 
@@ -50,10 +51,8 @@ function _cluster_pair_kernel_f32shift_fast!(fc, posq, ts, s6, sci, cjl, m8, xid
     sxq  = _smem_vec(smem, UInt128, OFF_SXQ, SUPER)
     ssh  = _smem_vec(smem, UInt128, OFF_SSH, 29)
     stb  = _smem_vec(smem, Int32, LJK == LJ_UNIFORM ? 0 : OFF_STB, LJK == LJ_UNIFORM ? 1 : SUPER)
-    ss6  = _smem_vec(smem, Float32, (DISP && LJK == LJ_TABLE_SHARED) ? OFF_SS6 : 0,
-                     (DISP && LJK == LJ_TABLE_SHARED) ? SUPER : 1)
-    ss6t = _smem_vec(smem, Float32, (DISP && LJK == LJ_TABLE_SHARED) ? OFF_SS6T : 0,
-                     (DISP && LJK == LJ_TABLE_SHARED) ? 32 : 1)
+    ss6  = _smem_vec(smem, Float32, NEED_SS6 ? OFF_SS6 : 0, NEED_SS6 ? SUPER : 1)
+    ss6t = _smem_vec(smem, Float32, NEED_SS6 ? OFF_SS6T : 0, NEED_SS6 ? 32 : 1)
 
     ts = CUDA.Const(ts); s6 = CUDA.Const(s6); s6t = CUDA.Const(s6t)
     cjl = CUDA.Const(cjl); m8 = CUDA.Const(m8); masks = CUDA.Const(masks); xid = CUDA.Const(xid)
@@ -68,7 +67,7 @@ function _cluster_pair_kernel_f32shift_fast!(fc, posq, ts, s6, sci, cjl, m8, xid
             if LJK != LJ_UNIFORM
                 ty_a = ts[a]
                 stb[a_loc] = ty_a != Int32(0) ? (ty_a - Int32(1)) * ntypes : Int32(-1)
-                DISP && (ss6[a_loc] = s6[a])
+                NEED_SS6 && (ss6[a_loc] = s6[a])
             end
         elseif tid < Int32(SUPER + 29)
             k_sh = tid - Int32(SUPER)
@@ -90,11 +89,18 @@ function _cluster_pair_kernel_f32shift_fast!(fc, posq, ts, s6, sci, cjl, m8, xid
                     i_lj_bits |= (UInt32(1) << Int32(c - 1))
                 end
             end
-        elseif DISP && tid < ntypes
+        elseif NEED_SS6 && tid < ntypes
             ss6t[tid + Int32(1)] = s6t[tid + Int32(1)]
         end
     end
     sync_threads()
+    if LJK != LJ_UNIFORM
+        @inbounds Base.Cartesian.@nexprs 8 c -> begin
+            if stb[Int32((c - 1) * 8) + ti + Int32(1)] >= Int32(0)
+                i_lj_bits |= (UInt32(1) << Int32(c - 1))
+            end
+        end
+    end
 
     c6_u = (LJK == LJ_UNIFORM) ? 6.0f0 * lj_u[1] : 0.0f0
     c12_u = (LJK == LJ_UNIFORM) ? 12.0f0 * lj_u[2] : 0.0f0
@@ -113,7 +119,7 @@ function _cluster_pair_kernel_f32shift_fast!(fc, posq, ts, s6, sci, cjl, m8, xid
                 js = cj * Int32(CLUSTER) + ((wj << Int32(2)) + ((NWARP == 2) ? (lane_u >> Int32(3)) : tj_loc)) + Int32(1)
                 jpq = _ldg_v4f32(posq, js)
                 tyj = ts[js]
-                ij_lj = (LJK == LJ_UNIFORM) ? ((tyj != Int32(0)) ? i_lj_bits : UInt32(0)) : UInt32(0)
+                ij_lj = (tyj != Int32(0)) ? i_lj_bits : UInt32(0)
                 sm = _compute_slow_mask_f32(imask, ent, cj, sh_id, (NWARP == 2) ? (blockIdx().y - Int32(1)) : S, wj, lane_u, e, xid, masks)
                 fsm = (NWARP == 2) ? ((imask & (~sm)) | (sm << Int32(8))) : (imask & (~sm))
 
@@ -130,19 +136,17 @@ function _cluster_pair_kernel_f32shift_fast!(fc, posq, ts, s6, sci, cjl, m8, xid
                             r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
                             if (r2 > 0.0f0) & (r2 < rc2)
                                 f, rinv, ir2, x_c = _f32_eval_fast_coul(r2, qi, qj, coul, Val(USE_EO))
-                                if LJK == LJ_UNIFORM
-                                    if ((ij_lj >> Int32(c - 1)) & UInt32(1)) != UInt32(0)
+                                if ((ij_lj >> Int32(c - 1)) & UInt32(1)) != UInt32(0)
+                                    if LJK == LJ_UNIFORM
                                         f += _f32_eval_fast_lj(r2, rinv, ir2, x_c, Int32(0), Int32(0), 0.0f0,
                                                                c6_u, c12_u, c6m_u, ljp2, ss6t, disp,
-                                                               Val(LJ_UNIFORM), Val(DISP), Val(USE_EO), Val(SHARE_CX))
-                                    end
-                                else
-                                    ti_off = stb[ii]
-                                    if (ti_off >= Int32(0)) & (tyj != Int32(0))
-                                        s6i = DISP ? ss6[ii] : 0.0f0
+                                                               Val(LJ_UNIFORM), Val(DISP), Val(false), Val(SHARE_CX), Val(HAS_DC6))
+                                    else
+                                        ti_off = stb[ii]
+                                        s6i = NEED_SS6 ? ss6[ii] : 0.0f0
                                         f += _f32_eval_fast_lj(r2, rinv, ir2, x_c, ti_off, tyj, s6i,
                                                                c6_u, c12_u, c6m_u, ljp2, ss6t, disp,
-                                                               Val(LJ_TABLE_SHARED), Val(DISP), Val(USE_EO), Val(SHARE_CX))
+                                                               Val(LJ_TABLE_SHARED), Val(DISP), Val(false), Val(SHARE_CX), Val(HAS_DC6))
                                     end
                                 end
                                 fxp = f * dx; fyp = f * dy; fzp = f * dz
@@ -181,10 +185,10 @@ function _cluster_pair_kernel_f32shift_fast!(fc, posq, ts, s6, sci, cjl, m8, xid
                         if ok & ((r2 < rp2) | excluded)
                             ti_off = (LJK == LJ_UNIFORM) ? ((((i_lj_bits >> c0) & UInt32(1)) != UInt32(0)) ? Int32(0) : Int32(-1)) :
                                      (tyj_s != Int32(0) ? stb[ii] : Int32(-1))
-                            s6i = (DISP && LJK == LJ_TABLE_SHARED && ti_off >= Int32(0)) ? ss6[ii] : 0.0f0
+                            s6i = (NEED_SS6 && ti_off >= Int32(0)) ? ss6[ii] : 0.0f0
                             f = _f32_eval_fast_slow(r2, qi, qj, excluded, ti_off, tyj_s, s6i,
                                                     c6_u, c12_u, c6m_u, ljp2, ss6t, coul, disp,
-                                                    Val(LJK), Val(LJEXCL), Val(DISP))
+                                                    Val(LJK), Val(LJEXCL), Val(DISP), Val(HAS_DC6))
                             fxp = f * dx; fyp = f * dy; fzp = f * dz
                             Base.Cartesian.@nif 8 d -> (c0 == Int32(d - 1)) d -> (fxi_d += fxp; fyi_d += fyp; fzi_d += fzp)
                             fjx -= fxp; fjy -= fyp; fjz -= fzp

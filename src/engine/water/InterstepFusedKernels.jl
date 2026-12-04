@@ -6,14 +6,14 @@
 # Fused inter-step BAOAB water (+ optional free solute) kernel in 3-lane warp-cooperative mode:
 # loads (r, v, f) ONCE -> B2(t-1) + RATTLE(t-1) -> B1(t) + A1(t) + O(t, DN_STEP) + A2(t) + SETTLE(t)
 # -> stores (r(t+1), v_half(t)) [+ optional packed posq(t+1)] ONCE!
-function _rw_baoab_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,unwrap,geom,dfcfg,lcfg,
+@inline function _rw_baoab_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,unwrap,geom,dfcfg,lcfg,
                                            flags,ref0,pref0,posq_cfg,tb2::Float32,tp2::Float32,
                                            ::Val{UNWRAP},::Val{FIXED},::Val{SOLUTE},::Val{TRACK},::Val{UNIF_BATH},
-                                           ::Val{PACK_POSQ},::Val{CHARGED}) where {UNWRAP,FIXED,SOLUTE,TRACK,UNIF_BATH,PACK_POSQ,CHARGED}
+                                           ::Val{PACK_POSQ},::Val{CHARGED},::Val{DF64}=Val(true)) where {UNWRAP,FIXED,SOLUTE,TRACK,UNIF_BATH,PACK_POSQ,CHARGED,DF64}
     rx,ry,rz=r; vx,vy,vz=v
     f_ro=_rw_force_ro(f)
     atoms_c=CUDA.Const(atoms); sids_c=CUDA.Const(solute_ids); sim_c=CUDA.Const(solute_imass)
-    sc_df,_,_,_,dtT,inv_dt_f32=dfcfg
+    sc_df,_,h_df,_,dtT,inv_dt_f32=dfcfg
     gamma,noise,_,_,cT_arr,rrT_arr,wdf,dq,dU,tags,seed=lcfg
     gamma_c=CUDA.Const(gamma); noise_c=CUDA.Const(noise); cT_c=CUDA.Const(cT_arr); rrT_c=CUDA.Const(rrT_arr)
     rx0,ry0,rz0=CUDA.Const(ref0[1]),CUDA.Const(ref0[2]),CUDA.Const(ref0[3])
@@ -32,6 +32,7 @@ function _rw_baoab_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_
             w_in_warp=active ? ((lane*Int32(11))>>Int32(5)) : Int32(0)
             sub=active ? (lane-Int32(3)*w_in_warp) : Int32(0)
             L0=Int32(3)*w_in_warp+Int32(1)
+            uL0=L0%UInt32
             w=warp_global*Int32(10)+w_in_warp+Int32(1)
             valid=active & (w<=nw)
             j=Int32(1); s0_j=_rw_init_slot(f_ro)
@@ -45,25 +46,33 @@ function _rw_baoab_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_
                 vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
                 fx_j,fy_j,fz_j,s0_j=_rw_load_force_slot!(Float32,f_ro,j,Val(false))
             end
-            ox=CUDA.shfl_sync(0xffffffff,rx_j,L0)
-            oy=CUDA.shfl_sync(0xffffffff,ry_j,L0)
-            oz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
+            ox=CUDA.shfl_sync(0xffffffff,rx_j,uL0)
+            oy=CUDA.shfl_sync(0xffffffff,ry_j,uL0)
+            oz=CUDA.shfl_sync(0xffffffff,rz_j,uL0)
             Lx=sbox[1]; Ly=sbox[2]; Lz=sbox[3]; iLx=sbox[4]; iLy=sbox[5]; iLz=sbox[6]
-            oldx32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rx_j,ox,Lx,iLx)
-            oldy32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(ry_j,oy,Ly,iLy)
-            oldz32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rz_j,oz,Lz,iLz)
-            # B2(t-1) + RATTLE(t-1), hoisting water bond vectors once across all 3 projections at r_n
-            dax,day,daz=RWC.rattle_water_warp_f32_bonds(oldx32,oldy32,oldz32,sub,L0)
-            hw32=(0.5f0*dtT)*(sub==Int32(0) ? sc_df.wO.hi : sc_df.wH.hi)
-            ux0=muladd(hw32,fx_j,vx_j); uy0=muladd(hw32,fy_j,vy_j); uz0=muladd(hw32,fz_j,vz_j)
-            u1,u2,u3,ok_r0=RWC.rattle_water_warp_f32_d(dax,day,daz,ux0,uy0,uz0,sc_df,sub,L0)
-            du_b2=TRACK ? muladd(u1,fx_j,muladd(u2,fy_j,u3*fz_j)) : 0.0f0
-            # B1(t) + RATTLE(r_n) using the exact same f(t) still in registers
-            v1x0=muladd(hw32,fx_j,u1); v1y0=muladd(hw32,fy_j,u2); v1z0=muladd(hw32,fz_j,u3)
-            v1x,v1y,v1z,ok_r1=RWC.rattle_water_warp_f32_d(dax,day,daz,v1x0,v1y0,v1z0,sc_df,sub,L0)
-            if TRACK && valid && ok_r0 && ok_r1
-                du_b1=muladd(v1x,fx_j,muladd(v1y,fy_j,v1z*fz_j))
-                dU[j]=(dU[j]+du_b2)+du_b1
+            oldx=_rw_local_old(rx_j,ox,Lx,iLx,sub,Val(DF64))
+            oldy=_rw_local_old(ry_j,oy,Ly,iLy,sub,Val(DF64))
+            oldz=_rw_local_old(rz_j,oz,Lz,iLz,sub,Val(DF64))
+            # Hoist water bond vectors once across RATTLE projections at r_n.
+            # When !TRACK, linearity/idempotence of RATTLE P gives P(P(v + h·w·f) + h·w·f) == P(v + dt·w·f).
+            dax,day,daz=_rw_rattle_bonds(oldx,oldy,oldz,sub,L0,Val(DF64))
+            w_my=sub==Int32(0) ? sc_df.wO.hi : sc_df.wH.hi
+            if TRACK
+                hw32=(0.5f0*dtT)*w_my
+                ux0=muladd(hw32,fx_j,vx_j); uy0=muladd(hw32,fy_j,vy_j); uz0=muladd(hw32,fz_j,vz_j)
+                u1,u2,u3,ok_r0=_rw_rattle_d(dax,day,daz,ux0,uy0,uz0,sc_df,sub,L0,Val(DF64))
+                du_b2=muladd(u1,fx_j,muladd(u2,fy_j,u3*fz_j))
+                v1x0=muladd(hw32,fx_j,u1); v1y0=muladd(hw32,fy_j,u2); v1z0=muladd(hw32,fz_j,u3)
+                v1x,v1y,v1z,ok_r1=_rw_rattle_d(dax,day,daz,v1x0,v1y0,v1z0,sc_df,sub,L0,Val(DF64))
+                if valid && ok_r0 && ok_r1
+                    du_b1=muladd(v1x,fx_j,muladd(v1y,fy_j,v1z*fz_j))
+                    dU[j]=(dU[j]+du_b2)+du_b1
+                end
+            else
+                dw32=dtT*w_my
+                v1x0=muladd(dw32,fx_j,vx_j); v1y0=muladd(dw32,fy_j,vy_j); v1z0=muladd(dw32,fz_j,vz_j)
+                v1x,v1y,v1z,ok_r1=_rw_rattle_d(dax,day,daz,v1x0,v1y0,v1z0,sc_df,sub,L0,Val(DF64))
+                ok_r0=true
             end
             # O(t, DN_STEP) + RATTLE(r_n) + A1(t)+A2(t) combined as old + (dt/2)*(v1 + v2)
             step=state[NL.DN_STEP]%UInt64
@@ -80,7 +89,7 @@ function _rw_baoab_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_
             end
             b1=s_my*xi[1]; b2=s_my*xi[2]; b3=s_my*xi[3]
             v2x0=fma(c_my,v1x,rr_my*b1); v2y0=fma(c_my,v1y,rr_my*b2); v2z0=fma(c_my,v1z,rr_my*b3)
-            v2x,v2y,v2z,ok_r2=RWC.rattle_water_warp_f32_d(dax,day,daz,v2x0,v2y0,v2z0,sc_df,sub,L0)
+            v2x,v2y,v2z,ok_r2=_rw_rattle_d(dax,day,daz,v2x0,v2y0,v2z0,sc_df,sub,L0,Val(DF64))
             ok_r=ok_r0 & ok_r1 & ok_r2
             if TRACK && valid && ok_r
                 g_my=UNIF_BATH ? (sub==Int32(0) ? wdf.gO : wdf.gH) : gamma_c[j]
@@ -89,11 +98,8 @@ function _rw_baoab_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_
                 vbb=muladd(vb1,b1,muladd(vb2,b2,vb3*b3))
                 dq[j]+=muladd(-g_my,vb2n,vbb*inv_dt_f32)
             end
-            h32=0.5f0*dtT
-            tx32=fma(h32,v1x+v2x,oldx32); ty32=fma(h32,v1y+v2y,oldy32); tz32=fma(h32,v1z+v2z,oldz32)
-            nx32,ny32,nz32,dxx,dxy,dxz,ok_s=RWC.settle_water_warp_f32_s(oldx32,oldy32,oldz32,tx32,ty32,tz32,sc_df,sub,L0)
-            p1_raw=ox+nx32; p2_raw=oy+ny32; p3_raw=oz+nz32
-            du1=nx32-oldx32; du2=ny32-oldy32; du3=nz32-oldz32
+            p1_raw,p2_raw,p3_raw,du1,du2,du3,dxx,dxy,dxz,ok_s=_rw_settle_baoab_step(
+                ox,oy,oz,oldx,oldy,oldz,v1x,v1y,v1z,v2x,v2y,v2z,h_df,dtT,sc_df,sub,L0,Val(DF64))
             ok=ok_r & ok_s
             if valid
                 if sub==Int32(0)
@@ -165,22 +171,7 @@ function _rw_baoab_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_
             end
         end
     end
-    if FIXED
-        if CUDA.vote_any_sync(0xffffffff,bad) && lane==Int32(0)
-            infu=reinterpret(UInt32,Inf32)
-            CUDA.atomic_max!(pointer(flags,1),infu)
-            CUDA.atomic_max!(pointer(flags,2),infu)
-            @inbounds state[NL.DN_ERROR]=NL.DN_COORDINATE_ERROR
-        end
-    else
-        sh=CuStaticSharedArray(UInt32,2)
-        ra=_rw_block_max(max(rb,rp),sh,1)
-        rbb=_rw_block_max(rb,sh,2)
-        if threadIdx().x==1
-            ra!=UInt32(0) && CUDA.atomic_max!(pointer(flags,1),ra)
-            rbb!=UInt32(0) && CUDA.atomic_max!(pointer(flags,2),rbb)
-        end
-    end
+    _reduce_flags_T!(state,flags,rb,rp,bad,lane,Val(FIXED))
     return nothing
 end
 
@@ -277,10 +268,10 @@ function _rw_baoab_fused_step_kernel!(state,atoms,weights,status,solute_ids,solu
                                 rx[j]=p1; ry[j]=p2; rz[j]=p3
                                 vx[j]=T(vk64[1]); vy[j]=T(vk64[2]); vz[j]=T(vk64[3])
                                 if UNWRAP
-                                    d=x64[k]-old64[k]
-                                    unwrap[1][j]=T(Float64(unwrap[1][j])+d[1])
-                                    unwrap[2][j]=T(Float64(unwrap[2][j])+d[2])
-                                    unwrap[3][j]=T(Float64(unwrap[3][j])+d[3])
+                                    d=x64[k]-old64[k]; TU=eltype(unwrap[1])
+                                    unwrap[1][j]+=TU(d[1])
+                                    unwrap[2][j]+=TU(d[2])
+                                    unwrap[3][j]+=TU(d[3])
                                 end
                                 if FIXED
                                     (isfinite(p1) & isfinite(p2) & isfinite(p3)) || (rb=Inf32)
@@ -387,10 +378,10 @@ function _rw_baoab_fused_step_kernel!(state,atoms,weights,status,solute_ids,solu
                 rx[j]=p1; ry[j]=p2; rz[j]=p3
                 vx[j]=T(v2[1]); vy[j]=T(v2[2]); vz[j]=T(v2[3])
                 if UNWRAP
-                    d=trial-old64
-                    unwrap[1][j]=T(Float64(unwrap[1][j])+d[1])
-                    unwrap[2][j]=T(Float64(unwrap[2][j])+d[2])
-                    unwrap[3][j]=T(Float64(unwrap[3][j])+d[3])
+                    d=trial-old64; TU=eltype(unwrap[1])
+                    unwrap[1][j]+=TU(d[1])
+                    unwrap[2][j]+=TU(d[2])
+                    unwrap[3][j]+=TU(d[3])
                 end
             else
                 inv_box=(inv(box[1]),inv(box[2]),inv(box[3]))
@@ -445,26 +436,6 @@ end
         sbox[tid+Int32(4)]=inv(Lt)
     end
     sync_threads()
-    return nothing
-end
-
-@inline function _reduce_flags_T!(state,flags,rb::Float32,rp::Float32,bad::Bool,lane::Int32,::Val{FIXED}) where {FIXED}
-    if FIXED
-        if CUDA.vote_any_sync(0xffffffff,bad) && lane==Int32(0)
-            infu=reinterpret(UInt32,Inf32)
-            CUDA.atomic_max!(pointer(flags,1),infu)
-            CUDA.atomic_max!(pointer(flags,2),infu)
-            @inbounds state[NL.DN_ERROR]=NL.DN_COORDINATE_ERROR
-        end
-    else
-        sh=CuStaticSharedArray(UInt32,2)
-        ra=_rw_block_max(max(rb,rp),sh,1)
-        rbb=_rw_block_max(rb,sh,2)
-        if threadIdx().x==1
-            ra!=UInt32(0) && CUDA.atomic_max!(pointer(flags,1),ra)
-            rbb!=UInt32(0) && CUDA.atomic_max!(pointer(flags,2),rbb)
-        end
-    end
     return nothing
 end
 
@@ -541,8 +512,8 @@ end
 
 # Disjoint general-cluster (rings/chains/deg>=5) inter-step BAOAB kernels (G1, G3, G5;
 # G2=CC._rattle_general_kernel!, G4=CC._shake_general_kernel!).
-function _cc_general_kick_save_kernel!(g_atoms,g_refs,im_arr,scalar_im::T,r,v,f,dtT::T,dU,
-                                       ::Val{SOL_F64},::Val{PER_MASS},::Val{TRACK}) where {T,SOL_F64,PER_MASS,TRACK}
+function _cc_general_kick_save_kernel!(g_atoms,g_refs,im_arr,scalar_im::T,r,v,f,dtT::T,
+                                       ::Val{SOL_F64},::Val{PER_MASS},::Val{FULL_DT}) where {T,SOL_F64,PER_MASS,FULL_DT}
     g_atoms=CUDA.Const(g_atoms)
     rx,ry,rz=r; vx,vy,vz=v
     f_rw=_rw_force_rw(f)
@@ -555,17 +526,13 @@ function _cc_general_kick_save_kernel!(g_atoms,g_refs,im_arr,scalar_im::T,r,v,f,
         imj=PER_MASS ? CUDA.Const(im_arr)[j] : scalar_im
         fxj,fyj,fzj=_rw_load_force!(T,f_rw,j,Val(true))
         if SOL_F64
-            im64=Float64(imj); h64=0.5*Float64(dtT)
-            u1=T(Float64(vx[j])+(h64*im64)*Float64(fxj))
-            u2=T(Float64(vy[j])+(h64*im64)*Float64(fyj))
-            u3=T(Float64(vz[j])+(h64*im64)*Float64(fzj))
-            vx[j]=u1; vy[j]=u2; vz[j]=u3
-            TRACK && (dU[j]+=muladd(u1,fxj,muladd(u2,fyj,u3*fzj)))
+            im64=Float64(imj); hm=(FULL_DT ? Float64(dtT) : 0.5*Float64(dtT))*im64
+            vx[j]=T(Float64(vx[j])+hm*Float64(fxj))
+            vy[j]=T(Float64(vy[j])+hm*Float64(fyj))
+            vz[j]=T(Float64(vz[j])+hm*Float64(fzj))
         else
-            ci=(dtT*T(0.5))*imj
-            ux=fma(ci,fxj,vx[j]); uy=fma(ci,fyj,vy[j]); uz=fma(ci,fzj,vz[j])
-            vx[j]=ux; vy[j]=uy; vz[j]=uz
-            TRACK && (dU[j]+=fma(ux,fxj,fma(uy,fyj,uz*fzj)))
+            ci=(FULL_DT ? dtT : dtT*T(0.5))*imj
+            vx[j]=fma(ci,fxj,vx[j]); vy[j]=fma(ci,fyj,vy[j]); vz[j]=fma(ci,fzj,vz[j])
         end
     end
     return nothing
@@ -605,8 +572,8 @@ function _cc_general_baoab_drift_kernel!(state,status,s_offset::Int32,gn::Int32,
             rx[j]=_rw_wrap_box(T(trial[1]),Lx,iLx); ry[j]=_rw_wrap_box(T(trial[2]),Ly,iLy); rz[j]=_rw_wrap_box(T(trial[3]),Lz,iLz)
             vx[j]=T(v2[1]); vy[j]=T(v2[2]); vz[j]=T(v2[3])
             if UNWRAP
-                d=trial-old64
-                unwrap[1][j]=T(Float64(unwrap[1][j])+d[1]); unwrap[2][j]=T(Float64(unwrap[2][j])+d[2]); unwrap[3][j]=T(Float64(unwrap[3][j])+d[3])
+                d=trial-old64; TU=eltype(unwrap[1])
+                unwrap[1][j]+=TU(d[1]); unwrap[2][j]+=TU(d[2]); unwrap[3][j]+=TU(d[3])
             end
         else
             hT=dtT*T(0.5); inv_dtT=T(inv_dt64); ci=hT*imj

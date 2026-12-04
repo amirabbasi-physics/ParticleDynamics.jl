@@ -11,7 +11,8 @@ function _baro_event_kernel!(buf, geom, vglobal, state, P0::Float64, kT::Float64
         if vglobal !== nothing
             W += Float64(vglobal[1]) + Float64(vglobal[2]) + Float64(vglobal[3])
         end
-        L1 = Float64(geom[1]); L2 = Float64(geom[2]); L3 = Float64(geom[3])
+        Lold1 = Float64(geom[1]); Lold2 = Float64(geom[2]); Lold3 = Float64(geom[3])
+        L1 = buf[_BARO_L64]; L2 = buf[_BARO_L64 + 1]; L3 = buf[_BARO_L64 + 2]
         V = L1 * L2 * L3
         P = units * kT / V + W / (3V)
         lam = sqrt(V)
@@ -22,7 +23,8 @@ function _baro_event_kernel!(buf, geom, vglobal, state, P0::Float64, kT::Float64
         R, _ = _box_muller(_open01(Float64, w0, w1), (Float64(w2) + 0.5) * 2.0^-32)
         lam2 = lam + h * drift + sqrt(h) * amp * R
         s = lam2 > 0 ? cbrt(lam2 * lam2 / V) : -1.0
-        T1 = T(s * L1); T2 = T(s * L2); T3 = T(s * L3)
+        L1_64 = s * L1; L2_64 = s * L2; L3_64 = s * L3
+        T1 = T(L1_64); T2 = T(L2_64); T3 = T(L3_64)
         L1n = Float64(T1); L2n = Float64(T2); L3n = Float64(T3)
         valid_vol = isfinite(s) && s > 0.0 && isfinite(L1n) && isfinite(L2n) && isfinite(L3n) &&
                     L1n > 0.0 && L2n > 0.0 && L3n > 0.0
@@ -32,6 +34,8 @@ function _baro_event_kernel!(buf, geom, vglobal, state, P0::Float64, kT::Float64
                 state[NL.DN_VALID] = Int64(0)
             end
             buf[_BARO_S] = 1.0
+            buf[_BARO_SX] = 1.0; buf[_BARO_SY] = 1.0; buf[_BARO_SZ] = 1.0
+            buf[_BARO_LOLD] = Lold1; buf[_BARO_LOLD + 1] = Lold2; buf[_BARO_LOLD + 2] = Lold3
             buf[_BARO_NEED_GRID] = 0.0
             return nothing
         end
@@ -42,7 +46,10 @@ function _baro_event_kernel!(buf, geom, vglobal, state, P0::Float64, kT::Float64
         need_grid = (L1n < shrink * buf[_BARO_REF]) ||
                     (L2n < shrink * buf[_BARO_REF + 1]) ||
                     (L3n < shrink * buf[_BARO_REF + 2])
+        buf[_BARO_L64] = L1_64; buf[_BARO_L64 + 1] = L2_64; buf[_BARO_L64 + 2] = L3_64
+        buf[_BARO_LOLD] = Lold1; buf[_BARO_LOLD + 1] = Lold2; buf[_BARO_LOLD + 2] = Lold3
         geom[1] = T1; geom[2] = T2; geom[3] = T3
+        buf[_BARO_SX] = L1n / Lold1; buf[_BARO_SY] = L2n / Lold2; buf[_BARO_SZ] = L3n / Lold3
         buf[_BARO_S] = s
         buf[_BARO_P] = P
         buf[_BARO_DV] += (s^3 - 1) * V
@@ -127,14 +134,15 @@ function enqueue_virial_trace_sample!(run, b; launch::Bool=true)
 end
 
 """Full molecular virial sample using the fast `VTRACE` pair kernels (`E=false, trace=true`)
-plus bonded virial rows (`vbond`) and intramolecular rigid-water & constraint-cluster virials."""
-function enqueue_virial_trace_full_sample!(run, b; launch::Bool=true)
+plus bonded virial rows (`vbond`, skipped when bonded families reduced directly into `vtrace`)
+and intramolecular rigid-water & constraint-cluster virials."""
+function enqueue_virial_trace_full_sample!(run, b; launch::Bool=true, skip_vbond_rows::Bool=false)
     bar = b.barostat; bar isa DeviceCRescale || return nothing
     ws = run.neighbors; geom = ws.geom; N = length(run.r[1]); state = ws.state; vtr = b.eng.vtrace
     kw(k, args, n; threads=256) = (launch ? k(args...; threads, blocks=cld(max(n, 1), threads)) : nothing)
     k0 = @cuda launch=false NL._device_if_valid!(state, _baro_trace_kernel!, bar.buf, vtr)
     launch && k0(state, _baro_trace_kernel!, bar.buf, vtr; threads=1, blocks=1)
-    if _find(run.fx, Val(:vbond)) !== nothing
+    if !skip_vbond_rows && _find(run.fx, Val(:vbond)) !== nothing
         k1 = @cuda launch=false NL._device_if_valid!(state, _baro_vbond_rows_kernel!, bar.buf, run.fx, Int32(N))
         kw(k1, (state, _baro_vbond_rows_kernel!, bar.buf, run.fx, Int32(N)), N)
     end
@@ -366,9 +374,13 @@ function _recover_crescale_fallback!(e, st, status)
     if run.cluster !== nothing
         eng = run.cluster.eng
         CP.request_build!(eng.list)
+        M = _engine_respa_interval(e)
+        M > 1 && (run.cluster.respa_phase = (status.step - e.device_step0) % M)
+        role = M > 1 ? _respa_role_for_phase(run.cluster.respa_phase, M) : :none
         vtr_rec = flags[1] == 3 && virial_trace_ok(run)
         en_rec = flags[1] == 1 || flags[1] == 6 || (flags[1] == 3 && !vtr_rec)
-        CUDA.launch(CUDA.instantiate(cluster_step_graph(run, run.cluster; energy=en_rec, virial=vtr_rec, resume=section)))
+        CUDA.launch(CUDA.instantiate(cluster_step_graph(run, run.cluster; energy=en_rec, virial=vtr_rec, resume=section, respa_role=role)))
+        M > 1 && (run.cluster.respa_phase = (run.cluster.respa_phase + 1) % M)
         e.build_pending = false
         _replay_cluster_flags!(e, st, view(flags, 2:length(flags)))
     else

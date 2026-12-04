@@ -318,8 +318,9 @@ function _mc_copy_wlist_kernel!(dst_sci, dst_cj, dst_m8, dst_xid,
         nw = ns_p1 > Int32(0) ? min(src_sci[ns_p1], Int32(length(src_cj))) : Int32(0)
         j = tid
         while j <= nw
-            dst_cj[j] = src_cj[j]
-            dst_xid[j] = src_xid[j]
+            cj_j = src_cj[j]
+            dst_cj[j] = cj_j
+            (cj_j & UInt32(1)) != UInt32(0) && (dst_xid[j] = src_xid[j])
             j2 = j + j
             dst_m8[j2 - Int32(1)] = src_m8[j2 - Int32(1)]
             dst_m8[j2] = src_m8[j2]
@@ -339,7 +340,7 @@ function _mc_ensure_wlist_save!(bar::DeviceMonteCarloBarostat, L)
         CUDA.synchronize()
         foreach(CUDA.unsafe_free!, ws)
     end
-    ws = (similar(L.sciw), similar(L.cjw), similar(L.m8w), similar(L.xidw))
+    ws = (CUDA.zeros(Int32, nsci), CUDA.zeros(UInt32, ncj), CUDA.zeros(UInt8, length(L.m8w)), CUDA.zeros(Int32, ncj))
     bar.wlist_save[] = ws
     return ws
 end

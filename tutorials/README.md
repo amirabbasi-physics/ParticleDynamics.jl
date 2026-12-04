@@ -1,20 +1,11 @@
-# ParticleDynamics v1.0.0 — Scientific Validation Tutorials
+# ParticleDynamics v1.2.0 — Scientific Validation Tutorials
 
-This directory hosts **14 progressive, self-contained, literature-backed scientific
-tutorials** (`T01` through `T14`) covering the full `ParticleDynamics v1.0.0`
-feature set — from reduced-unit Lennard-Jones fluids and canonical thermostats to
-rigid water, hydrodynamic diffusion scaling, `LJPME` surface tension, concentrated
-electrolytes, DNA counterion condensation, confined nanopores, 2D melting, active
-matter and two-temperature mixtures, entangled polymer melts, 4 fs HMR biomolecular
-free-energy landscapes, semi-isotropic lipid bilayers, and solvated helical proteins.
+This directory contains **14 self-contained GPU validation tutorials** (`T01` through `T14`) covering the `ParticleDynamics` API: reduced-unit Lennard-Jones fluids, canonical thermostats, Jarzynski free-energy reconstruction, rigid water, finite-size diffusion scaling, `LJPME` surface tension, concentrated NaCl electrolytes, polyelectrolyte counterion condensation, confined slit nanopores, 2D melting, active matter and two-temperature mixtures, entangled polymer melts, `4 fs` HMR peptide conformational sampling, semi-isotropic lipid bilayers, and solvated helical proteins.
 
-Each tutorial folder contains:
-- `run.jl` — GPU simulation script supporting both fast smoke mode
-  (`TUTORIAL_FAST=1`) and full production defaults (zero external data files).
-- `analyze.jl` — pure-Julia block-averaged uncertainty analysis and quantitative
-  verification against the cited peer-reviewed benchmark(s).
-- `plot.py` — reproducible 300-DPI Matplotlib figure generator producing the
-  documentation figures under `docs/src/assets/tutorials/`.
+Each tutorial directory provides:
+- `run.jl`: GPU simulation script supporting both fast smoke mode (`TUTORIAL_FAST=1`) and full production defaults, with no external data dependencies.
+- `analyze.jl`: Julia block-averaged uncertainty analysis and quantitative comparison against the cited published references.
+- `plot.py`: Matplotlib figure generator writing 300-DPI validation figures to `docs/src/assets/tutorials/`.
 
 ## Directory Index
 
@@ -35,10 +26,10 @@ Each tutorial folder contains:
 | **T13** | `T13_alanine_dipeptide_hmr/` | [`T13_alanine_dipeptide_hmr.md`](../docs/src/tutorials/T13_alanine_dipeptide_hmr.md) | Hopkins et al. (2015); Prada-Gracia et al. (2009) |
 | **T14** | `T14_bilayer_protein_npt/` | [`T14_bilayer_protein_npt.md`](../docs/src/tutorials/T14_bilayer_protein_npt.md) | Wennberg et al. (2013); Hopkins et al. (2015) |
 
-## Running a tutorial
+## Running a Tutorial
 
 ```bash
-# Quick GPU smoke run
+# Fast GPU smoke run
 TUTORIAL_FAST=1 julia --project tutorials/T01_lj_eos_transport/run.jl
 TUTORIAL_FAST=1 julia --project tutorials/T01_lj_eos_transport/analyze.jl
 
@@ -47,21 +38,14 @@ julia --project tutorials/T01_lj_eos_transport/run.jl
 julia --project tutorials/T01_lj_eos_transport/analyze.jl
 ```
 
-## Fresnel Studio Snapshots & Movies
+## Fresnel Snapshots & Movies
 
-This directory also ships a reusable path-traced visualization pipeline built on
-`fresnel` (matching the soft `fresnel.light.lightbox()` studio aesthetic of
-`examples/kg_fresnel_movie.py`):
+This directory also includes a reproducible path-traced visualization pipeline built on `fresnel`:
 
-- `fresnel_environment.yml` — `conda-forge` environment (`fresnel`, `gsd`,
-  `matplotlib`, `numpy`, `pillow`, `ffmpeg`).
-- `_fresnel_studio.py` — shared studio lighting, `#f7f9fc` backdrop, rough
-  sphere & minimum-image bond materials, deep-navy periodic box frame, live
-  validation overlay cards, and fast-start H.264 `FFmpegWriter`.
-- `render_snapshots.py` — generates all 14 high-resolution studio hero snapshots
-  (`docs/src/assets/tutorials/t01_snapshot.png` – `t14_snapshot.png`).
-- `render_movies.py` — generates the 10 flagship 1280×720 24 fps H.264 dashboard
-  movies (`t04`, `t06`, `t07`, `t08`, `t09`, `t10`, `t11`, `t12`, `t13`, `t14`).
+- `fresnel_environment.yml`: `conda-forge` environment (`fresnel`, `gsd`, `matplotlib`, `numpy`, `pillow`, `ffmpeg`).
+- `_fresnel_studio.py`: shared studio lighting, `#f7f9fc` background, sphere and minimum-image bond materials, periodic box frame, observable overlay cards, and H.264 `FFmpegWriter`.
+- `render_snapshots.py`: renders all 14 snapshots (`docs/src/assets/tutorials/t01_snapshot.png` through `t14_snapshot.png`).
+- `render_movies.py`: renders the 10 1280×720 24 fps H.264 dashboard movies (`t04`, `t06`, `t07`, `t08`, `t09`, `t10`, `t11`, `t12`, `t13`, `t14`).
 
 ```bash
 conda env create -f tutorials/fresnel_environment.yml
@@ -71,6 +55,4 @@ python tutorials/render_snapshots.py --media-dir /path/to/gsd --p2-root /path/to
 python tutorials/render_movies.py    --media-dir /path/to/gsd --p2-root /path/to/out --out-dir docs/src/assets/tutorials --targets all
 ```
 
-See the narrative documentation pages under `docs/src/tutorials/` for physics
-background, API walkthroughs, embedded trajectory snapshots and movies, figures,
-and quantitative comparison tables.
+See the documentation pages under `docs/src/tutorials/` for physical models, API walkthroughs, embedded figures and movies, and quantitative validation tables.

@@ -124,41 +124,41 @@ function _launch_f32shift_fast_k!(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks,
                                   ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2,
                                   ns::Int, ks::Int, mr::Int, high_carve::Bool,
                                   vlj::Val{LJK}, vljx::Val{LJEXCL}, vd::Val{DISP},
-                                  vcap::Val{CAP}) where {LJK,LJEXCL,DISP,CAP}
+                                  vcap::Val{CAP}, vh::Val{HAS_DC6}=Val(true)) where {LJK,LJEXCL,DISP,CAP,HAS_DC6}
     th = (LJK == LJ_UNIFORM) ? SUPER : (2 * SUPER)
     if high_carve
         kobj = mr == 64 ? (@cuda launch=false maxregs=64 _cluster_pair_kernel_f32shift_fast!(
                               fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
-                              ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)) :
+                              ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap, vh)) :
                mr == 72 ? (@cuda launch=false maxregs=72 _cluster_pair_kernel_f32shift_fast!(
                               fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
-                              ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)) :
+                              ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap, vh)) :
                mr > 0   ? (@cuda launch=false maxregs=mr _cluster_pair_kernel_f32shift_fast!(
                               fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
-                              ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)) :
+                              ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap, vh)) :
                           (@cuda launch=false _cluster_pair_kernel_f32shift_fast!(
                               fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
-                              ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap))
+                              ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap, vh))
         _configure_f32shift_carveout!(kobj)
         kobj(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
-             ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap;
+             ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap, vh;
              threads=th, blocks=(ks, ns))
     elseif mr == 64
         @cuda threads=th blocks=(ks, ns) maxregs=64 _cluster_pair_kernel_f32shift_fast!(
             fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
-            ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)
+            ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap, vh)
     elseif mr == 72
         @cuda threads=th blocks=(ks, ns) maxregs=72 _cluster_pair_kernel_f32shift_fast!(
             fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
-            ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)
+            ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap, vh)
     elseif mr > 0
         @cuda threads=th blocks=(ks, ns) maxregs=mr _cluster_pair_kernel_f32shift_fast!(
             fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
-            ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)
+            ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap, vh)
     else
         @cuda threads=th blocks=(ks, ns) _cluster_pair_kernel_f32shift_fast!(
             fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
-            ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap)
+            ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2, vlj, vljx, vd, vcap, vh)
     end
     return nothing
 end
@@ -166,28 +166,14 @@ end
 function _launch_f32shift_fast_disp!(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
                                      ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2,
                                      ns::Int, ks::Int, mr::Int, high_carve::Bool,
-                                     vlj::Val{LJK}, ljx::Bool, is_disp::Bool, vcap::Val{CAP}) where {LJK,CAP}
-    if ljx
-        if is_disp
-            _launch_f32shift_fast_k!(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
-                                     ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2,
-                                     ns, ks, mr, high_carve, vlj, Val(true), Val(true), vcap)
-        else
-            _launch_f32shift_fast_k!(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
-                                     ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2,
-                                     ns, ks, mr, high_carve, vlj, Val(true), Val(false), vcap)
-        end
-    else
-        if is_disp
-            _launch_f32shift_fast_k!(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
-                                     ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2,
-                                     ns, ks, mr, high_carve, vlj, Val(false), Val(true), vcap)
-        else
-            _launch_f32shift_fast_k!(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
-                                     ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2,
-                                     ns, ks, mr, high_carve, vlj, Val(false), Val(false), vcap)
-        end
-    end
+                                     vlj::Val{LJK}, ljx::Bool, is_disp::Bool, vcap::Val{CAP},
+                                     has_dc6::Bool=true) where {LJK,CAP}
+    vljx = ljx ? Val(true) : Val(false)
+    vd = is_disp ? Val(true) : Val(false)
+    vh = (is_disp && has_dc6) ? Val(true) : Val(false)
+    _launch_f32shift_fast_k!(fc, posq, ts, s6, sciw, cjw, m8w, xidw, masks, counts, geom,
+                             ljp2, s6t, lj_u, n_arg, coul, disp, ks_sh, rp2,
+                             ns, ks, mr, high_carve, vlj, vljx, vd, vcap, vh)
     return nothing
 end
 
@@ -214,25 +200,22 @@ function _launch_f32shift_split!(eng::ClusterPairEngine{Float32}, rp2::Float32, 
     fc_data = eng.use_fixed64 ? eng.fc_i64 : eng.fc
     fc_scale = eng.fixed_scale
     fc_stride = Int32(size(fc_data, 1))
-    c_r2 = _fast_coul_r2_arg(eng.coul)
-    d_r2 = eng.dispersion ? _fast_disp_r2_arg(eng.disp) : eng.disp
-    mr_clean = if mr <= 0
-        0
-    elseif eng.dispersion && ljk_use == LJ_TABLE_SHARED
-        min(72, mr)
-    else
-        min(64, mr)
-    end
+    c_r2 = eng.coulomb ? _select_f32_coul(eng.coul, eng.coul_tab, eng.dispersion, true) : eng.coul
+    d_r2 = eng.dispersion ? _select_f32_disp(eng.disp, eng.disp_tab, true) : eng.disp
+    lj_u_arg = ljk_use == LJ_UNIFORM ? eng.lj_uniform : (0.0f0, 0.0f0, eng.lrc2u, 0.0f0)
+    mr_clean = mr <= 0 ? 0 : min(64, mr)
     ks_clean = Int(_split_factor_64(L.NSmax, mr_clean))
     bl_slow = min(max(1, cld(L.slow_cap, 4)), 12 * Int(_device_caps()[1]))
     vlj = ljk_use == LJ_UNIFORM ? Val(LJ_UNIFORM) : Val(LJ_TABLE_SHARED)
     vljx = eng.lj_excluded ? Val(true) : Val(false)
     vd = eng.dispersion ? Val(true) : Val(false)
     vf64 = eng.use_fixed64 ? Val(true) : Val(false)
+    vc = eng.coulomb ? Val(true) : Val(false)
+    vh = (eng.dispersion && eng.has_dc6) ? Val(true) : Val(false)
     _launch_f32shift_split_k!(fc_data, fc_scale, fc_stride,
                               L.posq, L.ts, L.s6, L.sciw, L.cjw, L.m8w_fast, L.slow_tiles, L.counts, L.geom,
-                              eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, c_r2, d_r2, eng.ljsw, rp2,
-                              L.NSmax, ks_clean, mr_clean, bl_slow, vlj, vljx, vd, vf64)
+                              eng.ljp2_act, eng.s6t_act, lj_u_arg, n_arg, c_r2, d_r2, eng.ljsw, rp2,
+                              L.NSmax, ks_clean, mr_clean, bl_slow, vlj, vljx, vd, vf64, vc, vh)
     return nothing
 end
 
@@ -242,7 +225,8 @@ function _launch_f32shift_pairs!(eng::ClusterPairEngine{Float32}, lst, rp2::Floa
     L.NSmax == 0 && return nothing
     ks = Int(_split_factor_128(L.NSmax))
     ks_sh = Int32(trailing_zeros(ks))
-    is_mono = (!eng.coulomb || _is_mono_poly(eng.coul)) && (!eng.dispersion || _is_mono_poly(eng.disp))
+    is_mono = (!eng.coulomb || _is_mono_poly(eng.coul) || eng.coul_tab !== nothing) &&
+              (!eng.dispersion || _is_mono_poly(eng.disp) || eng.disp_tab !== nothing)
     mr = is_mono ? _f32shift_maxregs() : 0
 
     ljk_use = eng.ljk_act
@@ -253,7 +237,7 @@ function _launch_f32shift_pairs!(eng::ClusterPairEngine{Float32}, lst, rp2::Floa
     sljp2_on = false
     if ljk_use == LJ_TABLE_SHARED
         sljp2_on = (EM === :none || (EM === :scalar && eng.sljp2_scalar_ok)) &&
-                   same_rc && eng.coulomb && (_lj_switch_mode(eng.ljsw) != 2)
+                   same_rc && (_lj_switch_mode(eng.ljsw) != 2)
         if sljp2_on
             # SLJP2 reads `ljp2` directly via `LDG.64` from L1/RO cache (zero `sljp4` SMEM)
             cap = 256
@@ -291,54 +275,53 @@ function _launch_f32shift_pairs!(eng::ClusterPairEngine{Float32}, lst, rp2::Floa
     end
 
     # Ultra-lean dedicated production force path (`EM === :none`, `trace=false`, `same_rc`,
-    # `SWM=0` or `:force_switch` `SWM=1` without lattice dispersion):
-    # Tile-split clean fast kernel (`NWARP=2, maxregs=64`, `0 B` spill) + flat 1-warp/tile slow kernel
-    # when running on the live working list (`m8w === L.m8w`); falls back to unified `f32shift_fast!`
-    # for scratch working lists (`SWM=0`) or `v3!` (`SWM=1`).
+    # `SWM ∈ {0,1,2}` without dispersion or `SWM == 0` with lattice dispersion, charged or uncharged):
+    # Tile-split clean fast kernel (`NWARP=2, 0 B` spill) + flat 1-warp/tile slow kernel
+    # when running on the live working list (`m8w === L.m8w`).
     swm = _lj_switch_mode(eng.ljsw)
-    if EM === :none && !trace && same_rc && eng.coulomb &&
-       (swm == 0 || (swm == 1 && !eng.dispersion)) &&
+    if EM === :none && !trace && same_rc &&
+       (swm == 0 || ((swm == 1 || swm == 2) && !eng.dispersion)) &&
        (ljk_use == LJ_UNIFORM || ljk_use == LJ_TABLE_SHARED)
         sciw, cjw, m8w, xidw = lst
-        if m8w === L.m8w && L.slow_cap > 0 && !(eng.dispersion && ljk_use == LJ_TABLE_SHARED)
+        if m8w === L.m8w && L.slow_cap > 0
             _launch_f32shift_split!(eng, rp2, mr, ljk_use, n_arg)
             return nothing
         end
-        if swm == 0
+        if swm == 0 && eng.coulomb
             fc = _slot_forces(eng)
-            c_fast = _fast_coul_arg(eng.coul)
-            d_fast = eng.dispersion ? _fast_disp_arg(eng.disp) : eng.disp
+            c_fast = _select_f32_coul(eng.coul, eng.coul_tab, eng.dispersion, true)
+            d_fast = eng.dispersion ? _select_f32_disp(eng.disp, eng.disp_tab, true) : eng.disp
             if ljk_use == LJ_UNIFORM
                 mr_fast = mr > 0 ? min(64, mr) : 0
                 ks_fast = Int(_split_factor_64(L.NSmax, mr_fast))
                 _launch_f32shift_fast_disp!(fc, L.posq, L.ts, L.s6, sciw, cjw, m8w, xidw, L.masks, L.counts, L.geom,
                                             eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, c_fast, d_fast,
                                             Int32(0), rp2, L.NSmax, ks_fast, mr_fast, false,
-                                            Val(LJ_UNIFORM), eng.lj_excluded, eng.dispersion, Val(256))
+                                            Val(LJ_UNIFORM), eng.lj_excluded, eng.dispersion, Val(256), eng.has_dc6)
             else
                 ks_fast = Int(_split_factor_128_interleaved(L.NSmax, mr))
                 _launch_f32shift_fast_disp!(fc, L.posq, L.ts, L.s6, sciw, cjw, m8w, xidw, L.masks, L.counts, L.geom,
                                             eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, c_fast, d_fast,
                                             Int32(0), rp2, L.NSmax, ks_fast, mr, false,
-                                            Val(LJ_TABLE_SHARED), eng.lj_excluded, eng.dispersion, Val(256))
+                                            Val(LJ_TABLE_SHARED), eng.lj_excluded, eng.dispersion, Val(256), eng.has_dc6)
             end
             return nothing
         end
     end
 
-    if EM === :none && !trace && !same_rc && eng.coulomb && _lj_switch_mode(eng.ljsw) == 0 &&
+    if EM === :none && !trace && !same_rc && eng.coulomb && swm == 0 &&
        (ljk_use == LJ_UNIFORM || ljk_use == LJ_TABLE_SHARED)
         _launch_f32shift_dualrc_disp!(eng, lst, rp2, mr, ljk_use, n_arg) && return nothing
     end
 
-    if EM === :scalar && !trace && same_rc && eng.coulomb && _lj_switch_mode(eng.ljsw) == 0 &&
+    if EM === :scalar && !trace && same_rc && swm == 0 &&
        (ljk_use == LJ_UNIFORM || (ljk_use == LJ_TABLE_SHARED && sljp2_on))
         _launch_f32shift_fast_scalar!(eng, lst, rp2, mr, ljk_use, n_arg)
         return nothing
     end
 
-    c_v3 = (EM === :none && eng.coulomb) ? _fast_coul_arg(eng.coul) : eng.coul
-    d_v3 = (EM === :none && eng.dispersion) ? _fast_disp_arg(eng.disp) : eng.disp
+    c_v3 = eng.coulomb ? _select_f32_coul(eng.coul, eng.coul_tab, eng.dispersion, EM === :none) : eng.coul
+    d_v3 = eng.dispersion ? _select_f32_disp(eng.disp, eng.disp_tab, EM === :none) : eng.disp
     em_v3 = (EM === :scalar && ljk_use == LJ_TABLE_SHARED && sljp2_on) ? Val(:scalar_sljp2) : Val(EM)
     f32_args = (_slot_forces(eng), eng.E_scalar, L.posq, L.ts, L.s6, L.s12, lst..., L.masks, L.counts,
                 L.geom, ljp_arg, eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, eng.lrc2u, eng.irc6,

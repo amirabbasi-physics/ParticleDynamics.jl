@@ -128,7 +128,7 @@ _bond_kernel(fene::Bool,::Val{3},energy::Bool,virial::Bool)=fene ?
     (energy ? (virial ? BondedForces._harmonic3_EV! : BondedForces._harmonic3_E!) : BondedForces._harmonic3_noE!)
 _bond_kernel(fene::Bool,vd::Val,energy::Bool)=_bond_kernel(fene,vd,energy,energy)
 
-function after_force!(run,f::BondFeature;energy::Bool,virial::Bool=energy,launch::Bool=true)
+function after_force!(run,f::BondFeature;energy::Bool,virial::Bool=energy,vtrace=nothing,launch::Bool=true)
     N=length(run.r[1]); D=length(run.r); geom=run.neighbors.geom
     b=f.bonds; threads=BondedForces._bond_threads(N)
     do_v=energy && virial
@@ -191,13 +191,14 @@ feature_signature(::Type{BondedTermsFeature},st,spec)=st.bonded===nothing ? noth
     (objectid(st.bonded),_map_signature(st))
 device_part(f::BondedTermsFeature)=f.zero_virial ? (vbond=f.virial,) : nothing   # else BondFeature exposes the rows
 
-function _families_direct_launch!(run,f,terms,ev::Val{EV};launch::Bool) where {EV}
+function _families_direct_launch!(run,f,terms,ev::Val{EV};launch::Bool,vtrace=nothing) where {EV}
     D=length(run.r)
     rz=D==3 ? run.r[3] : run.r[1]; fz=D==3 ? run.f[3] : run.f[1]
     do_e=BondedForces._bonded_do_e(ev)
     do_v=BondedForces._bonded_do_v(ev)
+    do_vtr=BondedForces._bonded_do_vtr(ev)
     E_arg=do_e ? run.energy : nothing
-    V_arg=do_v ? f.virial : nothing
+    V_arg=do_vtr ? vtrace : (do_v ? f.virial : nothing)
     geom=run.neighbors.geom
     state=run.neighbors.state
     err_idx=Int(NL.DN_ERROR); err_code=Int64(NL.DN_FEATURE_ERROR)
@@ -213,19 +214,21 @@ function _families_direct_launch!(run,f,terms,ev::Val{EV};launch::Bool) where {E
             kind,coeffs,atoms,ptype,lE,fam_idx=payload
             args=(kind,coeffs,atoms,ptype,lE,run.r[1],run.r[2],rz,geom,run.f[1],run.f[2],fz,E_arg,V_arg,
                   terms.status,state,err_idx,err_code,fam_idx,f.slot_of,Val(D),ev)
-            _feature_launch!(run,BondedForces._bonded_direct_kernel!,args,n;launch,threads)
+            n_launch=do_vtr ? cld(n,threads)*threads : n
+            _feature_launch!(run,BondedForces._bonded_direct_kernel!,args,n_launch;launch,threads)
         end
     end
     return nothing
 end
 
-function after_force!(run,f::BondedTermsFeature;energy::Bool,virial::Bool=energy,launch::Bool=true)
-    do_v=energy && virial
+function after_force!(run,f::BondedTermsFeature;energy::Bool,virial::Bool=energy,vtrace=nothing,launch::Bool=true)
+    use_vtr=vtrace!==nothing && !energy
+    do_v=energy && virial && !use_vtr
     do_v && f.zero_virial && _feature_launch!(run,_fill_kernel!,(f.virial,zero(eltype(f.virial))),length(f.virial);launch)
     terms=f.terms
     isempty(terms) && return nothing
-    ev=do_v ? Val(true) : (energy ? Val(:energy) : Val(false))
-    return _families_direct_launch!(run,f,terms,ev;launch)
+    ev=use_vtr ? Val(:vtrace) : (do_v ? Val(true) : (energy ? Val(:energy) : Val(false)))
+    return _families_direct_launch!(run,f,terms,ev;launch,vtrace)
 end
 
 at_boundary!(f::BondedTermsFeature)=isempty(f.terms) ? nothing : BondedForces.check_bonded_status(f.terms)

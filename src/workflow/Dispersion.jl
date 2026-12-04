@@ -85,13 +85,12 @@ function dispersion_spec(f::DispersionESP, ::Type{T}=Float64) where {T<:Abstract
     if f.kernel === :b2
         P = f.order === nothing ? c2_dispersion_order_for_tolerance(eps) : Int(f.order)
         c = f.split_shape === nothing ? Electrostatics.fewest_pswf_c2_dispersion_shape(eps) : Float64(f.split_shape)
-        eps_eff = eps === nothing ? nothing : clamp(eps / 8.0, 1e-10, 0.5)
+        eps_mesh = eps === nothing ? nothing : clamp(eps / 8.0, 1e-10, 0.5)
         if 4 <= P <= 10
             win = f.window_shape === nothing ?
-                  Electrostatics.b2_window_for_precision(P, eps_eff, T) :
+                  Electrostatics.b2_window_for_precision(P, eps_mesh, T) :
                   Electrostatics.b2_window_for_precision(P, Float64(f.window_shape), T)
-            s_star = eps_eff === nothing ? win.s_star : Electrostatics._si_s_star(P, eps_eff)
-            spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? pi * rc / (c * s_star) : f.mesh_spacing
+            spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? pi * rc / (c * win.s_star) : f.mesh_spacing
         else
             c1 = f.window_shape === nothing ? _slepian_c2_window_shape(eps, P, T) : Float64(f.window_shape)
             win = Electrostatics.C2ProlateWindow(P, c1)
@@ -211,13 +210,13 @@ function tune_dispersion(st::SimulationState{T}, force::DispersionESP; target::R
     end
     try
         fref = DispersionESP(real_cutoff=rc, tolerance=Float64(reference_tolerance),
-                             lb_switch_fraction=force.lb_switch_fraction)
+                             kernel=force.kernel, lb_switch_fraction=force.lb_switch_fraction)
         Fref, _ = eval_forces(fref)
         # Try candidate tolerances from loose to tight and pick the coarsest meeting `target`.
         cands = Float64[1e-2, 3e-3, 1e-3, 3e-4, 1e-4, 3e-5, 1e-5, 3e-6, 1e-6]
         best = nothing
         for tol in cands
-            f = DispersionESP(real_cutoff=rc, tolerance=tol, influence=force.influence,
+            f = DispersionESP(real_cutoff=rc, tolerance=tol, kernel=force.kernel, influence=force.influence,
                               alias_order=force.alias_order, lb_switch_fraction=force.lb_switch_fraction)
             try
                 F, mesh = eval_forces(f)

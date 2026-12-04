@@ -214,7 +214,7 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
                         pm |= ifelse(keep, UInt32(1) << (c - 1), UInt32(0))
                     end
                     if keep
-                        rinv = r2 > zero(T) ? (T === Float32 ? _rsqrt_ftz(r2) : CUDA.rsqrt(r2)) : zero(T)
+                        rinv = ((COUL || SWM != 0 || DISP) && r2 > zero(T)) ? (T === Float32 ? _rsqrt_ftz(r2) : CUDA.rsqrt(r2)) : zero(T)
                         c6, c12, lrc2, esh, c6m = _lookup_lj_general(ii, tyj, lj_u, lrc2u, irc6,
                                                                      hsj, e4j, a6j, a12j, mix4e, mixf2, mixsh,
                                                                      stb, sljp, ljp, sli, sab,

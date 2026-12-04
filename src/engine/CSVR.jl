@@ -27,6 +27,7 @@ struct CSVRData{T,V<:CuArray{T,1}}
     tau::V
     kinetic::V                     # spec workspace: K after the thermostat (observables)
     exchange::V                    # spec workspace: cumulative K_old − K_new
+    exchange_f64::CuArray{Float64,1} # spec workspace: exact Float64 cumulative K_old − K_new
     scale::V                       # spec workspace: last velocity scale
     dof::V                         # spec workspace: D·count per bath
     Ekin::V
@@ -112,10 +113,11 @@ function _csvr_half_kernel!(v::NTuple{D,<:CuDeviceVector{T}},bath_id,kacc,nacc,m
     lane=(t-1)&31
     for bb in 1:B
         x=ifelse(b==bb,ek,0.0); c=ifelse(b==bb,n,Int32(0))
-        for off in (16,8,4,2,1)
-            x+=CUDA.shfl_down_sync(0xffffffff,x,off)
-            c+=CUDA.shfl_down_sync(0xffffffff,c,off)
-        end
+        x+=CUDA.shfl_down_sync(0xffffffff,x,UInt32(16)); c+=CUDA.shfl_down_sync(0xffffffff,c,UInt32(16))
+        x+=CUDA.shfl_down_sync(0xffffffff,x,UInt32(8));  c+=CUDA.shfl_down_sync(0xffffffff,c,UInt32(8))
+        x+=CUDA.shfl_down_sync(0xffffffff,x,UInt32(4));  c+=CUDA.shfl_down_sync(0xffffffff,c,UInt32(4))
+        x+=CUDA.shfl_down_sync(0xffffffff,x,UInt32(2));  c+=CUDA.shfl_down_sync(0xffffffff,c,UInt32(2))
+        x+=CUDA.shfl_down_sync(0xffffffff,x,UInt32(1));  c+=CUDA.shfl_down_sync(0xffffffff,c,UInt32(1))
         if lane==0 && (x!=0.0 || c!=Int32(0))
             Definitions.@red ks[bb]+=x
             Definitions.@red ns[bb]+=c
@@ -172,10 +174,11 @@ function _csvr_kick_measure_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D
     lane=(t-1)&31
     for bb in 1:B
         x=ifelse(b==bb,ek,0.0); cnt=ifelse(b==bb,n,Int32(0))
-        for off in (16,8,4,2,1)
-            x+=CUDA.shfl_down_sync(0xffffffff,x,off)
-            cnt+=CUDA.shfl_down_sync(0xffffffff,cnt,off)
-        end
+        x+=CUDA.shfl_down_sync(0xffffffff,x,UInt32(16)); cnt+=CUDA.shfl_down_sync(0xffffffff,cnt,UInt32(16))
+        x+=CUDA.shfl_down_sync(0xffffffff,x,UInt32(8));  cnt+=CUDA.shfl_down_sync(0xffffffff,cnt,UInt32(8))
+        x+=CUDA.shfl_down_sync(0xffffffff,x,UInt32(4));  cnt+=CUDA.shfl_down_sync(0xffffffff,cnt,UInt32(4))
+        x+=CUDA.shfl_down_sync(0xffffffff,x,UInt32(2));  cnt+=CUDA.shfl_down_sync(0xffffffff,cnt,UInt32(2))
+        x+=CUDA.shfl_down_sync(0xffffffff,x,UInt32(1));  cnt+=CUDA.shfl_down_sync(0xffffffff,cnt,UInt32(1))
         if lane==0 && (x!=0.0 || cnt!=Int32(0))
             Definitions.@red ks[bb]+=x
             Definitions.@red ns[bb]+=cnt
@@ -234,11 +237,11 @@ end
     end
 end
 
-function _csvr_bath_kernel!(kacc,nacc,target,tau,kinetic,exchange,scale,dof,state,seed::UInt64,dt::Float64,dims::Float64,cdof,
+function _csvr_bath_kernel!(kacc,nacc,target,tau,kinetic,exchange,exchange_f64,scale,dof,state,seed::UInt64,dt::Float64,dims::Float64,cdof,
                             interval::Int32)
     b=threadIdx().x
     b>length(target) && return nothing
-    _csvr_bath_update!(b,kacc,nacc,target,tau,kinetic,exchange,scale,dof,state,seed,dt,dims,cdof,nothing,interval)
+    _csvr_bath_update!(b,kacc,nacc,target,tau,kinetic,exchange,exchange_f64,scale,dof,state,seed,dt,dims,cdof,nothing,interval)
     return nothing
 end
 
@@ -251,7 +254,7 @@ end
     return r1,r2
 end
 
-@inline function _csvr_bath_update!(b,kacc,nacc,target,tau,kinetic,exchange,scale,dof,state,seed::UInt64,
+@inline function _csvr_bath_update!(b,kacc,nacc,target,tau,kinetic,exchange,exchange_f64,scale,dof,state,seed::UInt64,
                                     dt::Float64,dims::Float64,cdof,draws,interval::Int32)
     @inbounds begin
         step=UInt64(state[NL.DN_STEP])
@@ -276,7 +279,8 @@ end
             s2=max(c1+c2*(r1*r1+r2)+2r1*sqrt(max(c1*c2,0.0)),0.0)
             s=sqrt(s2); Knew=Kold*s2
         end
-        kinetic[b]=Knew; exchange[b]+=Kold-Knew; scale[b]=s
+        ex=exchange_f64[b]+(Kold-Knew)
+        kinetic[b]=Knew; exchange_f64[b]=ex; exchange[b]=eltype(exchange)(ex); scale[b]=s
     end
     return nothing
 end
@@ -284,30 +288,9 @@ end
 # Precomputed-draws Bussi update for the N-particle fused prefix kernel: uses `(r1, r2)`
 # produced by `_csvr_draws_kernel!` when `(step, ndof)` match, and falls back inline to
 # generating fresh Philox draws if the precomputed buffer is stale (e.g. after DeviceCRescale).
-@inline function _csvr_bath_update_precomputed!(b,kacc,nacc,target,tau,kinetic,exchange,scale,dof,state,seed::UInt64,
+@inline function _csvr_bath_update_precomputed!(b,kacc,nacc,target,tau,kinetic,exchange,exchange_f64,scale,dof,state,seed::UInt64,
                                                 dt::Float64,dims::Float64,cdof,draws,interval::Int32)
-    @inbounds begin
-        step=UInt64(state[NL.DN_STEP])
-        coupled=interval==Int32(1) || step%UInt64(interval)==UInt64(0)
-        if !coupled
-            kacc[b]=0.0; nacc[b]=Int32(0); scale[b]=1.0
-            return nothing
-        end
-        Kold=kacc[b]; d=dims*Float64(nacc[b])-cdof[b]; dof[b]=d
-        kacc[b]=0.0; nacc[b]=Int32(0)
-        s=1.0; Knew=Kold
-        Tt=Float64(target[b]); τ=Float64(tau[b])
-        if d>0.0 && Kold>0.0 && Tt>0.0 && τ>0.0
-            ndof=max(1,floor(Int,d+0.5))
-            Kbar=0.5*d*Tt; c1=exp(-(dt*Float64(interval))/τ); c2=(1.0-c1)*(Kbar/Kold)/Float64(ndof)
-            r1,r2=(draws!==nothing && draws[3]==Float64(step) && draws[4]==Float64(ndof)) ? (draws[1],draws[2]) :
-                _csvr_draws(seed,step,b,ndof)
-            s2=max(c1+c2*(r1*r1+r2)+2r1*sqrt(max(c1*c2,0.0)),0.0)
-            s=sqrt(s2); Knew=Kold*s2
-        end
-        kinetic[b]=Knew; exchange[b]+=Kold-Knew; scale[b]=s
-    end
-    return nothing
+    return _csvr_bath_update!(b,kacc,nacc,target,tau,kinetic,exchange,exchange_f64,scale,dof,state,seed,dt,dims,cdof,draws,interval)
 end
 
 # Velocity and Ekin scaling per bath (NHC's chain scaling).
@@ -330,7 +313,7 @@ position constraints (`enqueue_drift!`); the scale enters the next kick."""
 function enqueue_csvr_half!(run,c::CSVRData;launch::Bool=true)
     ws=run.neighbors; N=length(run.r[1]); D=length(run.r); B=nbaths(c)
     a1=(run.v,c.bath_id,c.kacc,c.nacc,run.mass,Val(B),run.fx,ws.state,c.interval)
-    a2=(c.kacc,c.nacc,c.target,c.tau,c.kinetic,c.exchange,c.scale,c.dof,ws.state,c.seed,Float64(run.dt),Float64(D),c.cdof,c.interval)
+    a2=(c.kacc,c.nacc,c.target,c.tau,c.kinetic,c.exchange,c.exchange_f64,c.scale,c.dof,ws.state,c.seed,Float64(run.dt),Float64(D),c.cdof,c.interval)
     k1=@cuda launch=false NL._device_if_valid!(ws.state,_csvr_half_kernel!,a1...)
     k2=@cuda launch=false NL._device_if_valid!(ws.state,_csvr_bath_kernel!,a2...)
     if launch
@@ -375,15 +358,16 @@ function _csvr_kick!(run,c::CSVRData;launch::Bool=true,advance::Bool=false,repor
         return advance
     end
     a0=(run.v,run.f,c.bath_id,c.scale,coef,run.mass,run.fx)
-    a1=(run.v,run.f,c.Ekin,c.bath_id,c.scale,c.kfull,c.nfull,coef,run.mass,Val(B),run.fx,Val(false),Val(true))
+    a1=(run.v,run.f,c.Ekin,c.bath_id,c.scale,c.kfull,c.nfull,coef,run.mass,Val(B),run.fx,Val(false),Val(report))
+    wk=report ? NL._device_if_valid! : w
     k0=@cuda launch=false NL._device_if_valid!(ws.state,_csvr_scaled_kick_kernel!,a0...)
-    k1=@cuda launch=false NL._device_if_valid!(ws.state,_csvr_kick_measure_kernel!,a1...)
+    k1=@cuda launch=false wk(ws.state,_csvr_kick_measure_kernel!,a1...)
     foreach(f->constrain_velocities!(run,f;launch=false),run.features)
     if launch
         k0(ws.state,_csvr_scaled_kick_kernel!,a0...;threads=256,blocks=cld(N,256))
         foreach(f->constrain_velocities!(run,f;launch=true),run.features)
         k1(ws.state,_csvr_kick_measure_kernel!,a1...;threads=256,blocks=cld(N,256))
-        k2(ws.state,_csvr_report_kernel!,a2...;threads=32,blocks=1)
+        report && k2(ws.state,_csvr_report_kernel!,a2...;threads=32,blocks=1)
     end
     return advance
 end

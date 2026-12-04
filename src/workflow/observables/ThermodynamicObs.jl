@@ -93,13 +93,14 @@ function _thermodynamic_data(sim, obs::ThermodynamicObservable,
     temperature = 0.0
     if need_temp
         nfrozen = _frozen_hold_count(st, filter)
+        com_dof = (n == length(st.rx) && SimulationCore._com_removal_active(st)) ? dim : 0
         if st.rigid_water !== nothing || st.constraint_clusters !== nothing
             n == length(st.rx) || throw(ArgumentError("Constrained temperature requires a whole-system group"))
             nc = (st.rigid_water === nothing ? 0 : 3 * length(st.rigid_water.workspace.atoms)) +
                  (st.constraint_clusters === nothing ? 0 : st.constraint_clusters.workspace.n_constraints)
-            dof = max(0, dim * (n - nfrozen) - nc)
+            dof = max(0, dim * (n - nfrozen) - nc - com_dof)
         else
-            dof = max(0, dim * (n - nfrozen))
+            dof = max(0, dim * (n - nfrozen) - com_dof)
         end
         temperature = dof == 0 ? 0.0 : (2.0 * kinetic / dof)
     end

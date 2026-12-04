@@ -10,9 +10,10 @@
 # smoothness across every grid plane.
 #
 # Device evaluation uses `ProlatePiecewiseStencil{P,T,M}`: an L1/constant-cached
-# uniform sub-interval quintic C²-Hermite table on the positive half-support [0, P/2]
-# (`M = 32` in Float32 -> 1.5–2.5 KiB, 5 FMAs/weight, matching exact φ*_P to 4 sig figs;
-#  `M = 128` in Float64 -> ~18 KiB, matching to ~1e-13).
+# uniform sub-interval Hermite table on the positive half-support [0, P/2]:
+#   - `Float32`: `M = 64` cubic Hermite `NTuple{4,Float32}` (16 B aligned -> single LDG.128,
+#     3 FMAs/weight, 5 FMAs/weight+deriv, 2.0–3.5 KiB L1 footprint, w_err ~ 3e-8)
+#   - `Float64`: `M = 128` quintic C²-Hermite `NTuple{6,Float64}` (~18 KiB, ~1e-13).
 
 const _SIAdapt = isdefined(CUDA, :Adapt) ? CUDA.Adapt : CUDA.CUDACore.Adapt
 
@@ -160,17 +161,18 @@ function window_alias_table(w::B2ProlateWindow, K::Integer, nmax::Integer)
 end
 
 # ------------------------------------------------------------------------------
-# Device Stencil: Half-Kernel Uniform Sub-Interval Quintic C²-Hermite Table
+# Device Stencil: Half-Kernel Uniform Sub-Interval Hermite Table
 # ------------------------------------------------------------------------------
 
 """
     ProlatePiecewiseStencil{P,T,M,A}
 
 GPU stencil evaluating an even `C²(ℝ)` window on `[0, P/2]` partitioned into
-`NB = M * P ÷ 2` uniform sub-intervals (`M = 32` in Float32, `M = 128` in Float64),
-each storing a local degree-5 `C²`-Hermite monomial `(c₀,…,c₅)` in `u ∈ [0, 1]`.
-Reads hit L1/constant cache (`CUDA.Const`), requiring 5 FMAs per weight with zero
-shared-memory footprint and zero extra `.local` spills.
+`NB = M * P ÷ 2` uniform sub-intervals:
+- `Float32`: `M = 64` cubic Hermite `NTuple{4,Float32}` loaded via one 16-byte aligned
+  `LDG.128` (`!invariant.load`), 3 FMAs/weight (5 FMAs with derivative), 2.0–3.5 KiB L1.
+- `Float64`: `M = 128` quintic `C²`-Hermite `NTuple{6,Float64}` (`CUDA.Const`), 5 FMAs/weight.
+Zero shared-memory footprint and zero `.local` spills.
 """
 struct ProlatePiecewiseStencil{P,T,M,A}
     tab::A
@@ -182,6 +184,31 @@ _SIAdapt.adapt_structure(to, s::ProlatePiecewiseStencil{P,T,M}) where {P,T,M} =
 
 Base.:(==)(a::ProlatePiecewiseStencil{P1,T1,M1}, b::ProlatePiecewiseStencil{P2,T2,M2}) where {P1,T1,M1,P2,T2,M2} =
     (P1 == P2) && (T1 === T2) && (M1 == M2) && (a.kernel_id == b.kernel_id)
+
+function _build_cubic_half_table(w::B2ProlateWindow, ::Type{T}, M::Int) where {T<:AbstractFloat}
+    iseven(M) && M >= 2 || throw(ArgumentError("Sub-interval count M must be an even integer >= 2."))
+    nbins = (M * w.order) ÷ 2
+    h = 1.0 / M
+    f = Vector{Float64}(undef, nbins + 1)
+    df = Vector{Float64}(undef, nbins + 1)
+    @inbounds for k in 0:nbins
+        tk = k * h
+        f[k + 1] = b2_window_eval(w, tk; deriv=0)
+        df[k + 1] = b2_window_eval(w, tk; deriv=1)
+    end
+    tab = Vector{NTuple{4,T}}(undef, nbins)
+    @inbounds for k in 1:nbins
+        f0 = f[k]; f1 = f[k + 1]
+        d0 = h * df[k]; d1 = h * df[k + 1]
+        dfv = f1 - f0
+        c0 = f0
+        c1 = d0
+        c2 = 3.0 * dfv - 2.0 * d0 - d1
+        c3 = -2.0 * dfv + d0 + d1
+        tab[k] = (T(c0), T(c1), T(c2), T(c3))
+    end
+    return tab
+end
 
 function _build_quintic_half_table(w::B2ProlateWindow, ::Type{T}, M::Int) where {T<:AbstractFloat}
     iseven(M) && M >= 2 || throw(ArgumentError("Sub-interval count M must be an even integer >= 2."))
@@ -213,29 +240,65 @@ function _build_quintic_half_table(w::B2ProlateWindow, ::Type{T}, M::Int) where 
     return tab
 end
 
-function device_stencil(w::B2ProlateWindow, ::Type{T}; subintervals::Int=(T === Float32 ? 32 : 128)) where {T<:AbstractFloat}
-    htab = _build_quintic_half_table(w, T, subintervals)
+function device_stencil(w::B2ProlateWindow, ::Type{T}; subintervals::Int=(T === Float32 ? 64 : 128)) where {T<:AbstractFloat}
+    htab = T === Float32 ? _build_cubic_half_table(w, T, subintervals) : _build_quintic_half_table(w, T, subintervals)
     dtab = CuArray(htab)
     return ProlatePiecewiseStencil{w.order,T,subintervals,typeof(dtab)}(dtab, Int32(w.kernel_id))
 end
 
 # Host-side / CPU-fallback stencil constructor (for CPU unit tests without CUDA).
-function host_piecewise_stencil(w::B2ProlateWindow, ::Type{T}; subintervals::Int=(T === Float32 ? 32 : 128)) where {T<:AbstractFloat}
-    htab = _build_quintic_half_table(w, T, subintervals)
+function host_piecewise_stencil(w::B2ProlateWindow, ::Type{T}; subintervals::Int=(T === Float32 ? 64 : 128)) where {T<:AbstractFloat}
+    htab = T === Float32 ? _build_cubic_half_table(w, T, subintervals) : _build_quintic_half_table(w, T, subintervals)
     return ProlatePiecewiseStencil{w.order,T,subintervals,typeof(htab)}(htab, Int32(w.kernel_id))
 end
+
+@inline function _pw_load_bin(tab::CuDeviceVector{NTuple{4,Float32}}, k::Int32)
+    p = pointer(tab, k)
+    return Base.llvmcall(("""
+    define [4 x float] @entry(ptr addrspace(1) %p) #0 {
+        %v = load <4 x float>, ptr addrspace(1) %p, align 16, !invariant.load !0
+        %x = extractelement <4 x float> %v, i32 0
+        %y = extractelement <4 x float> %v, i32 1
+        %z = extractelement <4 x float> %v, i32 2
+        %w = extractelement <4 x float> %v, i32 3
+        %r0 = insertvalue [4 x float] undef, float %x, 0
+        %r1 = insertvalue [4 x float] %r0, float %y, 1
+        %r2 = insertvalue [4 x float] %r1, float %z, 2
+        %r3 = insertvalue [4 x float] %r2, float %w, 3
+        ret [4 x float] %r3
+    }
+    attributes #0 = { alwaysinline nounwind readonly }
+    !0 = !{}
+    """, "entry"), NTuple{4,Float32}, Tuple{Core.LLVMPtr{NTuple{4,Float32},1}}, p)
+end
+@inline _pw_load_bin(tab::AbstractVector{NTuple{4,T}}, k::Int32) where {T} = @inbounds tab[k]
 
 @inline function _pw_load_bin(tab::CuDeviceVector{NTuple{6,T}}, k::Int32) where {T}
     return @inbounds CUDA.Const(tab)[k]
 end
 @inline _pw_load_bin(tab::AbstractVector{NTuple{6,T}}, k::Int32) where {T} = @inbounds tab[k]
 
-@inline function _pw_eval_val(tab, k::Int32, v::T) where {T}
+@inline function _pw_eval_val(tab::AbstractVector{NTuple{4,T}}, k::Int32, v::T) where {T}
+    c = _pw_load_bin(tab, k)
+    return muladd(muladd(muladd(c[4], v, c[3]), v, c[2]), v, c[1])
+end
+
+@inline function _pw_eval_both(tab::AbstractVector{NTuple{4,T}}, k::Int32, v::T, ::Val{M}) where {T,M}
+    c = _pw_load_bin(tab, k)
+    p = c[4]
+    dp = p
+    p = muladd(p, v, c[3]); dp = muladd(dp, v, p)
+    p = muladd(p, v, c[2]); dp = muladd(dp, v, p)
+    p = muladd(p, v, c[1])
+    return p, dp * T(M)
+end
+
+@inline function _pw_eval_val(tab::AbstractVector{NTuple{6,T}}, k::Int32, v::T) where {T}
     c = _pw_load_bin(tab, k)
     return muladd(muladd(muladd(muladd(muladd(c[6], v, c[5]), v, c[4]), v, c[3]), v, c[2]), v, c[1])
 end
 
-@inline function _pw_eval_both(tab, k::Int32, v::T, ::Val{M}) where {T,M}
+@inline function _pw_eval_both(tab::AbstractVector{NTuple{6,T}}, k::Int32, v::T, ::Val{M}) where {T,M}
     c = _pw_load_bin(tab, k)
     p = c[6]
     dp = p

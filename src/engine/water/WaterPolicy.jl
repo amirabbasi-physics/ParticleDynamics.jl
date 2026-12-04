@@ -2,9 +2,9 @@
 # `StepCaptureOpts`, eligibility predicates, occupancy-aware warp launch sizing,
 # and immutable per-step BAOAB Float32 constants (`WaterBaoabDF64`).
 
-const RW_FAST_FEATURES=(UnwrapFeature,MassFeature,BondFeature,BondedTermsFeature,RigidWaterFeature,ConstraintClustersFeature)
+const RW_FAST_FEATURES=(UnwrapFeature,MassFeature,BondFeature,BondedTermsFeature,RigidWaterFeature,ConstraintClustersFeature,COMRemoverFeature)
 """Compile-time register cap constant for 3-lane warp-cooperative `:df64` rigid-water kernels."""
-const RW_DF64_MAXREGS=80
+const RW_DF64_MAXREGS=96
 
 """Explicit capture-time control options for step graph construction (immutable, reentrant).
 - `write_ekin`: plain BAOAB steps skip per-atom `Ekin` stores (refreshed at boundaries).
@@ -34,20 +34,42 @@ end
     return (isdefined(CC,:use_constraint_f64) && applicable(CC.use_constraint_f64,ws)) ?
         CC.use_constraint_f64(ws) : CC.CONSTRAINT_F64[]
 end
+@inline function _cc_mode(::Type{T},ws) where {T}
+    T===Float64 && return :f64
+    return (isdefined(CC,:effective_constraint_mode) && applicable(CC.effective_constraint_mode,ws)) ?
+        CC.effective_constraint_mode(ws) : (_cc_use_f64(T,ws) ? :f64 : :f32)
+end
 
 _cc_feature(run)=(i=findfirst(f->f isa ConstraintClustersFeature,run.features); i===nothing ? nothing : run.features[i])
 _rw_feature_or_nothing(run)=(i=findfirst(f->f isa RigidWaterFeature,run.features); i===nothing ? nothing : run.features[i])
 
+@inline function _cc_vv_fast_ok(run,cc)
+    cc===nothing && return true
+    T=eltype(run.r[1])
+    T===Float32 || return false
+    cws=cc.ws
+    _,n4=CC.star_range(cws.stars,4)
+    return n4==0 && cws.general.n==0 && _cc_mode(T,cws) in (:df64,:f32)
+end
+
+@inline function _rw_self_pack_ok(run)
+    cc=_cc_feature(run)
+    cc===nothing && return true
+    th=run.thermostat
+    return (th isa LangevinData && th.scheme==LANGEVIN_BAOAB) ||
+           ((th===nothing || th isa CSVRData) && _cc_vv_fast_ok(run,cc))
+end
+
 """Does `run` take the rigid-water fast path (cluster pairs, rigid water + optional solute
-with masses/bonded terms/unwrapping, NVE, single-bath CSVR without constraint clusters,
-or BAOAB with or without constraint clusters)?"""
+with masses/bonded terms/unwrapping, NVE, single-bath CSVR with or without warp-compatible
+star constraint clusters, or BAOAB with or without constraint clusters)?"""
 function rw_fast_path(run)
     run.cluster===nothing && return false
     th=run.thermostat
-    has_cc=_cc_feature(run)!==nothing
+    cc=_cc_feature(run)
     th_ok=(th===nothing) ||
           (th isa LangevinData && th.scheme==LANGEVIN_BAOAB) ||
-          (!has_cc && th isa CSVRData && nbaths(th)==1 && th.all_bath1)
+          (th isa CSVRData && nbaths(th)==1 && th.all_bath1 && _cc_vv_fast_ok(run,cc))
     th_ok || return false
     i=findfirst(f->f isa RigidWaterFeature,run.features)
     i===nothing && return false
@@ -74,6 +96,7 @@ end
 _rw_unwrap(run)=(i=findfirst(f->f isa UnwrapFeature,run.features); i===nothing ? nothing : run.features[i].arrays)
 _rw_uniform(w)=w.maxiter>Int32(0) && w.settle.symmetric_geom && w.settle.uniform_mass
 _rw_use_df64(::Type{T},w) where {T}=(T===Float32) && (_rw_settle_mode(T,w)===:df64) && _rw_uniform(w)
+_rw_use_warp(::Type{T},w) where {T}=(T===Float32) && (_rw_settle_mode(T,w) in (:df64,:f32)) && _rw_uniform(w)
 _rw_df64_blocks(nw::Int,nsol::Int,sol::Bool)=cld(cld(nw,10)+(sol ? cld(nsol,32) : 0),4)
 
 # Dynamic occupancy-aware `(threads, blocks)` for 3-lane warp-cooperative rigid-water kernels
@@ -137,7 +160,7 @@ function _can_fuse_posq(run,b)
     eng=b.eng
     ClusterPairs._use_f32_shift_active(eng) || return false
     if rw_fast_path(run)
-        return _rw_use_df64(eltype(run.r[1]),_rw_feature(run).ws)
+        return _rw_use_warp(eltype(run.r[1]),_rw_feature(run).ws)
     end
     return _dry_cluster_baoab_ok(run) && eltype(run.r[1])===Float32
 end
@@ -156,7 +179,7 @@ function _vv_interstep_fusable(run)
     vv_th=(th===nothing) || (th isa CSVRData && nbaths(th)==1 && th.all_bath1)
     vv_th || return false
     any(needs_neighbors,run.features) && return false
-    return rw_fast_path(run) && _cc_feature(run)===nothing
+    return rw_fast_path(run) && _cc_vv_fast_ok(run,_cc_feature(run))
 end
 
 @inline _rw_init_slot(::NTuple{3,Any})=nothing
@@ -167,7 +190,7 @@ end
     return L.flags,(L.rx0,L.ry0,L.rz0),(L.px0,L.py0,L.pz0),T(eng.skin/2)^2,T(eng.prune_buffer/2)^2,L.nstlist>0
 end
 
-_rw_bath_args(run)=(th=run.thermostat; (th.kacc,th.nacc,th.target,th.tau,th.kinetic,th.exchange,th.scale,th.dof,
+_rw_bath_args(run)=(th=run.thermostat; (th.kacc,th.nacc,th.target,th.tau,th.kinetic,th.exchange,th.exchange_f64,th.scale,th.dof,
     run.neighbors.state,th.seed,Float64(run.dt),3.0,th.cdof,th.interval))
 
 # Compile-time-specialized inline scatter helpers for inter-step fused BAOAB kernels:

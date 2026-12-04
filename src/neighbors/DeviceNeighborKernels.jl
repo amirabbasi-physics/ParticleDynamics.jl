@@ -121,17 +121,17 @@ function _device_scan_tiles_kernel!(values, totals, input)
     wtot = CUDA.CuStaticSharedArray(Int32, 8)
     @inbounds begin
         x = i <= length(input) ? input[i] : Int32(0)
-        for off in (1, 2, 4, 8, 16)
+        for off in (UInt32(1), UInt32(2), UInt32(4), UInt32(8), UInt32(16))
             y = CUDA.shfl_up_sync(0xffffffff, x, off)
-            lane >= Int32(off) && (x += y)
+            lane >= unsafe_trunc(Int32, off) && (x += y)
         end
         lane == Int32(31) && (wtot[wid + Int32(1)] = x)
         sync_threads()
         if wid == Int32(0)
             w = lane < Int32(8) ? wtot[lane + Int32(1)] : Int32(0)
-            for off in (1, 2, 4)
+            for off in (UInt32(1), UInt32(2), UInt32(4))
                 y = CUDA.shfl_up_sync(0xffffffff, w, off)
-                lane >= Int32(off) && (w += y)
+                lane >= unsafe_trunc(Int32, off) && (w += y)
             end
             lane < Int32(8) && (wtot[lane + Int32(1)] = w)
         end

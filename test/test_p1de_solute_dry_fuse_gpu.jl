@@ -30,6 +30,18 @@ function _p1_max_ulp(a::Vector{Float32}, b::Vector{Float32})
     end
     return Int(mx)
 end
+function _p1_max_ulp(a::Vector{Float64}, b::Vector{Float64})
+    mx = UInt64(0)
+    @inbounds for i in eachindex(a, b)
+        ua = reinterpret(UInt64, a[i]); ub = reinterpret(UInt64, b[i])
+        ua == ub && continue
+        ia = (ua & 0x8000000000000000) != 0 ? (0x8000000000000000 - (ua & 0x7fffffffffffffff)) : (ua + 0x8000000000000000)
+        ib = (ub & 0x8000000000000000) != 0 ? (0x8000000000000000 - (ub & 0x7fffffffffffffff)) : (ub + 0x8000000000000000)
+        d = ia >= ib ? (ia - ib) : (ib - ia)
+        d > mx && (mx = d)
+    end
+    return Int(mx)
+end
 
 _p1_max_pbc_diff(a, b, L) = maximum(abs, (d = Float64.(a) .- Float64.(b); d .- Float64(L) .* round.(d ./ Float64(L))))
 
@@ -655,7 +667,7 @@ _p1_want(tags::AbstractString...) = _P1_PART == "all" || (_P1_PART in tags)
         dtg = Float32(rg.dt); dt64 = Float64(dtg); inv_dt64 = inv(dt64)
         @test zero_local(DE._cc_general_kick_save_kernel!,
             g.atoms, CC.gen_refs(g), rg.features[mi_g].im, inv(Float32(rg.mass)),
-            rg.r, rg.v, rg.f, dtg, thg.dU, Val(false), Val(true), Val(false))
+            rg.r, rg.v, rg.f, dtg, Val(false), Val(true), Val(false))
         @test zero_local(DE._cc_general_baoab_drift_kernel!,
             rg.neighbors.state, cws.status, Int32(s.n), Int32(g.n), g.atoms,
             rg.features[mi_g].im, inv(Float32(rg.mass)),

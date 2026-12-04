@@ -236,8 +236,9 @@ function _build_cjf_fast_kernel!(cjf, m8f, cjo, counts, xido, scio, bcx, bcy, bc
             cSx = sbcx_c[S]; cSy = sbcy_c[S]; cSz = sbcz_c[S]
             hSx = sbhx_c[S]; hSy = sbhy_c[S]; hSz = sbhz_c[S]
         end
-        box_ok = (Lx <= T(40) * rlist) & (Ly <= T(40) * rlist) & (Lz <= T(40) * rlist) &
-                 (hSx < T(0.35) * Lx) & (hSy < T(0.35) * Ly) & (hSz < T(0.35) * Lz)
+        box_len_ok = (Lx <= T(40) * rlist) & (Ly <= T(40) * rlist) & (Lz <= T(40) * rlist)
+        box_ok = box_len_ok & (hSx < T(0.35) * Lx) & (hSy < T(0.35) * Ly) & (hSz < T(0.35) * Lz)
+        ci0_S = (S - Int32(1)) * Int32(CLUSTER)
         e = e0 + lane + Int32(1)
         while e <= e1
             ent = cjo[e]
@@ -256,17 +257,58 @@ function _build_cjf_fast_kernel!(cjf, m8f, cjo, counts, xido, scio, bcx, bcy, bc
                 bx = bcx_c[c]; by = bcy_c[c]; bz = bcz_c[c]
                 hcx = bhx_c[c]; hcy = bhy_c[c]; hcz = bhz_c[c]
             end
+            j_ok = (hcx < T(0.35) * Lx) & (hcy < T(0.35) * Ly) & (hcz < T(0.35) * Lz)
             sx = _shift_of(cSx - bx, hx)
             sy = _shift_of(cSy - by, hy)
             sz = _shift_of(cSz - bz, hz)
             dcx = abs((cSx - bx) - T(sx) * Lx)
             dcy = abs((cSy - by) - T(sy) * Ly)
             dcz = abs((cSz - bz) - T(sz) * Lz)
-            safe = box_ok &
-                   (hcx < T(0.35) * Lx) & (hcy < T(0.35) * Ly) & (hcz < T(0.35) * Lz) &
+            safe = box_ok & j_ok &
                    (dcx + hSx + hcx + safe_pad < Lx) &
                    (dcy + hSy + hcy + safe_pad < Ly) &
                    (dcz + hSz + hcz + safe_pad < Lz)
+            # Vapor-gap resilience: if one stray vapor C_8 inflated super-cluster S's AABB,
+            # compute the exact tight union over only the active C_8 bits in `m` (<= 8 reads).
+            if !safe && box_len_ok && j_ok && (m != UInt16(0))
+                lx_m = T(Inf); ux_m = T(-Inf)
+                ly_m = T(Inf); uy_m = T(-Inf)
+                lz_m = T(Inf); uz_m = T(-Inf)
+                mu = UInt32(m)
+                while mu != UInt32(0)
+                    k0 = unsafe_trunc(Int32, trailing_zeros(mu))
+                    mu &= mu - UInt32(1)
+                    ci = ci0_S + k0 + Int32(1)
+                    if PACKED
+                        u1 = _ldg_v4f32(bb_lo, (ci - Int32(1)) * Int32(2) + Int32(1))
+                        u2 = _ldg_v4f32(bb_lo, (ci - Int32(1)) * Int32(2) + Int32(2))
+                        ix = u1[1]; iy = u1[2]; iz = u1[3]; hix = u1[4]; hiy = u2[1]; hiz = u2[2]
+                    else
+                        ix = bcx_c[ci]; iy = bcy_c[ci]; iz = bcz_c[ci]
+                        hix = bhx_c[ci]; hiy = bhy_c[ci]; hiz = bhz_c[ci]
+                    end
+                    if !isnan(ix)
+                        lx_m = min(lx_m, ix - hix); ux_m = max(ux_m, ix + hix)
+                        ly_m = min(ly_m, iy - hiy); uy_m = max(uy_m, iy + hiy)
+                        lz_m = min(lz_m, iz - hiz); uz_m = max(uz_m, iz + hiz)
+                    end
+                end
+                if lx_m <= ux_m
+                    cMx = T(0.5) * (lx_m + ux_m); hMx = T(0.5) * (ux_m - lx_m)
+                    cMy = T(0.5) * (ly_m + uy_m); hMy = T(0.5) * (uy_m - ly_m)
+                    cMz = T(0.5) * (lz_m + uz_m); hMz = T(0.5) * (uz_m - lz_m)
+                    sx = _shift_of(cMx - bx, hx)
+                    sy = _shift_of(cMy - by, hy)
+                    sz = _shift_of(cMz - bz, hz)
+                    dcx = abs((cMx - bx) - T(sx) * Lx)
+                    dcy = abs((cMy - by) - T(sy) * Ly)
+                    dcz = abs((cMz - bz) - T(sz) * Lz)
+                    safe = (hMx < T(0.35) * Lx) & (hMy < T(0.35) * Ly) & (hMz < T(0.35) * Lz) &
+                           (dcx + hMx + hcx + safe_pad < Lx) &
+                           (dcy + hMy + hcy + safe_pad < Ly) &
+                           (dcz + hMz + hcz + safe_pad < Lz)
+                end
+            end
             sh = safe ? UInt32((Int32(1) + sx) + Int32(3) * (Int32(1) + sy) + Int32(9) * (Int32(1) + sz)) : UInt32(27)
             cjf[e] = (cj << Int32(6)) | (sh << Int32(1)) | hasx_bit
             _store_u16_aligned!(m8f, e, m | (m << Int32(8)))

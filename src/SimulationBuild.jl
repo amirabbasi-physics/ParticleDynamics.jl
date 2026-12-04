@@ -243,8 +243,8 @@ function build_simulation(;N::Int,
     vx = Backends.allocate_vector(backend_impl, T, N); vy = Backends.allocate_vector(backend_impl, T, N)
     fx = Backends.allocate_vector(backend_impl, T, N); fy = Backends.allocate_vector(backend_impl, T, N)
     rz = nothing; vz = nothing; fz = nothing
-    rx_unwrap = unwrapped_positions ? Backends.allocate_vector(backend_impl, T, N) : nothing
-    ry_unwrap = unwrapped_positions ? Backends.allocate_vector(backend_impl, T, N) : nothing
+    rx_unwrap = unwrapped_positions ? Backends.allocate_vector(backend_impl, Float64, N) : nothing
+    ry_unwrap = unwrapped_positions ? Backends.allocate_vector(backend_impl, Float64, N) : nothing
     rz_unwrap = nothing
 
     f0x = Backends.allocate_vector(backend_impl, T, N)
@@ -257,15 +257,15 @@ function build_simulation(;N::Int,
         fz  = Backends.allocate_vector(backend_impl, T, N)
         f0z = Backends.allocate_vector(backend_impl, T, N)
         if unwrapped_positions
-            rz_unwrap = Backends.allocate_vector(backend_impl, T, N)
+            rz_unwrap = Backends.allocate_vector(backend_impl, Float64, N)
         end
     end
 
     fill!(rx, zero(T)); fill!(ry, zero(T))
     rz === nothing || fill!(rz, zero(T))
-    rx_unwrap === nothing || fill!(rx_unwrap, zero(T))
-    ry_unwrap === nothing || fill!(ry_unwrap, zero(T))
-    rz_unwrap === nothing || fill!(rz_unwrap, zero(T))
+    rx_unwrap === nothing || fill!(rx_unwrap, 0.0)
+    ry_unwrap === nothing || fill!(ry_unwrap, 0.0)
+    rz_unwrap === nothing || fill!(rz_unwrap, 0.0)
 
     fill!(fx, zero(T)); fill!(fy, zero(T)); fz === nothing || fill!(fz, zero(T))
     fill!(f0x, zero(T)); fill!(f0y, zero(T)); f0z === nothing || fill!(f0z, zero(T))
@@ -329,10 +329,10 @@ function build_simulation(;N::Int,
     virial_nonbonded = Backends.allocate_matrix(backend_impl, T, N, nvirial); fill!(virial_nonbonded, zero(T))
     virial_bonded = Backends.allocate_matrix(backend_impl, T, N, nvirial); fill!(virial_bonded, zero(T))
     virial_tensor = Backends.allocate_matrix(backend_impl, T, N, nvirial); fill!(virial_tensor, zero(T))
-    Epot_accum = Backends.allocate_vector(backend_impl, T, N); fill!(Epot_accum, zero(T))
-    Ekin_accum = Backends.allocate_vector(backend_impl, T, N); fill!(Ekin_accum, zero(T))
-    virial_accum = Backends.allocate_vector(backend_impl, T, N); fill!(virial_accum, zero(T))
-    virial_tensor_accum = Backends.allocate_matrix(backend_impl, T, N, nvirial); fill!(virial_tensor_accum, zero(T))
+    Epot_accum = Backends.allocate_vector(backend_impl, Float64, N); fill!(Epot_accum, 0.0)
+    Ekin_accum = Backends.allocate_vector(backend_impl, Float64, N); fill!(Ekin_accum, 0.0)
+    virial_accum = Backends.allocate_vector(backend_impl, Float64, N); fill!(virial_accum, 0.0)
+    virial_tensor_accum = Backends.allocate_matrix(backend_impl, Float64, N, nvirial); fill!(virial_tensor_accum, 0.0)
 
     local bondlist
     if bonds === nothing
@@ -372,7 +372,7 @@ function build_simulation(;N::Int,
         charge = Backends.from_host(backend_impl, host_q)
     end
     virial_global = Backends.allocate_vector(backend_impl, T, nvirial); fill!(virial_global, zero(T))
-    virial_global_accum = Backends.allocate_vector(backend_impl, T, nvirial); fill!(virial_global_accum, zero(T))
+    virial_global_accum = Backends.allocate_vector(backend_impl, Float64, nvirial); fill!(virial_global_accum, 0.0)
 
     local bond_spec
     if bonding !== nothing
@@ -417,7 +417,7 @@ function build_simulation(;N::Int,
                          :ell, nothing, nothing,
                          nothing, nothing, nothing, :none, nothing, nothing,
                          0.0, nothing, nothing, :float32, Tuple{Int32,Int32,Float64}[], nothing,
-                         pair_potential, nothing)
+                         pair_potential, nothing, 0)
 
     if D == 2
         st.box2 = (T(box[1]), T(box[2]))

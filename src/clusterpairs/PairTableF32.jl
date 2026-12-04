@@ -141,25 +141,32 @@ end
 # ---------- Uniform-r² Piecewise Cubic Force Table (`LDG.128`) ----------
 
 """
-    PiecewiseCubicTableF32{A}
+    PiecewiseCubicTableF32{A,B}
 
-Uniform-`r²` piecewise cubic lookup table storing `nbins ∈ {16, 32, 64}` bins of
+Uniform-`r²` piecewise cubic lookup table storing `nbins ∈ {16, 32, 64, 128}` bins of
 `(c0, c1, c2, c3)::NTuple{4,Float32}` (`16 B/bin`, loaded via `LDG.128`) evaluated in local
-coordinate `u = r² * inv_h - k ∈ [0, 1]` with `k = min(max(trunc(Int32, t), 0), nbins - 1)`.
+coordinate `u = r² * inv_h - k ∈ [0, 1]` with `k = min(trunc(Int32, t), nbins - 1)`.
+`e0` stores the analytically integrated bin-edge potential offsets (`dPe/ds = ±0.5 Pf`)
+so force and energy paths share an exact analytical antiderivative down to Float32 ULP.
 """
-struct PiecewiseCubicTableF32{A<:AbstractVector{NTuple{4,Float32}}}
+struct PiecewiseCubicTableF32{A<:AbstractVector{NTuple{4,Float32}},B<:AbstractVector{Float32}}
     nbins::Int32
     inv_h::Float32
+    half_h::Float32
     tab::A
+    e0::B
 end
 
+PiecewiseCubicTableF32(nbins::Int32, inv_h::Float32, tab::Vector{NTuple{4,Float32}}) =
+    PiecewiseCubicTableF32(nbins, inv_h, 0.0f0, tab, zeros(Float32, Int(nbins)))
+
 _PTAdapt.adapt_structure(to, t::PiecewiseCubicTableF32) =
-    PiecewiseCubicTableF32(t.nbins, t.inv_h, _PTAdapt.adapt(to, t.tab))
+    PiecewiseCubicTableF32(t.nbins, t.inv_h, t.half_h, _PTAdapt.adapt(to, t.tab), _PTAdapt.adapt(to, t.e0))
 
 @inline function _eval_cubic_tab(tab::CuDeviceVector{NTuple{4,Float32}},
                                  nbins::Int32, inv_h::Float32, r2::Float32)
     t = r2 * inv_h
-    k = min(max(unsafe_trunc(Int32, t), Int32(0)), nbins - Int32(1))
+    k = min(unsafe_trunc(Int32, t), nbins - Int32(1))
     u = t - Float32(k)
     c0, c1, c2, c3 = _ldg_v4f32(tab, k + Int32(1))
     return muladd(muladd(muladd(c3, u, c2), u, c1), u, c0)
@@ -168,24 +175,129 @@ end
 @inline function _eval_cubic_tab(tab::AbstractVector{NTuple{4,Float32}},
                                  nbins::Int32, inv_h::Float32, r2::Float32)
     t = r2 * inv_h
-    k = min(max(unsafe_trunc(Int32, t), Int32(0)), nbins - Int32(1))
+    k = min(unsafe_trunc(Int32, t), nbins - Int32(1))
     u = t - Float32(k)
     c0, c1, c2, c3 = @inbounds tab[k + Int32(1)]
     return muladd(muladd(muladd(c3, u, c2), u, c1), u, c0)
 end
 
+@inline function _eval_cubic_tab_fe(tab::CuDeviceVector{NTuple{4,Float32}}, e0::CuDeviceVector{Float32},
+                                    nbins::Int32, inv_h::Float32, half_h::Float32, r2::Float32)
+    t = r2 * inv_h
+    k = min(unsafe_trunc(Int32, t), nbins - Int32(1))
+    u = t - Float32(k)
+    c0, c1, c2, c3 = _ldg_v4f32(tab, k + Int32(1))
+    pf = muladd(muladd(muladd(c3, u, c2), u, c1), u, c0)
+    pe = muladd(half_h * u, muladd(muladd(muladd(0.25f0 * c3, u, 0.33333334f0 * c2), u, 0.5f0 * c1), u, c0),
+                @inbounds CUDA.Const(e0)[k + Int32(1)])
+    return pf, pe
+end
+
+@inline function _eval_cubic_tab_fe(tab::AbstractVector{NTuple{4,Float32}}, e0::AbstractVector{Float32},
+                                    nbins::Int32, inv_h::Float32, half_h::Float32, r2::Float32)
+    t = r2 * inv_h
+    k = min(unsafe_trunc(Int32, t), nbins - Int32(1))
+    u = t - Float32(k)
+    c0, c1, c2, c3 = @inbounds tab[k + Int32(1)]
+    pf = muladd(muladd(muladd(c3, u, c2), u, c1), u, c0)
+    pe = muladd(half_h * u, muladd(muladd(muladd(0.25f0 * c3, u, 0.33333334f0 * c2), u, 0.5f0 * c1), u, c0),
+                @inbounds e0[k + Int32(1)])
+    return pf, pe
+end
+
+@inline function _eval_cubic_tab_e(tab::CuDeviceVector{NTuple{4,Float32}}, e0::CuDeviceVector{Float32},
+                                   nbins::Int32, inv_h::Float32, half_h::Float32, r2::Float32)
+    t = r2 * inv_h
+    k = min(unsafe_trunc(Int32, t), nbins - Int32(1))
+    u = t - Float32(k)
+    c0, c1, c2, c3 = _ldg_v4f32(tab, k + Int32(1))
+    return muladd(half_h * u, muladd(muladd(muladd(0.25f0 * c3, u, 0.33333334f0 * c2), u, 0.5f0 * c1), u, c0),
+                  @inbounds CUDA.Const(e0)[k + Int32(1)])
+end
+
+@inline function _eval_cubic_tab_e(tab::AbstractVector{NTuple{4,Float32}}, e0::AbstractVector{Float32},
+                                   nbins::Int32, inv_h::Float32, half_h::Float32, r2::Float32)
+    t = r2 * inv_h
+    k = min(unsafe_trunc(Int32, t), nbins - Int32(1))
+    u = t - Float32(k)
+    c0, c1, c2, c3 = @inbounds tab[k + Int32(1)]
+    return muladd(half_h * u, muladd(muladd(muladd(0.25f0 * c3, u, 0.33333334f0 * c2), u, 0.5f0 * c1), u, c0),
+                  @inbounds e0[k + Int32(1)])
+end
+
 @inline eval_cubic_table(t::PiecewiseCubicTableF32, r2::Float32) =
     _eval_cubic_tab(t.tab, t.nbins, t.inv_h, r2)
 
+@inline eval_cubic_table_energy(t::PiecewiseCubicTableF32, r2::Float32) =
+    _eval_cubic_tab_e(t.tab, t.e0, t.nbins, t.inv_h, t.half_h, r2)
+
+# Analytically integrate each bin's Float32 force cubic backwards from `pe_rc2` in Float64 so
+# `dPe/ds = energy_sign * 0.5 * Pf` holds identically across every bin boundary.
+function _integrate_cubic_tab_e0(tab::Vector{NTuple{4,Float32}}, inv_h_f32::Float32,
+                                 rc2::Float64, pe_rc2::Float64, energy_sign::Float64)
+    M = length(tab)
+    h = 1.0 / Float64(inv_h_f32)
+    e0 = Vector{Float32}(undef, M)
+    u_rc = clamp(rc2 * Float64(inv_h_f32) - (M - 1), 0.0, 1.0)
+    @inbounds begin
+        c0, c1, c2, c3 = Float64.(tab[M])
+        I_top = u_rc * (c0 + u_rc * (0.5 * c1 + u_rc * (c2 / 3.0 + 0.25 * u_rc * c3)))
+        e_left = pe_rc2 - energy_sign * 0.5 * h * I_top
+        e0[M] = Float32(e_left)
+        for k in (M - 1):-1:1
+            c0, c1, c2, c3 = Float64.(tab[k])
+            Ik = c0 + 0.5 * c1 + c2 / 3.0 + 0.25 * c3
+            e_left -= energy_sign * 0.5 * h * Ik
+            e0[k] = Float32(e_left)
+        end
+    end
+    return e0, Float32(energy_sign * 0.5 * h)
+end
+
+# Derive global Float32 energy monomial analytically from Float32 force monomial `mf` on [-1, 1]
+# (`dPe/dx = energy_sign * (rc2 / 4) * Pf(x)`) when accurate to `tol`.
+function _integrate_monomial_pe_f32(mf::Vector{Float64}, rc2::Float64, pe_rc2::Float64,
+                                    energy_sign::Float64, fe_fn, tol::Float64)
+    nf = length(mf)
+    nf <= 19 || return nothing
+    mf32 = Float32.(mf)
+    me = Vector{Float64}(undef, nf + 1)
+    fac = energy_sign * 0.25 * rc2
+    s_top = 0.0
+    @inbounds for k in 1:nf
+        v = fac * Float64(mf32[k]) / k
+        me[k + 1] = v
+        s_top += v
+    end
+    me[1] = pe_rc2 - s_top
+    mt = Tuple(Float32.(me))
+    all(isfinite, mt) || return nothing
+    scale = floatmin(Float64)
+    max_err = 0.0
+    sum_err = 0.0
+    @inbounds for k in 0:1023
+        x = cos(pi * (k + 0.25) / 1024)
+        fv = Float64(fe_fn(x))
+        av = abs(fv)
+        av > scale && (scale = av)
+        d = Float64(horner(mt, Float32(x))) - fv
+        sum_err += d
+        e = abs(d)
+        e > max_err && (max_err = e)
+    end
+    return (max_err / scale <= max(tol, 5e-8) && abs(sum_err / 1024.0) / scale <= 5e-9) ? me : nothing
+end
+
 """
-    fit_piecewise_cubic_f32(f, rc2::Float64, tol::Float64; bins=(16, 32, 64))
-        -> Union{Nothing,PiecewiseCubicTableF32{Vector{NTuple{4,Float32}}}}
+    fit_piecewise_cubic_f32(f, rc2::Float64, tol::Float64; bins=(16, 32, 64, 128), pe_rc2=nothing, energy_sign=0.0)
+        -> Union{Nothing,PiecewiseCubicTableF32{Vector{NTuple{4,Float32}},Vector{Float32}}}
 
 Fit a uniform-`r²` piecewise cubic table to `f(s)` on `s ∈ [0, rc2]` in Float64 (8-node
 Chebyshev projection per bin converted to local `u ∈ [0, 1]` power basis), selecting the
 smallest `M ∈ bins` whose Float32 max relative error across 4096 check points is `<= tol`.
 """
-function fit_piecewise_cubic_f32(f, rc2::Float64, tol::Float64; bins=(16, 32, 64))
+function fit_piecewise_cubic_f32(f, rc2::Float64, tol::Float64; bins=(16, 32, 64, 128),
+                                 pe_rc2::Union{Nothing,Float64}=nothing, energy_sign::Float64=0.0)
     rc2 > 0.0 || return nothing
     nchk = 4096
     r2_chk = Vector{Float32}(undef, nchk)
@@ -211,10 +323,8 @@ function fit_piecewise_cubic_f32(f, rc2::Float64, tol::Float64; bins=(16, 32, 64
     last_M = last(bins)
     for M in bins
         inv_h_f32 = Float32(M / rc2)
-        # Ensure `h = 1 / Float64(inv_h_f32) <= rc2 / M` so every bin node stays strictly in `[0, rc2]`
-        # and the Float32 GPU `t = r2 * inv_h_f32` matches the fitted bin grid with zero ULP drift.
-        if Float64(inv_h_f32) < M / rc2
-            inv_h_f32 = nextfloat(inv_h_f32)
+        if Float64(inv_h_f32) > M / rc2
+            inv_h_f32 = prevfloat(inv_h_f32)
         end
         h = 1.0 / Float64(inv_h_f32)
         tab = Vector{NTuple{4,Float32}}(undef, M)
@@ -222,7 +332,7 @@ function fit_piecewise_cubic_f32(f, rc2::Float64, tol::Float64; bins=(16, 32, 64
             a0 = 0.0; a1 = 0.0; a2 = 0.0; a3 = 0.0
             for j in 1:8
                 z = nodes_z[j]
-                s = (k + 0.5 * (z + 1.0)) * h
+                s = min((k + 0.5 * (z + 1.0)) * h, rc2)
                 fv = Float64(f(s))
                 a0 += fv
                 a1 += fv * z
@@ -240,7 +350,10 @@ function fit_piecewise_cubic_f32(f, rc2::Float64, tol::Float64; bins=(16, 32, 64
             c3 = 8.0 * d3
             tab[k + 1] = (Float32(c0), Float32(c1), Float32(c2), Float32(c3))
         end
-        tbl = PiecewiseCubicTableF32(Int32(M), inv_h_f32, tab)
+        e0, half_h = (pe_rc2 !== nothing && energy_sign != 0.0) ?
+                     _integrate_cubic_tab_e0(tab, inv_h_f32, rc2, pe_rc2, energy_sign) :
+                     (zeros(Float32, M), 0.0f0)
+        tbl = PiecewiseCubicTableF32(Int32(M), inv_h_f32, half_h, tab, e0)
         max_err = 0.0
         @inbounds for i in 1:nchk
             e = abs(Float64(eval_cubic_table(tbl, r2_chk[i])) - f_chk[i])
@@ -257,10 +370,10 @@ end
 # tables with immutable isbits `CoulombPolynomial{Float32}` / `DispersionPolynomial{Float32}`
 # instances (preserving struct isbits layout and `_fast_coul_arg(cp32)` backward compatibility).
 const _CUBIC_CACHE_LOCK = ReentrantLock()
-const _COUL_CUBIC_CACHE = Dict{Any,PiecewiseCubicTableF32{Vector{NTuple{4,Float32}}}}()
-const _DISP_CUBIC_CACHE = Dict{Any,PiecewiseCubicTableF32{Vector{NTuple{4,Float32}}}}()
+const _COUL_CUBIC_CACHE = Dict{Any,PiecewiseCubicTableF32{Vector{NTuple{4,Float32}},Vector{Float32}}}()
+const _DISP_CUBIC_CACHE = Dict{Any,PiecewiseCubicTableF32{Vector{NTuple{4,Float32}},Vector{Float32}}}()
 
-function _register_cubic_cache!(cache::Dict, key, tbl::PiecewiseCubicTableF32{Vector{NTuple{4,Float32}}})
+function _register_cubic_cache!(cache::Dict, key, tbl::PiecewiseCubicTableF32{Vector{NTuple{4,Float32}},Vector{Float32}})
     lock(_CUBIC_CACHE_LOCK) do
         length(cache) >= 64 && empty!(cache)
         cache[key] = tbl
@@ -275,7 +388,7 @@ function _lookup_cubic_cache(cache::Dict, key)
 end
 
 # Minimum coefficient count (`NF > 6` <=> global monomial degree > 5) for auto-selecting
-# the uniform-r² piecewise cubic table on Float32 force-only GPU paths.
+# the uniform-r² piecewise cubic table on Float32 GPU paths.
 const CUBIC_TABLE_MIN_COEFFS = 7
 
 function _get_or_fit_coul_cubic_f32(coul::CoulombPolynomial{Float32,NE,NF,MONO}) where {NE,NF,MONO}
@@ -285,6 +398,7 @@ function _get_or_fit_coul_cubic_f32(coul::CoulombPolynomial{Float32,NE,NF,MONO})
     rc2 = Float64(coul.rc2)
     rc2 > 0.0 || return nothing
     pf64 = Float64.(coul.pf)
+    pe64 = Float64.(coul.pe)
     sx64 = 2.0 / rc2
     f = MONO ? (s -> begin
         x = muladd(s, sx64, -1.0)
@@ -294,7 +408,8 @@ function _get_or_fit_coul_cubic_f32(coul::CoulombPolynomial{Float32,NE,NF,MONO})
         end
         acc
     end) : (s -> ES.clenshaw(pf64, muladd(s, sx64, -1.0)))
-    tbl = fit_piecewise_cubic_f32(f, rc2, 2e-7)
+    pe_rc2 = MONO ? sum(pe64) : ES.clenshaw(pe64, 1.0)
+    tbl = fit_piecewise_cubic_f32(f, rc2, 2e-7; pe_rc2=pe_rc2, energy_sign=1.0)
     tbl !== nothing && _register_cubic_cache!(_COUL_CUBIC_CACHE, coul, tbl)
     return tbl
 end
@@ -306,6 +421,7 @@ function _get_or_fit_disp_cubic_f32(disp::DispersionPolynomial{Float32,NE,NF,MON
     rc2 = Float64(disp.rc2)
     rc2 > 0.0 || return nothing
     pf64 = Float64.(disp.pf)
+    pe64 = Float64.(disp.pe)
     sx64 = 2.0 / rc2
     f = MONO ? (s -> begin
         x = muladd(s, sx64, -1.0)
@@ -315,7 +431,108 @@ function _get_or_fit_disp_cubic_f32(disp::DispersionPolynomial{Float32,NE,NF,MON
         end
         acc
     end) : (s -> ES.clenshaw(pf64, muladd(s, sx64, -1.0)))
-    tbl = fit_piecewise_cubic_f32(f, rc2, 2e-7)
+    pe_rc2 = MONO ? sum(pe64) : ES.clenshaw(pe64, 1.0)
+    tbl = fit_piecewise_cubic_f32(f, rc2, 2e-7; pe_rc2=pe_rc2, energy_sign=-1.0)
     tbl !== nothing && _register_cubic_cache!(_DISP_CUBIC_CACHE, disp, tbl)
     return tbl
+end
+
+_upload_cubic_tab(::Nothing) = nothing
+_upload_cubic_tab(t::PiecewiseCubicTableF32) =
+    PiecewiseCubicTableF32(t.nbins, t.inv_h, t.half_h,
+                           CuVector{NTuple{4,Float32}}(t.tab), CuVector{Float32}(t.e0))
+
+# Return `true` iff any active LJ pair has `|c6_ab - s6_a * s6_b| > 5e-7 * s6_a * s6_b`
+# (false for geometric-mixing / OPLS-AA / single-component dispersion tables).
+function _detect_has_dc6(ljp_host::Vector{NTuple{4,T}}, s6_host::Vector{T}, n::Int, has_disp::Bool) where {T}
+    (has_disp && n > 0 && length(s6_host) >= n && length(ljp_host) >= n * n) || return false
+    @inbounds for a in 1:n
+        sa = Float64(s6_host[a])
+        for b in 1:n
+            c6 = Float64(ljp_host[(a - 1) * n + b][1])
+            c6m = sa * Float64(s6_host[b])
+            if abs(c6 - c6m) > 5e-7 * max(c6m, abs(c6), 1e-30)
+                return true
+            end
+        end
+    end
+    return false
+end
+
+function _uniform_active_rc2(tab, n::Int)
+    ref = 0.0
+    @inbounds for e in tab
+        if e[1] != 0 || e[2] != 0 || e[4] != 0
+            rc2 = Float64(e[3])
+            rc2 > 0.0 || return 0.0
+            if ref == 0.0
+                ref = rc2
+            elseif !isapprox(rc2, ref; rtol=1e-6, atol=0.0)
+                return 0.0
+            end
+        end
+    end
+    return ref
+end
+
+# Composition-weighted Rank-1 SVD (Perron–Frobenius) dispersion mesh weights `s6 >= 0`
+# and single cutoff² for arbitrary (e.g. Lorentz–Berthelot) LJ pair tables. Exact `√c6_aa`
+# for single-type or geometric tables; minimizes Σ_{a,b} w_a w_b (c6_ab - s6_a s6_b)² for
+# heterogeneous LB tables at zero runtime cost.
+function _table_dispersion_weights(table, n::Int; counts=nothing)
+    c6 = [0.5 * (Float64(table[(a - 1) * n + b][1]) + Float64(table[(b - 1) * n + a][1])) for a in 1:n, b in 1:n]
+    any(a -> c6[a, a] < 0.0, 1:n) && throw(ArgumentError("Lattice dispersion requires nonnegative diagonal c6 coefficients."))
+    rcs = unique(Float64(table[(a - 1) * n + b][3]) for a in 1:n, b in 1:n
+                 if table[(a - 1) * n + b][1] != 0 || table[(a - 1) * n + b][2] != 0)
+    length(rcs) <= 1 || throw(ArgumentError("Lattice dispersion requires a single cutoff across all active LJ pairs."))
+    rc2 = isempty(rcs) ? 0.0 : rcs[1]
+    s6_diag = [sqrt(c6[a, a]) for a in 1:n]
+    act = [a for a in 1:n if any(b -> c6[a, b] != 0.0, 1:n)]
+    length(act) <= 1 && return s6_diag, rc2
+    is_geom = all(a -> all(b -> isapprox(c6[a, b], s6_diag[a] * s6_diag[b]; rtol=1e-10, atol=0.0), act), act)
+    (is_geom || any(a -> any(b -> c6[a, b] < 0.0, act), act)) && return s6_diag, rc2
+    present = counts === nothing ? act : [a for a in act if a <= length(counts) && counts[a] > 0]
+    isempty(present) && return s6_diag, rc2
+    if length(present) == 1
+        p = present[1]
+        s6 = copy(s6_diag)
+        if s6[p] > 0.0
+            for a in act
+                a != p && (s6[a] = max(0.0, c6[a, p] / s6[p]))
+            end
+        end
+        return s6, rc2
+    end
+    m = length(present)
+    w = counts === nothing ? ones(Float64, m) : Float64[Float64(counts[a]) for a in present]
+    sw = sqrt.(w)
+    M = Matrix{Float64}(undef, m, m)
+    @inbounds for q in 1:m, p in 1:m
+        M[p, q] = sw[p] * c6[present[p], present[q]] * sw[q]
+    end
+    F = LinearAlgebra.eigen(LinearAlgebra.Symmetric(M))
+    lam1 = F.values[end]
+    lam1 <= 0.0 && return s6_diag, rc2
+    u1 = F.vectors[:, end]
+    sum(u1) < 0.0 && (u1 = -u1)
+    s6 = zeros(Float64, n)
+    sc = sqrt(lam1)
+    @inbounds for p in 1:m
+        s6[present[p]] = max(0.0, sc * u1[p] / sw[p])
+    end
+    if length(present) < length(act)
+        denom = sum(w[p] * s6[present[p]]^2 for p in 1:m)
+        if denom > 0.0
+            for a in act
+                (counts !== nothing && a <= length(counts) && counts[a] > 0) && continue
+                num = sum(w[p] * c6[a, present[p]] * s6[present[p]] for p in 1:m)
+                s6[a] = max(0.0, num / denom)
+            end
+        else
+            for a in act
+                s6[a] == 0.0 && (s6[a] = s6_diag[a])
+            end
+        end
+    end
+    return s6, rc2
 end

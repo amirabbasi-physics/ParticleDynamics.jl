@@ -217,6 +217,19 @@ function prolate_derivative(pf::GeneralizedProlateFunction, x::Real)
     return omx2^(a - 1) * (-2.0 * a * xf * poly + omx2 * dpoly)
 end
 
+function prolate_second_derivative_zero(pf::ProlateFunction)
+    # Legendre ODE at x = 0: P_n''(0) = -n(n+1) P_n(0), with P_{2m}(0) = (-1)^m (2m-1)!!/(2m)!!
+    p0 = 1.0
+    d2 = 0.0
+    @inbounds for k in 2:length(pf.coeffs)
+        m = k - 1
+        n = 2 * m
+        p0 *= -(2 * m - 1) / (2 * m)
+        d2 -= pf.coeffs[k] * (n * (n + 1)) * p0
+    end
+    return d2
+end
+
 function prolate_second_derivative_zero(pf::GeneralizedProlateFunction)
     a = pf.alpha
     nmax = 2 * (length(pf.coeffs) - 1)

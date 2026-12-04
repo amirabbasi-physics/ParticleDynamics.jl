@@ -2,22 +2,27 @@
 #   Long-range 1/r⁶ lattice dispersion: state coupling
 # =========================
 
-# √c6 of every particle type from the state's Lennard-Jones description and the single
-# Lennard-Jones cutoff. Geometric tables are split exactly; non-geometric (Lorentz–Berthelot)
-# tables put `−√c6ᵢᵢ √c6ⱼⱼ Φ₆` on the mesh and carry the residual `−(c6ᵢⱼ − √c6ᵢᵢ √c6ⱼⱼ)/r⁶`
-# C²-switched to zero on `[lb_switch_fraction·r_c, r_c]` in the pair kernel (Wennberg et al. 2015).
+# Per-type dispersion mesh weights s6 >= 0 and single Lennard-Jones cutoff. Geometric tables
+# split exactly via √c6_aa; non-geometric (Lorentz–Berthelot) tables use the composition-weighted
+# Rank-1 SVD (Perron–Frobenius) leading eigenvector of W^(1/2) C6 W^(1/2) on the mesh and carry
+# the residual `-(c6_ij - s6_i s6_j)/r^6` C²-switched to zero on `[lb_switch_fraction*r_c, r_c]`.
 function _dispersion_type_weights(st::SimulationState{T}) where {T}
     st.nb_kind == NB_KIND_LJ ||
         throw(ArgumentError("Lattice dispersion needs a Lennard-Jones state (nonbonded=:lj)."))
     st.sigma_particle === nothing ||
         throw(ArgumentError("Lattice dispersion does not support per-particle σ (mixed-size LJ) yet."))
     lj, _ = _cluster_lj_table(st)
-    sep = ClusterPairs._separable(lj.table, Int(lj.ntypes))
+    n = Int(lj.ntypes)
+    sep = ClusterPairs._separable(lj.table, n)
     if sep !== nothing
         s6t, _, rc2 = sep
         return s6t, sqrt(rc2)
     end
-    s6t, rc2 = ClusterPairs._table_dispersion_weights(lj.table, Int(lj.ntypes))
+    counts = zeros(Int, n)
+    @inbounds for t in Array(st.typeid)
+        1 <= t <= n && (counts[t] += 1)
+    end
+    s6t, rc2 = ClusterPairs._table_dispersion_weights(lj.table, n; counts=counts)
     return s6t, sqrt(rc2)
 end
 
@@ -65,7 +70,7 @@ function detach_dispersion!(st::SimulationState{T}) where {T}
     cfg = st.cluster_config
     (cfg !== nothing && get(cfg, :auto, false) && st.electrostatics === nothing && isempty(st.lj_exceptions)) &&
         set_nonbonded_backend!(st, :ell)
-    st.electrostatics === nothing && (fill!(st.virial_global, zero(T)); fill!(st.virial_global_accum, zero(T)))
+    st.electrostatics === nothing && (fill!(st.virial_global, zero(T)); fill!(st.virial_global_accum, 0.0))
     st.cluster = nothing
     invalidate_forces!(st)
     return st

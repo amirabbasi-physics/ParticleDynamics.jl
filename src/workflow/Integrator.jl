@@ -598,23 +598,22 @@ function _constant_volume_builder(methods::Vector{Method}, dtT)
 
     if all(thermo -> thermo isa CSVR, active_thermostats)
         intervals = unique((thermo::CSVR).interval for thermo in active_thermostats)
-        length(intervals) == 1 ||
-            throw(ArgumentError("All CSVR workflow methods must use the same interval."))
+        nstcomms = unique((thermo::CSVR).nstcomm for thermo in active_thermostats)
+        length(intervals) == 1 || throw(ArgumentError("All CSVR workflow methods must use the same interval."))
+        (length(nstcomms) == 1 && nstcomms[1] >= 0) ||
+            throw(ArgumentError("All CSVR workflow methods must use the same non-negative nstcomm."))
         temperatures = Float64[(thermostats[i]::CSVR).kT for i in active_idx]
         taus = Float64[(thermostats[i]::CSVR).tau for i in active_idx]
         return function (st::SimulationState, system::ParticleSystem, materialized_groups::Dict{Symbol,Any})
-            spec = SimulationCore.csvr(st;
-                                       temperatures=temperatures,
-                                       taus=taus,
-                                       mass=st.mass,
-                                       interval=intervals[1])
+            SimulationCore.set_com_removal!(st; interval=nstcomms[1])
+            spec = SimulationCore.csvr(st; temperatures, taus, mass=st.mass, interval=intervals[1])
             fill!(spec.workspace.particle_bath_id, Int32(0))
             for (method, bath_id) in zip(methods, bath_ids)
-                filter = _materialized_group_filter(system, materialized_groups, method.group)
-                idx = Filters.resolve_gpu(filter, st)
+                idx = Filters.resolve_gpu(_materialized_group_filter(system, materialized_groups, method.group), st)
                 Filters.assign_scalar!(spec.workspace.particle_bath_id, idx, bath_id)
             end
             fill!(spec.workspace.cumulative_energy_exchange_per_bath, zero(eltype(spec.workspace.cumulative_energy_exchange_per_bath)))
+            fill!(spec.workspace.cumulative_energy_exchange_f64, 0.0)
             fill!(spec.workspace.last_velocity_scale_per_bath, one(eltype(spec.workspace.last_velocity_scale_per_bath)))
             spec.workspace.kinetic_initialized = false
             spec.workspace.dof_dirty = true
@@ -624,12 +623,12 @@ function _constant_volume_builder(methods::Vector{Method}, dtT)
         chain_lengths = unique((thermo::NoseHooverChain).chain_length for thermo in active_thermostats)
         substeps = unique((thermo::NoseHooverChain).substeps for thermo in active_thermostats)
         propagators = unique((thermo::NoseHooverChain).propagator for thermo in active_thermostats)
-        length(chain_lengths) == 1 ||
-            throw(ArgumentError("All NoseHooverChain workflow methods must use the same chain_length."))
-        length(substeps) == 1 ||
-            throw(ArgumentError("All NoseHooverChain workflow methods must use the same substeps."))
-        length(propagators) == 1 ||
-            throw(ArgumentError("All NoseHooverChain workflow methods must use the same propagator."))
+        nstcomms = unique((thermo::NoseHooverChain).nstcomm for thermo in active_thermostats)
+        length(chain_lengths) == 1 || throw(ArgumentError("All NoseHooverChain workflow methods must use the same chain_length."))
+        length(substeps) == 1 || throw(ArgumentError("All NoseHooverChain workflow methods must use the same substeps."))
+        length(propagators) == 1 || throw(ArgumentError("All NoseHooverChain workflow methods must use the same propagator."))
+        (length(nstcomms) == 1 && nstcomms[1] >= 0) ||
+            throw(ArgumentError("All NoseHooverChain workflow methods must use the same non-negative nstcomm."))
         cm_list = [(thermo::NoseHooverChain).chain_masses for thermo in active_thermostats]
         chain_masses_arg = if all(isnothing, cm_list)
             nothing
@@ -645,21 +644,16 @@ function _constant_volume_builder(methods::Vector{Method}, dtT)
         temperatures = Float64[(thermostats[i]::NoseHooverChain).kT for i in active_idx]
         taus = Float64[(thermostats[i]::NoseHooverChain).tau for i in active_idx]
         return function (st::SimulationState, system::ParticleSystem, materialized_groups::Dict{Symbol,Any})
-            spec = SimulationCore.nosehooverchain(st;
-                                                  temperatures=temperatures,
-                                                  taus=taus,
-                                                  chain_length=chain_lengths[1],
-                                                  substeps=substeps[1],
-                                                  mass=st.mass,
-                                                  chain_masses=chain_masses_arg,
-                                                  propagator=propagators[1])
+            SimulationCore.set_com_removal!(st; interval=nstcomms[1])
+            spec = SimulationCore.nosehooverchain(st; temperatures, taus, chain_length=chain_lengths[1],
+                substeps=substeps[1], mass=st.mass, chain_masses=chain_masses_arg, propagator=propagators[1])
             fill!(spec.workspace.particle_bath_id, Int32(0))
             for (method, bath_id) in zip(methods, bath_ids)
-                filter = _materialized_group_filter(system, materialized_groups, method.group)
-                idx = Filters.resolve_gpu(filter, st)
+                idx = Filters.resolve_gpu(_materialized_group_filter(system, materialized_groups, method.group), st)
                 Filters.assign_scalar!(spec.workspace.particle_bath_id, idx, bath_id)
             end
             fill!(spec.workspace.cumulative_energy_exchange_per_bath, zero(eltype(spec.workspace.cumulative_energy_exchange_per_bath)))
+            fill!(spec.workspace.cumulative_energy_exchange_f64, 0.0)
             fill!(spec.workspace.last_velocity_scale_per_bath, one(eltype(spec.workspace.last_velocity_scale_per_bath)))
             spec.workspace.kinetic_initialized = false
             spec.workspace.dof_dirty = true

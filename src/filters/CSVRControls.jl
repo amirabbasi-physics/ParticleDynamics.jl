@@ -10,6 +10,7 @@ _csvr_selected_baths(spec::CSVRSpec, st::SimulationState, filter::Filter) =
 
 function _csvr_reset_accumulators!(ws, ::Type{T}) where {T<:AbstractFloat}
     fill!(ws.cumulative_energy_exchange_per_bath, zero(T))
+    fill!(ws.cumulative_energy_exchange_f64, 0.0)
     fill!(ws.last_velocity_scale_per_bath, one(T))
     return ws
 end
@@ -28,6 +29,7 @@ function _csvr_resize_baths!(spec::CSVRSpec{T},
     length(ws.dof_per_bath) != nbaths && (ws.dof_per_bath = CUDA.zeros(T, nbaths))
     length(ws.kinetic_total_per_bath) != nbaths && (ws.kinetic_total_per_bath = CUDA.zeros(T, nbaths))
     ws.cumulative_energy_exchange_per_bath = CUDA.zeros(T, nbaths)
+    ws.cumulative_energy_exchange_f64 = T === Float64 ? ws.cumulative_energy_exchange_per_bath : CUDA.zeros(Float64, nbaths)
     ws.last_velocity_scale_per_bath = CUDA.fill(one(T), nbaths)
 
     _csvr_ensure_particle_bath_buffer!(spec, st)

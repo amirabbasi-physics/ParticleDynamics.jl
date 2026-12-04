@@ -80,13 +80,14 @@ end
 function _scale_coords_kernel!(rx, ry, rz, s::NTuple{D,T}, L::NTuple{D,T}, ::Val{WRAP}) where {D,T,WRAP}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     i > length(rx) && return
+    TU = eltype(rx)
     @inbounds begin
-        x = rx[i] * s[1]; y = ry[i] * s[2]
-        rx[i] = WRAP ? _wrap_coord(x, L[1]) : x
-        ry[i] = WRAP ? _wrap_coord(y, L[2]) : y
+        x = rx[i] * TU(s[1]); y = ry[i] * TU(s[2])
+        rx[i] = WRAP ? _wrap_coord(x, TU(L[1])) : x
+        ry[i] = WRAP ? _wrap_coord(y, TU(L[2])) : y
         if D == 3
-            z = rz[i] * s[D]
-            rz[i] = WRAP ? _wrap_coord(z, L[D]) : z
+            z = rz[i] * TU(s[D])
+            rz[i] = WRAP ? _wrap_coord(z, TU(L[D])) : z
         end
     end
     return
@@ -134,11 +135,12 @@ end
 function _scale_free_kernel!(rx, ry, rz, in_water, s::NTuple{3,T}, L::NTuple{3,T}, ::Val{WRAP}) where {T,WRAP}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     (i > length(rx) || @inbounds(in_water[i])) && return
+    TU = eltype(rx)
     @inbounds begin
-        x = rx[i] * s[1]; y = ry[i] * s[2]; z = rz[i] * s[3]
-        rx[i] = WRAP ? _wrap_coord(x, L[1]) : x
-        ry[i] = WRAP ? _wrap_coord(y, L[2]) : y
-        rz[i] = WRAP ? _wrap_coord(z, L[3]) : z
+        x = rx[i] * TU(s[1]); y = ry[i] * TU(s[2]); z = rz[i] * TU(s[3])
+        rx[i] = WRAP ? _wrap_coord(x, TU(L[1])) : x
+        ry[i] = WRAP ? _wrap_coord(y, TU(L[2])) : y
+        rz[i] = WRAP ? _wrap_coord(z, TU(L[3])) : z
     end
     return
 end
@@ -147,20 +149,23 @@ function _scale_water_kernel!(rx, ry, rz, atoms, inverse_masses, s::NTuple{3,T},
                               L::NTuple{3,T}, ::Val{WRAP}) where {T,WRAP}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     i > length(atoms) && return
+    TU = eltype(rx)
     @inbounds begin
         ids = atoms[i]; w = inverse_masses[i]
         raw = RigidWaterConstraints._load_water(rx, ry, rz, ids)
+        LoldU = (TU(Lold[1]), TU(Lold[2]), TU(Lold[3]))
+        LU = (TU(L[1]), TU(L[2]), TU(L[3]))
         # wrapped coordinates: the molecule made whole around its oxygen (minimum image);
         # unwrapped ones are whole already
-        x = WRAP ? RigidWaterConstraints.local_water(raw, raw[1], Lold) : (raw[1] - raw[1], raw[2] - raw[1], raw[3] - raw[1])
-        m1 = one(T) / w[1]; m2 = one(T) / w[2]; m3 = one(T) / w[3]
+        x = WRAP ? RigidWaterConstraints.local_water(raw, raw[1], LoldU) : (raw[1] - raw[1], raw[2] - raw[1], raw[3] - raw[1])
+        m1 = one(TU) / TU(w[1]); m2 = one(TU) / TU(w[2]); m3 = one(TU) / TU(w[3])
         com = raw[1] + (m1 * x[1] + m2 * x[2] + m3 * x[3]) / (m1 + m2 + m3)
-        d = (s[1] - one(T)) * com[1], (s[2] - one(T)) * com[2], (s[3] - one(T)) * com[3]
+        d = (TU(s[1]) - one(TU)) * com[1], (TU(s[2]) - one(TU)) * com[2], (TU(s[3]) - one(TU)) * com[3]
         for k in 1:3
             j = ids[k]; p = raw[1] + x[k]
-            rx[j] = WRAP ? _wrap_coord(p[1] + d[1], L[1]) : p[1] + d[1]
-            ry[j] = WRAP ? _wrap_coord(p[2] + d[2], L[2]) : p[2] + d[2]
-            rz[j] = WRAP ? _wrap_coord(p[3] + d[3], L[3]) : p[3] + d[3]
+            rx[j] = WRAP ? _wrap_coord(p[1] + d[1], LU[1]) : p[1] + d[1]
+            ry[j] = WRAP ? _wrap_coord(p[2] + d[2], LU[2]) : p[2] + d[2]
+            rz[j] = WRAP ? _wrap_coord(p[3] + d[3], LU[3]) : p[3] + d[3]
         end
     end
     return
@@ -228,7 +233,7 @@ state after a rejected trial.
 """
 mutable struct TrialWorkspace{T<:AbstractFloat}
     pos::Vector{CuVector{T}}
-    unwrap::Vector{CuVector{T}}
+    unwrap::Vector{CuVector{Float64}}
     force::Vector{CuVector{T}}
     Epot::CuVector{T}
     virial::CuVector{T}
@@ -250,8 +255,9 @@ function TrialWorkspace(st::SimulationState{T}) where {T<:AbstractFloat}
     d3 = _is_3d(st)
     N = length(st.rx)
     v() = CuVector{T}(undef, N)
+    vu() = CuVector{Float64}(undef, N)
     pos = d3 ? [v(), v(), v()] : [v(), v()]
-    unwrap = st.rx_unwrap === nothing ? CuVector{T}[] : (d3 ? [v(), v(), v()] : [v(), v()])
+    unwrap = st.rx_unwrap === nothing ? CuVector{Float64}[] : (d3 ? [vu(), vu(), vu()] : [vu(), vu()])
     force = d3 ? [v(), v(), v()] : [v(), v()]
     return TrialWorkspace{T}(pos, unwrap, force, v(), v(), similar(st.virial_nonbonded), similar(st.virial_bonded),
                              similar(st.virial_tensor), similar(st.virial_global), _current_box(st), false, false, false)

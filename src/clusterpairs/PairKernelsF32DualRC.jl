@@ -49,11 +49,7 @@
                 if LJK != LJ_UNIFORM && (use & inr6_pos)
                     dc6 = c6 - c6m
                     if abs(dc6) > 5.0f-7 * c6m
-                        t = clamp((r2 * rinv - disp.rsw) * disp.inv_dw, 0.0f0, 1.0f0)
-                        t2 = t * t; om = 1.0f0 - t
-                        sw = 1.0f0 + (t2 * t) * muladd(t, muladd(-6.0f0, t, 15.0f0), -10.0f0)
-                        dsw = -30.0f0 * t2 * om * om * disp.inv_dw
-                        f += sw * (-6.0f0 * dc6 * ir8) - (dsw * rinv) * (-dc6 * ir6)
+                        f += _dc6_switch_f(dc6, r2, rinv, ir6, ir8, disp)
                     end
                 end
             end
@@ -495,8 +491,8 @@ function _launch_f32shift_dualrc_disp!(eng, lst, rp2::Float32, mr::Int, ljk_use:
     L = eng.list
     fc = _slot_forces(eng)
     sciw, cjw, m8w, xidw = lst
-    c_fast = _fast_coul_arg(eng.coul)
-    d_fast = eng.dispersion ? _fast_disp_arg(eng.disp) : eng.disp
+    c_fast = _select_f32_coul(eng.coul, eng.coul_tab, eng.dispersion, true)
+    d_fast = eng.dispersion ? _select_f32_disp(eng.disp, eng.disp_tab, true) : eng.disp
     if ljk_use == LJ_UNIFORM
         mr_fast = mr > 0 ? min(64, mr) : 0
         ks_fast = Int(_split_factor_64(L.NSmax, mr_fast))

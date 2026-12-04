@@ -30,7 +30,7 @@ export default defineConfig({
     ['link', { rel: 'icon', href: 'REPLACE_ME_DOCUMENTER_VITEPRESS_FAVICON' }],
     ['link', { rel: 'preconnect', href: 'https://fonts.googleapis.com' }],
     ['link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' }],
-    ['link', { rel: 'stylesheet', href: 'https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap' }],
+    ['link', { rel: 'stylesheet', href: 'https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap' }],
     ['script', { src: `${baseTemp.base}siteinfo.js` }],
     // REPLACE_ME_DOCUMENTER_VITEPRESS_NOINDEX
   ],
@@ -92,7 +92,7 @@ export default defineConfig({
       { icon: 'github', link: 'REPLACE_ME_DOCUMENTER_VITEPRESS' }
     ],
     footer: {
-      message: 'ParticleDynamics v1.1.0 — GPU-Native Molecular Dynamics in Pure Julia · Released under the MIT License.',
+      message: 'ParticleDynamics v1.2.0 · GPU-native molecular dynamics in pure Julia · MIT License',
       copyright: `© ${new Date().getUTCFullYear()} Amir Abbasi`
     }
   }

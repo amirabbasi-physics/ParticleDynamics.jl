@@ -29,30 +29,32 @@ function compute_influence!(G::CuArray{Float64}, Vc::CuArray{Float64,2},
         push!(keep, xq, wchi)
         ProlateSpectral(sp.cutoff, cudaconvert(xq), cudaconvert(wchi))
     end
-    if ewald
-        D1 = CuArray(window_deconvolution(spec.window, K1))
-        D2 = CuArray(window_deconvolution(spec.window, K2))
-        D3 = CuArray(window_deconvolution(spec.window, K3))
-        push!(keep, D1, D2, D3)
-        @cuda threads=threads blocks=blocks _influence_ewald_kernel!(
-            G, Vc, D1, D2, D3, Int32(K1), Int32(K2), Int32(K3), box, C, spectral, Float64, Val(:full))
-    else
-        nmax = spec.alias_order
-        U1 = CuArray(window_alias_table(spec.window, K1, nmax))
-        U2 = CuArray(window_alias_table(spec.window, K2, nmax))
-        U3 = CuArray(window_alias_table(spec.window, K3, nmax))
-        push!(keep, U1, U2, U3)
-        if spec.influence === :p3m_ik
-            @cuda threads=threads blocks=blocks _influence_alias_kernel!(
-                G, Vc, U1, U2, U3, Int32(K1), Int32(K2), Int32(K3), box, C, spectral,
-                Int32(nmax), Val(true), Float64, Val(:full))
+    GC.@preserve keep begin
+        if ewald
+            D1 = CuArray(window_deconvolution(spec.window, K1))
+            D2 = CuArray(window_deconvolution(spec.window, K2))
+            D3 = CuArray(window_deconvolution(spec.window, K3))
+            push!(keep, D1, D2, D3)
+            @cuda threads=threads blocks=blocks _influence_ewald_kernel!(
+                G, Vc, D1, D2, D3, Int32(K1), Int32(K2), Int32(K3), box, C, spectral, Float64, Val(:full))
         else
-            @cuda threads=threads blocks=blocks _influence_alias_kernel!(
-                G, Vc, U1, U2, U3, Int32(K1), Int32(K2), Int32(K3), box, C, spectral,
-                Int32(nmax), Val(false), Float64, Val(:full))
+            nmax = spec.alias_order
+            U1 = CuArray(window_alias_table(spec.window, K1, nmax))
+            U2 = CuArray(window_alias_table(spec.window, K2, nmax))
+            U3 = CuArray(window_alias_table(spec.window, K3, nmax))
+            push!(keep, U1, U2, U3)
+            if spec.influence === :p3m_ik
+                @cuda threads=threads blocks=blocks _influence_alias_kernel!(
+                    G, Vc, U1, U2, U3, Int32(K1), Int32(K2), Int32(K3), box, C, spectral,
+                    Int32(nmax), Val(true), Float64, Val(:full))
+            else
+                @cuda threads=threads blocks=blocks _influence_alias_kernel!(
+                    G, Vc, U1, U2, U3, Int32(K1), Int32(K2), Int32(K3), box, C, spectral,
+                    Int32(nmax), Val(false), Float64, Val(:full))
+            end
         end
+        CUDA.synchronize()                 # keep the referenced arrays alive until the kernel has run
     end
-    CUDA.synchronize()                 # keep the referenced arrays alive until the kernel has run
     return nothing
 end
 

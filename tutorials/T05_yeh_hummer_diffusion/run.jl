@@ -1,6 +1,6 @@
 # Tutorial T05: Hydrodynamic Finite-Size Scaling of Self-Diffusion in Periodic Boxes
 # ==================================================================================
-# Showcases the ParticleDynamics v1.0.0 rigid-water & transport stack:
+# Exercises the ParticleDynamics v1.2.0 rigid-water & transport stack:
 #   - Multi-box-size GPU scaling with `step_many!` across N_mol in {256, 512, 1024, 4096}
 #   - `ClusterPairList` (`force_accumulation=:fixed64`) + `PairTable` zero-LJ H segregation
 #   - `ESP(continuity=:c2)` + `CompactFFT` shared cubic mesh across all box sizes

@@ -56,18 +56,30 @@
             d3=CC._mic3_inv(oc-r3P,LP,invLP); d4=CC._mic3_inv(oc-r4P,LP,invLP)
             oh1=CC._mic3_inv(r1P-oc,LP,invLP); oh2=CC._mic3_inv(r2P-oc,LP,invLP)
             oh3=CC._mic3_inv(r3P-oc,LP,invLP); oh4=CC._mic3_inv(r4P-oc,LP,invLP)
-            uc0,fcT,duc_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,imc,dtT,h64,ic,Val(DO_B2),Val(SOL_F64),Val(TRACK))
-            u10,f1T,du1_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,Val(DO_B2),Val(SOL_F64),Val(TRACK))
-            u20,f2T,du2_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,im2,dtT,h64,j2,Val(DO_B2),Val(SOL_F64),Val(TRACK))
-            u30,f3T,du3_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,im3,dtT,h64,j3,Val(DO_B2),Val(SOL_F64),Val(TRACK))
-            u40,f4T,du4_b2=_cc_load_v_f(P,vx,vy,vz,f_rw,im4,dtT,h64,j4,Val(DO_B2),Val(SOL_F64),Val(TRACK))
-            uc,u1,u2,u3,u4,ok0=DO_B2 ? CC.rattle_star4(d1,d2,d3,d4,uc0,u10,u20,u30,u40,wc,w1,w2,w3,w4) : (uc0,u10,u20,u30,u40,true)
-            v1c0=_cc_b1_kick(P,uc,fcT,imc,dtT,h64,Val(SOL_F64))
-            v110=_cc_b1_kick(P,u1,f1T,im1,dtT,h64,Val(SOL_F64))
-            v120=_cc_b1_kick(P,u2,f2T,im2,dtT,h64,Val(SOL_F64))
-            v130=_cc_b1_kick(P,u3,f3T,im3,dtT,h64,Val(SOL_F64))
-            v140=_cc_b1_kick(P,u4,f4T,im4,dtT,h64,Val(SOL_F64))
-            v1c,v11,v12,v13,v14,ok1=CC.rattle_star4(d1,d2,d3,d4,v1c0,v110,v120,v130,v140,wc,w1,w2,w3,w4)
+            FUSE_B21=DO_B2 && !TRACK
+            KICK0=Val(FUSE_B21 ? 2 : (DO_B2 ? 1 : 0))
+            uc0,fcT=_cc_load_v_f(P,vx,vy,vz,f_rw,imc,dtT,h64,ic,KICK0,Val(SOL_F64))
+            u10,f1T=_cc_load_v_f(P,vx,vy,vz,f_rw,im1,dtT,h64,j1,KICK0,Val(SOL_F64))
+            u20,f2T=_cc_load_v_f(P,vx,vy,vz,f_rw,im2,dtT,h64,j2,KICK0,Val(SOL_F64))
+            u30,f3T=_cc_load_v_f(P,vx,vy,vz,f_rw,im3,dtT,h64,j3,KICK0,Val(SOL_F64))
+            u40,f4T=_cc_load_v_f(P,vx,vy,vz,f_rw,im4,dtT,h64,j4,KICK0,Val(SOL_F64))
+            if FUSE_B21
+                v1c,v11,v12,v13,v14,ok1=CC.rattle_star4(d1,d2,d3,d4,uc0,u10,u20,u30,u40,wc,w1,w2,w3,w4)
+                duc_b2=zero(T); du1_b2=zero(T); du2_b2=zero(T); du3_b2=zero(T); du4_b2=zero(T); ok0=true
+            else
+                uc,u1,u2,u3,u4,ok0=DO_B2 ? CC.rattle_star4(d1,d2,d3,d4,uc0,u10,u20,u30,u40,wc,w1,w2,w3,w4) : (uc0,u10,u20,u30,u40,true)
+                duc_b2=DO_B2 ? _cc_du_post(T,uc,fcT,Val(TRACK)) : zero(T)
+                du1_b2=DO_B2 ? _cc_du_post(T,u1,f1T,Val(TRACK)) : zero(T)
+                du2_b2=DO_B2 ? _cc_du_post(T,u2,f2T,Val(TRACK)) : zero(T)
+                du3_b2=DO_B2 ? _cc_du_post(T,u3,f3T,Val(TRACK)) : zero(T)
+                du4_b2=DO_B2 ? _cc_du_post(T,u4,f4T,Val(TRACK)) : zero(T)
+                v1c0=_cc_b1_kick(P,uc,fcT,imc,dtT,h64,Val(SOL_F64))
+                v110=_cc_b1_kick(P,u1,f1T,im1,dtT,h64,Val(SOL_F64))
+                v120=_cc_b1_kick(P,u2,f2T,im2,dtT,h64,Val(SOL_F64))
+                v130=_cc_b1_kick(P,u3,f3T,im3,dtT,h64,Val(SOL_F64))
+                v140=_cc_b1_kick(P,u4,f4T,im4,dtT,h64,Val(SOL_F64))
+                v1c,v11,v12,v13,v14,ok1=CC.rattle_star4(d1,d2,d3,d4,v1c0,v110,v120,v130,v140,wc,w1,w2,w3,w4)
+            end
             v2c0,btc=_cc_o_kick(P,v1c,lcfg_cc,step,ic,T,Val(SOL_F64))
             v210,bt1=_cc_o_kick(P,v11,lcfg_cc,step,j1,T,Val(SOL_F64))
             v220,bt2=_cc_o_kick(P,v12,lcfg_cc,step,j2,T,Val(SOL_F64))
@@ -109,21 +121,7 @@
             end
         end
     end
-    if FIXED
-        if CUDA.vote_any_sync(0xffffffff,bad) && ((threadIdx().x-Int32(1)) & Int32(31))==Int32(0)
-            infu=reinterpret(UInt32,Inf32)
-            CUDA.atomic_max!(pointer(flags,1),infu)
-            CUDA.atomic_max!(pointer(flags,2),infu)
-        end
-    else
-        sh=CuStaticSharedArray(UInt32,2)
-        ra=_rw_block_max(max(rb,rp),sh,1)
-        rbb=_rw_block_max(rb,sh,2)
-        if threadIdx().x==1
-            ra!=UInt32(0) && CUDA.atomic_max!(pointer(flags,1),ra)
-            rbb!=UInt32(0) && CUDA.atomic_max!(pointer(flags,2),rbb)
-        end
-    end
+    _reduce_flags_T!(state,flags,rb,rp,bad,(threadIdx().x-Int32(1)) & Int32(31),Val(FIXED))
     return nothing
 end
 

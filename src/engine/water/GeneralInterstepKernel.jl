@@ -122,9 +122,10 @@ end
     o_e1 = eb0 + 6 * ECAP; o_e2 = eb0 + 7 * ECAP
     rb = 0.0f0; rp = 0.0f0; bad = false
     @inbounds begin
-        # Phase 1: load (r, v, f), optionally apply B2(t-1), build reference bond vectors & RATTLE edge data
+        # Phase 1: load (r, v, f), optionally apply B2(t-1) (or fused B2+B1 when !TRACK), build reference bonds & RATTLE edge data
         h64 = 0.5 * dt64
         hT = dtT * T(0.5)
+        FUSE_B21 = DO_B2 && !TRACK
         for k in 1:na
             j = atoms_c[a0 + k]
             rxk = rx[j]; ryk = ry[j]; rzk = rz[j]
@@ -133,15 +134,13 @@ end
                 imj = PER_MASS ? CUDA.Const(im_c)[j] : scalar_im
                 if SOL_F64
                     im64 = Float64(imj)
-                    u1 = T(Float64(vx[j]) + (h64 * im64) * Float64(fxk))
-                    u2 = T(Float64(vy[j]) + (h64 * im64) * Float64(fyk))
-                    u3 = T(Float64(vz[j]) + (h64 * im64) * Float64(fzk))
+                    hm = (FUSE_B21 ? dt64 : h64) * im64
+                    u1 = T(Float64(vx[j]) + hm * Float64(fxk))
+                    u2 = T(Float64(vy[j]) + hm * Float64(fyk))
+                    u3 = T(Float64(vz[j]) + hm * Float64(fzk))
                 else
-                    ci = hT * imj
+                    ci = (FUSE_B21 ? dtT : hT) * imj
                     u1 = fma(ci, fxk, vx[j]); u2 = fma(ci, fyk, vy[j]); u3 = fma(ci, fzk, vz[j])
-                end
-                if TRACK
-                    dU[j] += fma(u1, fxk, fma(u2, fyk, u3 * fzk))
                 end
             else
                 u1 = vx[j]; u2 = vy[j]; u3 = vz[j]
@@ -170,26 +169,31 @@ end
                 o_bx, o_by, o_bz, o_e1, o_e2, tolP, maxiter) || return Int32(2), rb, rp, bad
         end
 
-        # Phase 2a: B1(t) + SMEM RATTLE(r_n); accumulate dU(v1·f) and save projected v1 in (o_fx..o_fz)
-        for k in 1:na
-            j = atoms_c[a0 + k]
-            imj = PER_MASS ? CUDA.Const(im_c)[j] : scalar_im
-            ux = smem[o_vx + k]; uy = smem[o_vy + k]; uz = smem[o_vz + k]
-            fxk = smem[o_fx + k]; fyk = smem[o_fy + k]; fzk = smem[o_fz + k]
-            if SOL_F64
-                im64 = Float64(imj)
-                smem[o_vx + k] = P(Float64(ux) + (h64 * im64) * Float64(fxk))
-                smem[o_vy + k] = P(Float64(uy) + (h64 * im64) * Float64(fyk))
-                smem[o_vz + k] = P(Float64(uz) + (h64 * im64) * Float64(fzk))
-            else
-                ci = hT * imj
-                smem[o_vx + k] = P(fma(ci, T(fxk), T(ux)))
-                smem[o_vy + k] = P(fma(ci, T(fyk), T(uy)))
-                smem[o_vz + k] = P(fma(ci, T(fzk), T(uz)))
+        # Phase 2a: post-RATTLE B2 dU (when DO_B2 && TRACK) + B1(t) + SMEM RATTLE(r_n)
+        if !FUSE_B21
+            for k in 1:na
+                j = atoms_c[a0 + k]
+                imj = PER_MASS ? CUDA.Const(im_c)[j] : scalar_im
+                ux = smem[o_vx + k]; uy = smem[o_vy + k]; uz = smem[o_vz + k]
+                fxk = smem[o_fx + k]; fyk = smem[o_fy + k]; fzk = smem[o_fz + k]
+                if DO_B2 && TRACK
+                    dU[j] += fma(T(ux), T(fxk), fma(T(uy), T(fyk), T(uz) * T(fzk)))
+                end
+                if SOL_F64
+                    im64 = Float64(imj)
+                    smem[o_vx + k] = P(Float64(ux) + (h64 * im64) * Float64(fxk))
+                    smem[o_vy + k] = P(Float64(uy) + (h64 * im64) * Float64(fyk))
+                    smem[o_vz + k] = P(Float64(uz) + (h64 * im64) * Float64(fzk))
+                else
+                    ci = hT * imj
+                    smem[o_vx + k] = P(fma(ci, T(fxk), T(ux)))
+                    smem[o_vy + k] = P(fma(ci, T(fyk), T(uy)))
+                    smem[o_vz + k] = P(fma(ci, T(fzk), T(uz)))
+                end
             end
+            _cc_gen_smem_rattle!(smem, s_uv, eb, na, ne, o_vx, o_vy, o_vz, o_w,
+                o_bx, o_by, o_bz, o_e1, o_e2, tolP, maxiter) || return Int32(2), rb, rp, bad
         end
-        _cc_gen_smem_rattle!(smem, s_uv, eb, na, ne, o_vx, o_vy, o_vz, o_w,
-            o_bx, o_by, o_bz, o_e1, o_e2, tolP, maxiter) || return Int32(2), rb, rp, bad
 
         # Phase 2b: save projected v1 into (o_fx..o_fz), apply O(t, DN_STEP), then SMEM RATTLE(r_n)
         for k in 1:na
@@ -242,9 +246,10 @@ end
                 p0z = _rw_wrap_box(T(tz64), LzT, iLzT)
                 v2x = P(T(v2x)); v2y = P(T(v2y)); v2z = P(T(v2z))
                 if UNWRAP
-                    unwrap[1][j] = T(Float64(unwrap[1][j]) + (tx64 - Float64(rkx)))
-                    unwrap[2][j] = T(Float64(unwrap[2][j]) + (ty64 - Float64(rky)))
-                    unwrap[3][j] = T(Float64(unwrap[3][j]) + (tz64 - Float64(rkz)))
+                    TU = eltype(unwrap[1])
+                    unwrap[1][j] += TU(tx64 - Float64(rkx))
+                    unwrap[2][j] += TU(ty64 - Float64(rky))
+                    unwrap[3][j] += TU(tz64 - Float64(rkz))
                 end
             else
                 rxT = T(rkx); ryT = T(rky); rzT = T(rkz)
@@ -351,9 +356,10 @@ end
                 _rw_pack_posq!(posq_cfg, j, p1, p2, p3, LxT, LyT, LzT, iLxT, iLyT, iLzT, Val(true), Val(CHARGED))
             end
             if UNWRAP
-                unwrap[1][j] = T(P(unwrap[1][j]) + ddx)
-                unwrap[2][j] = T(P(unwrap[2][j]) + ddy)
-                unwrap[3][j] = T(P(unwrap[3][j]) + ddz)
+                TU = eltype(unwrap[1])
+                unwrap[1][j] += TU(ddx)
+                unwrap[2][j] += TU(ddy)
+                unwrap[3][j] += TU(ddz)
             end
             if FIXED
                 bad |= !(isfinite(p1) & isfinite(p2) & isfinite(p3))
@@ -463,7 +469,7 @@ function _cc_general_save_ref_kernel!(g_atoms, g_refs, r)
 end
 
 function _cc_general_b1_kernel!(state, status, s_offset::Int32, gn::Int32, g_atoms, im_arr, scalar_im::T,
-                                v, f, dtT::T, ::Val{SOL_F64}, ::Val{PER_MASS}) where {T,SOL_F64,PER_MASS}
+                                v, f, dtT::T, dU, ::Val{SOL_F64}, ::Val{PER_MASS}, ::Val{TRACK_B2}) where {T,SOL_F64,PER_MASS,TRACK_B2}
     g_atoms = CUDA.Const(g_atoms)
     vx, vy, vz = v; fx_c = CUDA.Const(f[1]); fy_c = CUDA.Const(f[2]); fz_c = CUDA.Const(f[3])
     idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
@@ -474,14 +480,19 @@ function _cc_general_b1_kernel!(state, status, s_offset::Int32, gn::Int32, g_ato
     @inbounds begin
         j = g_atoms[idx]
         imj = PER_MASS ? CUDA.Const(im_arr)[j] : scalar_im
+        ux = vx[j]; uy = vy[j]; uz = vz[j]
+        fxj = fx_c[j]; fyj = fy_c[j]; fzj = fz_c[j]
+        if TRACK_B2
+            dU[j] += fma(ux, fxj, fma(uy, fyj, uz * fzj))
+        end
         if SOL_F64
             h64 = 0.5 * Float64(dtT); im64 = Float64(imj)
-            vx[j] = T(Float64(vx[j]) + (h64 * im64) * Float64(fx_c[j]))
-            vy[j] = T(Float64(vy[j]) + (h64 * im64) * Float64(fy_c[j]))
-            vz[j] = T(Float64(vz[j]) + (h64 * im64) * Float64(fz_c[j]))
+            vx[j] = T(Float64(ux) + (h64 * im64) * Float64(fxj))
+            vy[j] = T(Float64(uy) + (h64 * im64) * Float64(fyj))
+            vz[j] = T(Float64(uz) + (h64 * im64) * Float64(fzj))
         else
             ci = (dtT * T(0.5)) * imj
-            vx[j] = fma(ci, fx_c[j], vx[j]); vy[j] = fma(ci, fy_c[j], vy[j]); vz[j] = fma(ci, fz_c[j], vz[j])
+            vx[j] = fma(ci, fxj, ux); vy[j] = fma(ci, fyj, uy); vz[j] = fma(ci, fzj, uz)
         end
     end
     return nothing
@@ -565,9 +576,10 @@ function _cc_general_a12_kernel!(state, status, s_offset::Int32, gn::Int32, g_at
             tz = (oz + h64 * Float64(v1z)) + h64 * Float64(v2z)
             rx[j] = _rw_wrap_box(T(tx), Lx, iLx); ry[j] = _rw_wrap_box(T(ty), Ly, iLy); rz[j] = _rw_wrap_box(T(tz), Lz, iLz)
             if UNWRAP
-                unwrap[1][j] = T(Float64(unwrap[1][j]) + (tx - ox))
-                unwrap[2][j] = T(Float64(unwrap[2][j]) + (ty - oy))
-                unwrap[3][j] = T(Float64(unwrap[3][j]) + (tz - oz))
+                TU = eltype(unwrap[1])
+                unwrap[1][j] += TU(tx - ox)
+                unwrap[2][j] += TU(ty - oy)
+                unwrap[3][j] += TU(tz - oz)
             end
         else
             hT = dtT * T(0.5)

@@ -100,7 +100,11 @@ function _kernel_neighbors2!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
                              cutoff2::T, cap::Int32, candidates) where {T<:AbstractFloat}
     i1 = (blockIdx().x-1)*blockDim().x + threadIdx().x
     N = length(rx); if i1 > N; return; end
+    rx_c = CUDA.Const(rx); ry_c = CUDA.Const(ry)
+    cell_offsets_c = CUDA.Const(cell_offsets)
+    pids_c = CUDA.Const(particle_ids_sorted)
     @inbounds begin
+        xi = rx_c[i1]; yi = ry_c[i1]
         c0 = cell_of_particle[i1]
         cx = c0 % nx
         cy = c0 ÷ nx
@@ -111,14 +115,14 @@ function _kernel_neighbors2!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
             for ox in Int32(-1):Int32(1)
                 cx2 = cx + ox; cx2 -= (cx2 >= nx)*nx; cx2 += (cx2 < 0)*nx
                 c = cy2*nx + cx2
-                s = cell_offsets[c+1]
-                e = cell_offsets[c+2]
+                s = cell_offsets_c[c+1]
+                e = cell_offsets_c[c+2]
                 for k in s:(e-1)
-                    j = particle_ids_sorted[k]
+                    j = pids_c[k]
                     if j != i1
                         candidates === nothing || (tested += 1)
-                        dx = mic_fast(rx[j] - rx[i1], halfLx, Lx)
-                        dy = mic_fast(ry[j] - ry[i1], halfLy, Ly)
+                        dx = mic_fast(rx_c[j] - xi, halfLx, Lx)
+                        dy = mic_fast(ry_c[j] - yi, halfLy, Ly)
                         r2 = muladd(dx, dx, dy*dy)
                         if r2 <= cutoff2
                             if found < cap
@@ -200,7 +204,11 @@ function _kernel_neighbors3!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::C
                              rl2::T, cap::Int32, candidates) where {T<:AbstractFloat}
     i1 = (blockIdx().x-1)*blockDim().x + threadIdx().x
     N = length(rx); if i1 > N; return; end
+    rx_c = CUDA.Const(rx); ry_c = CUDA.Const(ry); rz_c = CUDA.Const(rz)
+    cell_offsets_c = CUDA.Const(cell_offsets)
+    pids_c = CUDA.Const(particle_ids_sorted)
     @inbounds begin
+        xi = rx_c[i1]; yi = ry_c[i1]; zi = rz_c[i1]
         c0 = cell_of_particle[i1]
         cx = c0 % nx
         tmp = c0 ÷ nx
@@ -215,15 +223,15 @@ function _kernel_neighbors3!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::C
                 for ox in Int32(-1):Int32(1)
                     cx2 = cx + ox; cx2 -= (cx2 >= nx)*nx; cx2 += (cx2 < 0)*nx
                     c = (cz2*ny + cy2)*nx + cx2
-                    s = cell_offsets[c+1]
-                    e = cell_offsets[c+2]
+                    s = cell_offsets_c[c+1]
+                    e = cell_offsets_c[c+2]
                     for k in s:(e-1)
-                        j = particle_ids_sorted[k]
+                        j = pids_c[k]
                         if j != i1
                             candidates === nothing || (tested += 1)
-                            dx = mic_fast(rx[j] - rx[i1], halfLx, Lx)
-                            dy = mic_fast(ry[j] - ry[i1], halfLy, Ly)
-                            dz = mic_fast(rz[j] - rz[i1], halfLz, Lz)
+                            dx = mic_fast(rx_c[j] - xi, halfLx, Lx)
+                            dy = mic_fast(ry_c[j] - yi, halfLy, Ly)
+                            dz = mic_fast(rz_c[j] - zi, halfLz, Lz)
                             r2 = muladd(dx, dx, muladd(dy, dy, dz*dz))
                             if r2 <= rl2
                                 if found < cap

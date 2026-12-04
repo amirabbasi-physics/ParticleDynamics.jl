@@ -207,13 +207,13 @@ function _zero_gpu_interval_buffers!(sim)
     st = sim.state
     st === nothing && return sim
     T = eltype(st.rx)
-    fill!(st.Epot_accum, zero(T))
-    fill!(st.Ekin_accum, zero(T))
-    fill!(st.virial_accum, zero(T))
-    fill!(st.virial_tensor_accum, zero(T))
-    fill!(st.virial_global_accum, zero(T))
-    st.rigid_water === nothing || fill!(st.rigid_water.virial_accum, zero(T))
-    st.constraint_clusters === nothing || fill!(st.constraint_clusters.virial_accum, zero(T))
+    fill!(st.Epot_accum, 0.0)
+    fill!(st.Ekin_accum, 0.0)
+    fill!(st.virial_accum, 0.0)
+    fill!(st.virial_tensor_accum, 0.0)
+    fill!(st.virial_global_accum, 0.0)
+    st.rigid_water === nothing || fill!(st.rigid_water.virial_accum, 0.0)
+    st.constraint_clusters === nothing || fill!(st.constraint_clusters.virial_accum, 0.0)
     if sim.lowlevel_integrator !== nothing
         SimulationCore.reset_bath_exchange_accumulators!(st, sim.lowlevel_integrator)
     else

@@ -59,9 +59,9 @@ mutable struct SimulationState{T<:AbstractFloat}
     # SoA arrays
     rx::CuArray{T,1}; ry::CuArray{T,1}
     rz::Union{Nothing,CuArray{T,1}}
-    rx_unwrap::Union{Nothing,CuArray{T,1}}
-    ry_unwrap::Union{Nothing,CuArray{T,1}}
-    rz_unwrap::Union{Nothing,CuArray{T,1}}
+    rx_unwrap::Union{Nothing,CuArray{Float64,1}}
+    ry_unwrap::Union{Nothing,CuArray{Float64,1}}
+    rz_unwrap::Union{Nothing,CuArray{Float64,1}}
     vx::CuArray{T,1}; vy::CuArray{T,1}
     vz::Union{Nothing,CuArray{T,1}}
     fx::CuArray{T,1}; fy::CuArray{T,1}
@@ -111,11 +111,11 @@ mutable struct SimulationState{T<:AbstractFloat}
     virial_nonbonded::CuArray{T,2}
     virial_bonded::CuArray{T,2}
     virial_tensor::CuArray{T,2}
-    # interval accumulators (GPU) to avoid host reductions each step
-    Epot_accum::CuArray{T,1}
-    Ekin_accum::CuArray{T,1}
-    virial_accum::CuArray{T,1}
-    virial_tensor_accum::CuArray{T,2}
+    # interval accumulators (GPU, Float64 to prevent catastrophic summation drift in Float32 runs)
+    Epot_accum::CuArray{Float64,1}
+    Ekin_accum::CuArray{Float64,1}
+    virial_accum::CuArray{Float64,1}
+    virial_tensor_accum::CuArray{Float64,2}
 
     # misc
     step::Int
@@ -168,7 +168,7 @@ mutable struct SimulationState{T<:AbstractFloat}
     # Global (not per-particle) configurational virial contributions, currently
     # the reciprocal-space electrostatic tensor, in `virial_components` order.
     virial_global::CuArray{T,1}
-    virial_global_accum::CuArray{T,1}
+    virial_global_accum::CuArray{Float64,1}
     # True only while `Epot`/virial buffers describe the current coordinates
     # (set by force evaluations with `compute_energy=true`).
     energy_valid::Bool
@@ -215,6 +215,31 @@ mutable struct SimulationState{T<:AbstractFloat}
     pair_potential::Any
     # Saved `(nb_kind, pair_lj)` before `attach_pair_potential!` so `detach_pair_potential!` restores cleanly.
     _pair_potential_prev::Any
+    # Periodic center-of-mass linear momentum removal interval in steps (`0` disables).
+    com_remove_interval::Int
+end
+
+_com_removal_active(st::SimulationState) =
+    st.com_remove_interval > 0 &&
+    st.freeze_mode == FREEZE_NONE &&
+    st.external_potential === nothing &&
+    length(st.rx) > 1
+
+"""
+    set_com_removal!(st; interval=100) -> st
+
+Enable or disable periodic center-of-mass (COM) linear momentum removal on `st`
+(`interval = 0` disables; positive `interval` removes total linear momentum
+every `interval` steps when no freeze or external potential is attached,
+subtracting `D` translational degrees of freedom).
+"""
+function set_com_removal!(st::SimulationState; interval::Integer=100)
+    iv = Int(interval)
+    iv >= 0 || throw(ArgumentError("com_remove_interval must be >= 0; got $(iv)."))
+    st.com_remove_interval == iv && return st
+    _drop_engine!(st.engine, st)
+    st.com_remove_interval = iv
+    return st
 end
 
 """
@@ -391,16 +416,16 @@ function initialize_unwrapped_from_bonds!(st::SimulationState{T},
         push!(adjacency[j], Int32(i))
     end
 
-    rx = Array(st.rx)
-    ry = Array(st.ry)
-    rz = st.rz === nothing ? nothing : Array(st.rz)
+    rx = Float64.(Array(st.rx))
+    ry = Float64.(Array(st.ry))
+    rz = st.rz === nothing ? nothing : Float64.(Array(st.rz))
     rxu = copy(rx)
     ryu = copy(ry)
     rzu = rz === nothing ? nothing : copy(rz)
 
     if st.box3 === nothing
         st.box2 === nothing && throw(ArgumentError("SimulationState is missing box metadata."))
-        Lx, Ly = st.box2
+        Lx, Ly = Float64(st.box2[1]), Float64(st.box2[2])
         visited = falses(N)
         stack = Int32[]
         sizehint!(stack, N)
@@ -427,7 +452,7 @@ function initialize_unwrapped_from_bonds!(st::SimulationState{T},
     else
         rz === nothing && throw(ArgumentError("3D SimulationState is missing z coordinates."))
         rzu === nothing && throw(ArgumentError("3D SimulationState is missing z unwrapped coordinates."))
-        Lx, Ly, Lz = st.box3
+        Lx, Ly, Lz = Float64(st.box3[1]), Float64(st.box3[2]), Float64(st.box3[3])
         visited = falses(N)
         stack = Int32[]
         sizehint!(stack, N)

@@ -167,6 +167,7 @@ using .TestUtils
         include("test_adversarial_edge_cases_gpu.jl")
         include("test_coverage_gaps_gpu.jl")
         include("test_v105_optimizations_gpu.jl")
+        include("test_v12_accuracy_and_speed_gpu.jl")
         include("test_pme_kernels_gpu.jl")
         include("test_regressions.jl")
     end

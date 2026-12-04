@@ -1,4 +1,4 @@
-# Tutorial T02: Canonical Thermostat Accuracy — Configurational Timestep Bias & Conserved Effective Energy
+# Tutorial T02: Canonical Thermostat Accuracy (Configurational Timestep Bias & Effective Energy)
 #
 # Evaluates:
 #   1. Leimkuhler & Matthews (2013), Appl. Math. Res. Express 2013:34 & J. Chem. Phys. 138:174102
@@ -100,17 +100,17 @@ function build_integrator_for(sname::String, dt::Float64, allp::Group)
                           methods=[Langevin(allp; gamma=GAMMA_LJ, kT=KT_TARGET)])
     elseif sname == "CSVR"
         return Integrator(dt=dt, forces=[lj_force()],
-                          methods=[ConstantVolume(allp; thermostat=CSVR(kT=KT_TARGET, tau=TAU_THERM, interval=1))])
+                          methods=[ConstantVolume(allp; thermostat=CSVR(kT=KT_TARGET, tau=TAU_THERM, interval=1, nstcomm=0))])
     elseif sname == "NHC_gromacs"
         return Integrator(dt=dt, forces=[lj_force()],
                           methods=[ConstantVolume(allp; thermostat=NoseHooverChain(kT=KT_TARGET, tau=TAU_THERM,
                                                                                    chain_length=5, substeps=5,
-                                                                                   propagator=:gromacs))])
+                                                                                   propagator=:gromacs, nstcomm=0))])
     elseif sname == "NHC_lammps"
         return Integrator(dt=dt, forces=[lj_force()],
                           methods=[ConstantVolume(allp; thermostat=NoseHooverChain(kT=KT_TARGET, tau=TAU_THERM,
                                                                                    chain_length=5, substeps=5,
-                                                                                   propagator=:lammps))])
+                                                                                   propagator=:lammps, nstcomm=0))])
     else
         error("Unknown scheme name: $sname")
     end

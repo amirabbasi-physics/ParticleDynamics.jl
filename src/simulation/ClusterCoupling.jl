@@ -291,13 +291,14 @@ function _cluster_engine!(st::SimulationState{T}) where {T}
     end
     nl, np = get(cfg, :intervals, (0, 0))
     anchor = _cluster_anchor_hints(st, rmax, exceptions !== nothing)
+    s6w = st.dispersion_s6 === nothing ? nothing : Float64.(Array(st.dispersion_s6))
     st.cluster = ClusterPairs.ClusterPairEngine(T, length(st.rx), st.box3; lj=lj, coulomb=coulomb, selfc=selfc,
                                                 rmax=rmax, skin=cfg.skin, prune_buffer=cfg.prune_buffer,
                                                 exceptions=exceptions, lj_excluded=lj_excluded,
                                                 corrections=corrections, source=src,
                                                 dispersion=dispersion, dselfc=dselfc, ljsw=ljsw,
                                                 force_accumulation=st.force_accumulation,
-                                                anchor=anchor)
+                                                anchor=anchor, s6_weights=s6w)
     ClusterPairs.set_intervals!(st.cluster, nl, np)
     return st.cluster
 end

@@ -164,7 +164,7 @@ function _cluster_simple_sections(run,b::ClusterBackend;resume::Integer=0,fast::
     (known!==:none && !(hs && !fast && resume==0)) &&
         throw(ArgumentError("known-schedule $label needs host-scheduled non-fast step"))
     self_pack=allow_self_pack && !skip_drift && !skip_pack && rw_fast_path(run) && _can_fuse_posq(run,b) &&
-              _cc_feature(run)===nothing && resume==0 && known!==:build
+              _rw_self_pack_ok(run) && resume==0 && known!==:build
     do_skip_pack=skip_pack || self_pack
     hstep=hs ? (ws.state,NL.DN_STEP) : nothing
     decide=() -> CP.enqueue_decide!(eng,r...;step=hstep)
@@ -257,13 +257,19 @@ function _append_cluster_step_dag!(graph::CUDA.CuGraph,deps,run,sections,suffix,
         empty_p1=!event && fast && body===nothing && si==1 && resume==0
         empty_p2=do_skip_pack && !heun && !keep && si==2 && resume==0
         if par_cc && !skip_drift && si==1 && resume==0
+            sp_cc=!event && !heun && !keep && do_skip_pack && _rw_self_pack_ok(run)
             if run.thermostat isa LangevinData && run.thermostat.scheme==LANGEVIN_BAOAB
-                ns=NL._capture_into!(graph,() -> enqueue_cc_baoab_drift!(run,cc),cur;high=true,streams=st)
+                ns=NL._capture_into!(graph,() -> enqueue_cc_baoab_drift!(run,cc;pack_posq=sp_cc),cur;high=true,streams=st)
+            elseif (run.thermostat===nothing || run.thermostat isa CSVRData) && _cc_vv_fast_ok(run,cc)
+                ns=NL._capture_into!(graph,() -> enqueue_cc_vv_step!(run,cc;do_b2=false,pack_posq=sp_cc),cur;high=true,streams=st)
             else
                 ns=NL._capture_into!(graph,() -> (enqueue_rw_solute_drift!(run); after_position!(run,cc)),cur;high=true,streams=st)
             end
-            nw=NL._capture_into!(graph,() -> enqueue_rw_drift!(run;solute=false),cur;streams=st)
+            nw=NL._capture_into!(graph,() -> enqueue_rw_drift!(run;bath=false,solute=false,pack_posq=sp_cc),cur;streams=st)
             cur=NL._merge_nodes(ns,nw)
+            if run.thermostat isa CSVRData && side===nothing
+                cur=NL._capture_into!(graph,() -> enqueue_rw_bath!(run),cur;streams=st)
+            end
             drift_done=cur
             if empty_p1
                 push!(firsts,cur)
@@ -405,9 +411,27 @@ function _append_cluster_step_dag!(graph::CUDA.CuGraph,deps,run,sections,suffix,
             cur=NL._merge_nodes(jpre,adv)
         elseif par_cc && !kick_energy
             jpre=NL._capture_into!(graph,join,cur;streams=st)
-            ks=NL._capture_into!(graph,() -> (enqueue_rw_solute_kick!(run;write_ekin=false); after_kick!(run,cc;energy=false)),jpre;high=true,streams=st)
-            kw=NL._capture_into!(graph,() -> enqueue_rw_kick!(run;advance=true,solute=false,write_ekin=false),jpre;streams=st)
-            cur=NL._merge_nodes(ks,kw)
+            if run.thermostat isa CSVRData
+                rep=!csvr_lazy_report(run)
+                ks=NL._capture_into!(graph,() -> enqueue_cc_csvr_kick!(run,cc;advance=false,report=rep,emit_report=false),jpre;high=true,streams=st)
+                kw=NL._capture_into!(graph,() -> enqueue_rw_kick!(run;advance=false,solute=false,report=rep,emit_report=false),jpre;streams=st)
+                kj=NL._merge_nodes(ks,kw)
+                cur=NL._capture_into!(graph,() -> begin
+                    if rep
+                        th_c=run.thermostat::CSVRData
+                        @cuda threads=32 blocks=1 NL._device_if_valid_advance!(run.neighbors.state,_csvr_report_kernel!,th_c.kfull,th_c.nfull,th_c.kinetic)
+                    else
+                        NL.advance_device_neighbor_step!(run.neighbors)
+                    end
+                end,kj;streams=st)
+            else
+                ks=NL._capture_into!(graph,() -> begin
+                    enqueue_rw_solute_kick!(run;write_ekin=false)
+                    (run.thermostat isa LangevinData && run.thermostat.track_thermo) || after_kick!(run,cc;energy=false)
+                end,jpre;high=true,streams=st)
+                kw=NL._capture_into!(graph,() -> enqueue_rw_kick!(run;advance=true,solute=false,write_ekin=false),jpre;streams=st)
+                cur=NL._merge_nodes(ks,kw)
+            end
         else
             cur=NL._capture_into!(graph,join,cur;streams=st)
         end
@@ -461,7 +485,7 @@ function _append_cluster_step!(graph::CUDA.CuGraph,deps,run,b;energy::Bool=false
     sections,suffix,parallel,join,after,side,exc_post=cluster_step_parts(run,b;energy,resume,event,virial,fast,known,
         allow_exc_post=true,skip_pack,skip_drift,skip_scatter,hoist_kcopy,
         precleared,split_mesh_post=do_clear,split_crescale_infl=split_infl,respa_role,opts,prune_no_build)
-    self_pack=!skip_drift && !skip_pack && rw_fast_path(run) && _can_fuse_posq(run,b) && _cc_feature(run)===nothing && !event && !heun && !keep && resume==0 && known!==:build
+    self_pack=!skip_drift && !skip_pack && rw_fast_path(run) && _can_fuse_posq(run,b) && _rw_self_pack_ok(run) && !event && !heun && !keep && resume==0 && known!==:build
     do_skip_pack=skip_pack || self_pack
     kcopy_fn=hoist_kcopy ? (() -> _kcopy_mesh_order_perm!(b,true)) : nothing
     next_clear_fn=do_clear ? (() -> _mesh_clear!(b,run.r;geom=run.neighbors.geom)) : nothing

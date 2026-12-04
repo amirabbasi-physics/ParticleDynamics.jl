@@ -25,11 +25,11 @@
 end
 
 @inline function _group_sum(v, ::Val{TPP}) where {TPP}
-    off = TPP ÷ 2
-    while off >= 1
-        v += shfl_down_sync(0xffffffff, v, off)
-        off ÷= 2
-    end
+    TPP >= 32 && (v += shfl_down_sync(0xffffffff, v, UInt32(16)))
+    TPP >= 16 && (v += shfl_down_sync(0xffffffff, v, UInt32(8)))
+    TPP >= 8  && (v += shfl_down_sync(0xffffffff, v, UInt32(4)))
+    TPP >= 4  && (v += shfl_down_sync(0xffffffff, v, UInt32(2)))
+    TPP >= 2  && (v += shfl_down_sync(0xffffffff, v, UInt32(1)))
     return v
 end
 
@@ -48,6 +48,9 @@ function _coulomb_real_kernel!(fx, fy, fz, Epot, V, rx, ry, rz, q,
     active = i <= N
     ax = zero(T); ay = zero(T); az = zero(T); e = zero(T)
     vxx = zero(T); vyy = zero(T); vzz = zero(T); vxy = zero(T); vxz = zero(T); vyz = zero(T)
+    rx = CUDA.Const(rx); ry = CUDA.Const(ry); rz = CUDA.Const(rz); q = CUDA.Const(q)
+    nbr = CUDA.Const(nbr); counts = CUDA.Const(counts)
+    exo = CUDA.Const(exo); exj = CUDA.Const(exj); exs = CUDA.Const(exs)
     qi = active ? (@inbounds q[i]) : zero(T)
     @inbounds if qi != zero(T)
         xi = rx[i]; yi = ry[i]; zi = rz[i]
@@ -65,7 +68,7 @@ function _coulomb_real_kernel!(fx, fy, fz, Epot, V, rx, ry, rz, q,
             dz = _mic(zi - rz[j], hz, Lz)
             r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
             if (r2 > zero(T)) & (r2 < rc2)
-                invr = one(T) / sqrt(r2)
+                invr = CUDA.rsqrt(r2)
                 ep, fp = pair_kernel(kernel, r2 * invr, invr)
                 s = C * qi * qj
                 f = s * fp
@@ -86,7 +89,7 @@ function _coulomb_real_kernel!(fx, fy, fz, Epot, V, rx, ry, rz, q,
             dz = _mic(zi - rz[j], hz, Lz)
             r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
             if r2 > zero(T)
-                invr = one(T) / sqrt(r2)
+                invr = CUDA.rsqrt(r2)
                 f = s * invr * invr * invr
                 ax += f * dx; ay += f * dy; az += f * dz
                 if ENERGY

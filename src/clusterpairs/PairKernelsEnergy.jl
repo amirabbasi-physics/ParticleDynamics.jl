@@ -160,7 +160,7 @@ function _cluster_pair_kernel_half4!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abs
                     excluded = hasx ? (((masks[xb + c0 + Int32(1)] >> (ti * Int32(8) + tj)) & UInt64(1)) != UInt64(0)) : false
                     ok = ((cj != S * Int32(8) + c0) | (tj > ti)) & (r2 < T(Inf)) & ((r2 > zero(T)) | excluded)
                     if vote_any_sync(0xffffffff, ok & ((r2 < rp2) | excluded))
-                        rinv = r2 > zero(T) ? (T === Float32 ? _rsqrt_ftz(r2) : CUDA.rsqrt(r2)) : zero(T)
+                        rinv = ((COUL || SWM != 0 || DISP) && r2 > zero(T)) ? (T === Float32 ? _rsqrt_ftz(r2) : CUDA.rsqrt(r2)) : zero(T)
                         c6, c12, lrc2, esh, c6m = _lookup_lj_general(ii, tyj, lj_u, lrc2u, irc6,
                                                                      hsj, e4j, a6j, a12j, mix4e, mixf2, mixsh,
                                                                      stb, sljp, ljp, sli, sab,
@@ -234,6 +234,7 @@ function _cluster_pair_kernel_scalar!(fc, E_scalar, xs::AbstractVector{CT}, ys::
                                       vc::Val{COUL}, vsh::Val{SHIFT}, ::Val{PRUNE}, vtr,
                                       ::Val{VT}, vd::Val{DISP}, vsame::Val{SAME_RC}) where {T,CT,CP,DPL,LJSW,SPLIT,LJK,LJEXCL,COUL,SHIFT,PRUNE,VT,DISP,SAME_RC}
     F32S = (CT === NTuple{4,Float32}) && (T === Float32)
+    SWM = _lj_switch_mode(ljsw)
     PREFOLD_C = COUL
     @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
     tid = threadIdx().x - Int32(1)
@@ -360,7 +361,7 @@ function _cluster_pair_kernel_scalar!(fc, E_scalar, xs::AbstractVector{CT}, ys::
                         pm |= ifelse(keep, UInt32(1) << (c - 1), UInt32(0))
                     end
                     if keep
-                        rinv = r2 > zero(T) ? (T === Float32 ? _rsqrt_ftz(r2) : CUDA.rsqrt(r2)) : zero(T)
+                        rinv = ((COUL || SWM != 0 || DISP) && r2 > zero(T)) ? (T === Float32 ? _rsqrt_ftz(r2) : CUDA.rsqrt(r2)) : zero(T)
                         c6, c12, lrc2, esh, c6m = _lookup_lj_general(ii, tyj, lj_u, lrc2u, irc6,
                                                                      hsj, e4j, a6j, a12j, mix4e, mixf2, mixsh,
                                                                      stb, sljp, ljp, sli, sab,

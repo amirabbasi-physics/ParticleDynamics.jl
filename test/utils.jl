@@ -166,16 +166,16 @@ function build_tiny3d(;
     return st
 end
 
-function msd_2d(rx0::CuArray{T,1}, ry0::CuArray{T,1},
-                rx1::CuArray{T,1}, ry1::CuArray{T,1}) where {T<:AbstractFloat}
+function msd_2d(rx0::CuArray{T0,1}, ry0::CuArray{T0,1},
+                rx1::CuArray{T1,1}, ry1::CuArray{T1,1}) where {T0<:AbstractFloat,T1<:AbstractFloat}
     @assert length(rx0) == length(ry0) == length(rx1) == length(ry1)
-    return Float64(CUDA.sum((rx1 .- rx0).^2 .+ (ry1 .- ry0).^2) / T(length(rx0)))
+    return Float64(CUDA.sum((Float64.(rx1) .- Float64.(rx0)).^2 .+ (Float64.(ry1) .- Float64.(ry0)).^2) / Float64(length(rx0)))
 end
 
-function msd_3d(rx0::CuArray{T,1}, ry0::CuArray{T,1}, rz0::CuArray{T,1},
-                rx1::CuArray{T,1}, ry1::CuArray{T,1}, rz1::CuArray{T,1}) where {T<:AbstractFloat}
+function msd_3d(rx0::CuArray{T0,1}, ry0::CuArray{T0,1}, rz0::CuArray{T0,1},
+                rx1::CuArray{T1,1}, ry1::CuArray{T1,1}, rz1::CuArray{T1,1}) where {T0<:AbstractFloat,T1<:AbstractFloat}
     @assert length(rx0) == length(ry0) == length(rz0) == length(rx1) == length(ry1) == length(rz1)
-    return Float64(CUDA.sum((rx1 .- rx0).^2 .+ (ry1 .- ry0).^2 .+ (rz1 .- rz0).^2) / T(length(rx0)))
+    return Float64(CUDA.sum((Float64.(rx1) .- Float64.(rx0)).^2 .+ (Float64.(ry1) .- Float64.(ry0)).^2 .+ (Float64.(rz1) .- Float64.(rz0)).^2) / Float64(length(rx0)))
 end
 
 function kinetic_moments(vx::CuArray{T,1}, vy::CuArray{T,1};

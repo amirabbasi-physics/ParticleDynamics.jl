@@ -43,7 +43,9 @@ end
             @test ES.maybe_compact_fft_plan(Float32, mesh) isa ES.CompactPencilFFTPlan
             @test ES.maybe_compact_fft_plan(Float64, mesh) isa ES.CompactPencilFFTPlan
         end
-        @test ES.maybe_compact_fft_plan(Float32, (144, 144, 144)) === nothing
+        p144 = ES.maybe_compact_fft_plan(Float32, (144, 144, 144))
+        @test p144 isa ES.CompactPencilFFTPlan && typeof(p144).parameters[8] == 0
+        @test ES.maybe_compact_fft_plan(Float32, (288, 288, 288)) === nothing
         @test ES.maybe_compact_fft_plan(Float32, (128, 128, 130)) === nothing
         @test ES.maybe_compact_fft_plan(Float32, (74, 74, 74)) === nothing   # prime factor 37
         @test ES.maybe_compact_fft_plan(Float32, (3, 80, 80)) === nothing

@@ -17,7 +17,7 @@ _spec_signature(spec::LangevinSpec)=(typeof(spec).name.name,pointer(spec.params.
 function _spec_signature(spec::SC.CSVRSpec)
     ws=spec.workspace; p=spec.params
     return (:csvr,map(pointer,(ws.particle_bath_id,ws.target_temperature,ws.tau,ws.kinetic_total_per_bath,
-        ws.cumulative_energy_exchange_per_bath,ws.last_velocity_scale_per_bath,ws.dof_per_bath)),
+        ws.cumulative_energy_exchange_per_bath,ws.cumulative_energy_exchange_f64,ws.last_velocity_scale_per_bath,ws.dof_per_bath)),
         Tuple(p.target_temperature),Tuple(p.tau),p.mass,p.interval,_param_ver(spec))
 end
 function _spec_signature(spec::SC.NHCSpec)
@@ -43,7 +43,7 @@ _fingerprint(st,dt)=(map(a->a===nothing ? nothing : pointer(a),_particle_arrays(
      st.force_accumulation,st.mass,dt,st.reorder_interval,DEFAULT_ENGINE_CONFIG[],
      _es_solver_sig(st.electrostatics),_es_solver_sig(st.dispersion),
      st.rigid_water===nothing ? nothing : _rw_settle_mode(eltype(st.rx),st.rigid_water.workspace),
-     st.constraint_clusters===nothing ? nothing : _cc_use_f64(eltype(st.rx),st.constraint_clusters.workspace)),
+     st.constraint_clusters===nothing ? nothing : _cc_mode(eltype(st.rx),st.constraint_clusters.workspace)),
     _feature_signature(st))
 
 @inline _array_sig_item(a) = a isa CuArray ? pointer(a) : (a isa AbstractArray ? objectid(a) : a)
@@ -80,7 +80,7 @@ function _thermostat(st,spec::SC.CSVRSpec)
     ws=spec.workspace; B=length(spec.params.target_temperature)
     all_bath1=B==1 && all(==(Int32(1)),Array(ws.particle_bath_id))
     return CSVRData(ws.particle_bath_id,ws.target_temperature,ws.tau,ws.kinetic_total_per_bath,
-        ws.cumulative_energy_exchange_per_bath,ws.last_velocity_scale_per_bath,ws.dof_per_bath,st.Ekin,
+        ws.cumulative_energy_exchange_per_bath,ws.cumulative_energy_exchange_f64,ws.last_velocity_scale_per_bath,ws.dof_per_bath,st.Ekin,
         CUDA.zeros(Float64,B),CUDA.zeros(Int32,B),rand(UInt64),CuArray(_constraint_dof_per_bath(st,ws.particle_bath_id,B)),
         CUDA.zeros(Float64,B),CUDA.zeros(Int32,B),Int32(spec.params.interval),all_bath1)
 end
@@ -89,7 +89,7 @@ end
 # baths is rejected because each constrained molecule must belong to one bath).
 function _constraint_dof_per_bath(st,bath_id,B)
     c=zeros(Float64,B)
-    (st.rigid_water===nothing && st.constraint_clusters===nothing) && return c
+    (st.rigid_water===nothing && st.constraint_clusters===nothing && !SC._com_removal_active(st)) && return c
     ids=Array(bath_id)
     if st.rigid_water!==nothing
         for (o,h1,h2) in Array(st.rigid_water.workspace.atoms)
@@ -115,11 +115,12 @@ function _constraint_dof_per_bath(st,bath_id,B)
             1<=b<=B && (c[b]+=length(gc.e1))
         end
     end
+    SC._add_com_dof_per_bath!(c,st,ids,B)
     return c
 end
 function _nhc_cdof_arg(st,bath_id,B)
     hasfield(NHCData,:cdof) || return nothing
-    (st.rigid_water===nothing && st.constraint_clusters===nothing) && return nothing
+    (st.rigid_water===nothing && st.constraint_clusters===nothing && !SC._com_removal_active(st)) && return nothing
     cd=_constraint_dof_per_bath(st,bath_id,B)
     ft=fieldtype(NHCData,:cdof)
     et=if ft isa Union

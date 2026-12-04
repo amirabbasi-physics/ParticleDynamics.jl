@@ -324,6 +324,7 @@ mutable struct CSVRWorkspace{T<:AbstractFloat}
     dof_per_bath::CuArray{T,1}
     kinetic_total_per_bath::CuArray{T,1}
     cumulative_energy_exchange_per_bath::CuArray{T,1}
+    cumulative_energy_exchange_f64::CuArray{Float64,1}
     last_velocity_scale_per_bath::CuArray{T,1}
     dof_dirty::Bool
     kinetic_initialized::Bool
@@ -336,6 +337,7 @@ CSVRWorkspace{T}(target_temperature::CuArray{T,1}, tau::CuArray{T,1}, particle_b
                  dof_dirty::Bool, kinetic_initialized::Bool) where {T<:AbstractFloat} =
     CSVRWorkspace{T}(target_temperature, tau, particle_bath_id, bath_counts, dof_per_bath,
                      kinetic_total_per_bath, cumulative_energy_exchange_per_bath,
+                     T === Float64 ? cumulative_energy_exchange_per_bath : CuArray(Float64.(Array(cumulative_energy_exchange_per_bath))),
                      last_velocity_scale_per_bath, dof_dirty, kinetic_initialized, UInt64(0))
 
 """

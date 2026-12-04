@@ -1,6 +1,6 @@
 # Tutorial T01: Equation of State & Transport of the Lennard-Jones Fluid
 
-This tutorial evaluates the `ParticleDynamics v1.0.0` high-level `Workflow` API and fused `:ell` microcanonical (`VelocityVerlet()` NVE) GPU engine against two standard benchmarks of liquid-state statistical mechanics:
+This tutorial evaluates the `ParticleDynamics v1.2.0` high-level `Workflow` API and fused `:ell` microcanonical (`VelocityVerlet()` NVE) GPU engine against two standard benchmarks of liquid-state statistical mechanics:
 
 1. **Thermodynamics (Equation of State):** Comparison of tail-corrected GPU NVE simulations (`vdw_modifier=:none`, ``r_c = 3.5\sigma``) against the 33-parameter empirical Modified Benedict–Webb–Rubin (MBWR) correlation of **Johnson, Zollweg & Gubbins (1993)** across five dense liquid states (with reference to the modern equation of state of **Thol et al. 2016**), contrasted against the distinct truncated-and-shifted Lennard-Jones fluid (`vdw_modifier=:potential_shift`, ``r_c = 2.5\sigma``, **Thol et al. 2015**).
 2. **Transport (Self-Diffusion):** Independent evaluation of the self-diffusion coefficient ``D^*`` in microcanonical NVE production via both the Einstein mean-squared displacement slope (`MSDObservable`) and the Green–Kubo velocity autocorrelation integral (`VACFObservable`), compared against **Meier, Laesecke & Kabelac (2004)** after applying the **Yeh & Hummer (2004)** periodic hydrodynamic finite-size correction at ``N = 2048``.
@@ -57,7 +57,7 @@ In a finite periodic box, interactions are truncated at a cutoff radius ``r_c``.
 
   We compare the tail-corrected simulation averages against the 33-parameter MBWR equation of state of **Johnson, Zollweg & Gubbins (1993)**. Because the JZG MBWR formula is an empirical correlation fitted to historical simulation data, it carries a pressure fit uncertainty of roughly ``0.5\text{–}1\%`` (``\sim 0.01`` in ``P^*``) at dense liquid states; modern high-accuracy multiparameter equations of state such as **Thol et al. (2016)** quantify these small residuals in detail. Additional small systematic offsets arise from the isotropic ``g(r)=1`` tail approximation beyond ``r_c = 3.5\sigma`` and ``\mathcal{O}(1/N)`` finite-size NVE ensemble effects at ``N = 2048``.
 
-- **Truncated-and-shifted Lennard-Jones fluid (`vdw_modifier=:potential_shift`, ``r_c = 2.5\sigma``):** Shifting the pair potential by ``-u_{\text{LJ}}(r_c)`` removes the energy jump at ``r = r_c`` while leaving pair forces unchanged for ``r < r_c``. Without long-range dispersion tails, this defines a **distinct thermodynamic model**—the Lennard-Jones truncated-and-shifted (LJTS) fluid—characterized by its own equation of state (**Thol et al. 2015**), with a lower critical temperature and substantially higher pressures and less negative configurational energies than the full Lennard-Jones fluid at the same ``(T^*, \rho^*)``. Accordingly, `analyze.jl` reports LJTS thermodynamics as a separate diagnostic rather than validating it against the full-LJ MBWR correlation.
+- **Truncated-and-shifted Lennard-Jones fluid (`vdw_modifier=:potential_shift`, ``r_c = 2.5\sigma``):** Shifting the pair potential by ``-u_{\text{LJ}}(r_c)`` removes the energy jump at ``r = r_c`` while leaving pair forces unchanged for ``r < r_c``. Without long-range dispersion tails, this defines a distinct thermodynamic model, the Lennard-Jones truncated-and-shifted (LJTS) fluid (**Thol et al. 2015**), which has a lower critical temperature, higher pressures, and less negative configurational energies than the full Lennard-Jones fluid at the same ``(T^*, \rho^*)``. Accordingly, `analyze.jl` reports LJTS thermodynamics as a separate diagnostic rather than validating it against the full-LJ MBWR correlation.
 
 ### Einstein vs Green–Kubo Self-Diffusion and Finite-Size Correction
 
@@ -161,7 +161,9 @@ prepare!(sim)
 run!(sim, Stage(:eos_production, steps=20_000; reset_step=0, reset_observables=true))
 ```
 
-In `analyze.jl`, checking that `press.pressure` matches ``(2 K + W)/(3 V)`` from `thermo.kinetic_energy` and `virial.virial` (to ``\le 1.95 \times 10^{-7}``, limited by table formatting) is reported via `verify_check` as a software API consistency check—separate from physical validation—because both observables read the same GPU kinetic-energy and virial accumulators.
+In `analyze.jl`, checking that `press.pressure` matches ``(2 K + W)/(3 V)`` from `thermo.kinetic_energy` and `virial.virial` (to ``\le 1.95 \times 10^{-7}``, limited by table formatting) is reported via `verify_check` as a software API consistency check (separate from physical validation) because both observables read the same GPU kinetic-energy and virial accumulators.
+
+Since `v1.2.0`, `CSVR` removes center-of-mass momentum every `nstcomm = 100` steps by default during canonical equilibration, and `MSDObservable` uses `Float64` unwrapped coordinate tracking regardless of simulation precision.
 
 ### 3. Multi-Window Transport with `MSDObservable`, `VACFObservable`, and `InMemoryWriter`
 
@@ -188,7 +190,7 @@ Looking closely at the pressure residuals reveals a **systematic negative offset
 
 These ``0.003\text{–}0.015`` pressure offsets are comparable to the known empirical fit uncertainty of the 1993 JZG MBWR correlation at dense liquid states (``\sim 0.5\text{–}1\%`` in pressure; see Thol et al. 2016), together with the isotropic ``g(r)=1`` tail-correction approximation at ``r_c = 3.5\sigma`` and ``\mathcal{O}(1/N)`` finite-size NVE ensemble differences at ``N = 2048``.
 
-#### Table 1a — Full Lennard-Jones Fluid (`:none`, ``r_c = 3.5\sigma`` + analytical tail) vs JZG (1993) MBWR
+#### Table 1a: Full Lennard-Jones Fluid (`:none`, ``r_c = 3.5\sigma`` + analytical tail) vs JZG (1993) MBWR
 
 | State (``T^*, \rho^*``) | ``\langle T^* \rangle`` | ``U^*_{\text{full}}/N`` (GPU) | ``U^*_{\text{MBWR}}/N`` | ``\Delta U^* \pm \text{SE}`` (``\%``) | ``P^*_{\text{full}}`` (GPU) | ``P^*_{\text{MBWR}}`` | ``\Delta P^* \pm \text{SE}`` (``\%``, ``z``) | NVE ``\|\Delta E/E\|_{\text{rms}}`` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -200,7 +202,7 @@ These ``0.003\text{–}0.015`` pressure offsets are comparable to the known empi
 
 *(MBWR reference values are evaluated at each run's measured NVE temperature ``\langle T^* \rangle``; ``z``-scores use only the simulation 8-block SEM and do not include the ``\sim 0.5\text{–}1\%`` empirical fit uncertainty of JZG 1993. Software API parity check: ``\max |P_{\text{obs}} - (2K+W)/(3V)| \le 1.95 \times 10^{-7}`` across all runs.)*
 
-#### Table 1b — Truncated-and-Shifted LJTS Fluid (`:potential_shift`, ``r_c = 2.5\sigma``; Diagnostic)
+#### Table 1b: Truncated-and-Shifted LJTS Fluid (`:potential_shift`, ``r_c = 2.5\sigma``; Diagnostic)
 
 The three `:potential_shift` runs represent the distinct LJTS fluid (**Thol et al. 2015**) rather than the full Lennard-Jones fluid, so they are reported as non-gated diagnostics alongside their thermodynamic offset relative to the full-LJ fluid:
 

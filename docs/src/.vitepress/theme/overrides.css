@@ -1,151 +1,138 @@
 /* ==========================================================================
-   ParticleDynamics — Studio Fresnel Theme for DocumenterVitepress
-   Harmonized with the #f7f9fc studio Fresnel backdrop, #0f2942 deep navy,
-   #1976d2 cobalt, and #00897b teal scientific palette.
+   ParticleDynamics — Minimal Editorial Theme for DocumenterVitepress
+   Quiet archival whitespace, hairline geometry, restrained cobalt ink,
+   and unobstructed presentation for ray-traced Fresnel figures and tables.
    ========================================================================== */
 
 :root {
   --vp-font-family-base: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI",
-    Roboto, Oxygen, Ubuntu, Cantarell, "Helvetica Neue", sans-serif;
+    Roboto, "Helvetica Neue", sans-serif;
+  --vp-font-family-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo,
+    Monaco, Consolas, monospace;
 
-  /* Surfaces (exact match to Fresnel #f7f9fc studio canvas) */
-  --vp-c-bg: #f7f9fc;
-  --vp-c-bg-alt: #eef3f9;
+  /* Surfaces */
+  --vp-c-bg: #ffffff;
+  --vp-c-bg-alt: #f8f9fb;
   --vp-c-bg-elv: #ffffff;
-  --vp-c-bg-soft: #eef3f9;
+  --vp-c-bg-soft: #f5f7fa;
 
   /* Ink */
-  --vp-c-text-1: #0f2942;
-  --vp-c-text-2: #3b556e;
-  --vp-c-text-3: #647c94;
+  --vp-c-text-1: #111827;
+  --vp-c-text-2: #4b5563;
+  --vp-c-text-3: #6b7280;
 
-  /* Borders */
-  --vp-c-divider: #dce4ef;
-  --vp-c-border: #cfdbe9;
-  --vp-c-gutter: #dce4ef;
+  /* Hairlines */
+  --vp-c-divider: #e5e7eb;
+  --vp-c-border: #dde2ea;
+  --vp-c-gutter: #eceff4;
 
-  /* Brand — Studio Cobalt & Teal */
-  --vp-c-brand: #1976d2;
-  --vp-c-brand-1: #1976d2;
-  --vp-c-brand-2: #125ea8;
-  --vp-c-brand-3: #0f2942;
-  --vp-c-brand-soft: rgba(25, 118, 210, 0.10);
+  /* Single restrained accent */
+  --vp-c-brand: #1c5491;
+  --vp-c-brand-1: #1c5491;
+  --vp-c-brand-2: #143f6e;
+  --vp-c-brand-3: #111827;
+  --vp-c-brand-soft: rgba(28, 84, 145, 0.07);
 
-  --pd-teal: #00897b;
-  --pd-teal-soft: rgba(0, 137, 123, 0.10);
-  --pd-navy: #0f2942;
-  --pd-card-shadow: 0 2px 14px rgba(15, 41, 66, 0.06);
-
-  /* Primary & Secondary Buttons */
+  /* Buttons */
   --vp-button-brand-border: transparent;
   --vp-button-brand-text: #ffffff;
-  --vp-button-brand-bg: #0f2942;
+  --vp-button-brand-bg: #111827;
   --vp-button-brand-hover-border: transparent;
   --vp-button-brand-hover-text: #ffffff;
-  --vp-button-brand-hover-bg: #1976d2;
-  --vp-button-brand-active-bg: #125ea8;
+  --vp-button-brand-hover-bg: #1c5491;
+  --vp-button-brand-active-bg: #143f6e;
 
-  --vp-button-alt-border: #cfdbe9;
-  --vp-button-alt-text: #0f2942;
-  --vp-button-alt-bg: #ffffff;
-  --vp-button-alt-hover-border: #1976d2;
-  --vp-button-alt-hover-text: #1976d2;
-  --vp-button-alt-hover-bg: #ffffff;
+  --vp-button-alt-border: #d1d5db;
+  --vp-button-alt-text: #111827;
+  --vp-button-alt-bg: transparent;
+  --vp-button-alt-hover-border: #111827;
+  --vp-button-alt-hover-text: #111827;
+  --vp-button-alt-hover-bg: #f8f9fb;
 
-  /* Hero Gradient & Glow */
-  --vp-home-hero-name-color: transparent;
-  --vp-home-hero-name-background: linear-gradient(120deg, #0f2942 12%, #1976d2 56%, #00897b 100%);
-  --vp-home-hero-image-background-image: linear-gradient(-45deg, rgba(25, 118, 210, 0.22) 32%, rgba(0, 137, 123, 0.24) 68%);
-  --vp-home-hero-image-filter: blur(56px);
+  /* Quiet solid-ink hero (no gradient text, no blurred glow blob) */
+  --vp-home-hero-name-color: #111827;
+  --vp-home-hero-name-background: none;
+  --vp-home-hero-image-background-image: none;
+  --vp-home-hero-image-filter: none;
 
-  /* Custom blocks */
-  --vp-custom-block-tip-border: #1976d2;
-  --vp-custom-block-tip-text: #0f2942;
-  --vp-custom-block-tip-bg: #ffffff;
-  --vp-code-block-bg: #eef3f9;
-  --vp-code-bg: rgba(25, 118, 210, 0.08);
-  --vp-code-color: #0f2942;
+  /* Custom blocks & code */
+  --vp-custom-block-tip-border: #d1d5db;
+  --vp-custom-block-tip-text: #111827;
+  --vp-custom-block-tip-bg: #f8f9fb;
+  --vp-code-block-bg: #f8f9fb;
+  --vp-code-bg: rgba(17, 24, 39, 0.05);
+  --vp-code-color: #111827;
 }
 
 :root.dark,
 .dark {
-  /* Midnight Studio Dark Mode */
-  --vp-c-bg: #0b1220;
-  --vp-c-bg-alt: #0f182a;
-  --vp-c-bg-elv: #132038;
-  --vp-c-bg-soft: #111c30;
+  --vp-c-bg: #0d1117;
+  --vp-c-bg-alt: #121720;
+  --vp-c-bg-elv: #141a24;
+  --vp-c-bg-soft: #151c27;
 
-  --vp-c-text-1: #e6edf7;
-  --vp-c-text-2: #9fb3cb;
-  --vp-c-text-3: #6e85a1;
+  --vp-c-text-1: #e6edf3;
+  --vp-c-text-2: #9aa6b8;
+  --vp-c-text-3: #6e7b8e;
 
-  --vp-c-divider: #1d2e4a;
-  --vp-c-border: #243859;
-  --vp-c-gutter: #17253d;
+  --vp-c-divider: #212936;
+  --vp-c-border: #283242;
+  --vp-c-gutter: #1b222e;
 
-  --vp-c-brand: #38bdf8;
-  --vp-c-brand-1: #38bdf8;
-  --vp-c-brand-2: #2dd4bf;
-  --vp-c-brand-3: #1976d2;
-  --vp-c-brand-soft: rgba(56, 189, 248, 0.14);
-
-  --pd-teal: #2dd4bf;
-  --pd-teal-soft: rgba(45, 212, 191, 0.14);
-  --pd-navy: #e6edf7;
-  --pd-card-shadow: 0 4px 20px rgba(0, 0, 0, 0.32);
+  --vp-c-brand: #79b8ff;
+  --vp-c-brand-1: #79b8ff;
+  --vp-c-brand-2: #9ecbff;
+  --vp-c-brand-3: #58a6ff;
+  --vp-c-brand-soft: rgba(121, 184, 255, 0.10);
 
   --vp-button-brand-border: transparent;
-  --vp-button-brand-text: #ffffff;
-  --vp-button-brand-bg: #1976d2;
+  --vp-button-brand-text: #0d1117;
+  --vp-button-brand-bg: #e6edf3;
   --vp-button-brand-hover-border: transparent;
-  --vp-button-brand-hover-text: #ffffff;
-  --vp-button-brand-hover-bg: #2563eb;
+  --vp-button-brand-hover-text: #0d1117;
+  --vp-button-brand-hover-bg: #79b8ff;
 
-  --vp-button-alt-border: #243859;
-  --vp-button-alt-text: #e6edf7;
-  --vp-button-alt-bg: #111c30;
-  --vp-button-alt-hover-border: #38bdf8;
-  --vp-button-alt-hover-text: #38bdf8;
-  --vp-button-alt-hover-bg: #132038;
+  --vp-button-alt-border: #2d3748;
+  --vp-button-alt-text: #e6edf3;
+  --vp-button-alt-bg: transparent;
+  --vp-button-alt-hover-border: #79b8ff;
+  --vp-button-alt-hover-text: #79b8ff;
+  --vp-button-alt-hover-bg: #151c27;
 
-  --vp-home-hero-name-color: transparent;
-  --vp-home-hero-name-background: linear-gradient(120deg, #60a5fa 12%, #38bdf8 55%, #2dd4bf 100%);
-  --vp-home-hero-image-background-image: linear-gradient(-45deg, rgba(56, 189, 248, 0.28) 32%, rgba(45, 212, 191, 0.24) 68%);
-  --vp-home-hero-image-filter: blur(64px);
+  --vp-home-hero-name-color: #e6edf3;
+  --vp-home-hero-name-background: none;
+  --vp-home-hero-image-background-image: none;
+  --vp-home-hero-image-filter: none;
 
-  --vp-custom-block-tip-border: #38bdf8;
-  --vp-custom-block-tip-text: #e6edf7;
-  --vp-custom-block-tip-bg: #111c30;
-  --vp-code-block-bg: #0f182a;
-  --vp-code-bg: rgba(56, 189, 248, 0.12);
-  --vp-code-color: #e6edf7;
+  --vp-custom-block-tip-border: #2d3748;
+  --vp-custom-block-tip-text: #e6edf3;
+  --vp-custom-block-tip-bg: #121720;
+  --vp-code-block-bg: #121720;
+  --vp-code-bg: rgba(230, 237, 243, 0.08);
+  --vp-code-color: #e6edf3;
 }
 
-/* Wider, cleaner reading column for figures, dashboards & wide validation tables */
+/* ==========================================================================
+   Reading Measure, Navigation & Prose Rhythm
+   ========================================================================== */
 @media (min-width: 1200px) {
   .VPDoc.has-aside .content-container {
-    max-width: 920px !important;
+    max-width: 840px !important;
   }
   .VPDoc .container {
-    max-width: 1220px !important;
+    max-width: 1180px !important;
   }
   .VPDoc .aside {
-    max-width: 230px !important;
-    padding-left: 20px !important;
+    max-width: 220px !important;
+    padding-left: 28px !important;
   }
-}
-
-.VPHero .clip {
-  white-space: normal;
-  max-width: 640px;
 }
 
 .VPNavBar .title {
-  font-weight: 800;
-  letter-spacing: -0.025em;
+  font-weight: 600;
+  letter-spacing: -0.02em;
 }
 
-/* Crisp opaque scrolled navbar so page content never bleeds behind the logo */
 .VPNavBar:not(.top),
 .VPNavBar:not(.top) .content-body,
 .VPNavBar.has-sidebar .content-body,
@@ -157,13 +144,75 @@
   background-color: var(--vp-c-divider);
 }
 
-/* Polished docstrings */
+/* Quiet editorial prose */
+.vp-doc p {
+  line-height: 1.72;
+}
+
+.vp-doc h1 {
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+
+.vp-doc h2 {
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  border-top: 1px solid var(--vp-c-divider);
+  padding-top: 1.6rem;
+  margin-top: 2.8rem;
+}
+
+.vp-doc h3 {
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+/* Hero refinement */
+.VPHero {
+  padding-top: calc(var(--vp-nav-height) + 48px) !important;
+  padding-bottom: 44px !important;
+}
+
+.VPHero .name {
+  font-weight: 600 !important;
+  letter-spacing: -0.035em;
+  color: var(--vp-c-text-1) !important;
+  -webkit-text-fill-color: var(--vp-c-text-1) !important;
+}
+
+.VPHero .text {
+  font-weight: 500 !important;
+  letter-spacing: -0.025em;
+  color: var(--vp-c-text-2);
+  max-width: 580px;
+}
+
+.VPHero .tagline {
+  font-weight: 400;
+  font-size: 1.05rem !important;
+  line-height: 1.65 !important;
+  color: var(--vp-c-text-2);
+  max-width: 540px;
+}
+
+.VPHero .clip {
+  white-space: normal;
+  max-width: 580px;
+}
+
+.VPButton.medium {
+  border-radius: 6px !important;
+  font-weight: 500 !important;
+  padding: 0 18px !important;
+}
+
+/* Clean flat docstrings */
 .jldocstring.custom-block {
-  background-color: var(--vp-c-bg-elv);
-  border: 1px solid var(--vp-c-border);
-  border-left: 3px solid var(--vp-c-brand-1);
-  border-radius: 10px;
-  box-shadow: var(--pd-card-shadow);
+  background-color: var(--vp-c-bg-alt);
+  border: 1px solid var(--vp-c-divider);
+  border-left: 2px solid var(--vp-c-brand-1);
+  border-radius: 6px;
+  box-shadow: none;
   padding: 14px 18px;
 }
 
@@ -173,54 +222,60 @@
 
 .jldocstring.custom-block .jlbinding {
   font-family: var(--vp-font-family-mono);
-  font-weight: 700;
+  font-weight: 600;
 }
 
-/* Feature cards on VitePress home */
-.VPFeature {
-  background-color: var(--vp-c-bg-elv) !important;
-  border: 1px solid var(--vp-c-border) !important;
-  border-radius: 14px !important;
-  box-shadow: var(--pd-card-shadow);
-  transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease !important;
-}
-
-.VPFeature:hover {
-  transform: translateY(-2px);
-  border-color: var(--vp-c-brand-1) !important;
-}
-
-/* Clean rounded figures across tutorials & manuals */
+/* Unobstructed figures */
 .vp-doc img {
-  border-radius: 10px;
+  border-radius: 6px;
   border: 1px solid var(--vp-c-divider);
   background: #f7f9fc;
 }
 
-/* Crisp scientific tables — compact padding so wide validation tables breathe */
+/* Minimal horizontal-rule scientific tables */
 .vp-doc table {
-  border-radius: 10px;
-  font-size: 0.84rem;
-  line-height: 1.42;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+  line-height: 1.48;
+  width: 100%;
+  margin: 1.4rem 0 1.8rem;
+}
+
+.vp-doc tr {
+  background-color: transparent !important;
+  border-top: none;
+  border-bottom: 1px solid var(--vp-c-divider);
 }
 
 .vp-doc th,
 .vp-doc td {
-  padding: 7px 10px;
+  border: none !important;
+  padding: 9px 12px;
+  text-align: left;
+  vertical-align: top;
 }
 
 .vp-doc th {
-  background-color: var(--vp-c-bg-alt);
-  color: var(--vp-c-text-1);
-  font-weight: 700;
+  background-color: transparent;
+  color: var(--vp-c-text-2);
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border-bottom: 1px solid var(--vp-c-border) !important;
+}
+
+/* Code blocks */
+.vp-doc div[class*="language-"] {
+  border-radius: 6px;
+  border: 1px solid var(--vp-c-divider);
 }
 
 /* ==========================================================================
-   Studio Fresnel Homepage Sections
+   Minimal Editorial Homepage Layout
    ========================================================================== */
 .pd-home-shell {
-  max-width: 1152px;
-  margin: 2.2rem auto 3.5rem;
+  max-width: 1080px;
+  margin: 0 auto 4.5rem;
   padding: 0 24px;
 }
 
@@ -238,8 +293,8 @@
   align-items: baseline;
   justify-content: space-between;
   gap: 0.75rem;
-  margin: 2.8rem 0 1.1rem;
-  padding-bottom: 0.6rem;
+  margin: 4rem 0 1.6rem;
+  padding-bottom: 0.7rem;
   border-bottom: 1px solid var(--vp-c-divider);
 }
 
@@ -247,133 +302,185 @@
   margin: 0 !important;
   padding: 0 !important;
   border: none !important;
-  font-size: 1.5rem;
-  font-weight: 800;
-  letter-spacing: -0.025em;
+  font-size: 1.25rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   color: var(--vp-c-text-1);
 }
 
 .pd-section-eyebrow {
-  font-size: 0.74rem;
-  font-weight: 700;
-  letter-spacing: 0.1em;
+  font-size: 0.72rem;
+  font-weight: 500;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: var(--pd-teal);
-  margin-bottom: 0.25rem;
+  color: var(--vp-c-text-3);
+  margin-bottom: 0.3rem;
 }
 
-/* 4-column RTX 3090 Benchmark KPI Strip */
-.pd-stats-grid {
+.pd-home-link {
+  font-size: 0.86rem;
+  font-weight: 500;
+  color: var(--vp-c-brand-1);
+  text-decoration: none;
+}
+
+.pd-home-link:hover {
+  text-decoration: underline;
+}
+
+/* Hairline-ruled 4-column metric band (no cards, no shadows) */
+.pd-metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 1rem;
-  margin: 1rem 0 2.2rem;
+  gap: 2rem;
+  padding: 1.9rem 0;
+  margin: 0.5rem 0 1rem;
+  border-top: 1px solid var(--vp-c-divider);
+  border-bottom: 1px solid var(--vp-c-divider);
 }
 
-@media (max-width: 900px) {
-  .pd-stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 860px) {
+  .pd-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1.5rem 2rem;
+  }
 }
 
-@media (max-width: 520px) {
-  .pd-stats-grid { grid-template-columns: 1fr; }
+@media (max-width: 480px) {
+  .pd-metrics { grid-template-columns: 1fr; }
 }
 
-.pd-stat-card {
-  background: var(--vp-c-bg-elv);
-  border: 1px solid var(--vp-c-border);
-  border-top: 3px solid var(--vp-c-brand-1);
-  border-radius: 12px;
-  padding: 1.05rem 1.15rem;
-  box-shadow: var(--pd-card-shadow);
-}
-
-.pd-stat-card.is-teal {
-  border-top-color: var(--pd-teal);
-}
-
-.pd-stat-value {
-  font-size: 1.55rem;
-  font-weight: 800;
+.pd-metric-value {
+  font-size: 1.6rem;
+  font-weight: 600;
   letter-spacing: -0.03em;
-  color: var(--vp-c-brand-1);
-  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  color: var(--vp-c-text-1);
+  line-height: 1.2;
 }
 
-.pd-stat-card.is-teal .pd-stat-value {
-  color: var(--pd-teal);
-}
-
-.pd-stat-label {
+.pd-metric-label {
   margin-top: 0.35rem;
-  font-size: 0.88rem;
-  font-weight: 700;
+  font-size: 0.84rem;
+  font-weight: 500;
   color: var(--vp-c-text-1);
 }
 
-.pd-stat-sub {
+.pd-metric-sub {
   margin-top: 0.2rem;
   font-size: 0.78rem;
-  line-height: 1.4;
+  line-height: 1.48;
+  color: var(--vp-c-text-3);
+}
+
+/* Borderless 3-column capability index */
+.pd-pillars {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2.2rem 2.4rem;
+  margin: 1.4rem 0 0.5rem;
+}
+
+@media (max-width: 860px) {
+  .pd-pillars { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 560px) {
+  .pd-pillars { grid-template-columns: 1fr; }
+}
+
+.pd-pillar {
+  padding-top: 0.95rem;
+  border-top: 1px solid var(--vp-c-divider);
+}
+
+.pd-pillar-title {
+  display: inline-block;
+  font-size: 0.96rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--vp-c-text-1);
+  text-decoration: none;
+  margin-bottom: 0.45rem;
+}
+
+.pd-pillar-title:hover {
+  color: var(--vp-c-brand-1);
+}
+
+.pd-pillar p {
+  margin: 0 !important;
+  font-size: 0.86rem;
+  line-height: 1.6 !important;
   color: var(--vp-c-text-2);
 }
 
 /* ==========================================================================
-   Fresnel Trajectory Video Cards & Visual Gallery (Home + Tutorials)
+   Frameless Gallery & Trajectory Figure Presentation
    ========================================================================== */
 .pd-media-card {
-  margin: 1.25rem 0 1.65rem;
-  padding: 0.7rem;
-  background: var(--vp-c-bg-elv);
-  border: 1px solid var(--vp-c-border);
-  border-radius: 14px;
-  box-shadow: var(--pd-card-shadow);
+  margin: 1.75rem 0 2.2rem;
+  padding: 0;
+  background: transparent;
+  border: none;
+  box-shadow: none;
 }
 
 .pd-media-card video {
   display: block;
   width: 100%;
   height: auto;
-  border-radius: 9px;
+  border-radius: 6px;
+  border: 1px solid var(--vp-c-divider);
   background: #f7f9fc;
 }
 
 .pd-media-card figcaption {
-  margin-top: 0.65rem;
-  font-size: 0.88rem;
-  line-height: 1.55;
+  margin-top: 0.7rem;
+  font-size: 0.85rem;
+  line-height: 1.58;
   color: var(--vp-c-text-2);
 }
 
 .pd-media-card figcaption strong {
   color: var(--vp-c-text-1);
+  font-weight: 600;
 }
 
 .pd-gallery {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1.15rem;
-  margin: 1.2rem 0 2rem;
+  gap: 2.1rem 1.8rem;
+  margin: 1.5rem 0 2.4rem;
 }
 
 @media (max-width: 760px) {
   .pd-gallery { grid-template-columns: 1fr; }
 }
 
-.pd-gallery-item {
-  background: var(--vp-c-bg-elv);
-  border: 1px solid var(--vp-c-border);
-  border-radius: 14px;
-  padding: 0.7rem;
-  box-shadow: var(--pd-card-shadow);
-  display: flex;
-  flex-direction: column;
-  gap: 0.55rem;
-  transition: transform 0.18s ease, border-color 0.18s ease;
+.pd-gallery-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1.3rem;
+  margin: 1.2rem 0 2.6rem;
 }
 
-.pd-gallery-item:hover {
-  transform: translateY(-2px);
-  border-color: var(--vp-c-brand-1);
+@media (max-width: 900px) {
+  .pd-gallery-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 520px) {
+  .pd-gallery-strip { grid-template-columns: 1fr; }
+}
+
+.pd-gallery-item {
+  background: transparent;
+  border: none;
+  padding: 0;
+  box-shadow: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
 }
 
 .pd-gallery-item img,
@@ -381,22 +488,27 @@
   display: block;
   width: 100%;
   height: auto;
-  border-radius: 9px;
-  border: 1px solid rgba(15, 41, 66, 0.08);
+  border-radius: 6px;
+  border: 1px solid var(--vp-c-divider);
   background: #f7f9fc;
+  transition: border-color 0.16s ease;
+}
+
+.pd-gallery-item:hover img,
+.pd-gallery-item:hover video {
+  border-color: var(--vp-c-text-3);
 }
 
 .pd-gallery-meta {
-  font-size: 0.86rem;
-  line-height: 1.48;
+  font-size: 0.84rem;
+  line-height: 1.52;
   color: var(--vp-c-text-2);
-  padding: 0 0.15rem 0.1rem;
+  padding: 0;
 }
 
-.pd-gallery-meta a,
-.pd-gallery-meta strong {
+.pd-gallery-meta a {
   color: var(--vp-c-text-1);
-  font-weight: 700;
+  font-weight: 600;
   text-decoration: none;
 }
 
@@ -405,28 +517,9 @@
   text-decoration: underline;
 }
 
-.pd-badge-movie {
-  display: inline-block;
-  font-size: 0.66rem;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  padding: 0.12rem 0.48rem;
-  border-radius: 999px;
-  background: var(--pd-teal-soft);
-  color: var(--pd-teal);
-  border: 1px solid currentColor;
-  vertical-align: middle;
-  margin-left: 0.35rem;
-}
-
-.pd-home-link {
-  font-size: 0.9rem;
-  font-weight: 600;
-  color: var(--vp-c-brand-1);
-  text-decoration: none;
-}
-
-.pd-home-link:hover {
-  text-decoration: underline;
+.pd-gallery-code {
+  font-family: var(--vp-font-family-mono);
+  font-size: 0.76rem;
+  color: var(--vp-c-text-3);
+  margin-right: 0.35rem;
 }

@@ -396,6 +396,7 @@ function _copy_integrator_dynamic_state!(dst, src)
             copyto!(dw.eta, sw.eta)
             copyto!(dw.chain_force, sw.chain_force)
             copyto!(dw.cumulative_energy_exchange_per_bath, sw.cumulative_energy_exchange_per_bath)
+            copyto!(dw.cumulative_energy_exchange_f64, sw.cumulative_energy_exchange_f64)
             copyto!(dw.thermostat_kinetic_per_bath, sw.thermostat_kinetic_per_bath)
             copyto!(dw.thermostat_potential_per_bath, sw.thermostat_potential_per_bath)
             copyto!(dw.last_velocity_scale_per_bath, sw.last_velocity_scale_per_bath)
@@ -407,6 +408,7 @@ function _copy_integrator_dynamic_state!(dst, src)
         sw = src.workspace
         if length(dw.cumulative_energy_exchange_per_bath) == length(sw.cumulative_energy_exchange_per_bath)
             copyto!(dw.cumulative_energy_exchange_per_bath, sw.cumulative_energy_exchange_per_bath)
+            copyto!(dw.cumulative_energy_exchange_f64, sw.cumulative_energy_exchange_f64)
             copyto!(dw.last_velocity_scale_per_bath, sw.last_velocity_scale_per_bath)
             dw.kinetic_initialized = false
             dw.dof_dirty = true

@@ -81,7 +81,7 @@ function tune_electrostatics(st::SimulationState{T}, force::ElectrostaticsForce;
     pref = Float64(force.coulomb_prefactor)
     box = Float64.(st.box3)
     refspec(eps) = electrostatics_spec(ESP(coulomb_prefactor=pref, relative_permittivity=force.relative_permittivity,
-                                           real_cutoff=rc, tolerance=eps, net_charge=:background), T)
+                                           real_cutoff=rc, tolerance=eps, continuity=:c2, net_charge=:background), T)
     Fref = _scratch_forces!(buf, _solver_for(st, refspec(reference_tolerance)), st)
     Fref2 = _scratch_forces!(buf, _solver_for(st, refspec(reference_tolerance / 2)), st)
     GC.gc()
@@ -173,7 +173,7 @@ function _tune_for_time(st::SimulationState{T}, force::ElectrostaticsForce; targ
         # fine grid (~5e-6 in Float32).
         refforce = T === Float64 ?
             ESP(coulomb_prefactor=force.coulomb_prefactor, relative_permittivity=force.relative_permittivity,
-                real_cutoff=rc, tolerance=reference_tolerance, net_charge=:background) :
+                real_cutoff=rc, tolerance=reference_tolerance, continuity=:c2, net_charge=:background) :
             PME(coulomb_prefactor=force.coulomb_prefactor, relative_permittivity=force.relative_permittivity,
                 real_cutoff=rc, real_space_tolerance=1e-7, order=6, mesh_spacing=rc / 14, net_charge=:background)
         attach(electrostatics_spec(refforce, T))

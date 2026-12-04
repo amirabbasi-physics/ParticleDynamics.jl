@@ -6,7 +6,7 @@
 struct ConstraintClusterState{T}
     workspace::ConstraintClusters.ConstraintClusterWorkspace{T}
     virial::CuMatrix{T}
-    virial_accum::CuMatrix{T}
+    virial_accum::CuMatrix{Float64}
     in_cluster::CuVector{Bool}
     constrained_pairs::Set{Tuple{Int32,Int32}}
 end
@@ -72,14 +72,16 @@ function _check_uniform_bonding_overlap(st::SimulationState, constrained_pairs::
 end
 
 """
-    attach_constraint_clusters!(st, constraints; tolerance, maxiter=100, project_initial=false, constraint_f64=false)
+    attach_constraint_clusters!(st, constraints; tolerance, maxiter=100, project_initial=false, constraint_f64=false, constraint_mode=:auto)
 
 Attach general holonomic distance constraints `constraints` (iterable of
 `(i, j, d)` tuples) to a 3D `SimulationState` before stepping.
 
 Constraints are partitioned into vertex-disjoint star clusters (`X–H`, `X–H₂`,
-`X–H₃`, `X–H₄`, solved in `Float64` or native `T` registers) and general connected
-clusters (chains/rings fallback). Must be vertex-disjoint from `st.rigid_water`.
+`X–H₃`, `X–H₄`) and general connected clusters (chains/rings fallback). Must be
+vertex-disjoint from `st.rigid_water`. `constraint_mode` selects `:df64` (default
+for `Float32`, Dekker–Knuth double-float warp kernels), `:f64` (native `Float64`,
+default for `Float64` or when `constraint_f64=true`), or `:f32` (opt-in native `Float32`).
 
 Any matching `(i, j)` pairs in typed `HarmonicBondKind` / `FENEBondKind`
 bonded families are automatically excluded so constrained bonds do not also
@@ -92,7 +94,8 @@ function attach_constraint_clusters!(st::SimulationState{T}, constraints;
                                      tolerance::Real=(T === Float32 ? 1e-7 : 1e-13),
                                      maxiter::Integer=100,
                                      project_initial::Bool=false,
-                                     constraint_f64::Bool=false) where {T}
+                                     constraint_f64::Bool=false,
+                                     constraint_mode::Symbol=:auto) where {T}
     _is_3d(st) || throw(ArgumentError("ConstraintClusters requires a 3D state"))
     st.constraint_clusters === nothing || throw(ArgumentError("ConstraintClusters is already attached"))
     st.step == 0 || throw(ArgumentError("Attach constraint clusters before stepping"))
@@ -102,7 +105,7 @@ function attach_constraint_clusters!(st::SimulationState{T}, constraints;
 
     N = length(st.rx)
     masses = st.mass_particle === nothing ? fill(Float64(st.mass), N) : Float64.(Array(st.mass_particle))
-    ws = ConstraintClusters.ConstraintClusterWorkspace(T, constraints, masses; tolerance, maxiter, constraint_f64)
+    ws = ConstraintClusters.ConstraintClusterWorkspace(T, constraints, masses; tolerance, maxiter, constraint_f64, constraint_mode)
     box = ConstraintClusters._cluster_box(ws, st.box3)
 
     in_cluster = falses(N)
@@ -181,7 +184,7 @@ function attach_constraint_clusters!(st::SimulationState{T}, constraints;
     st.constraint_clusters = ConstraintClusterState{T}(
         ws,
         CUDA.zeros(T, ws.n_clusters, 6),
-        CUDA.zeros(T, ws.n_clusters, 6),
+        CUDA.zeros(Float64, ws.n_clusters, 6),
         CuVector{Bool}(in_cluster),
         pair_set,
     )

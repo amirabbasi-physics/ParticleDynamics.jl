@@ -63,15 +63,17 @@ function _clear_batch_tune!(t::MeshTune)
     return nothing
 end
 
-function _apply_mesh_tune_winner!(e,t::MeshTune)
+function _apply_mesh_tune_winner!(e,t::MeshTune;from_batch::Bool=false)
     if t.high
-        r_ev=_respa_default_role(e.run,:event); r_vi=_respa_default_role(e.run,:virial); r_f=_respa_default_role(e.run,:fast)
-        e.fast=t.alt!==nothing ? t.alt : capture_fast_graph(e.run;high=true,respa_role=r_f)
-        e.prune===nothing || (e.prune=capture_known_graph(e.run,:prune;high=true,respa_role=r_f))
-        e.build===nothing || (e.build=capture_known_graph(e.run,:build;high=true,respa_role=r_f))
-        e.event===nothing || (e.event=capture_event_graph(e.run;high=true,respa_role=r_ev))
-        e.virial===nothing || (e.virial=virial_trace_ok(e.run) ? capture_virial_graph(e.run;high=true,respa_role=r_vi) : capture_crescale_virial_graph(e.run;high=true,warm=false))
-        e.mc_step===nothing || (e.mc_step=capture_mc_step_graph(e.run;high=true,warm=false))
+        if !from_batch
+            r_ev=_respa_default_role(e.run,:event); r_vi=_respa_default_role(e.run,:virial); r_f=_respa_default_role(e.run,:fast)
+            e.fast=t.alt!==nothing ? t.alt : capture_fast_graph(e.run;high=true,respa_role=r_f)
+            e.prune===nothing || (e.prune=capture_known_graph(e.run,:prune;high=true,respa_role=r_f))
+            e.build===nothing || (e.build=capture_known_graph(e.run,:build;high=true,respa_role=r_f))
+            e.event===nothing || (e.event=capture_event_graph(e.run;high=true,respa_role=r_ev))
+            e.virial===nothing || (e.virial=virial_trace_ok(e.run) ? capture_virial_graph(e.run;high=true,respa_role=r_vi) : capture_crescale_virial_graph(e.run;high=true,warm=false,respa_role=r_vi))
+            e.mc_step===nothing || (e.mc_step=capture_mc_step_graph(e.run;high=true,warm=false,respa_role=r_ev))
+        end
         e.respa_singles===nothing || empty!(e.respa_singles)
         if _has_barostat(e.run)
             bar=_baro_ctx(e.run).barostat
@@ -172,7 +174,7 @@ function _tuned_batch_launch!(t::MeshTune,e,key,kinds::AbstractVector{Symbol};wa
     CUDA.record(a); CUDA.launch(g); CUDA.record(b)
     push!(t.bsamples,(a,b,h))
     t.bn+=1
-    target_pairs=2
+    target_pairs=3
     length(t.bsamples)<2*target_pairs && return nothing
     CUDA.device_synchronize()
     med_hi(hi)=(xs=sort!([CUDA.elapsed(s[1],s[2]) for s in t.bsamples if s[3]==hi]); xs[cld(length(xs),2)])
@@ -182,7 +184,7 @@ function _tuned_batch_launch!(t::MeshTune,e,key,kinds::AbstractVector{Symbol};wa
     for ((bk,bh),bg) in t.bcache
         bh==t.high && length(e.batches)<maxc && (e.batches[bk]=bg)
     end
-    _apply_mesh_tune_winner!(e,t)
+    _apply_mesh_tune_winner!(e,t;from_batch=true)
     return nothing
 end
 
@@ -405,7 +407,7 @@ rows (collision counting, the vdW cutoff plus the cluster skin)."""
 function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation::Bool=false) where {T}
     N=length(st.rx); box=st.box3
     eng=_with_additive_hidden(() -> SC._cluster_engine!(st), st)
-    CP.setup!(eng,box)
+    CP.setup!(eng,box;rz=st.rz)
     pc=st.pressure_control
     baro=if evaluation || pc===nothing
         nothing
@@ -489,9 +491,9 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
     event=(!evaluation && !host && baro isa DeviceCRescale) ? capture_event_graph(run;respa_role=r_ev) : nothing
     virial=(!evaluation && !host && baro isa DeviceCRescale && st.external_potential===nothing) ?
         (virial_trace_ok(run) ? capture_virial_graph(run;respa_role=r_vi) :
-         (_crescale_fast_virial_ok(run,st) && !_respa_active(backend) ? capture_crescale_virial_graph(run) : nothing)) : nothing
-    mc_step=(!evaluation && !host && baro isa DeviceMonteCarloBarostat && _mc_fast_graph_eligible(run,st) && !_respa_active(backend)) ?
-        capture_mc_step_graph(run) : nothing
+         (_crescale_fast_virial_ok(run,st) ? capture_crescale_virial_graph(run;respa_role=r_vi) : nothing)) : nothing
+    mc_step=(!evaluation && !host && baro isa DeviceMonteCarloBarostat && _mc_fast_graph_eligible(run,st)) ?
+        capture_mc_step_graph(run;respa_role=r_ev) : nothing
     status=NL.device_neighbor_status(run.neighbors)
     fp=evaluation ? _evaluation_fingerprint(st,dt) : _fingerprint(st,dt,spec)
     fast=(evaluation || host || !host_scheduled(run)) ? nothing : capture_fast_graph(run;respa_role=r_f)
@@ -543,7 +545,7 @@ function _recapture!(e;warm::Bool=true)
     r_ev=_respa_default_role(e.run,:event); r_vi=_respa_default_role(e.run,:virial); r_f=_respa_default_role(e.run,:fast)
     e.plain,e.sampled=capture_graphs(e.run;warm,high=hi)
     e.event===nothing || (e.event=capture_event_graph(e.run;high=hi,respa_role=r_ev))
-    e.virial===nothing || (e.virial=virial_trace_ok(e.run) ? capture_virial_graph(e.run;high=hi,respa_role=r_vi) : capture_crescale_virial_graph(e.run;high=hi,warm))
+    e.virial===nothing || (e.virial=virial_trace_ok(e.run) ? capture_virial_graph(e.run;high=hi,respa_role=r_vi) : capture_crescale_virial_graph(e.run;high=hi,warm,respa_role=r_vi))
     e.fast===nothing || (e.fast=capture_fast_graph(e.run;high=hi,respa_role=r_f))
     if e.tune!==nothing && !e.tune.decided   # restart the choice on the new graphs
         e.tune.alt=nothing; e.tune.n=0; empty!(e.tune.samples); _clear_batch_tune!(e.tune)
@@ -551,7 +553,7 @@ function _recapture!(e;warm::Bool=true)
     e.sort===nothing || (e.sort=capture_sort_graph(e.run))
     e.prune===nothing || (e.prune=capture_known_graph(e.run,:prune;high=hi,respa_role=r_f))
     e.build===nothing || (e.build=capture_known_graph(e.run,:build;high=hi,respa_role=r_f))
-    e.mc_step===nothing || (e.mc_step=capture_mc_step_graph(e.run;high=hi,warm))
+    e.mc_step===nothing || (e.mc_step=capture_mc_step_graph(e.run;high=hi,warm,respa_role=r_ev))
     empty!(e.batches)
     e.respa_singles===nothing || empty!(e.respa_singles)
     if _has_barostat(e.run)

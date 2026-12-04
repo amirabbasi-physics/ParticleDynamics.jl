@@ -19,7 +19,7 @@ function _zero_bcnt_and_err_kernel!(bcnt, counts)
     return
 end
 
-@inline _anc_wrap(x::T, xa::T, L::T) where {T} = abs(x - xa) < T(0.25) * L ? xa : x
+@inline _anc_wrap_key(x::T, xa::T, L::T) where {T} = abs(x - xa) < T(0.25) * L ? xa : x
 
 # Fused column+z-bin key computation AND relaxed bin histogram (eliminates L.col and 2nd histogram).
 function _column_key_hist_kernel!(bin, bcnt, counts, rx, ry, rz, anc,
@@ -41,7 +41,7 @@ function _column_key_hist_kernel!(bin, bcnt, counts, rx, ry, rz, anc,
             if a != i
                 xa = _build_wrap(rx_c[a], Lx); ya = _build_wrap(ry_c[a], Ly); za = _build_wrap(rz_c[a], Lz)
                 if isfinite(xa) & isfinite(ya) & isfinite(za)
-                    x = _anc_wrap(x, xa, Lx); y = _anc_wrap(y, ya, Ly); z = _anc_wrap(z, za, Lz)
+                    x = _anc_wrap_key(x, xa, Lx); y = _anc_wrap_key(y, ya, Ly); z = _anc_wrap_key(z, za, Lz)
                 end
             end
         end
@@ -101,18 +101,18 @@ function _cols_to_super_1block_kernel!(colstart, cnt, nsc, col_sc_off, sc_first,
                 nsc[c] = ns_c
             end
             x = ns_c
-            for off in (1, 2, 4, 8, 16)
+            for off in (UInt32(1), UInt32(2), UInt32(4), UInt32(8), UInt32(16))
                 y = shfl_up_sync(0xffffffff, x, off)
-                lane >= Int32(off) && (x += y)
+                lane >= unsafe_trunc(Int32, off) && (x += y)
             end
             wbase = ping * Int32(8)
             lane == Int32(31) && (wtot[wbase + wid + Int32(1)] = x)
             sync_threads()
             if wid == Int32(0)
                 w = lane < Int32(8) ? wtot[wbase + lane + Int32(1)] : Int32(0)
-                for off in (1, 2, 4)
+                for off in (UInt32(1), UInt32(2), UInt32(4))
                     y = shfl_up_sync(0xffffffff, w, off)
-                    lane >= Int32(off) && (w += y)
+                    lane >= unsafe_trunc(Int32, off) && (w += y)
                 end
                 lane < Int32(8) && (wtot[wbase + lane + Int32(1)] = w)
             end
@@ -266,7 +266,7 @@ end
                 if a != i
                     xa = _build_wrap(rx_c[a], Lx); ya = _build_wrap(ry_c[a], Ly); za = _build_wrap(rz_c[a], Lz)
                     if isfinite(xa) & isfinite(ya) & isfinite(za)
-                        ax = _anc_wrap(xt, xa, Lx); ay = _anc_wrap(yt, ya, Ly); az = _anc_wrap(zt, za, Lz)
+                        ax = _anc_wrap_key(xt, xa, Lx); ay = _anc_wrap_key(yt, ya, Ly); az = _anc_wrap_key(zt, za, Lz)
                     end
                 end
             end
@@ -361,7 +361,7 @@ end
         lx = live ? x : T(Inf); ux = live ? x : T(-Inf)
         ly = live ? y : T(Inf); uy = live ? y : T(-Inf)
         lz = live ? z : T(Inf); uz = live ? z : T(-Inf)
-        for off in (Int32(1), Int32(2), Int32(4))
+        for off in (UInt32(1), UInt32(2), UInt32(4))
             lx = min(lx, shfl_xor_sync(0xffffffff, lx, off))
             ux = max(ux, shfl_xor_sync(0xffffffff, ux, off))
             ly = min(ly, shfl_xor_sync(0xffffffff, ly, off))

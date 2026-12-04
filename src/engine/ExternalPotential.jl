@@ -75,10 +75,10 @@ function _ext_fold_vglobal_kernel!(virial, vg)
     return nothing
 end
 
-function after_force!(run, f::ExternalPotentialFeature; energy::Bool, launch::Bool=true)
+function after_force!(run, f::ExternalPotentialFeature; energy::Bool, virial::Bool=energy, vtrace=nothing, launch::Bool=true)
     f.capturable || return nothing
-    virial = energy && f.provides_virial
-    fold_vg = virial && !f.has_mesh
+    do_v = energy && virial && f.provides_virial
+    fold_vg = do_v && !f.has_mesh
     if fold_vg
         s = run.neighbors.state
         nc = length(f.vglobal)
@@ -86,7 +86,7 @@ function after_force!(run, f::ExternalPotentialFeature; energy::Bool, launch::Bo
         launch && kz(s, _ext_zero_vglobal_kernel!, f.vglobal; threads=nc, blocks=1)
     end
     if launch
-        SC.enqueue_external_forces!(f.pot, run, energy, virial)
+        SC.enqueue_external_forces!(f.pot, run, energy, do_v)
     end
     if fold_vg
         s = run.neighbors.state

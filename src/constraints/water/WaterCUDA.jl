@@ -46,6 +46,12 @@ function _validate_buffers(ws::WaterWorkspace{T}, arrays) where {T}
     return nothing
 end
 
+function _validate_unwrap_buffers(ws::WaterWorkspace{T}, arrays) where {T}
+    all(a -> length(a) == ws.nparticles && (eltype(a) === T || eltype(a) === Float64), arrays) ||
+        throw(ArgumentError("Unwrapped buffers must match the workspace particle count and use state or Float64 precision"))
+    return nothing
+end
+
 function _water_box(ws::WaterWorkspace{T}, box) where {T}
     length(box) == 3 || throw(ArgumentError("Rigid water requires a 3D orthorhombic box"))
     L = T.(Tuple(box))
@@ -124,9 +130,10 @@ function _shake_water_kernel!(atoms, weights, ref, status, rx, ry, rz, vx, vy, v
                 vy[j] = T(Float64(vy[j]) + dx[2] * inv_h64)
                 vz[j] = T(Float64(vz[j]) + dx[3] * inv_h64)
                 if UNWRAP
-                    rxu[j] = T(Float64(rxu[j]) + dx[1])
-                    ryu[j] = T(Float64(ryu[j]) + dx[2])
-                    rzu[j] = T(Float64(rzu[j]) + dx[3])
+                    TU = eltype(rxu)
+                    rxu[j] += TU(dx[1])
+                    ryu[j] += TU(dx[2])
+                    rzu[j] += TU(dx[3])
                 end
             end
         else
@@ -147,7 +154,8 @@ function _shake_water_kernel!(atoms, weights, ref, status, rx, ry, rz, vx, vy, v
                 rz[j] = wrapped[3]
                 vx[j] += dx[1] / h; vy[j] += dx[2] / h; vz[j] += dx[3] / h
                 if UNWRAP
-                    rxu[j] += dx[1]; ryu[j] += dx[2]; rzu[j] += dx[3]
+                    TU = eltype(rxu)
+                    rxu[j] += TU(dx[1]); ryu[j] += TU(dx[2]); rzu[j] += TU(dx[3])
                 end
             end
         end
@@ -178,7 +186,7 @@ function constrain_positions!(ws::WaterWorkspace{T}, rx, ry, rz, vx, vy, vz, box
     L = _water_box(ws, box)
     u = unwrapped === nothing ? (rx, ry, rz) : unwrapped
     length(u) == 3 || throw(ArgumentError("Expected three unwrapped coordinate buffers"))
-    _validate_buffers(ws, u)
+    _validate_unwrap_buffers(ws, u)
     @cuda threads=128 blocks=cld(length(ws.atoms), 128) _shake_water_kernel!(ws.atoms, ws.inverse_masses,
         ws.reference, ws.status, rx, ry, rz, vx, vy, vz, u..., L, ws.lengths2, ws.lengths2_f64, ws.settle,
         ws.tolerance, ws.maxiter, T(h), inv(Float64(T(h))), Val(unwrapped !== nothing), Val(use_settle_f64(ws)))

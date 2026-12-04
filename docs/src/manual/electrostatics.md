@@ -159,9 +159,11 @@ interaction into a smooth short-range pair kernel and a reciprocal mesh
 (including the mandatory `k = 0` term in both energy and diagonal virial,
 real-space exclusion cancellation, and device-resident barostat support).
 
-Geometric `c6` tables are split exactly; Lorentz–Berthelot pair tables put
-`−√c6ᵢᵢ √c6ⱼⱼ Φ₆(r)` on the mesh and carry the residual
-`−(c6ᵢⱼ − √c6ᵢᵢ √c6ⱼⱼ)/r⁶` in real space with a C² quintic switch on
+Geometric `c6` tables are split exactly; non-geometric Lorentz–Berthelot pair
+tables use the composition-weighted Rank-1 SVD (Perron–Frobenius leading
+eigenvector of `W^{1/2} C6 W^{1/2}`, `s6_a >= 0`) to put `−s6ᵢ s6ⱼ Φ₆(r)` on the
+mesh (minimizing long-range residual at zero extra mesh cost) and carry the
+residual `−(c6ᵢⱼ − s6ᵢ s6ⱼ)/r⁶` in real space with a C² quintic switch on
 `[lb_switch_fraction * real_cutoff, real_cutoff]`.
 
 When [`ESP`](@ref)`(continuity=:c2)` and [`DispersionESP`](@ref) share a mesh

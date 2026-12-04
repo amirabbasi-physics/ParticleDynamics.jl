@@ -30,6 +30,33 @@ function device_mc_barostat_attempt!(e, st; use_fast::Bool=true)
     return _device_mc_barostat_fallback_core!(e, st; full_virial=!use_fast)
 end
 
+# Exact Float64 total potential energy evaluation (`E_scalar` + mesh `acc[1]` + `ubg_v/V` + bonded)
+# used for both `U_old` and `U_new` on `:cluster` fallback MC attempts, eliminating Float32 `st.Epot`
+# summation cancellation while keeping `U_old` and `U_new` on the exact same estimator.
+function _mc_fallback_eval_u64!(bar::DeviceMonteCarloBarostat, slot::Int32, run, cb::ClusterBackend, geom;
+                                with_forces::Bool=true)
+    eng = cb.eng; r = run.r
+    has_bonded = _mc_has_bonded_energy(run)
+    if has_bonded
+        nblk = cld(max(length(run.energy), 1), 256)
+        @cuda threads=256 blocks=nblk _mc_zero_energy_kernel!(run.energy)
+    end
+    _mc_enqueue_pairs_energy!(eng)
+    in_rlist = _exclusions_within_rlist(run, cb)
+    _mc_enqueue_scatter_energy!(eng, r..., cb.q, cb.typ, run.f..., run.energy, run.virial;
+                                add=false, skip_14_energy=false, emit_14=true,
+                                in_rlist, static14=cb.static14)
+    if _has_mesh(cb)
+        _mesh_transform!(cb, r, true, cb.spread_order; geom, virial=false)
+        with_forces && _mesh_gather!(cb, r, run.f, run.energy, false, cb.order; geom)
+    end
+    if with_forces || has_bonded
+        features_after_force!(run; energy=has_bonded, virial=false)
+    end
+    _mc_reduce_total_energy!(bar.buf, slot, bar.reduce_scratch, run, cb, geom; skip_bonded_epot=false)
+    return nothing
+end
+
 """Host-assisted fallback MC barostat attempt at an already-synchronized step boundary.
 Handles `need_grid`, large moves (`|s - 1| > max_dscale`), domain rejects, ELL backend,
 host forces, and explicit `compute_energy=true` MC steps."""
@@ -40,11 +67,9 @@ function _device_mc_barostat_fallback_core!(e, st; full_virial::Bool=true)
     ws = run.neighbors; geom = ws.geom; N = length(run.r[1])
     old_box = st.box3
     vmode = full_virial ? :full : :none
+    use_f64_u = run.cluster !== nothing && !_host_forces(run) && _mc_use_scalar_energy(run.cluster.eng)
 
-    # 1. Deterministic Float64 reduction of U_old = Σ Epot (atomic-free)
-    _mc_reduce_energy!(bar.buf, _MC_UOLD, bar.reduce_scratch, run.energy)
-
-    # 2. Save current (r, unwrap, f, Epot, Vglobal) on GPU
+    # 1. Save current (r, unwrap, f, Epot, Vglobal) on GPU
     nblk = cld(max(N, 1), 256)
     @cuda threads=256 blocks=nblk _mc_save_state_kernel!(
         bar.r_save..., bar.f_save..., bar.Epot_save, run.r..., run.f..., run.energy)
@@ -53,6 +78,15 @@ function _device_mc_barostat_fallback_core!(e, st; full_virial::Bool=true)
     end
     if full_virial && bar.Vglobal_save !== nothing && b.Vglobal !== nothing
         @cuda threads=6 blocks=1 _mc_copy_vglobal_kernel!(bar.Vglobal_save, b.Vglobal)
+    end
+
+    # 2. Deterministic Float64 U_old (exact E_scalar + mesh acc[1] on :cluster, or Σ Epot on ELL/host)
+    if use_f64_u
+        cb = run.cluster
+        CP._pack_coords!(cb.eng, run.r..., cb.q)
+        _mc_fallback_eval_u64!(bar, _MC_UOLD, run, cb, geom; with_forces=false)
+    else
+        _mc_reduce_energy!(bar.buf, _MC_UOLD, bar.reduce_scratch, run.energy)
     end
 
     # 3. Propose trial volume & box using counter-based Philox RNG on GPU
@@ -66,6 +100,10 @@ function _device_mc_barostat_fallback_core!(e, st; full_virial::Bool=true)
     sx = hbuf[Int(_MC_SX)]; sy = hbuf[Int(_MC_SY)]; sz = hbuf[Int(_MC_SZ)]
 
     if !proposed_ok
+        if use_f64_u
+            @cuda threads=256 blocks=nblk _mc_save_state_kernel!(
+                run.r..., run.f..., run.energy, bar.r_save..., bar.f_save..., bar.Epot_save)
+        end
         @cuda threads=1 blocks=1 _mc_decide_kernel!(
             bar.buf, bar.pressure_xy, bar.pressure_z, bar.kT, bar.n_mol, bar.V0, bar.tune, Val(true))
         _sync_pressure_control!(e, st)
@@ -134,13 +172,41 @@ function _device_mc_barostat_fallback_core!(e, st; full_virial::Bool=true)
             CP._pack!(eng, r..., cb.q, cb.typ)
             CP.enqueue_prune!(eng, r...; mark=false)
         end
-        CP.enqueue_pairs!(eng, true, Val(false))
-        CP.enqueue_scatter!(eng, r..., cb.q, run.f..., run.energy, run.virial, true)
-        if _has_mesh(cb)
-            _mesh_transform!(cb, r, true, cb.spread_order; geom=ws.geom, virial=full_virial)
-            _mesh_gather!(cb, r, run.f, run.energy, true, cb.order; geom=ws.geom)
+        if use_f64_u
+            _mc_fallback_eval_u64!(bar, _MC_UNEW, run, cb, geom; with_forces=!full_virial)
+        else
+            CP.enqueue_pairs!(eng, true, Val(false))
+            CP.enqueue_scatter!(eng, r..., cb.q, run.f..., run.energy, run.virial, true)
+            if _has_mesh(cb)
+                _mesh_transform!(cb, r, true, cb.spread_order; geom=ws.geom, virial=full_virial)
+                _mesh_gather!(cb, r, run.f, run.energy, true, cb.order; geom=ws.geom)
+            end
+            features_after_force!(run; energy=true)
+            _mc_reduce_energy!(bar.buf, _MC_UNEW, bar.reduce_scratch, run.energy)
         end
-        features_after_force!(run; energy=true)
+    elseif use_f64_u
+        cb = run.cluster; eng = cb.eng; L = eng.list
+        CP.enqueue_build!(eng, run.r...)
+        while CP.ensure_capacity!(L)
+            CP.enqueue_build!(eng, run.r...)
+        end
+        _validate_static_14!(cb)
+        CP._pack!(eng, run.r..., cb.q, cb.typ)
+        CP.enqueue_prune!(eng, run.r...; mark=true)
+        while CP.ensure_capacity!(L)
+            CP.enqueue_build!(eng, run.r...)
+            while CP.ensure_capacity!(L)
+                CP.enqueue_build!(eng, run.r...)
+            end
+            _validate_static_14!(cb)
+            CP._pack!(eng, run.r..., cb.q, cb.typ)
+            CP.enqueue_prune!(eng, run.r...; mark=true)
+        end
+        if _has_mesh(cb)
+            copyto!(cb.order, CP.mesh_order(eng))
+            _sync_mesh_perm!(cb)
+        end
+        _mc_fallback_eval_u64!(bar, _MC_UNEW, run, cb, geom; with_forces=!full_virial)
     else
         if run.cluster !== nothing
             CP.request_rebuild!(run.cluster.eng)
@@ -164,22 +230,26 @@ function _device_mc_barostat_fallback_core!(e, st; full_virial::Bool=true)
         else
             enqueue_force!(run; energy=true)
         end
+        _mc_reduce_energy!(bar.buf, _MC_UNEW, bar.reduce_scratch, run.energy)
     end
 
     if run.cluster !== nothing && CP.engine_capacity_sig(run.cluster.eng) != old_sig
         e.stale_storage = true; e.stale = true
     end
 
-    # 7. Deterministic Float64 reduction of U_new = Σ Epot (atomic-free)
-    _mc_reduce_energy!(bar.buf, _MC_UNEW, bar.reduce_scratch, run.energy)
-
-    # 8. Exact Float64 Metropolis decision + OpenMM adaptive tuning on GPU
+    # 7. Exact Float64 Metropolis decision + OpenMM adaptive tuning on GPU
     @cuda threads=1 blocks=1 _mc_decide_kernel!(
         bar.buf, bar.pressure_xy, bar.pressure_z, bar.kT, bar.n_mol, bar.V0, bar.tune, Val(false))
 
     accepted = Array(view(bar.buf, Int(_MC_ACCEPTED):Int(_MC_ACCEPTED)))[1] != 0.0
 
     if accepted
+        if use_f64_u && full_virial
+            enqueue_force!(run; energy=true)
+            if CP.engine_capacity_sig(run.cluster.eng) != old_sig
+                e.stale_storage = true; e.stale = true
+            end
+        end
         if st.rigid_water !== nothing
             RWC.save_reference!(st.rigid_water.workspace, run.r...)
         end

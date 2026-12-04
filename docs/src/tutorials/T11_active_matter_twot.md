@@ -1,15 +1,15 @@
-# Tutorial T11: Active Matter & Nonequilibrium Phase Separation — AOUPs & Two-Temperature Mixtures
+# Tutorial T11: Active Matter & Nonequilibrium Phase Separation
 
 **Scripts:** [`tutorials/T11_active_matter_twot/run.jl`](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/tutorials/T11_active_matter_twot/run.jl) · [`analyze.jl`](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/tutorials/T11_active_matter_twot/analyze.jl) · [`plot.py`](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/tutorials/T11_active_matter_twot/plot.py)
 
-Equilibrium phase separation requires attractive interparticle forces or unfavorable enthalpic cross-interactions that lower free energy. Out of equilibrium, however, **persistent self-propulsion** or **differential thermal driving** alone breaks microscopic detailed balance and drives spontaneous macroscopic phase separation—producing dense, hexatically ordered domains coexisting with dilute active or hot fluids even in purely repulsive, chemically identical systems.
+Equilibrium phase separation requires attractive interparticle forces or unfavorable enthalpic cross-interactions that lower free energy. Out of equilibrium, however, **persistent self-propulsion** or **differential thermal driving** alone breaks microscopic detailed balance and drives spontaneous macroscopic phase separation, producing dense, hexatically ordered domains coexisting with dilute active or hot fluids even in purely repulsive, chemically identical systems.
 
-This tutorial examines two canonical nonequilibrium phase-separation systems in 2D reduced units (``\sigma = 1``, ``\varepsilon = 1``, ``m = 1``) while exercising the `ParticleDynamics v1.0.0` active-matter, multi-bath thermodynamics, and checkpoint-restart APIs:
+This tutorial examines two canonical nonequilibrium phase-separation systems in 2D reduced units (``\sigma = 1``, ``\varepsilon = 1``, ``m = 1``) while exercising the `ParticleDynamics v1.2.0` active-matter, multi-bath thermodynamics, and checkpoint-restart APIs:
 
-1. **Part A — Active Ornstein–Uhlenbeck Particles (AOUPs), MIPS & Entropy Production:**
+1. **Part A: Active Ornstein–Uhlenbeck Particles (AOUPs), MIPS & Entropy Production:**
    - Overdamped active matter via **`ActiveOrnsteinUhlenbeck`** + **`EulerHeun()`** in a 2D **`PeriodicBox`**, multi-mode **`OUSpectrum(taus, scales)`**, thermal **`Brownian`** + AOUP superposition, **`MSDObservable`** free-particle analytical calibration, **`SoftRepulsive`** 2D neighbor-list dynamics across ``\tau \in [10^{-3}, 200]`` (plus a ``\Delta t/2`` time-step convergence check at the smallest ``\tau``), and **`GSDWriter`** trajectory archival.
    - Demonstrates persistence-driven **Motility-Induced Phase Separation (MIPS)** (**Tailleur & Cates 2008**; **Fily & Marchetti 2012**; **Cates & Tailleur 2015**; **Martin et al. 2021**) from a unimodal fluid to bimodal dense-cluster + dilute-gas coexistence, and evaluates the **Fodor et al. (2016)** (*Phys. Rev. Lett.* **117**, 038103) path-action entropy production rate ``\dot{s}_{\text{Fodor}}`` and active kinetic temperature ratio ``T_{\text{kin}}^{\text{act}}/T_a`` across the crossover from near-equilibrium (``\tau \to 0``) into deep MIPS.
-2. **Part B — Two-Temperature Binary Purely Repulsive WCA Mixtures & Weber, Weber & Frey (2016):**
+2. **Part B: Two-Temperature Binary Purely Repulsive WCA Mixtures & Weber, Weber & Frey (2016):**
    - Multi-group **`Group(:cold, TypeSelection(:C))`** + **`Group(:hot, TypeSelection(:H))`** interacting via purely repulsive **`WCA`** (``r_c = 2^{1/6}\sigma``, zero attraction) and coupled to distinct **`Langevin(cold; gamma, kT=T_C)`** and **`Langevin(hot; gamma, kT=T_H)`** baths under **`BAOAB(track_thermo=true)`**, with per-group **`ThermodynamicObservable`** (`:cold`, `:hot`, `:all`), **`BathExchangeObservable`** (`:heat`, `:entropy_production_rate`), **`CollisionObservable`** (`:pair_rates`), and **`GSDWriter` ``\to`` `ParticleSystem.from_gsd`** checkpoint-restart continuation.
    - Reproduces **Weber, Weber & Frey (2016)** (*Phys. Rev. Lett.* **116**, 058301; with complementary two-temperature thermodynamics from **Grosberg & Joanny 2015**, *Phys. Rev. E* **92**, 032118): starting from a verified well-mixed isotropic fluid at ``T_H/T_C = 1``, increasing ``T_H/T_C`` drives purely repulsive hot particles to compress cold particles into denser, hexatically ordered cold domains (both ``\langle \phi_{\text{loc}} \rangle_C`` and ``\langle |\psi_6| \rangle_C`` rising above the equilibrium fluid baseline) coexisting with a lower-density disordered hot fluid, sustained by a steady inter-species heat flux ``\dot{Q}_C \approx -\dot{Q}_H > 0`` and positive entropy production rate ``\dot{S} = \dot{Q}_C/T_C + \dot{Q}_H/T_H > 0``.
 
@@ -30,7 +30,7 @@ This tutorial examines two canonical nonequilibrium phase-separation systems in 
 
 ## 1. Physical Models & Nonequilibrium Statistical Mechanics
 
-### Part A — Overdamped AOUPs, Discrete-Time Calibration, MIPS & Fodor et al. (2016)
+### Part A: Overdamped AOUPs, Discrete-Time Calibration, MIPS & Fodor et al. (2016)
 
 In the overdamped Active Ornstein–Uhlenbeck Particle (AOUP) model (**Fodor et al. 2016**; **Martin et al. 2021**), ``N`` disks in a 2D periodic box evolve under friction ``\gamma`` (``\mu = 1/\gamma``), repulsive pair potential ``U(\{\mathbf{r}\}) = \sum_{i<j} u(r_{ij})``, and exponentially correlated Gaussian self-propulsion ``\mathbf{v}_{a,i}(t)`` with persistence time ``\tau`` and active diffusivity ``D_a``:
 
@@ -62,7 +62,7 @@ For `SoftRepulsive` harmonic disks, ``u(r) = \frac{1}{2}\varepsilon(1 - r/\sigma
 - **Dimensionless entropy produced per persistence time** ``\tau \dot{s}_{\text{Fodor}}`` (reported alongside the physical rate ``\dot{s}_{\text{Fodor}}`` itself, which is non-monotonic in ``\tau`` because particle arrest inside MIPS clusters suppresses relative velocities ``v_\parallel v_\perp^2`` at large ``\tau``), and
 - **Active kinetic temperature ratio** ``T_{\text{kin}}^{\text{act}} / T_a \equiv \frac{\gamma \tau}{2 D_a} \frac{\langle |\dot{\mathbf{r}}_i|^2 \rangle}{2} = 1 - \frac{\tau}{2\gamma^2 D_a}\langle |\mathbf{F}_i|^2 \rangle`` (using the steady-state identity ``\langle \dot{\mathbf{r}}_i \cdot \mathbf{F}_i \rangle = 0``), which approaches ``1`` linearly as ``\tau \to 0`` (with a finite dense-fluid slope proportional to ``\langle |\mathbf{F}_i|^2 \rangle``) and decreases toward ``0`` as particles jam inside MIPS clusters (**Tailleur & Cates 2008**; **Fily & Marchetti 2012**; **Cates & Tailleur 2015**; **Martin et al. 2021**).
 
-### Part B — Two-Temperature Binary Purely Repulsive WCA Mixtures & Weber, Weber & Frey (2016)
+### Part B: Two-Temperature Binary Purely Repulsive WCA Mixtures & Weber, Weber & Frey (2016)
 
 Following **Weber, Weber & Frey (2016)** (*Phys. Rev. Lett.* **116**, 058301), we simulate a 50:50 binary 2D mixture of chemically identical, **purely repulsive Weeks–Chandler–Andersen (WCA)** disks (``\varepsilon = 1``, ``\sigma = 1``, ``r_c = 2^{1/6}\sigma``, shifted to zero at ``r_c`` with zero attractive tail, ``m = 1``):
 
@@ -89,9 +89,9 @@ Complementary two-temperature statistical mechanics (**Grosberg & Joanny 2015**,
 
 ---
 
-## 2. `ParticleDynamics v1.0.0` API Walkthrough
+## 2. `ParticleDynamics v1.2.0` API Walkthrough
 
-### Part A — `ActiveOrnsteinUhlenbeck`, `OUSpectrum` & `EulerHeun()`
+### Part A: `ActiveOrnsteinUhlenbeck`, `OUSpectrum` & `EulerHeun()`
 
 Single-mode AOUPs, multi-mode `OUSpectrum` processes, and thermal AOUPs (superposing `Brownian` white noise with correlated `ActiveOrnsteinUhlenbeck` forcing on the same group) use the same declarative Workflow API:
 
@@ -123,7 +123,7 @@ sim = Simulation(
 prepare!(sim)
 ```
 
-### Part B — Multi-Group Two-Temperature `WCA` + `Langevin`, `BathExchangeObservable`, `CollisionObservable` & `ParticleSystem.from_gsd`
+### Part B: Multi-Group Two-Temperature `WCA` + `Langevin`, `BathExchangeObservable`, `CollisionObservable` & `ParticleSystem.from_gsd`
 
 Assigning distinct `Langevin` baths to `:cold` and `:hot` groups under `BAOAB(track_thermo=true)` with purely repulsive `WCA` tracks per-particle bath heat exchange (`st.dq`) and total entropy production (`BathExchangeObservable`) alongside per-species kinetic temperatures and pair collision rates:
 
@@ -169,7 +169,7 @@ sys_restart = ParticleSystem.from_gsd("out/twot_stage1.gsd")
 
 ## 3. Results & Visual Verification
 
-### Part A — Active Ornstein–Uhlenbeck Particles: Calibration, MIPS & Fodor et al. (2016)
+### Part A: Active Ornstein–Uhlenbeck Particles: Calibration, MIPS & Fodor et al. (2016)
 
 ![AOUP free-particle MSD calibration, persistence-driven MIPS local density distributions, 2D real-space snapshots, and Fodor et al. (2016) entropy production and kinetic arrest](../assets/tutorials/t11_aoup_mips_fodor.png)
 
@@ -177,10 +177,10 @@ sys_restart = ParticleSystem.from_gsd("out/twot_stage1.gsd")
 - **Persistence-driven Motility-Induced Phase Separation (Panels b & c):** At fixed ``D_a = 8.0`` and ``\bar{\phi} = 0.58`` (``N = 2{,}000``), the local packing-fraction distribution ``P(\phi_{\text{loc}})`` (``R = 3.5\,\sigma``, accumulated across 16 GSD production frames) evolves from a unimodal distribution at ``\tau = 0.05`` (``\mathrm{Pe} = 0.9``, ``\sigma_\phi = 0.0790 \pm 0.0008``, Sarle bimodality ``\mathrm{BC} = 0.349 \pm 0.003 \ll 5/9``) through broad fluctuations near onset at ``\tau = 10`` (``\mathrm{Pe} = 12.6``, ``\mathrm{BC} = 0.457 \pm 0.007``) into **bimodal dense–dilute coexistence** for ``\tau \ge 40`` (``\mathrm{Pe} \ge 25.3``), reaching ``\mathrm{BC} = 0.718 \pm 0.005`` (``> 5/9 = 0.556``), ``\sigma_\phi = 0.2083 \pm 0.0007``, and a ``q_{90} - q_{10} = 0.521`` coexistence gap at ``\tau = 200`` (``\mathrm{Pe} = 56.6``), consistent with AOUP MIPS phenomenology (**Cates & Tailleur 2015**; **Martin et al. 2021**). Panel (c) visualizes the emergent hexagonally packed MIPS cluster (``\phi_{\text{loc}} \approx 0.88``) coexisting with a dilute active gas (``\phi_{\text{loc}} \approx 0.25\text{–}0.36``).
 - **Fodor et al. (2016) irreversibility, non-monotonic EPR rate & kinetic arrest (Panel d):**
   - *Near-equilibrium approach (``\tau \to 0``):* At ``\tau = 10^{-3}``, the Stratonovich midpoint entropy production rate drops to ``\dot{s}_{\text{Fodor}} = 2.45 \pm 0.44`` (`8.4%` of its intermediate peak at ``\tau = 0.05``) and the active kinetic ratio reaches ``T_{\text{kin}}^{\text{act}}/T_a = 0.9552 \pm 0.0002``. Note that ``0.9552 \pm 0.0002`` lies ``\Delta = -0.0448 \pm 0.0002`` (``202\sigma``) below unity: the effective-equilibrium limit ``T_{\text{kin}}^{\text{act}}/T_a \to 1`` is approached linearly via ``1 - \tau \langle |\mathbf{F}|^2 \rangle / (2\gamma^2 D_a)``, which retains a physical ``O(\tau) \approx 4.5\%`` dense-fluid offset at ``\tau = 10^{-3}`` (``\phi = 0.58``, ``\varepsilon_{\mathrm{SR}} = 100``) rather than reaching ``1`` identically.
-  - *Non-monotonic EPR rate vs. ``\tau \dot{s}_{\text{Fodor}}``:* The physical entropy production rate ``\dot{s}_{\text{Fodor}}(\tau)`` is **non-monotonic** (Panel d, inset): it rises from ``2.45 \pm 0.44`` at ``\tau = 10^{-3}`` to a maximum of **``29.03 \pm 0.72``** at ``\tau = 0.05``, then **decreases by ``6.0\times``** to ``4.84 \pm 0.36`` (`16.7%` of the peak) at ``\tau = 200`` as particles jam inside the MIPS cluster (``T_{\text{kin}}^{\text{act}}/T_a = 0.1323 \pm 0.0018``, ``87\%`` kinetic arrest), changing by only ``1.98\times`` between the two sweep endpoints. Multiplying by ``\tau`` gives the dimensionless entropy produced per persistence time ``\tau \dot{s}_{\text{Fodor}}``, which spans from ``2.45 \times 10^{-3}`` to ``9.69 \times 10^2\,k_B``—a factor of ``3.95 \times 10^5`` driven predominantly by the ``2 \times 10^5\times`` span of ``\tau`` itself times the ``1.98\times`` endpoint rate ratio.
+  - *Non-monotonic EPR rate vs. ``\tau \dot{s}_{\text{Fodor}}``:* The physical entropy production rate ``\dot{s}_{\text{Fodor}}(\tau)`` is **non-monotonic** (Panel d, inset): it rises from ``2.45 \pm 0.44`` at ``\tau = 10^{-3}`` to a maximum of **``29.03 \pm 0.72``** at ``\tau = 0.05``, then **decreases by ``6.0\times``** to ``4.84 \pm 0.36`` (`16.7%` of the peak) at ``\tau = 200`` as particles jam inside the MIPS cluster (``T_{\text{kin}}^{\text{act}}/T_a = 0.1323 \pm 0.0018``, ``87\%`` kinetic arrest), changing by only ``1.98\times`` between the two sweep endpoints. Multiplying by ``\tau`` gives the dimensionless entropy produced per persistence time ``\tau \dot{s}_{\text{Fodor}}``, which spans from ``2.45 \times 10^{-3}`` to ``9.69 \times 10^2\,k_B`` (a factor of ``3.95 \times 10^5`` driven predominantly by the ``2 \times 10^5\times`` span of ``\tau`` itself times the ``1.98\times`` endpoint rate ratio).
   - *Time-step discretization caveat & ``\Delta t/2`` convergence check:* Because ``\Delta t`` is varied alongside ``\tau`` across the sweep (reaching ``\Delta t/\tau = 0.10`` at ``\tau = 10^{-3}``), small-``\tau`` measurements can mix physical persistence effects with finite-step discretization error. Repeating ``\tau = 10^{-3}`` at ``\Delta t/2 = 5.0 \times 10^{-5}`` (``\Delta t/\tau = 0.05``) with identical physical equilibration and sampling windows confirms discretization convergence: ``T_{\text{kin}}^{\text{act}}/T_a = 0.95515 \pm 0.00022`` vs. ``0.95528 \pm 0.00025`` (``\Delta = +0.00013 \pm 0.00033``, ``0.39\sigma``) and ``\dot{s}_{\text{Fodor}} = 2.45 \pm 0.44`` vs. ``2.74 \pm 0.56`` (``\Delta = +0.29 \pm 0.72``, ``0.41\sigma``).
 
-### Part B — Two-Temperature Binary 2D WCA Mixture: Weber, Weber & Frey (2016)
+### Part B: Two-Temperature Binary 2D WCA Mixture: Weber, Weber & Frey (2016)
 
 ![Weber, Weber & Frey (2016) two-temperature 2D binary WCA demixing snapshots, cold-domain compression and hexatic ordering, steady-state heat flux and BathExchangeObservable entropy production, and GSD checkpoint restart continuity](../assets/tutorials/t11_twot_demixing_weber.png)
 
@@ -194,7 +194,7 @@ sys_restart = ParticleSystem.from_gsd("out/twot_stage1.gsd")
 
 Measured on an **NVIDIA GeForce RTX 3090** (`Float64`, `run.jl` total wall time `484.1 s`: Part A `84.7 s`, Part B `335.5 s`), with 8-block standard errors of the mean.
 
-### Part A — 2D AOUP Persistence Sweep (N = 2,000, φ = 0.58, D_a = 8.0, γ = 1.0, ε_SR = 100, `EulerHeun`)
+### Part A: 2D AOUP Persistence Sweep (N = 2,000, φ = 0.58, D_a = 8.0, γ = 1.0, ε_SR = 100, `EulerHeun`)
 
 | ``\tau`` | ``\mathrm{Pe}`` | ``\Delta t`` | ``\sigma_\phi`` | ``\mathrm{BC}`` | ``[q_{10}, q_{90}]`` | ``\dot{s}_{\text{Fodor}}`` | ``\tau \dot{s}_{\text{Fodor}}`` (``k_B``) | ``T_{\text{kin}}^{\text{act}} / T_a`` | Regime |
 |---:|---:|---:|---:|---:|---|---:|---:|---:|---|
@@ -211,7 +211,7 @@ Measured on an **NVIDIA GeForce RTX 3090** (`Float64`, `run.jl` total wall time 
 
 *Small-``\tau`` discretization check (``\tau = 0.001``):* ``\Delta t = 1.0 \times 10^{-4}`` (``\Delta t/\tau = 0.10``) gives ``T_{\text{kin}}^{\text{act}}/T_a = 0.95515 \pm 0.00022``, ``\dot{s}_{\text{Fodor}} = 2.45 \pm 0.44``; ``\Delta t/2 = 5.0 \times 10^{-5}`` (``\Delta t/\tau = 0.05``) gives ``T_{\text{kin}}^{\text{act}}/T_a = 0.95528 \pm 0.00025`` (``\Delta = +0.00013 \pm 0.00033``, ``0.39\sigma``), ``\dot{s}_{\text{Fodor}} = 2.74 \pm 0.56`` (``\Delta = +0.29 \pm 0.72``, ``0.41\sigma``).
 
-### Part B — Two-Temperature Binary 2D WCA Mixture (N = 2,000, φ = 0.52, T_C = 0.05, γ = 20.0, r_c = 2^{1/6} σ, `BAOAB`)
+### Part B: Two-Temperature Binary 2D WCA Mixture (N = 2,000, φ = 0.52, T_C = 0.05, γ = 20.0, r_c = 2^{1/6} σ, `BAOAB`)
 
 | ``T_H / T_C`` | ``f_{\text{like}}`` | ``f_{\text{like},C}`` | ``\langle\phi_{\text{loc}}\rangle_C`` / ``\langle\phi_{\text{loc}}\rangle_H`` | ``\langle\lvert\psi_6\rvert\rangle_C`` / ``\langle\lvert\psi_6\rvert\rangle_H`` (``\lvert\Psi_6\rvert``) | ``T_{\text{kin},C}`` (``T_C=0.05``) | ``T_{\text{kin},H}`` (``T_H``) | ``\dot{Q}_C`` / ``-\dot{Q}_H`` | ``\dot{S}`` (`BathExchange`) | ``\Gamma_{CC} / \Gamma_{CH} / \Gamma_{HH}`` |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
@@ -225,7 +225,7 @@ Measured on an **NVIDIA GeForce RTX 3090** (`Float64`, `run.jl` total wall time 
 
 Physics validation metrics are tallied separately from software/API regression checks (`verify_check`) and non-gated diagnostics (`report_diagnostic`).
 
-| Physics Validation Metric | Measured (`ParticleDynamics v1.0.0`) | Reference / Target | Status |
+| Physics Validation Metric | Measured (`ParticleDynamics v1.2.0`) | Reference / Target | Status |
 |---|---|---|---|
 | Free-particle AOUP MSD RMS rel. err. (1-mode / 2-mode `OUSpectrum` / thermal) | `1.85%` / `2.22%` / `1.48%` | ``\le 6.0\%`` (analytical) | PASS |
 | Fodor et al. (2016) small-``\tau`` approach (``\tau = 10^{-3}``): ``T_{\text{kin}}^{\text{act}}/T_a``, ``\dot{s}/\dot{s}_{\text{peak}}`` | ``0.9552 \pm 0.0002``, `8.4%` | ``[0.90, 1.02]``, ``< 25\%`` | PASS |

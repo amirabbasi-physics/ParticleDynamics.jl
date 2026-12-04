@@ -126,7 +126,7 @@ function after_kick!(run,fz::FreezeFeature;energy::Bool,launch::Bool=true)
 end
 
 """Spring: tether force (and energy) after a force evaluation."""
-function after_force!(run,fz::FreezeFeature;energy::Bool,launch::Bool=true)
+function after_force!(run,fz::FreezeFeature;energy::Bool,virial::Bool=energy,vtrace=nothing,launch::Bool=true)
     (fz.active && fz.mode==FREEZE_SPRING_ENGINE) || return nothing
     s=run.neighbors.state; N=length(run.r[1])
     e=energy && fz.energy ? run.energy : nothing

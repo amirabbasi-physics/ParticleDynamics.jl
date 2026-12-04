@@ -1,7 +1,7 @@
 # Tutorial T14: Anisotropic Bilayer Membranes (`:semiisotropic` NPT + `LJPME`) &
 #               Solvated Protein Stability (`4 fs` HMR + GSD Restarts)
 # ==============================================================================
-# Final capstone tutorial of Part 2 of ParticleDynamics v1.0.0.
+# Part 2 biomolecular membrane and protein validation tutorial (ParticleDynamics v1.2.0).
 # 100% self-contained in GROMACS units (nm / kJ·mol⁻¹ / ps / u / e), Float32
 # with deterministic `:fixed64` cluster force accumulation and zero external
 # files or downloads.
@@ -1217,7 +1217,7 @@ function run_part_a!(outdir::String, fast::Bool)
                 push!(ckpt_audit_rows, ["U_stage2_live_kJ", @sprintf("%.6f", U_s2_live)])
                 push!(ckpt_audit_rows, ["rel_dU_live", @sprintf("%.6e", rel_dU_live)])
 
-                # Swap active simulation to the reloaded Stage 2 simulation seamlessly!
+                # Swap active simulation to the reloaded Stage 2 simulation
                 sim = sim_s2
                 st = st2
                 spec = sim.lowlevel_integrator

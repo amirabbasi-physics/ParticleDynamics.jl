@@ -21,6 +21,10 @@ integrator = Integrator(
 - `tau` sets the thermostat relaxation timescale.
 - `interval` (GROMACS `nsttcouple`, default `1`) sets the coupling period in
   steps, integrating the stochastic rescaling over `interval * dt`.
+- `nstcomm` (default `100`) periodically removes net center-of-mass linear
+  momentum drift inside the captured CUDA graph (subtracting `D` translational
+  degrees of freedom automatically; pass `nstcomm=0` to disable, or configure on
+  low-level states via `SimulationCore.set_com_removal!(st; interval=100)`).
 - `CSVR` supports multi-bath setups (different `ConstantVolume(group; thermostat=...)`
   entries per group), rigid three-site water (`RigidWaterConstraint`),
   `ConstraintClusters`, and GPU-resident NPT barostats.
@@ -54,7 +58,10 @@ ConstantVolume(all; thermostat=NoseHooverChain(
   comparison.
 - `chain_masses`: optional custom chain masses; when omitted, initialized from
   `(dof, kT, tau)` via the standard `Q₁ = g kT τ²`, `Qⱼ = kT τ²` (`j > 1`) rule
-  automatically accounting for holonomic constraints and held frozen particles.
+  automatically accounting for holonomic constraints, held frozen particles, and
+  COM removal.
+- `nstcomm` (default `100`): periodic center-of-mass drift removal interval in
+  steps (`nstcomm=0` disables it).
 
 Monitor equilibration, temperature fluctuations, and the conserved
 `:extended_hamiltonian` field of [`BathExchangeObservable`](@ref) before

@@ -2,15 +2,15 @@
 # (`:df64`) per-step rigid-water drift & kick kernels (10 waters per 32-lane warp,
 # lane < 30, sub ∈ {0,1,2} = {O, H1, H2}; optional warp-aligned solute warps).
 
-function _rw_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,unwrap,geom,dfcfg,thermo,flags,
+@inline function _rw_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,unwrap,geom,dfcfg,thermo,flags,
                                 ref0,pref0,posq_cfg,tb2::Float32,tp2::Float32,
                                 ::Val{CSVR},::Val{UNWRAP},::Val{FIXED},::Val{SOLUTE},
-                                ::Val{PACK_POSQ},::Val{CHARGED}) where {CSVR,UNWRAP,FIXED,SOLUTE,PACK_POSQ,CHARGED}
+                                ::Val{PACK_POSQ},::Val{CHARGED},::Val{DF64}=Val(true)) where {CSVR,UNWRAP,FIXED,SOLUTE,PACK_POSQ,CHARGED,DF64}
     rx,ry,rz=r; vx,vy,vz=v
     fx_c=CUDA.Const(f[1]); fy_c=CUDA.Const(f[2]); fz_c=CUDA.Const(f[3])
     atoms_c=CUDA.Const(atoms); sids_c=CUDA.Const(solute_ids); sim_c=CUDA.Const(solute_imass)
     bath_id,kacc,nacc=thermo
-    sc_df,_,_,_,dtT,inv_dt_f32=dfcfg
+    sc_df,dt_df,_,_,dtT,inv_dt_f32=dfcfg
     rx0,ry0,rz0=ref0; px0,py0,pz0=pref0
     sbox=CuStaticSharedArray(Float32,6)
     tid=threadIdx().x-Int32(1)
@@ -26,6 +26,7 @@ function _rw_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f
             w_in_warp=active ? ((lane*Int32(11))>>Int32(5)) : Int32(0)
             sub=active ? (lane-Int32(3)*w_in_warp) : Int32(0)
             L0=Int32(3)*w_in_warp+Int32(1)
+            uL0=L0%UInt32
             w=warp_global*Int32(10)+w_in_warp+Int32(1)
             valid=active & (w<=nw)
             j=Int32(1)
@@ -39,18 +40,16 @@ function _rw_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f
                 vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
                 fx_j=fx_c[j]; fy_j=fy_c[j]; fz_j=fz_c[j]
             end
-            ox=CUDA.shfl_sync(0xffffffff,rx_j,L0)
-            oy=CUDA.shfl_sync(0xffffffff,ry_j,L0)
-            oz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
+            ox=CUDA.shfl_sync(0xffffffff,rx_j,uL0)
+            oy=CUDA.shfl_sync(0xffffffff,ry_j,uL0)
+            oz=CUDA.shfl_sync(0xffffffff,rz_j,uL0)
             hw32=(0.5f0*dtT)*(sub==Int32(0) ? sc_df.wO.hi : sc_df.wH.hi)
             vhx=muladd(hw32,fx_j,vx_j); vhy=muladd(hw32,fy_j,vy_j); vhz=muladd(hw32,fz_j,vz_j)
-            oldx32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rx_j,ox,sbox[1],sbox[4])
-            oldy32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(ry_j,oy,sbox[2],sbox[5])
-            oldz32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rz_j,oz,sbox[3],sbox[6])
-            tx32=fma(dtT,vhx,oldx32); ty32=fma(dtT,vhy,oldy32); tz32=fma(dtT,vhz,oldz32)
-            nx32,ny32,nz32,dxx,dxy,dxz,ok=RWC.settle_water_warp_f32_s(oldx32,oldy32,oldz32,tx32,ty32,tz32,sc_df,sub,L0)
-            p1_raw=ox+nx32; p2_raw=oy+ny32; p3_raw=oz+nz32
-            du1=nx32-oldx32; du2=ny32-oldy32; du3=nz32-oldz32
+            oldx=_rw_local_old(rx_j,ox,sbox[1],sbox[4],sub,Val(DF64))
+            oldy=_rw_local_old(ry_j,oy,sbox[2],sbox[5],sub,Val(DF64))
+            oldz=_rw_local_old(rz_j,oz,sbox[3],sbox[6],sub,Val(DF64))
+            p1_raw,p2_raw,p3_raw,du1,du2,du3,dxx,dxy,dxz,ok=_rw_settle_vv_step(
+                ox,oy,oz,oldx,oldy,oldz,vhx,vhy,vhz,dt_df,dtT,sc_df,sub,L0,Val(DF64))
             if valid
                 if sub==Int32(0)
                     status[w]=ok ? Int32(0) : Int32(1)
@@ -118,35 +117,21 @@ function _rw_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f
             end
         end
     end
-    if FIXED
-        if CUDA.vote_any_sync(0xffffffff,bad) && lane==Int32(0)
-            infu=reinterpret(UInt32,Inf32)
-            CUDA.atomic_max!(pointer(flags,1),infu)
-            CUDA.atomic_max!(pointer(flags,2),infu)
-        end
-    else
-        sh=CuStaticSharedArray(UInt32,2)
-        ra=_rw_block_max(max(rb,rp),sh,1)
-        rbb=_rw_block_max(rb,sh,2)
-        if threadIdx().x==1
-            ra!=UInt32(0) && CUDA.atomic_max!(pointer(flags,1),ra)
-            rbb!=UInt32(0) && CUDA.atomic_max!(pointer(flags,2),rbb)
-        end
-    end
+    _reduce_flags_T!(state,flags,rb,rp,bad,lane,Val(FIXED))
     if CSVR
         sd=CuStaticSharedArray(Float64,2)
         e=_rw_block_sum(ek,sd,1)
         n=_rw_block_sum(nc,sd,2)
         if threadIdx().x==1 && n>0
             Definitions.@red kacc[1]+=e
-            Definitions.@red nacc[1]+=Int32(n)
+            Definitions.@red nacc[1]+=unsafe_trunc(Int32,n)
         end
     end
     return nothing
 end
 
-function _rw_kick_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,geom,sc_df::RWC.SettleDF64,
-                               h_df::RWC.FloatFloat,dt::Float32,thermo,::Val{CSVR},::Val{SOLUTE}) where {CSVR,SOLUTE}
+@inline function _rw_kick_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,geom,sc_df::RWC.SettleDF64,
+                               h_df::RWC.FloatFloat,dt::Float32,thermo,::Val{CSVR},::Val{SOLUTE},::Val{DF64}=Val(true),::Val{REPORT}=Val(true)) where {CSVR,SOLUTE,DF64,REPORT}
     rx_c=CUDA.Const(r[1]); ry_c=CUDA.Const(r[2]); rz_c=CUDA.Const(r[3])
     vx,vy,vz=v
     fx_c=CUDA.Const(f[1]); fy_c=CUDA.Const(f[2]); fz_c=CUDA.Const(f[3])
@@ -166,6 +151,7 @@ function _rw_kick_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,
             w_in_warp=active ? ((lane*Int32(11))>>Int32(5)) : Int32(0)
             sub=active ? (lane-Int32(3)*w_in_warp) : Int32(0)
             L0=Int32(3)*w_in_warp+Int32(1)
+            uL0=L0%UInt32
             w=warp_global*Int32(10)+w_in_warp+Int32(1)
             valid=active & (w<=nw)
             j=Int32(1)
@@ -179,16 +165,16 @@ function _rw_kick_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,
                 vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
                 fx_j=fx_c[j]; fy_j=fy_c[j]; fz_j=fz_c[j]
             end
-            ox=CUDA.shfl_sync(0xffffffff,rx_j,L0)
-            oy=CUDA.shfl_sync(0xffffffff,ry_j,L0)
-            oz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
-            oldx32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rx_j,ox,sbox[1],sbox[4])
-            oldy32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(ry_j,oy,sbox[2],sbox[5])
-            oldz32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rz_j,oz,sbox[3],sbox[6])
+            ox=CUDA.shfl_sync(0xffffffff,rx_j,uL0)
+            oy=CUDA.shfl_sync(0xffffffff,ry_j,uL0)
+            oz=CUDA.shfl_sync(0xffffffff,rz_j,uL0)
+            oldx=_rw_local_old(rx_j,ox,sbox[1],sbox[4],sub,Val(DF64))
+            oldy=_rw_local_old(ry_j,oy,sbox[2],sbox[5],sub,Val(DF64))
+            oldz=_rw_local_old(rz_j,oz,sbox[3],sbox[6],sub,Val(DF64))
             hw32=(0.5f0*dt)*(sub==Int32(0) ? sc_df.wO.hi : sc_df.wH.hi)
             s=CSVR ? scale[1] : 1.0f0
             ux0=muladd(hw32,fx_j,s*vx_j); uy0=muladd(hw32,fy_j,s*vy_j); uz0=muladd(hw32,fz_j,s*vz_j)
-            u1,u2,u3,ok=RWC.rattle_water_warp_f32_s(oldx32,oldy32,oldz32,ux0,uy0,uz0,sc_df,sub,L0)
+            u1,u2,u3,ok=_rw_rattle_s(oldx,oldy,oldz,ux0,uy0,uz0,sc_df,sub,L0,Val(DF64))
             if valid
                 if sub==Int32(0)
                     status[w]=ok ? Int32(0) : Int32(2)
@@ -223,26 +209,26 @@ function _rw_kick_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,
             end
         end
     end
-    if CSVR
+    if CSVR && REPORT
         sd=CuStaticSharedArray(Float64,2)
         e=_rw_block_sum(ek,sd,1)
         nb=_rw_block_sum(n,sd,2)
         if threadIdx().x==1 && nb>0
             Definitions.@red kfull[1]+=e
-            Definitions.@red nfull[1]+=Int32(nb)
+            Definitions.@red nfull[1]+=unsafe_trunc(Int32,nb)
         end
     end
     return nothing
 end
 
-function _rw_baoab_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,unwrap,geom,dfcfg,lcfg,
+@inline function _rw_baoab_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,unwrap,geom,dfcfg,lcfg,
                                       flags,ref0,pref0,posq_cfg,tb2::Float32,tp2::Float32,
                                       ::Val{UNWRAP},::Val{FIXED},::Val{SOLUTE},::Val{TRACK},::Val{UNIF_BATH},
-                                      ::Val{PACK_POSQ},::Val{CHARGED}) where {UNWRAP,FIXED,SOLUTE,TRACK,UNIF_BATH,PACK_POSQ,CHARGED}
+                                      ::Val{PACK_POSQ},::Val{CHARGED},::Val{DF64}=Val(true)) where {UNWRAP,FIXED,SOLUTE,TRACK,UNIF_BATH,PACK_POSQ,CHARGED,DF64}
     rx,ry,rz=r; vx,vy,vz=v
     fx_c=CUDA.Const(f[1]); fy_c=CUDA.Const(f[2]); fz_c=CUDA.Const(f[3])
     atoms_c=CUDA.Const(atoms); sids_c=CUDA.Const(solute_ids); sim_c=CUDA.Const(solute_imass)
-    sc_df,_,_,_,dtT,inv_dt_f32=dfcfg
+    sc_df,_,h_df,_,dtT,inv_dt_f32=dfcfg
     gamma,noise,_,_,cT_arr,rrT_arr,wdf,dq,dU,tags,seed=lcfg
     gamma_c=CUDA.Const(gamma); noise_c=CUDA.Const(noise); cT_c=CUDA.Const(cT_arr); rrT_c=CUDA.Const(rrT_arr)
     rx0,ry0,rz0=ref0; px0,py0,pz0=pref0
@@ -260,6 +246,7 @@ function _rw_baoab_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass
             w_in_warp=active ? ((lane*Int32(11))>>Int32(5)) : Int32(0)
             sub=active ? (lane-Int32(3)*w_in_warp) : Int32(0)
             L0=Int32(3)*w_in_warp+Int32(1)
+            uL0=L0%UInt32
             w=warp_global*Int32(10)+w_in_warp+Int32(1)
             valid=active & (w<=nw)
             j=Int32(1)
@@ -273,18 +260,18 @@ function _rw_baoab_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass
                 vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
                 fx_j=fx_c[j]; fy_j=fy_c[j]; fz_j=fz_c[j]
             end
-            ox=CUDA.shfl_sync(0xffffffff,rx_j,L0)
-            oy=CUDA.shfl_sync(0xffffffff,ry_j,L0)
-            oz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
+            ox=CUDA.shfl_sync(0xffffffff,rx_j,uL0)
+            oy=CUDA.shfl_sync(0xffffffff,ry_j,uL0)
+            oz=CUDA.shfl_sync(0xffffffff,rz_j,uL0)
             Lx=sbox[1]; Ly=sbox[2]; Lz=sbox[3]; iLx=sbox[4]; iLy=sbox[5]; iLz=sbox[6]
-            oldx32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rx_j,ox,Lx,iLx)
-            oldy32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(ry_j,oy,Ly,iLy)
-            oldz32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rz_j,oz,Lz,iLz)
+            oldx=_rw_local_old(rx_j,ox,Lx,iLx,sub,Val(DF64))
+            oldy=_rw_local_old(ry_j,oy,Ly,iLy,sub,Val(DF64))
+            oldz=_rw_local_old(rz_j,oz,Lz,iLz,sub,Val(DF64))
             # B1(t) + RATTLE(r_n)
-            dax,day,daz=RWC.rattle_water_warp_f32_bonds(oldx32,oldy32,oldz32,sub,L0)
+            dax,day,daz=_rw_rattle_bonds(oldx,oldy,oldz,sub,L0,Val(DF64))
             hw32=(0.5f0*dtT)*(sub==Int32(0) ? sc_df.wO.hi : sc_df.wH.hi)
             v1x0=muladd(hw32,fx_j,vx_j); v1y0=muladd(hw32,fy_j,vy_j); v1z0=muladd(hw32,fz_j,vz_j)
-            v1x,v1y,v1z,ok_r1=RWC.rattle_water_warp_f32_d(dax,day,daz,v1x0,v1y0,v1z0,sc_df,sub,L0)
+            v1x,v1y,v1z,ok_r1=_rw_rattle_d(dax,day,daz,v1x0,v1y0,v1z0,sc_df,sub,L0,Val(DF64))
             if TRACK && valid && ok_r1
                 dU[j]+=muladd(v1x,fx_j,muladd(v1y,fy_j,v1z*fz_j))
             end
@@ -303,7 +290,7 @@ function _rw_baoab_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass
             end
             b1=s_my*xi[1]; b2=s_my*xi[2]; b3=s_my*xi[3]
             v2x0=fma(c_my,v1x,rr_my*b1); v2y0=fma(c_my,v1y,rr_my*b2); v2z0=fma(c_my,v1z,rr_my*b3)
-            v2x,v2y,v2z,ok_r2=RWC.rattle_water_warp_f32_d(dax,day,daz,v2x0,v2y0,v2z0,sc_df,sub,L0)
+            v2x,v2y,v2z,ok_r2=_rw_rattle_d(dax,day,daz,v2x0,v2y0,v2z0,sc_df,sub,L0,Val(DF64))
             ok_r=ok_r1 & ok_r2
             if TRACK && valid && ok_r
                 g_my=UNIF_BATH ? (sub==Int32(0) ? wdf.gO : wdf.gH) : gamma_c[j]
@@ -312,11 +299,8 @@ function _rw_baoab_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass
                 vbb=muladd(vb1,b1,muladd(vb2,b2,vb3*b3))
                 dq[j]+=muladd(-g_my,vb2n,vbb*inv_dt_f32)
             end
-            h32=0.5f0*dtT
-            tx32=fma(h32,v1x+v2x,oldx32); ty32=fma(h32,v1y+v2y,oldy32); tz32=fma(h32,v1z+v2z,oldz32)
-            nx32,ny32,nz32,dxx,dxy,dxz,ok_s=RWC.settle_water_warp_f32_s(oldx32,oldy32,oldz32,tx32,ty32,tz32,sc_df,sub,L0)
-            p1_raw=ox+nx32; p2_raw=oy+ny32; p3_raw=oz+nz32
-            du1=nx32-oldx32; du2=ny32-oldy32; du3=nz32-oldz32
+            p1_raw,p2_raw,p3_raw,du1,du2,du3,dxx,dxy,dxz,ok_s=_rw_settle_baoab_step(
+                ox,oy,oz,oldx,oldy,oldz,v1x,v1y,v1z,v2x,v2y,v2z,h_df,dtT,sc_df,sub,L0,Val(DF64))
             ok=ok_r & ok_s
             if valid
                 if sub==Int32(0)
@@ -384,27 +368,13 @@ function _rw_baoab_drift_df64_kernel!(state,atoms,status,solute_ids,solute_imass
             end
         end
     end
-    if FIXED
-        if CUDA.vote_any_sync(0xffffffff,bad) && lane==Int32(0)
-            infu=reinterpret(UInt32,Inf32)
-            CUDA.atomic_max!(pointer(flags,1),infu)
-            CUDA.atomic_max!(pointer(flags,2),infu)
-        end
-    else
-        sh=CuStaticSharedArray(UInt32,2)
-        ra=_rw_block_max(max(rb,rp),sh,1)
-        rbb=_rw_block_max(rb,sh,2)
-        if threadIdx().x==1
-            ra!=UInt32(0) && CUDA.atomic_max!(pointer(flags,1),ra)
-            rbb!=UInt32(0) && CUDA.atomic_max!(pointer(flags,2),rbb)
-        end
-    end
+    _reduce_flags_T!(state,flags,rb,rp,bad,lane,Val(FIXED))
     return nothing
 end
 
-function _rw_baoab_kick_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,geom,
+@inline function _rw_baoab_kick_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,geom,
                                      sc_df::RWC.SettleDF64,h_df::RWC.FloatFloat,dt::Float32,dU,Ekin,
-                                     ::Val{SOLUTE},::Val{WRITE_EKIN},::Val{TRACK}) where {SOLUTE,WRITE_EKIN,TRACK}
+                                     ::Val{SOLUTE},::Val{WRITE_EKIN},::Val{TRACK},::Val{DF64}=Val(true)) where {SOLUTE,WRITE_EKIN,TRACK,DF64}
     rx_c=CUDA.Const(r[1]); ry_c=CUDA.Const(r[2]); rz_c=CUDA.Const(r[3])
     vx,vy,vz=v
     fx_c=CUDA.Const(f[1]); fy_c=CUDA.Const(f[2]); fz_c=CUDA.Const(f[3])
@@ -422,6 +392,7 @@ function _rw_baoab_kick_df64_kernel!(state,atoms,status,solute_ids,solute_imass,
             w_in_warp=active ? ((lane*Int32(11))>>Int32(5)) : Int32(0)
             sub=active ? (lane-Int32(3)*w_in_warp) : Int32(0)
             L0=Int32(3)*w_in_warp+Int32(1)
+            uL0=L0%UInt32
             w=warp_global*Int32(10)+w_in_warp+Int32(1)
             valid=active & (w<=nw)
             j=Int32(1)
@@ -435,15 +406,15 @@ function _rw_baoab_kick_df64_kernel!(state,atoms,status,solute_ids,solute_imass,
                 vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
                 fx_j=fx_c[j]; fy_j=fy_c[j]; fz_j=fz_c[j]
             end
-            ox=CUDA.shfl_sync(0xffffffff,rx_j,L0)
-            oy=CUDA.shfl_sync(0xffffffff,ry_j,L0)
-            oz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
-            oldx32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rx_j,ox,sbox[1],sbox[4])
-            oldy32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(ry_j,oy,sbox[2],sbox[5])
-            oldz32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rz_j,oz,sbox[3],sbox[6])
+            ox=CUDA.shfl_sync(0xffffffff,rx_j,uL0)
+            oy=CUDA.shfl_sync(0xffffffff,ry_j,uL0)
+            oz=CUDA.shfl_sync(0xffffffff,rz_j,uL0)
+            oldx=_rw_local_old(rx_j,ox,sbox[1],sbox[4],sub,Val(DF64))
+            oldy=_rw_local_old(ry_j,oy,sbox[2],sbox[5],sub,Val(DF64))
+            oldz=_rw_local_old(rz_j,oz,sbox[3],sbox[6],sub,Val(DF64))
             hw32=(0.5f0*dt)*(sub==Int32(0) ? sc_df.wO.hi : sc_df.wH.hi)
             ux0=muladd(hw32,fx_j,vx_j); uy0=muladd(hw32,fy_j,vy_j); uz0=muladd(hw32,fz_j,vz_j)
-            u1,u2,u3,ok=RWC.rattle_water_warp_f32_s(oldx32,oldy32,oldz32,ux0,uy0,uz0,sc_df,sub,L0)
+            u1,u2,u3,ok=_rw_rattle_s(oldx,oldy,oldz,ux0,uy0,uz0,sc_df,sub,L0,Val(DF64))
             if valid
                 if sub==Int32(0)
                     status[w]=ok ? Int32(0) : Int32(2)

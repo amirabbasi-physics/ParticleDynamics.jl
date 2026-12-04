@@ -2,15 +2,15 @@
 
 **Scripts:** [`tutorials/T10_2d_melting_hexatic/run.jl`](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/tutorials/T10_2d_melting_hexatic/run.jl) · [`analyze.jl`](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/tutorials/T10_2d_melting_hexatic/analyze.jl) · [`plot.py`](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/tutorials/T10_2d_melting_hexatic/plot.py)
 
-Unlike three-dimensional solids—which melt in a single first-order transition directly from a long-range crystal into an isotropic liquid—two-dimensional crystals are forbidden by the Mermin–Wagner theorem from possessing true long-range translational order at any finite temperature. Instead, as predicted by the Kosterlitz–Thouless–Halperin–Nelson–Young (KTHNY) theory and refined by large-scale simulations of hard and soft repulsive disks (**Bernard & Krauth 2011**; **Kapfer & Krauth 2015**; **Khali, Chakraborty & Chaudhuri 2021**), steep 2D disks (``U(r) \propto r^{-n}`` with ``n \gtrsim 6``, including the Weeks–Chandler–Andersen potential) melt through a **two-step pathway** mediated by an intermediate **hexatic phase** with quasi-long-range six-fold orientational order but only short-range positional order:
+Unlike three-dimensional solids (which melt in a single first-order transition directly from a long-range crystal into an isotropic liquid), two-dimensional crystals are forbidden by the Mermin–Wagner theorem from possessing true long-range translational order at any finite temperature. Instead, as predicted by the Kosterlitz–Thouless–Halperin–Nelson–Young (KTHNY) theory and refined by large-scale simulations of hard and soft repulsive disks (**Bernard & Krauth 2011**; **Kapfer & Krauth 2015**; **Khali, Chakraborty & Chaudhuri 2021**), steep 2D disks (``U(r) \propto r^{-n}`` with ``n \gtrsim 6``, including the Weeks–Chandler–Andersen potential) melt through a **two-step pathway** mediated by an intermediate **hexatic phase** with quasi-long-range six-fold orientational order but only short-range positional order:
 
 1. **Continuous Solid ``\to`` Hexatic Transition (KTHNY dislocation unbinding):** Bound dislocation pairs unbind into free dislocations, converting quasi-long-range positional order (``g_{\mathbf{G}}(r) \sim r^{-\eta_G}`` with ``\eta_G \le 1/3``) into exponentially decaying translational correlations while preserving algebraic six-fold bond-orientational order.
 2. **First-Order Hexatic ``\to`` Liquid Transition (Mayer–Wood coexistence loop):** Across a narrow coexistence window, the 2D equation of state ``P^*(\rho^*)`` flattens and, in well-converged finite periodic boxes, develops a non-monotonic **Mayer–Wood pressure loop** (with the local pressure minimum toward the hexatic boundary ``\rho_H`` due to liquid–hexatic interfacial tension) before relaxing to the isotropic liquid (``g_6(r) \sim e^{-r/\xi_6}``, ``|\Psi_6| \ll 0.1``).
 
 !!! warning "System-size scope (N = 4,096 vs. thermodynamic limit)"
-    The primary 2D WCA sweep below uses ``N = 4{,}096`` (``64 \times 64``) disks—**``256\times`` smaller** than the ``1024^2 \approx 1.05 \times 10^6`` hard-disk simulations of Bernard & Krauth (2011). Accordingly, this tutorial demonstrates **finite-size signatures** of two-step 2D melting (equation-of-state plateau/compressibility collapse, sharp growth of ``|\Psi_6|``, collapse of Voronoi defect density, and the qualitative crossover in ``g_6(r)`` and ``g_{\mathbf{G}}(r)``) rather than thermodynamic-limit critical exponents or sharply resolved phase boundaries.
+    The primary 2D WCA sweep below uses ``N = 4{,}096`` (``64 \times 64``) disks (**``256\times`` smaller** than the ``1024^2 \approx 1.05 \times 10^6`` hard-disk simulations of Bernard & Krauth 2011). Accordingly, this tutorial demonstrates **finite-size signatures** of two-step 2D melting (equation-of-state plateau/compressibility collapse, sharp growth of ``|\Psi_6|``, collapse of Voronoi defect density, and the qualitative crossover in ``g_6(r)`` and ``g_{\mathbf{G}}(r)``) rather than thermodynamic-limit critical exponents or sharply resolved phase boundaries.
 
-This tutorial exercises the **2D GPU simulation stack** of ParticleDynamics v1.0.0:
+This tutorial exercises the **2D GPU simulation stack** of `ParticleDynamics v1.2.0`:
 
 1. **Zero-strain 2D periodic geometry (`PeriodicBox((Lx, Ly))` / `Box2`)** and both 2D initializers: `InitGenerators.hex_sites_in_box_2d` (commensurate ``64 \times 64`` triangular lattice with aspect ratio ``L_x : L_y = 2 : \sqrt{3}``) and `InitGenerators.hex_random_2d` (isotropic liquid initialization).
 2. **Built-in 2D `WCA` on `:ell` `CellList`** paired with a **custom GPU-isbits 2D `AbstractPairPotential` (`InversePower12Potential`)** implementing Kapfer & Krauth's (2015) shifted ``r^{-12}`` soft-disk potential (`pair_cutoff` + `@inline pair_eval`, attached via `attach_pair_potential!`, verified to ``3.98 \times 10^{-15}`` relative force error against a direct ``O(N^2)`` host reference).
@@ -79,7 +79,7 @@ With ``n_x = n_y = 64`` (``N = 4{,}096``, aspect ratio ``L_x / L_y = 2/\sqrt{3} 
 
 ---
 
-## 2. ParticleDynamics v1.0.0 2D API Walkthrough
+## 2. `ParticleDynamics v1.2.0` 2D API Walkthrough
 
 ### Commensurate 2D Crystal Construction & Full Workflow Stack
 
@@ -180,7 +180,7 @@ In `Float64`, `InversePower12Potential` matches a direct host ``O(N^2)`` referen
 
 ![2D WCA Equation of State, coexistence plateau, bond-orientational order, collision rate, and g6(r) / gG(r) correlations](../assets/tutorials/t10_eos_order_correlations.png)
 
-- **Coexistence equation-of-state plateau & finite-size pressure scatter (Panel a & inset):** Across the liquid branch (``\rho^* = 0.800 \to 0.892``), pressure rises steeply (``P^* = 6.25 \to 9.97``, slope ``\partial P^*/\partial \rho^* = 44.2 \pm 0.5`` on ``[0.850, 0.880]``). Across the six densities in the transition window ``\rho^* \in [0.898, 0.919]``, the measured pressures are ``10.120 \pm 0.010``, ``10.093 \pm 0.019``, ``10.078 \pm 0.021``, ``10.135 \pm 0.029``, ``10.040 \pm 0.046``, and ``10.007 \pm 0.016`` (rounded: ``10.12, 10.09, 10.08, 10.14, 10.04, 10.01``), before turning steeply upward on the solid branch (``\partial P^*/\partial \rho^* = 61.7 \pm 0.4`` on ``[0.924, 0.955]``). The robust finite-size EOS signature is the **compressibility/slope collapse** across coexistence: ``(\partial P^*/\partial \rho^*)_{[0.898,0.916]} = -4.4 \pm 2.6`` (slope ratio ``-0.10 \pm 0.06`` relative to the liquid). By contrast, selecting the highest (``\rho^* = 0.898``) and lowest (``\rho^* = 0.919``) values out of six noisy points to quote a significance level would be post-hoc cherry-picking; moreover, while a true finite-size Mayer–Wood loop places its local pressure minimum toward the hexatic boundary ``\rho_H``, at ``N = 4{,}096`` the non-monotonicity (`10.12 -> 10.09 -> 10.08 -> 10.14 -> 10.04 -> 10.01`) is noisy and the lowest point sits at the hexatic/solid boundary rather than tracing a clean liquid–hexatic loop.
+- **Coexistence equation-of-state plateau & finite-size pressure scatter (Panel a & inset):** Across the liquid branch (``\rho^* = 0.800 \to 0.892``), pressure rises steeply (``P^* = 6.25 \to 9.97``, slope ``\partial P^*/\partial \rho^* = 44.2 \pm 0.5`` on ``[0.850, 0.880]``). Across the six densities in the transition window ``\rho^* \in [0.898, 0.919]``, the measured pressures are ``10.120 \pm 0.010``, ``10.093 \pm 0.019``, ``10.078 \pm 0.021``, ``10.135 \pm 0.029``, ``10.040 \pm 0.046``, and ``10.007 \pm 0.016`` (rounded: ``10.12, 10.09, 10.08, 10.14, 10.04, 10.01``), before turning steeply upward on the solid branch (``\partial P^*/\partial \rho^* = 61.7 \pm 0.4`` on ``[0.924, 0.955]``). The robust finite-size EOS signature is the **compressibility/slope collapse** across coexistence: ``(\partial P^*/\partial \rho^*)_{[0.898,0.916]} = -4.4 \pm 2.6`` (slope ratio ``-0.10 \pm 0.06`` relative to the liquid). By contrast, selecting the highest (``\rho^* = 0.898``) and lowest (``\rho^* = 0.919``) values out of six noisy points to quote a significance level would be post-hoc selection; while a true finite-size Mayer–Wood loop places its local pressure minimum toward the hexatic boundary ``\rho_H``, at ``N = 4{,}096`` the non-monotonicity (`10.12 -> 10.09 -> 10.08 -> 10.14 -> 10.04 -> 10.01`) is noisy and the lowest point sits at the hexatic/solid boundary rather than tracing a clean liquid–hexatic loop.
 - **Bond-orientational order, topological defects & collision rate (Panel b):** Global ``|\Psi_6|`` increases from ``0.022`` (liquid) through ``0.23\text{–}0.62`` (coexistence) and ``0.70\text{–}0.73`` (crossover/putative hexatic) to ``0.75\text{–}0.82`` (solid), while the orientational susceptibility ``\chi_6 = N(\langle|\Psi_6|^2\rangle - \langle|\Psi_6|\rangle^2)`` peaks at the liquid–coexistence onset (``\chi_6 = 29.7`` at ``\rho^* = 0.898``). Simultaneously, the Voronoi ``z \ne 6`` disclination fraction drops from ``38.1\%`` to ``0.35\%`` and the WCA contact-entry collision rate ``\Gamma_{\mathrm{coll}}/(N\tau)`` shows an S-shaped rise across coexistence (``5.16 \to 6.06``).
 - **Orientational vs. positional correlation crossover & finite-size limits (Panels c & d):**
   - In the **liquid** (``\rho^* = 0.850, 0.880``), ``g_6(r)`` decays exponentially with short correlation length ``\xi_6 = 2.3\,\sigma`` (growing to ``4.9\,\sigma`` near coexistence) and ``g_{\mathbf{G}}(r)`` falls rapidly to the finite-size noise floor.
@@ -223,7 +223,7 @@ Production parameters: ``N = 4{,}096`` (``64 \times 64`` zero-strain commensurat
 
 ### Software, API & Topological-Identity Checks
 
-| Software / Identity Check | Measured (ParticleDynamics v1.0.0) | Expected | Status |
+| Software / Identity Check | Measured (ParticleDynamics v1.2.0) | Expected | Status |
 |---|---|---|---|
 | 2D Clausius virial identity ``\max\lvert P_{\mathrm{obs}} - (2K+W)/(2A)\rvert`` | ``1.09 \times 10^{-6}`` | ``\le 10^{-4}`` (algebraic 2D virial identity) | CHECK_OK |
 | 2D Voronoi Euler identity ``V - E + F = 0`` (``\max\lvert\langle z\rangle - 6\rvert``) | `0.000000` | `0.0` (topological mesh sanity check on torus) | CHECK_OK |
@@ -231,7 +231,7 @@ Production parameters: ``N = 4{,}096`` (``64 \times 64`` zero-strain commensurat
 
 ### Physical Validation & Finite-Size Diagnostics (``N = 4{,}096``)
 
-| Physical Metric / Diagnostic | Measured (ParticleDynamics v1.0.0) | Reference / Context | Category |
+| Physical Metric / Diagnostic | Measured (ParticleDynamics v1.2.0) | Reference / Context | Category |
 |---|---|---|---|
 | Canonical temperature accuracy ``\max\lvert T^* - 1.0\rvert`` | ``0.0036`` | ``\le 0.015`` (`BAOABFast`, ``\Delta t = 0.004``) | Validation (PASS) |
 | `CSVR` (`Float64`, `hex_random_2d`) vs. `BAOABFast` (``\rho^* = 0.85``) | ``\lvert\Delta P^*\rvert = 0.0109 \pm 0.0101`` (``1.08\sigma``) | Consistent within ``< 2\sigma`` | Validation (PASS) |

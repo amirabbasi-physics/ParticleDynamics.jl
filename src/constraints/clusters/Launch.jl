@@ -366,7 +366,7 @@ function _launch_shake_clusters!(ws::ConstraintClusterWorkspace, r, v, u, L,
                                  ::Val{UPDATE_V}, ::Val{UNWRAP}) where {UPDATE_V,UNWRAP}
     s = ws.stars
     if s.n > 0
-        if use_constraint_f64(ws)
+        if use_high_precision(ws)
             _launch_shake_stars_direct!(s, star_dsq(s), star_invm(s), ws.status, r, v, u, L, ctrl,
                                         Val(true), Val(UPDATE_V), Val(UNWRAP))
         else
@@ -392,7 +392,7 @@ function project_positions!(ws::ConstraintClusterWorkspace{T}, rx, ry, rz, box;
     L = _cluster_box(ws, box)
     u = unwrapped === nothing ? (rx, ry, rz) : unwrapped
     length(u) == 3 || throw(ArgumentError("Expected three unwrapped coordinate buffers"))
-    _validate_buffers(ws, u)
+    _validate_unwrap_buffers(ws, u)
     save_reference!(ws, rx, ry, rz)
     r = (rx, ry, rz)
     ctrl = (ws.tolerance, ws.maxiter, 1.0)
@@ -408,7 +408,7 @@ function constrain_positions!(ws::ConstraintClusterWorkspace{T}, rx, ry, rz, vx,
     L = _cluster_box(ws, box)
     u = unwrapped === nothing ? (rx, ry, rz) : unwrapped
     length(u) == 3 || throw(ArgumentError("Expected three unwrapped coordinate buffers"))
-    _validate_buffers(ws, u)
+    _validate_unwrap_buffers(ws, u)
     r = (rx, ry, rz); v = (vx, vy, vz)
     ctrl = (ws.tolerance, ws.maxiter, h64)
     return _launch_shake_clusters!(ws, r, v, u, L, ctrl, Val(true), Val(unwrapped !== nothing))
@@ -420,7 +420,7 @@ function constrain_velocities!(ws::ConstraintClusterWorkspace{T}, rx, ry, rz, vx
     r = (rx, ry, rz); v = (vx, vy, vz)
     s = ws.stars
     if s.n > 0
-        if use_constraint_f64(ws)
+        if use_high_precision(ws)
             _launch_rattle_stars_direct!(s, star_invm(s), ws.status, r, v, L, Val(true))
         else
             _launch_rattle_stars_direct!(s, star_invm32(s), ws.status, r, v, L, Val(false))

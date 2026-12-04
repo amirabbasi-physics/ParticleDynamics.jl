@@ -28,7 +28,7 @@ end
 function feature_signature(::Type{ConstraintClustersFeature}, st, spec)
     st.constraint_clusters === nothing && return nothing
     ws = st.constraint_clusters.workspace
-    return (pointer(ws.status), ws.stars.n, ws.general.n, ws.tolerance, ws.maxiter, CC.use_constraint_f64(ws))
+    return (pointer(ws.status), ws.stars.n, ws.general.n, ws.tolerance, ws.maxiter, CC.effective_constraint_mode(ws))
 end
 
 device_part(f::ConstraintClustersFeature) = (vclust=f.vclust,)
@@ -82,7 +82,7 @@ function after_position!(run, f::ConstraintClustersFeature; midpoint::Bool=false
     box = _box3(run)
     ctrl = (ws.tolerance, ws.maxiter, Float64(run.dt))
     unw = f.unwrap !== nothing ? Val(true) : Val(false)
-    use_f64 = CC.use_constraint_f64(ws)
+    use_f64 = CC.use_high_precision(ws)
     lcfg = _cc_latch_cfg(run)
     s = ws.stars
     if s.n > 0
@@ -103,15 +103,42 @@ function after_position!(run, f::ConstraintClustersFeature; midpoint::Bool=false
     return nothing
 end
 
+function _launch_rattle_stars_df64!(run, s::CC.StarClusterData, status, box, lcfg, sref::Val, launch::Bool)
+    topo = CC.star_topo(s)
+    refs = CC.star_refs(s)
+    s1, n1 = CC.star_range(s, 1); s2, n2 = CC.star_range(s, 2); s3, n3 = CC.star_range(s, 3)
+    w1 = cld(n1, 16); w2 = cld(n2, 10); w3 = cld(n3, 8)
+    tw = w1 + w2 + w3
+    if tw > 0
+        counts_w = (Int32(s1), Int32(n1), Int32(s2), Int32(n2), Int32(s3), Int32(n3), Int32(w1), Int32(w2), Int32(w3))
+        args = (topo, CC.star_invm_ff(s), refs, status, run.r, run.v, run.neighbors.geom, lcfg, counts_w, sref, Val(true))
+        k = @cuda launch=false NL._device_if_valid!(run.neighbors.state, _cc_rattle_warp_df64_kernel!, args...)
+        if launch
+            thr, bl = _cc_warp_launch_cfg(k, tw)
+            k(run.neighbors.state, _cc_rattle_warp_df64_kernel!, args...; threads=thr, blocks=bl)
+        end
+    end
+    s4, n4 = CC.star_range(s, 4)
+    if n4 > 0
+        args4 = (topo, CC.star_invm(s), refs, status, run.r, run.v, box, lcfg,
+                 Int32(s4), Int32(n4), Val(true), sref, Val(true))
+        _feature_launch!(run, CC._rattle_star4_kernel!, args4, n4; launch, threads=CC.STAR_THREADS)
+    end
+    return nothing
+end
+
 function _rattle_clusters!(run, f::ConstraintClustersFeature; save_ref::Bool, launch::Bool=true)
     ws = f.ws
     box = _box3(run)
     lcfg = _cc_latch_cfg(run)
-    use_f64 = CC.use_constraint_f64(ws)
+    T = eltype(run.r[1])
+    mode = CC.effective_constraint_mode(ws)
     s = ws.stars
     if s.n > 0
         sref = save_ref ? Val(true) : Val(false)
-        if use_f64
+        if T === Float32 && mode === :df64
+            _launch_rattle_stars_df64!(run, s, ws.status, box, lcfg, sref, launch)
+        elseif CC.use_high_precision(ws)
             _launch_rattle_stars!(run, s, CC.star_invm(s), ws.status, box, lcfg, Val(true), sref, launch)
         else
             _launch_rattle_stars!(run, s, CC.star_invm32(s), ws.status, box, lcfg, Val(false), sref, launch)
@@ -133,13 +160,13 @@ function _rattle_clusters!(run, f::ConstraintClustersFeature; save_ref::Bool, la
 end
 
 function constrain_velocities!(run, f::ConstraintClustersFeature; launch::Bool=true)
-    return _rattle_clusters!(run, f; save_ref=false, launch)
+    return _rattle_clusters!(run, f; save_ref=(run.thermostat isa CSVRData), launch)
 end
 
 function after_kick!(run, f::ConstraintClustersFeature; energy::Bool, launch::Bool=true)
     ws = f.ws
     box = _box3(run)
-    _rattle_clusters!(run, f; save_ref=true, launch)
+    !(run.thermostat isa CSVRData) && _rattle_clusters!(run, f; save_ref=true, launch)
     if energy
         s = ws.stars; g = ws.general
         if s.n > 0

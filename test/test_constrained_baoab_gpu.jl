@@ -338,15 +338,20 @@ end
         wdf = DE._make_water_baoab_df64(th.wconsts)
         lcfg = (th.gamma, th.noise, th.c64, th.rr64, th.cT, th.rrT, wdf, th.dq, th.dU, th.tags, th.seed)
         posq_cfg, charged = DE._rw_posq_cfg(run_w, true)
-        args_w = (run_w.neighbors.state, w.atoms, w.status, rw.solute_ids, rw.solute_imass,
-                  run_w.r, run_w.v, run_w.f, run_w.r, run_w.neighbors.geom,
-                  dfcfg, lcfg, lflags, lref0, lpref0, posq_cfg, Float32(tb2), Float32(tp2),
-                  Val(false), Val(lfixed), Val(false), Val(false), Val(wdf.uniform), Val(true), Val(charged))
-        k_wd = @cuda launch=false DE._rw_baoab_drift_df64_kernel!(args_w...)
-        k_wf = @cuda launch=false maxregs=64 DE._rw_baoab_fused_step_df64_kernel!(args_w...)
-        @info "DF64 water BAOAB kernel stats" drift_regs=CUDA.registers(k_wd) drift_local=CUDA.memory(k_wd).local fused64_regs=CUDA.registers(k_wf) fused64_local=CUDA.memory(k_wf).local
+        args_w_df64 = (run_w.neighbors.state, w.atoms, w.status, rw.solute_ids, rw.solute_imass,
+                       run_w.r, run_w.v, run_w.f, run_w.r, run_w.neighbors.geom,
+                       dfcfg, lcfg, lflags, lref0, lpref0, posq_cfg, Float32(tb2), Float32(tp2),
+                       Val(false), Val(lfixed), Val(false), Val(false), Val(wdf.uniform), Val(true), Val(charged), Val(true))
+        args_w_f32 = (args_w_df64[1:end-1]..., Val(false))
+        k_wd = @cuda launch=false maxregs=DE.RW_DF64_MAXREGS DE._rw_baoab_drift_df64_kernel!(args_w_df64...)
+        k_wf = @cuda launch=false maxregs=DE.RW_DF64_MAXREGS DE._rw_baoab_fused_step_df64_kernel!(args_w_df64...)
+        k_wd32 = @cuda launch=false DE._rw_baoab_drift_df64_kernel!(args_w_f32...)
+        k_wf32 = @cuda launch=false maxregs=64 DE._rw_baoab_fused_step_df64_kernel!(args_w_f32...)
+        @info "Water BAOAB warp kernel stats" df64_drift=(CUDA.registers(k_wd), CUDA.memory(k_wd).local) df64_fused=(CUDA.registers(k_wf), CUDA.memory(k_wf).local) f32_drift=(CUDA.registers(k_wd32), CUDA.memory(k_wd32).local) f32_fused64=(CUDA.registers(k_wf32), CUDA.memory(k_wf32).local)
         @test CUDA.memory(k_wd).local == 0
         @test CUDA.memory(k_wf).local == 0
+        @test CUDA.memory(k_wd32).local == 0
+        @test CUDA.memory(k_wf32).local == 0
     end
 end
 

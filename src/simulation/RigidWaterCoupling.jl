@@ -3,7 +3,7 @@
 struct RigidWaterState{T}
     workspace::RigidWaterConstraints.WaterWorkspace{T}
     virial::CuMatrix{T}
-    virial_accum::CuMatrix{T}
+    virial_accum::CuMatrix{Float64}
     in_water::CuVector{Bool}   # per particle: member of a rigid water (molecular cell scaling)
 end
 
@@ -53,7 +53,7 @@ function attach_rigid_water!(st::SimulationState{T}, triples; oh::Real, hh::Real
                 throw(ArgumentError("Rigid water atom $i overlaps an attached ConstraintCluster"))
         end
     end
-    rigid = RigidWaterState(ws, CUDA.zeros(T, length(ws.atoms), 6), CUDA.zeros(T, length(ws.atoms), 6), CuVector{Bool}(in_water))
+    rigid = RigidWaterState(ws, CUDA.zeros(T, length(ws.atoms), 6), CUDA.zeros(Float64, length(ws.atoms), 6), CuVector{Bool}(in_water))
     RigidWaterConstraints.constrain_velocities!(ws, st.rx, st.ry, st.rz, st.vx, st.vy, st.vz, box)
     st.rigid_water = rigid
     st.tag = nothing
@@ -69,7 +69,7 @@ per rigid water, and attached constraint-cluster constraints. `FREEZE_SPRING`
 particles remain mobile and keep their kinetic DOF. Set `remove_com=true` only
 when total COM momentum was actually removed.
 """
-function kinetic_dof(st::SimulationState; remove_com::Bool=false)
+function kinetic_dof(st::SimulationState; remove_com::Bool=_com_removal_active(st))
     d = _is_3d(st) ? 3 : 2
     n_held = (st.freeze_mode == FREEZE_HOLD && st.freeze_mask !== nothing) ?
         Int(CUDA.mapreduce(x -> Int32(x != UInt8(0)), +, st.freeze_mask::CuArray{UInt8,1})) : 0

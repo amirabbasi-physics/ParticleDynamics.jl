@@ -5,14 +5,14 @@
 # flag reduction) in a single kernel launch with deduplicated `slot_of` loads and
 # 0-ULP branch-skip `_rw_mic_f32`.
 
-function _rw_vv_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,unwrap,geom,dfcfg,thermo,
+@inline function _rw_vv_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_imass,r,v,f,unwrap,geom,dfcfg,thermo,
                                         flags,ref0,pref0,posq_cfg,tb2::Float32,tp2::Float32,
                                         ::Val{CSVR},::Val{UNWRAP},::Val{FIXED},::Val{SOLUTE},
-                                        ::Val{PACK_POSQ},::Val{CHARGED}) where {CSVR,UNWRAP,FIXED,SOLUTE,PACK_POSQ,CHARGED}
+                                        ::Val{PACK_POSQ},::Val{CHARGED},::Val{DF64}=Val(true)) where {CSVR,UNWRAP,FIXED,SOLUTE,PACK_POSQ,CHARGED,DF64}
     rx,ry,rz=r; vx,vy,vz=v
     f_ro=_rw_force_ro(f)
     atoms_c=CUDA.Const(atoms); sids_c=CUDA.Const(solute_ids); sim_c=CUDA.Const(solute_imass)
-    sc_df,_,_,_,dtT,inv_dt_f32=dfcfg
+    sc_df,dt_df,_,_,dtT,inv_dt_f32=dfcfg
     bath_id,scale_arr,kacc,nacc=thermo
     rx0_c=CUDA.Const(ref0[1]); ry0_c=CUDA.Const(ref0[2]); rz0_c=CUDA.Const(ref0[3])
     px0_c=CUDA.Const(pref0[1]); py0_c=CUDA.Const(pref0[2]); pz0_c=CUDA.Const(pref0[3])
@@ -30,6 +30,7 @@ function _rw_vv_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_ima
             w_in_warp=active ? ((lane*Int32(11))>>Int32(5)) : Int32(0)
             sub=active ? (lane-Int32(3)*w_in_warp) : Int32(0)
             L0=Int32(3)*w_in_warp+Int32(1)
+            uL0=L0%UInt32
             w=warp_global*Int32(10)+w_in_warp+Int32(1)
             valid=active & (w<=nw)
             j=Int32(1); s0_j=_rw_init_slot(f_ro)
@@ -43,30 +44,26 @@ function _rw_vv_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_ima
                 vx_j=vx[j]; vy_j=vy[j]; vz_j=vz[j]
                 fx_j,fy_j,fz_j,s0_j=_rw_load_force_slot!(Float32,f_ro,j,Val(false))
             end
-            ox=CUDA.shfl_sync(0xffffffff,rx_j,L0)
-            oy=CUDA.shfl_sync(0xffffffff,ry_j,L0)
-            oz=CUDA.shfl_sync(0xffffffff,rz_j,L0)
+            ox=CUDA.shfl_sync(0xffffffff,rx_j,uL0)
+            oy=CUDA.shfl_sync(0xffffffff,ry_j,uL0)
+            oz=CUDA.shfl_sync(0xffffffff,rz_j,uL0)
             Lx=sbox[1]; Ly=sbox[2]; Lz=sbox[3]; iLx=sbox[4]; iLy=sbox[5]; iLz=sbox[6]
-            oldx32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rx_j,ox,Lx,iLx)
-            oldy32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(ry_j,oy,Ly,iLy)
-            oldz32=sub==Int32(0) ? 0.0f0 : _rw_mic_f32(rz_j,oz,Lz,iLz)
-            # B2(t-1) (scaled by CSVR scale[1] from step t-1 when CSVR) + RATTLE(t-1)
-            hw32=(0.5f0*dtT)*(sub==Int32(0) ? sc_df.wO.hi : sc_df.wH.hi)
+            oldx=_rw_local_old(rx_j,ox,Lx,iLx,sub,Val(DF64))
+            oldy=_rw_local_old(ry_j,oy,Ly,iLy,sub,Val(DF64))
+            oldz=_rw_local_old(rz_j,oz,Lz,iLz,sub,Val(DF64))
+            # Exact Leapfrog-SETTLE identity: RATTLE impulses at r_n lie strictly along the
+            # bonds of `old` (zero COM velocity, zero out-of-plane Z1, zero net torque about
+            # old COM), so SETTLE(old, old + dt*(P(s*v + h*w*f) + h*w*f)) === SETTLE(old, old + dt*(s*v + dt*w*f)).
+            dw32=dtT*(sub==Int32(0) ? sc_df.wO.hi : sc_df.wH.hi)
             s_prev=CSVR ? Float32(scale_arr[1]) : 1.0f0
-            ux0=muladd(hw32,fx_j,s_prev*vx_j)
-            uy0=muladd(hw32,fy_j,s_prev*vy_j)
-            uz0=muladd(hw32,fz_j,s_prev*vz_j)
-            u1,u2,u3,ok_r=RWC.rattle_water_warp_f32_s(oldx32,oldy32,oldz32,ux0,uy0,uz0,sc_df,sub,L0)
-            # B1(t) + A(t) + SETTLE(t) using the exact same f(t) still in registers
-            vhx=muladd(hw32,fx_j,u1); vhy=muladd(hw32,fy_j,u2); vhz=muladd(hw32,fz_j,u3)
-            tx32=fma(dtT,vhx,oldx32); ty32=fma(dtT,vhy,oldy32); tz32=fma(dtT,vhz,oldz32)
-            nx32,ny32,nz32,dxx,dxy,dxz,ok_s=RWC.settle_water_warp_f32_s(oldx32,oldy32,oldz32,tx32,ty32,tz32,sc_df,sub,L0)
-            p1_raw=ox+nx32; p2_raw=oy+ny32; p3_raw=oz+nz32
-            du1=nx32-oldx32; du2=ny32-oldy32; du3=nz32-oldz32
-            ok=ok_r & ok_s
+            vhx=muladd(dw32,fx_j,s_prev*vx_j)
+            vhy=muladd(dw32,fy_j,s_prev*vy_j)
+            vhz=muladd(dw32,fz_j,s_prev*vz_j)
+            p1_raw,p2_raw,p3_raw,du1,du2,du3,dxx,dxy,dxz,ok=_rw_settle_vv_step(
+                ox,oy,oz,oldx,oldy,oldz,vhx,vhy,vhz,dt_df,dtT,sc_df,sub,L0,Val(DF64))
             if valid
                 if sub==Int32(0)
-                    status[w]=ok ? Int32(0) : (ok_r ? Int32(1) : Int32(2))
+                    status[w]=ok ? Int32(0) : Int32(1)
                     ok || _rw_latch!(state)
                 end
                 if ok
@@ -138,7 +135,7 @@ function _rw_vv_fused_step_df64_kernel!(state,atoms,status,solute_ids,solute_ima
         n=_rw_block_sum(nc,sd,2)
         if threadIdx().x==1 && n>0
             Definitions.@red kacc[1]+=e
-            Definitions.@red nacc[1]+=Int32(n)
+            Definitions.@red nacc[1]+=unsafe_trunc(Int32,n)
         end
     end
     return nothing
@@ -210,10 +207,10 @@ function _rw_vv_fused_step_kernel!(state,atoms,weights,status,solute_ids,solute_
                             rx[j]=p1; ry[j]=p2; rz[j]=p3
                             vx[j]=T(vk64[1]); vy[j]=T(vk64[2]); vz[j]=T(vk64[3])
                             if UNWRAP
-                                d=x64[k]-old64[k]
-                                unwrap[1][j]=T(Float64(unwrap[1][j])+d[1])
-                                unwrap[2][j]=T(Float64(unwrap[2][j])+d[2])
-                                unwrap[3][j]=T(Float64(unwrap[3][j])+d[3])
+                                d=x64[k]-old64[k]; TU=eltype(unwrap[1])
+                                unwrap[1][j]+=TU(d[1])
+                                unwrap[2][j]+=TU(d[2])
+                                unwrap[3][j]+=TU(d[3])
                             end
                             if CSVR
                                 hm=sc.uniform_mass ? (k==1 ? sc.half_mA : sc.half_mB) : _half_mass_from_inv(im64[k])
@@ -328,7 +325,7 @@ function _rw_vv_fused_step_kernel!(state,atoms,weights,status,solute_ids,solute_
         n=_rw_block_sum(nc,sd,2)
         if threadIdx().x==1 && n>0
             Definitions.@red kacc[1]+=e
-            Definitions.@red nacc[1]+=Int32(n)
+            Definitions.@red nacc[1]+=unsafe_trunc(Int32,n)
         end
     end
     return nothing

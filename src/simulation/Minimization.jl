@@ -81,11 +81,11 @@ mutable struct MinimizerWorkspace{T<:AbstractFloat}
     mask::CuVector{UInt8}
     nmobile::Int
     sx::CuVector{T}; sy::CuVector{T}; sz::CuVector{T}            # saved positions
-    sxu::CuVector{T}; syu::CuVector{T}; szu::CuVector{T}         # saved unwrapped positions
+    sxu::CuVector{Float64}; syu::CuVector{Float64}; szu::CuVector{Float64} # saved unwrapped positions
     px::CuVector{T}; py::CuVector{T}; pz::CuVector{T}            # accepted forces
     ux::CuVector{T}; uy::CuVector{T}; uz::CuVector{T}            # FIRE velocities
     bx::CuVector{T}; by::CuVector{T}; bz::CuVector{T}            # best positions
-    bxu::CuVector{T}; byu::CuVector{T}; bzu::CuVector{T}
+    bxu::CuVector{Float64}; byu::CuVector{Float64}; bzu::CuVector{Float64}
     partials::CuMatrix{Float64}
     out::CuVector{Float64}
     host::Vector{Float64}
@@ -101,8 +101,8 @@ function MinimizerWorkspace(st::SimulationState{T}, mask::CuVector{UInt8}) where
     D3 = _is_3d(st)
     zz() = D3 ? CUDA.zeros(T, N) : CUDA.zeros(T, 0)
     uw = st.rx_unwrap !== nothing
-    zu() = uw ? CUDA.zeros(T, N) : CUDA.zeros(T, 0)
-    zzu() = (uw && D3) ? CUDA.zeros(T, N) : CUDA.zeros(T, 0)
+    zu() = uw ? CUDA.zeros(Float64, N) : CUDA.zeros(Float64, 0)
+    zzu() = (uw && D3) ? CUDA.zeros(Float64, N) : CUDA.zeros(Float64, 0)
     nmobile = Int(CUDA.mapreduce(x -> Int(x != 0), +, mask))
     return MinimizerWorkspace{T}(mask, nmobile,
         z(), z(), zz(), zu(), zu(), zzu(),
@@ -212,12 +212,13 @@ function _min_displace_kernel!(rx, ry, rz, rxu, ryu, rzu, sx, sy, sz, sxu, syu, 
             dx = scale * px[i]; dy = scale * py[i]
             rx[i] = _wrap_coord(sx[i] + dx, L[1]); ry[i] = _wrap_coord(sy[i] + dy, L[2])
             if UW
-                rxu[i] = sxu[i] + dx; ryu[i] = syu[i] + dy
+                TU = eltype(rxu)
+                rxu[i] = sxu[i] + TU(dx); ryu[i] = syu[i] + TU(dy)
             end
             if D == 3
                 dz = scale * pz[i]
                 rz[i] = _wrap_coord(sz[i] + dz, L[D])
-                UW && (rzu[i] = szu[i] + dz)
+                UW && (rzu[i] = szu[i] + eltype(rzu)(dz))
             end
         else
             # pinned: restore the saved coordinates bit for bit

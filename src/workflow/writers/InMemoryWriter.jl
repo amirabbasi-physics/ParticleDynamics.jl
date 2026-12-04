@@ -154,7 +154,11 @@ function _record_particle_block!(buf::Vector{T}, cols, tag_host, scratch::Vector
     offset = length(buf)
     resize!(buf, offset + n * length(cols))
     for (d, col) in enumerate(cols)
-        copyto!(scratch, col)                    # waits for the queued device work
+        if eltype(col) === T
+            copyto!(scratch, col)                # waits for the queued device work
+        else
+            copyto!(scratch, Array(col))
+        end
         base = offset + (d - 1) * n
         if tag_host === nothing
             copyto!(buf, base + 1, scratch, 1, n)

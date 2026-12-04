@@ -312,6 +312,47 @@ function enqueue_constrained_baoa_drift!(run,th::LangevinData;launch::Bool=true)
     return nothing
 end
 
+function _b2_kick_only_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{T}},
+                                dt::T,mass::T,fx) where {D,T}
+    i=(blockIdx().x-1)*blockDim().x+threadIdx().x
+    i>length(v[1]) && return nothing
+    @inbounds begin
+        h=kick_coef(fx,(dt/T(2))/mass,dt,mass,i)
+        _put!(v,i,map((a,b)->muladd(h,b,a),_get(v,i),_get(f,i)))
+    end
+    return nothing
+end
+
+function _b2_post_rattle_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{T}},
+                                 dU,Ekin,mass::T,fx,::Val{TRACK}) where {D,T,TRACK}
+    i=(blockIdx().x-1)*blockDim().x+threadIdx().x
+    i>length(v[1]) && return nothing
+    @inbounds begin
+        v1=_get(v,i)
+        if TRACK
+            dU[i]+=_dot(v1,_get(f,i))
+        end
+        Ekin[i]=T(0.5)*mass_of(fx,mass,i)*_dot(v1,v1)
+    end
+    return nothing
+end
+
+function enqueue_constrained_b2_kick!(run,th::LangevinData;launch::Bool=true)
+    s=run.neighbors.state; N=length(run.r[1])
+    dt_k=th.scheme==LANGEVIN_BAOA ? zero(run.dt) : run.dt
+    a1=(run.v,run.f,dt_k,run.mass,run.fx)
+    k1=@cuda launch=false NL._device_if_valid!(s,_b2_kick_only_kernel!,a1...)
+    launch && k1(s,_b2_kick_only_kernel!,a1...;threads=256,blocks=cld(N,256))
+    for feat in run.features
+        constrains_velocities(feat) && constrain_velocities!(run,feat;launch)
+    end
+    track=th.track_thermo
+    a2=(run.v,run.f,track ? th.dU : nothing,th.Ekin,run.mass,run.fx,Val(track))
+    k2=@cuda launch=false NL._device_if_valid!(s,_b2_post_rattle_kernel!,a2...)
+    launch && k2(s,_b2_post_rattle_kernel!,a2...;threads=256,blocks=cld(N,256))
+    return nothing
+end
+
 function _b2_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{T}},
                      dU,Ekin,dt::T,mass::T,fx,::Val{TRACK}) where {D,T,TRACK}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x

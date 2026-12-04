@@ -124,24 +124,26 @@ function compute_dispersion_influence!(G::CuArray{Float64}, Vc::CuArray{Float64,
         ProlateDispersionSpectral(sp.beta_ref, cudaconvert(rq), cudaconvert(wd))
     end
     # C = -1.0 because dispersion is attractive (-s6_i s6_j / r⁶)
-    if ewald
-        D1 = CuArray(window_deconvolution(spec.window, K1))
-        D2 = CuArray(window_deconvolution(spec.window, K2))
-        D3 = CuArray(window_deconvolution(spec.window, K3))
-        push!(keep, D1, D2, D3)
-        @cuda threads=threads blocks=blocks _influence_ewald_kernel!(
-            G, Vc, D1, D2, D3, Int32(K1), Int32(K2), Int32(K3), box, -1.0, spectral, Float64, Val(:full))
-    else
-        nmax = spec.alias_order
-        U1 = CuArray(window_alias_table(spec.window, K1, nmax))
-        U2 = CuArray(window_alias_table(spec.window, K2, nmax))
-        U3 = CuArray(window_alias_table(spec.window, K3, nmax))
-        push!(keep, U1, U2, U3)
-        @cuda threads=threads blocks=blocks _influence_alias_kernel!(
-            G, Vc, U1, U2, U3, Int32(K1), Int32(K2), Int32(K3), box, -1.0, spectral,
-            Int32(nmax), Val(false), Float64, Val(:full))
+    GC.@preserve keep begin
+        if ewald
+            D1 = CuArray(window_deconvolution(spec.window, K1))
+            D2 = CuArray(window_deconvolution(spec.window, K2))
+            D3 = CuArray(window_deconvolution(spec.window, K3))
+            push!(keep, D1, D2, D3)
+            @cuda threads=threads blocks=blocks _influence_ewald_kernel!(
+                G, Vc, D1, D2, D3, Int32(K1), Int32(K2), Int32(K3), box, -1.0, spectral, Float64, Val(:full))
+        else
+            nmax = spec.alias_order
+            U1 = CuArray(window_alias_table(spec.window, K1, nmax))
+            U2 = CuArray(window_alias_table(spec.window, K2, nmax))
+            U3 = CuArray(window_alias_table(spec.window, K3, nmax))
+            push!(keep, U1, U2, U3)
+            @cuda threads=threads blocks=blocks _influence_alias_kernel!(
+                G, Vc, U1, U2, U3, Int32(K1), Int32(K2), Int32(K3), box, -1.0, spectral,
+                Int32(nmax), Val(false), Float64, Val(:full))
+        end
+        CUDA.synchronize()
     end
-    CUDA.synchronize()
     return nothing
 end
 
@@ -166,8 +168,10 @@ function _build_dispersion_influence_entry(s::DispersionSolver{T}, box_ref::NTup
             du = 0.05
             n = ceil(Int, sp.cutoff * kmax / du) + 4
             gd = CuVector{NTuple{2,Float32}}(undef, n); push!(keep, gd)
-            @cuda threads=128 blocks=cld(n, 128) _dispersion_table_f32_kernel!(gd, exact, sp.cutoff, du)
-            CUDA.synchronize()
+            GC.@preserve rq wd begin
+                @cuda threads=128 blocks=cld(n, 128) _dispersion_table_f32_kernel!(gd, exact, sp.cutoff, du)
+                CUDA.synchronize()
+            end
             CUDA.unsafe_free!(rq); CUDA.unsafe_free!(wd)
             gpk0 = _phi6_hat_gauss_host(0.0, sp.beta_ref)[2] -
                    sum(wd_h[q] * (rq_h[q]^2) for q in eachindex(rq_h)) / 3.0
@@ -357,7 +361,7 @@ function mesh_transform!(s::DispersionSolver{T}, rx, ry, rz, s6, compute_energy:
     P = _stencil_order(s.stencil)
     nref = perm !== nothing ? length(perm) : (posq !== nothing ? length(posq) : 0)
     use_posq = posq !== nothing && s6_slot !== nothing && eltype(posq) === NTuple{4,T} && eltype(s6_slot) === T &&
-               (P == 4 || P == 5) && nref >= 64 && length(posq) >= nref && length(s6_slot) >= nref
+               (P == 4 || P == 5 || P == 6) && nref >= 64 && length(posq) >= nref && length(s6_slot) >= nref
     if s.smem_mesh && nsup !== nothing && (perm !== nothing || use_posq) &&
        _smem_mesh_dense(N, K1, K2, K3, P, _spread_tile_cap_int(T, P))
         nsmax = nref ÷ 64

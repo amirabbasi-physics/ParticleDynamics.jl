@@ -53,12 +53,12 @@ end
     nt = Int32(count_ones(sm0) + count_ones(sm1)) + Int32(self_c8)
     vote_any_sync(0xffffffff, nt != Int32(0)) || return nothing
     incl = nt
-    y = shfl_up_sync(0xffffffff, incl, Int32(1));  lane >= Int32(1)  && (incl += y)
-    y = shfl_up_sync(0xffffffff, incl, Int32(2));  lane >= Int32(2)  && (incl += y)
-    y = shfl_up_sync(0xffffffff, incl, Int32(4));  lane >= Int32(4)  && (incl += y)
-    y = shfl_up_sync(0xffffffff, incl, Int32(8));  lane >= Int32(8)  && (incl += y)
-    y = shfl_up_sync(0xffffffff, incl, Int32(16)); lane >= Int32(16) && (incl += y)
-    tot = shfl_sync(0xffffffff, incl, Int32(32))
+    y = shfl_up_sync(0xffffffff, incl, UInt32(1));  lane >= Int32(1)  && (incl += y)
+    y = shfl_up_sync(0xffffffff, incl, UInt32(2));  lane >= Int32(2)  && (incl += y)
+    y = shfl_up_sync(0xffffffff, incl, UInt32(4));  lane >= Int32(4)  && (incl += y)
+    y = shfl_up_sync(0xffffffff, incl, UInt32(8));  lane >= Int32(8)  && (incl += y)
+    y = shfl_up_sync(0xffffffff, incl, UInt32(16)); lane >= Int32(16) && (incl += y)
+    tot = shfl_sync(0xffffffff, incl, UInt32(32))
     base_t = Int32(0)
     @inbounds if lane == Int32(31)
         base_t = _fetch_add!(pointer(counts, CL_NSLOW), tot)
@@ -67,7 +67,7 @@ end
             counts[CL_REQ] = base_t + tot
         end
     end
-    base_t = shfl_sync(0xffffffff, base_t, Int32(32))
+    base_t = shfl_sync(0xffffffff, base_t, UInt32(32))
     if nt != Int32(0)
         p = base_t + (incl - nt)
         ci_base = S0 << Int32(3)
@@ -258,14 +258,19 @@ end
 
 # ---------- Clean fast-tile F32-shift force kernel (2-warp 64-thread CTA, maxregs=64, 0 B spill) ----------
 
-function _cluster_pair_kernel_f32shift_fast_clean!(fc_data, fc_scale::Float32, fc_stride::Int32,
+@inline function _cluster_pair_kernel_f32shift_fast_clean!(fc_data, fc_scale::Float32, fc_stride::Int32,
                                                    posq, ts, s6, sci, cjl, m8_fast, counts,
                                                    box::Union{NTuple{3,Float32},AbstractVector{Float32}},
                                                    ljp2, s6t, lj_u::NTuple{4,Float32}, ntypes::Int32,
                                                    coul::CP, disp::DPL,
                                                    ljsw::LJClusterSwitch{Float32,VDWMOD},
-                                                   ::Val{LJK}, ::Val{DISP}, ::Val{FIX64}) where {CP,DPL,VDWMOD,LJK,DISP,FIX64}
-    SHARE_CX = _has_coul_x(coul)
+                                                   ::Val{LJK}, ::Val{DISP}, ::Val{FIX64},
+                                                   ::Val{COUL}=Val(true), ::Val{HAS_DC6}=Val(true)) where {CP,DPL,VDWMOD,LJK,DISP,FIX64,COUL,HAS_DC6}
+    SHARE_CX = COUL && _has_coul_x(coul)
+    USE_EO = COUL && _f32_coul_use_eo(coul)
+    NEED_SS6 = DISP && HAS_DC6 && (LJK == LJ_TABLE_SHARED)
+    DIRECT_IR2 = !COUL && (VDWMOD == 0) && !(DISP && HAS_DC6)
+    rc2 = COUL ? coul.rc2 : lj_u[3]
     S = blockIdx().y - Int32(1)
     part = blockIdx().x - Int32(1)
     @inbounds begin
@@ -284,18 +289,16 @@ function _cluster_pair_kernel_f32shift_fast_clean!(fc_data, fc_scale::Float32, f
     OFF_SSH  = 16 * SUPER
     OFF_STB  = OFF_SSH + 16 * 27
     OFF_SS6  = OFF_STB + (LJK == LJ_UNIFORM ? 0 : 4 * SUPER)
-    OFF_SS6T = OFF_SS6 + ((DISP && LJK == LJ_TABLE_SHARED) ? 4 * SUPER : 0)
-    PAIR_BYTES = OFF_SS6T + ((DISP && LJK == LJ_TABLE_SHARED) ? 4 * 32 : 0)
+    OFF_SS6T = OFF_SS6 + (NEED_SS6 ? 4 * SUPER : 0)
+    PAIR_BYTES = OFF_SS6T + (NEED_SS6 ? 4 * 32 : 0)
     TOTAL_U128 = cld(max(PAIR_BYTES, 3 * 2 * SUPER * 4), 16)
 
     smem = CuStaticSharedArray(UInt128, TOTAL_U128)
     sxq  = _smem_vec(smem, UInt128, OFF_SXQ, SUPER)
     ssh  = _smem_vec(smem, UInt128, OFF_SSH, 27)
     stb  = _smem_vec(smem, Int32, LJK == LJ_UNIFORM ? 0 : OFF_STB, LJK == LJ_UNIFORM ? 1 : SUPER)
-    ss6  = _smem_vec(smem, Float32, (DISP && LJK == LJ_TABLE_SHARED) ? OFF_SS6 : 0,
-                     (DISP && LJK == LJ_TABLE_SHARED) ? SUPER : 1)
-    ss6t = _smem_vec(smem, Float32, (DISP && LJK == LJ_TABLE_SHARED) ? OFF_SS6T : 0,
-                     (DISP && LJK == LJ_TABLE_SHARED) ? 32 : 1)
+    ss6  = _smem_vec(smem, Float32, NEED_SS6 ? OFF_SS6 : 0, NEED_SS6 ? SUPER : 1)
+    ss6t = _smem_vec(smem, Float32, NEED_SS6 ? OFF_SS6T : 0, NEED_SS6 ? 32 : 1)
 
     ts = CUDA.Const(ts); s6 = CUDA.Const(s6); s6t = CUDA.Const(s6t)
     cjl = CUDA.Const(cjl); m8_fast = CUDA.Const(m8_fast)
@@ -305,11 +308,11 @@ function _cluster_pair_kernel_f32shift_fast_clean!(fc_data, fc_scale::Float32, f
         a_loc = tid + Int32(1)
         a = S * Int32(SUPER) + a_loc
         pq = _ldg_v4f32(posq, a)
-        _sts_v4f32!(sxq, a_loc, (pq[1], pq[2], pq[3], coul.C * pq[4]))
+        _sts_v4f32!(sxq, a_loc, (pq[1], pq[2], pq[3], COUL ? coul.C * pq[4] : 0.0f0))
         if LJK != LJ_UNIFORM
             ty_a = ts[a]
             stb[a_loc] = ty_a != Int32(0) ? (ty_a - Int32(1)) * ntypes : Int32(-1)
-            DISP && (ss6[a_loc] = s6[a])
+            NEED_SS6 && (ss6[a_loc] = s6[a])
         end
         if tid < Int32(27)
             Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
@@ -322,7 +325,7 @@ function _cluster_pair_kernel_f32shift_fast_clean!(fc_data, fc_scale::Float32, f
                     i_lj_bits |= (UInt32(1) << Int32(c - 1))
                 end
             end
-        elseif DISP && tid < ntypes
+        elseif NEED_SS6 && tid < ntypes
             ss6t[tid + Int32(1)] = s6t[tid + Int32(1)]
         end
     end
@@ -338,7 +341,6 @@ function _cluster_pair_kernel_f32shift_fast_clean!(fc_data, fc_scale::Float32, f
     c6_u = (LJK == LJ_UNIFORM) ? 6.0f0 * lj_u[1] : 0.0f0
     c12_u = (LJK == LJ_UNIFORM) ? 12.0f0 * lj_u[2] : 0.0f0
     c6m_u = (LJK == LJ_UNIFORM) ? lj_u[1] : 0.0f0
-    rc2 = coul.rc2
     r_chk = 0.0f0
     Base.Cartesian.@nexprs 8 c -> (fxi_c = 0.0f0; fyi_c = 0.0f0; fzi_c = 0.0f0)
 
@@ -357,25 +359,42 @@ function _cluster_pair_kernel_f32shift_fast_clean!(fc_data, fc_scale::Float32, f
                 xj = jpq[1] + sh[1]; yj = jpq[2] + sh[2]; zj = jpq[3] + sh[3]; qj = jpq[4]
                 fjx = 0.0f0; fjy = 0.0f0; fjz = 0.0f0
 
+                eff_mask = COUL ? imask : (imask & ij_lj)
                 Base.Cartesian.@nexprs 8 c -> begin
-                    if ((imask >> Int32(c - 1)) & UInt32(1)) != UInt32(0)
+                    if ((eff_mask >> Int32(c - 1)) & UInt32(1)) != UInt32(0)
                         ii = Int32((c - 1) * 8) + ti + Int32(1)
                         xi, yi, zi, qi = _lds_v4f32(sxq, ii)
                         dx = xi - xj; dy = yi - yj; dz = zi - zj
                         r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
                         if (r2 > 0.0f0) & (r2 < rc2)
-                            f, rinv, ir2, x_c = _f32_eval_fast_coul(r2, qi, qj, coul, Val(false))
-                            if ((ij_lj >> Int32(c - 1)) & UInt32(1)) != UInt32(0)
+                            if COUL
+                                f, rinv, ir2, x_c = _f32_eval_fast_coul(r2, qi, qj, coul, Val(USE_EO))
+                                if ((ij_lj >> Int32(c - 1)) & UInt32(1)) != UInt32(0)
+                                    if LJK == LJ_UNIFORM
+                                        f += _f32_eval_fast_lj(r2, rinv, ir2, x_c, Int32(0), Int32(0), 0.0f0,
+                                                               c6_u, c12_u, c6m_u, ljp2, ss6t, disp, ljsw,
+                                                               Val(LJ_UNIFORM), Val(DISP), Val(false), Val(SHARE_CX), Val(HAS_DC6))
+                                    else
+                                        ti_off = stb[ii]
+                                        s6i = NEED_SS6 ? ss6[ii] : 0.0f0
+                                        f += _f32_eval_fast_lj(r2, rinv, ir2, x_c, ti_off, tyj, s6i,
+                                                               c6_u, c12_u, c6m_u, ljp2, ss6t, disp, ljsw,
+                                                               Val(LJ_TABLE_SHARED), Val(DISP), Val(false), Val(SHARE_CX), Val(HAS_DC6))
+                                    end
+                                end
+                            else
+                                rinv = DIRECT_IR2 ? 0.0f0 : _rsqrt_ftz(r2)
+                                ir2 = DIRECT_IR2 ? (1.0f0 / r2) : (rinv * rinv)
                                 if LJK == LJ_UNIFORM
-                                    f += _f32_eval_fast_lj(r2, rinv, ir2, x_c, Int32(0), Int32(0), 0.0f0,
-                                                           c6_u, c12_u, c6m_u, ljp2, ss6t, disp, ljsw,
-                                                           Val(LJ_UNIFORM), Val(DISP), Val(false), Val(SHARE_CX))
+                                    f = _f32_eval_fast_lj(r2, rinv, ir2, 0.0f0, Int32(0), Int32(0), 0.0f0,
+                                                          c6_u, c12_u, c6m_u, ljp2, ss6t, disp, ljsw,
+                                                          Val(LJ_UNIFORM), Val(DISP), Val(false), Val(false), Val(HAS_DC6))
                                 else
                                     ti_off = stb[ii]
-                                    s6i = DISP ? ss6[ii] : 0.0f0
-                                    f += _f32_eval_fast_lj(r2, rinv, ir2, x_c, ti_off, tyj, s6i,
-                                                           c6_u, c12_u, c6m_u, ljp2, ss6t, disp, ljsw,
-                                                           Val(LJ_TABLE_SHARED), Val(DISP), Val(false), Val(SHARE_CX))
+                                    s6i = NEED_SS6 ? ss6[ii] : 0.0f0
+                                    f = _f32_eval_fast_lj(r2, rinv, ir2, 0.0f0, ti_off, tyj, s6i,
+                                                          c6_u, c12_u, c6m_u, ljp2, ss6t, disp, ljsw,
+                                                          Val(LJ_TABLE_SHARED), Val(DISP), Val(false), Val(false), Val(HAS_DC6))
                                 end
                             end
                             fxp = f * dx; fyp = f * dy; fzp = f * dz
@@ -428,14 +447,14 @@ end
 # ---------- Flat 1-warp-per-tile slow-tile F32-shift kernel (~42 regs, 0 B SMEM, 0 B spill) ----------
 # Handles both merged circular 28-pair same-image C_8 self-clusters (`sh_id == 28`, 87.5% lane
 # utilization, 3x fewer atomics) and off-diagonal excluded / shifted / MIC tiles (`sh_id < 28`).
-function _cluster_pair_kernel_f32shift_slow_flat!(fc_data, fc_scale::Float32, fc_stride::Int32,
+@inline function _cluster_pair_kernel_f32shift_slow_flat!(fc_data, fc_scale::Float32, fc_stride::Int32,
                                                   posq, ts, s6, slow_tiles, counts,
                                                   box::Union{NTuple{3,Float32},AbstractVector{Float32}},
                                                   ljp2, s6t, lj_u::NTuple{4,Float32}, ntypes::Int32,
                                                   coul::CP, disp::DPL, ljsw::LJClusterSwitch{Float32,VDWMOD},
                                                   rp2::Float32,
                                                   ::Val{LJK}, ::Val{LJEXCL}, ::Val{DISP},
-                                                  ::Val{FIX64}) where {CP,DPL,VDWMOD,LJK,LJEXCL,DISP,FIX64}
+                                                  ::Val{FIX64}, ::Val{COUL}=Val(true), ::Val{HAS_DC6}=Val(true)) where {CP,DPL,VDWMOD,LJK,LJEXCL,DISP,FIX64,COUL,HAS_DC6}
     @inbounds _list_invalid(counts) && return
     nslow = @inbounds counts[CL_NSLOW]
     tid = threadIdx().x - Int32(1)
@@ -445,14 +464,15 @@ function _cluster_pair_kernel_f32shift_slow_flat!(fc_data, fc_scale::Float32, fc
     lane = tid & Int32(31)
     ti = lane & Int32(7); tj_loc = lane >> Int32(3)
     Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+    iLx = 1.0f0 / Lx; iLy = 1.0f0 / Ly; iLz = 1.0f0 / Lz
     c6_u = (LJK == LJ_UNIFORM) ? 6.0f0 * lj_u[1] : 0.0f0
     c12_u = (LJK == LJ_UNIFORM) ? 12.0f0 * lj_u[2] : 0.0f0
     c6m_u = (LJK == LJ_UNIFORM) ? lj_u[1] : 0.0f0
-    rc2 = coul.rc2
+    rc2 = COUL ? coul.rc2 : lj_u[3]
     r_chk = 0.0f0
 
     b_self = (ti + Int32(1) + tj_loc) & Int32(7)
-    src_minus = ((ti - Int32(1) - tj_loc) & Int32(7)) + (tj_loc << Int32(3)) + Int32(1)
+    src_minus = (((ti - Int32(1) - tj_loc) & Int32(7)) + (tj_loc << Int32(3)) + Int32(1)) % UInt32
     self_active = (tj_loc < Int32(3)) | (ti < Int32(4))
     p_lo = min(ti, b_self); p_hi = max(ti, b_self)
     mbit_self = p_lo * Int32(8) + p_hi
@@ -476,10 +496,10 @@ function _cluster_pair_kernel_f32shift_slow_flat!(fc_data, fc_scale::Float32, fc
                 if ok & ((r2 < rc2) | excluded)
                     tyi = ts[ai]; tyj = ts[bi]
                     ti_off = tyi != Int32(0) ? (LJK == LJ_UNIFORM ? Int32(0) : (tyi - Int32(1)) * ntypes) : Int32(-1)
-                    s6i = (DISP && LJK == LJ_TABLE_SHARED && ti_off >= Int32(0)) ? s6[ai] : 0.0f0
-                    f = _f32_eval_fast_slow(r2, coul.C * ipq[4], jpq[4], excluded, ti_off, tyj, s6i,
-                                            c6_u, c12_u, c6m_u, ljp2, s6t, coul, disp, ljsw,
-                                            Val(LJK), Val(LJEXCL), Val(DISP))
+                    s6i = (DISP && HAS_DC6 && LJK == LJ_TABLE_SHARED && ti_off >= Int32(0)) ? s6[ai] : 0.0f0
+                    f = _f32_eval_fast_slow(r2, COUL ? coul.C * ipq[4] : 0.0f0, jpq[4], excluded, ti_off, tyj, s6i,
+                                            c6_u, c12_u, c6m_u, ljp2, s6t, coul, disp, ljsw, rc2,
+                                            Val(LJK), Val(LJEXCL), Val(DISP), Val(COUL), Val(HAS_DC6))
                     fxp = f * dx; fyp = f * dy; fzp = f * dz
                 end
                 fx_net = fxp - shfl_sync(0xffffffff, fxp, src_minus)
@@ -505,9 +525,9 @@ function _cluster_pair_kernel_f32shift_slow_flat!(fc_data, fc_scale::Float32, fc
                         sh = _shift_vec(sh_id, Lx, Ly, Lz)
                         dx -= sh[1]; dy -= sh[2]; dz -= sh[3]
                     else
-                        dx = muladd(-Lx, round(dx / Lx), dx)
-                        dy = muladd(-Ly, round(dy / Ly), dy)
-                        dz = muladd(-Lz, round(dz / Lz), dz)
+                        dx = muladd(-Lx, round(dx * iLx), dx)
+                        dy = muladd(-Ly, round(dy * iLy), dy)
+                        dz = muladd(-Lz, round(dz * iLz), dz)
                     end
                 end
                 r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
@@ -517,10 +537,10 @@ function _cluster_pair_kernel_f32shift_slow_flat!(fc_data, fc_scale::Float32, fc
                 if ok & ((r2 < rc2) | excluded)
                     tyi = ts[ai]; tyj = ts[js]
                     ti_off = tyi != Int32(0) ? (LJK == LJ_UNIFORM ? Int32(0) : (tyi - Int32(1)) * ntypes) : Int32(-1)
-                    s6i = (DISP && LJK == LJ_TABLE_SHARED && ti_off >= Int32(0)) ? s6[ai] : 0.0f0
-                    f = _f32_eval_fast_slow(r2, coul.C * ipq[4], jpq[4], excluded, ti_off, tyj, s6i,
-                                            c6_u, c12_u, c6m_u, ljp2, s6t, coul, disp, ljsw,
-                                            Val(LJK), Val(LJEXCL), Val(DISP))
+                    s6i = (DISP && HAS_DC6 && LJK == LJ_TABLE_SHARED && ti_off >= Int32(0)) ? s6[ai] : 0.0f0
+                    f = _f32_eval_fast_slow(r2, COUL ? coul.C * ipq[4] : 0.0f0, jpq[4], excluded, ti_off, tyj, s6i,
+                                            c6_u, c12_u, c6m_u, ljp2, s6t, coul, disp, ljsw, rc2,
+                                            Val(LJK), Val(LJEXCL), Val(DISP), Val(COUL), Val(HAS_DC6))
                     fxp = f * dx; fyp = f * dy; fzp = f * dz
                 end
                 rj = _reduce3(-fxp, -fyp, -fzp, ti)
@@ -548,26 +568,26 @@ function _launch_f32shift_split_k!(fc_data, fc_scale::Float32, fc_stride::Int32,
                                    ljp2, s6t, lj_u, n_arg, coul, disp, ljsw, rp2::Float32,
                                    ns::Int, ks::Int, mr::Int, bl_slow::Int,
                                    vlj::Val{LJK}, vljx::Val{LJEXCL}, vd::Val{DISP},
-                                   vf64::Val{FIX64}) where {LJK,LJEXCL,DISP,FIX64}
+                                   vf64::Val{FIX64}, vc::Val{COUL}=Val(true), vh::Val{HAS_DC6}=Val(true)) where {LJK,LJEXCL,DISP,FIX64,COUL,HAS_DC6}
     if mr == 64
         @cuda threads=SUPER blocks=(ks, ns) maxregs=64 _cluster_pair_kernel_f32shift_fast_clean!(
             fc_data, fc_scale, fc_stride, posq, ts, s6, sciw, cjw, m8w_fast, counts, geom,
-            ljp2, s6t, lj_u, n_arg, coul, disp, ljsw, vlj, vd, vf64)
+            ljp2, s6t, lj_u, n_arg, coul, disp, ljsw, vlj, vd, vf64, vc, vh)
     elseif mr == 72
         @cuda threads=SUPER blocks=(ks, ns) maxregs=72 _cluster_pair_kernel_f32shift_fast_clean!(
             fc_data, fc_scale, fc_stride, posq, ts, s6, sciw, cjw, m8w_fast, counts, geom,
-            ljp2, s6t, lj_u, n_arg, coul, disp, ljsw, vlj, vd, vf64)
+            ljp2, s6t, lj_u, n_arg, coul, disp, ljsw, vlj, vd, vf64, vc, vh)
     elseif mr > 0
         @cuda threads=SUPER blocks=(ks, ns) maxregs=mr _cluster_pair_kernel_f32shift_fast_clean!(
             fc_data, fc_scale, fc_stride, posq, ts, s6, sciw, cjw, m8w_fast, counts, geom,
-            ljp2, s6t, lj_u, n_arg, coul, disp, ljsw, vlj, vd, vf64)
+            ljp2, s6t, lj_u, n_arg, coul, disp, ljsw, vlj, vd, vf64, vc, vh)
     else
         @cuda threads=SUPER blocks=(ks, ns) _cluster_pair_kernel_f32shift_fast_clean!(
             fc_data, fc_scale, fc_stride, posq, ts, s6, sciw, cjw, m8w_fast, counts, geom,
-            ljp2, s6t, lj_u, n_arg, coul, disp, ljsw, vlj, vd, vf64)
+            ljp2, s6t, lj_u, n_arg, coul, disp, ljsw, vlj, vd, vf64, vc, vh)
     end
     @cuda threads=128 blocks=bl_slow _cluster_pair_kernel_f32shift_slow_flat!(
         fc_data, fc_scale, fc_stride, posq, ts, s6, slow_tiles, counts, geom,
-        ljp2, s6t, lj_u, n_arg, coul, disp, ljsw, rp2, vlj, vljx, vd, vf64)
+        ljp2, s6t, lj_u, n_arg, coul, disp, ljsw, rp2, vlj, vljx, vd, vf64, vc, vh)
     return nothing
 end

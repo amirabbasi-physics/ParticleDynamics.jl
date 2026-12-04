@@ -7,8 +7,8 @@
 #   - Fused 2D-XY + Pencil-Z modes (XYMODE in {2, 3, 4}): 3 coalesced SMEM kernels
 #   - 1D-pencil fallback (XYMODE == 0): 5 high-occupancy batched 1D-pencil SMEM kernels
 
-const _COMPACT_FFT_MAX_DIM = 128
-const _COMPACT_FFT_STATIC_HEADROOM = 2_048
+const _COMPACT_FFT_MAX_DIM = 256
+const _COMPACT_FFT_STATIC_HEADROOM = 1_024
 
 function _compact_fft_factors_base(n::Int)
     n >= 2 || return ()

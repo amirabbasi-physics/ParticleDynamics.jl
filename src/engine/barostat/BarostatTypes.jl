@@ -9,7 +9,12 @@ const _BARO_P = 4        # last instantaneous pressure (molecular)
 const _BARO_DV = 5       # accumulated volume change
 const _BARO_REF = 6       # 6:8 box lengths at the last host setup (grid validity)
 const _BARO_NEED_GRID = 9 # 1.0 when shrinkage past GEOMETRY_SHRINK requires host grid re-center
-const _BARO_LEN = 9
+const _BARO_L64 = 10      # 10:12 Float64 shadow box lengths (prevents Float32 stalling)
+const _BARO_SX = 13       # exact realized scale Lnew[1]/Lold[1]
+const _BARO_SY = 14       # exact realized scale Lnew[2]/Lold[2]
+const _BARO_SZ = 15       # exact realized scale Lnew[3]/Lold[3]
+const _BARO_LOLD = 16     # 16:18 previous realized device box lengths (Float64)
+const _BARO_LEN = 18
 const _BARO_STREAM = UInt32(0x50524553)   # Philox stream of the barostat ("PRES")
 const DN_BAROSTAT_ERROR = Int64(-31)      # latched: nonpositive or nonfinite volume
 const DN_MC_FALLBACK = Int64(-32)         # latched: async MC fast path hit need_grid / large move / domain reject
@@ -49,7 +54,11 @@ function DeviceCRescale(st::SC.SimulationState{T}, cr, interval::Integer, dt) wh
     rw = st.rigid_water
     cc = st.constraint_clusters
     buf = CUDA.zeros(Float64, _BARO_LEN)
-    copyto!(view(buf, _BARO_REF:_BARO_REF+2), Float64.(collect(st.box3)))
+    b64 = Float64.(collect(st.box3))
+    copyto!(view(buf, _BARO_REF:_BARO_REF+2), b64)
+    copyto!(view(buf, _BARO_L64:_BARO_L64+2), b64)
+    copyto!(view(buf, _BARO_SX:_BARO_SZ), Float64[1.0, 1.0, 1.0])
+    copyto!(view(buf, _BARO_LOLD:_BARO_LOLD+2), b64)
     copyto!(view(buf, _BARO_EVENTS:_BARO_EVENTS), Float64[cr.events])
     in_mol = (rw !== nothing && cc !== nothing) ? (rw.in_water .| cc.in_cluster) :
              (rw !== nothing ? rw.in_water : (cc !== nothing ? cc.in_cluster : nothing))
@@ -132,7 +141,7 @@ struct DeviceMonteCarloBarostat{T<:AbstractFloat}
     reduce_scratch::CuVector{Float64}
     # Saved state for O(1) GPU restore on rejection
     r_save::NTuple{3,CuVector{T}}
-    unwrap_save::Union{Nothing,NTuple{3,CuVector{T}}}
+    unwrap_save::Union{Nothing,NTuple{3,CuVector{Float64}}}
     f_save::NTuple{3,CuVector{T}}
     Epot_save::CuVector{T}
     Vglobal_save::Union{Nothing,CuVector{T}}
@@ -140,7 +149,7 @@ struct DeviceMonteCarloBarostat{T<:AbstractFloat}
     Vc_save::Any
     dG_save::Any                         # saved dispersion mesh G/Vc for O(1) D2D restore on reject
     dVc_save::Any
-    unwrap::Union{Nothing,NTuple{3,CuVector{T}}}
+    unwrap::Union{Nothing,NTuple{3,CuVector{Float64}}}
     # Molecular grouping (4 disjoint buckets: free atoms, rigid waters, small bonded <=64, large bonded >64)
     free_idx::CuVector{Int32}
     waters::Any                          # (atoms, inverse_masses) or nothing
@@ -490,7 +499,7 @@ function DeviceMonteCarloBarostat(st::SC.SimulationState{T}, mc::SC.MonteCarloBa
     nblocks = cld(max(N, 1), 256)
     r_save = (CuVector{T}(undef, N), CuVector{T}(undef, N), CuVector{T}(undef, N))
     unwrap = st.rx_unwrap === nothing ? nothing : (st.rx_unwrap, st.ry_unwrap, st.rz_unwrap)
-    unwrap_save = unwrap === nothing ? nothing : (CuVector{T}(undef, N), CuVector{T}(undef, N), CuVector{T}(undef, N))
+    unwrap_save = unwrap === nothing ? nothing : (CuVector{Float64}(undef, N), CuVector{Float64}(undef, N), CuVector{Float64}(undef, N))
     f_save = (CuVector{T}(undef, N), CuVector{T}(undef, N), CuVector{T}(undef, N))
     Epot_save = CuVector{T}(undef, N)
     meshed = st.electrostatics !== nothing || st.dispersion !== nothing

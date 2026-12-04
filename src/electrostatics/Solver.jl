@@ -362,7 +362,7 @@ function mesh_transform!(s::ElectrostaticsSolver{T}, rx, ry, rz, q, compute_ener
     (part === :fft || part === :post_solve) && @goto transforms
     part === :spread_only || fill!(ws.grid, zero(T))
     P = _stencil_order(s.stencil)
-    use_posq = posq !== nothing && eltype(posq) === NTuple{4,T} && (P == 4 || P == 5) &&
+    use_posq = posq !== nothing && eltype(posq) === NTuple{4,T} && (P == 4 || P == 5 || P == 6) &&
                (perm === nothing ? length(posq) >= 64 : length(posq) >= length(perm))
     if s.smem_mesh && nsup !== nothing && xq === nothing && (perm !== nothing || use_posq) &&
        _smem_mesh_dense(N, K1, K2, K3, P, _spread_tile_cap_int(T, P))

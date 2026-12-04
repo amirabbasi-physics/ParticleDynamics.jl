@@ -53,6 +53,7 @@ include("electrostatics/mesh/LineKernels.jl")
 include("electrostatics/mesh/SpreadSmem.jl")
 include("electrostatics/mesh/GatherSmem.jl")
 include("electrostatics/mesh/PiecewiseMeshOps.jl")
+include("electrostatics/mesh/SpreadP6.jl")
 
 include("electrostatics/fft/Radices.jl")
 include("electrostatics/fft/Plan.jl")
@@ -67,6 +68,8 @@ include("electrostatics/DispersionSolver.jl")
 
 include("electrostatics/dual/DualWorkspace.jl")
 include("electrostatics/dual/DualSpread.jl")
+include("electrostatics/dual/DualSpreadP56.jl")
 include("electrostatics/dual/DualGather.jl")
+include("electrostatics/dual/DualGatherP56.jl")
 
 end # module Electrostatics

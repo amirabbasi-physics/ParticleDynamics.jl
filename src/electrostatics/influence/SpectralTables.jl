@@ -34,9 +34,10 @@ end
     j = unsafe_trunc(Int32, t)
     (j < Int32(0) || j >= Int32(length(tbl) - 1)) && return 0.0f0, 0.0f0
     θ = t - Float32(j)
+    tbl_c = _const_ro(tbl)
     @inbounds begin
-        p0 = tbl[j + Int32(1)]
-        p1 = tbl[j + Int32(2)]
+        p0 = tbl_c[j + Int32(1)]
+        p1 = tbl_c[j + Int32(2)]
     end
     c0 = p0[1]; d0 = p0[2]
     c1 = p1[1]; d1 = p1[2]
@@ -53,9 +54,10 @@ end
     j = unsafe_trunc(Int32, t)
     (j < Int32(0) || j >= Int32(length(tbl) - 1)) && return 0.0f0
     θ = t - Float32(j)
+    tbl_c = _const_ro(tbl)
     @inbounds begin
-        p0 = tbl[j + Int32(1)]
-        p1 = tbl[j + Int32(2)]
+        p0 = tbl_c[j + Int32(1)]
+        p1 = tbl_c[j + Int32(2)]
     end
     c0 = p0[1]; d0 = p0[2]
     c1 = p1[1]; d1 = p1[2]

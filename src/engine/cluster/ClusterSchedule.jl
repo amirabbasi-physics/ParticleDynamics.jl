@@ -28,45 +28,45 @@ end
 # Mesh transforms (Coulomb, then dispersion) and gathers. With both meshes the dispersion gather adds
 # to the Coulomb one (`set` applies to the first gather only) and adds its virial to the global one.
 function _mesh_transform!(b::ClusterBackend,r,e::Bool,order;geom=nothing,virial::Bool=e,
-                          precleared::Bool=false,part::Symbol=:all,posq=nothing,s6_slot=nothing)
+                          precleared::Bool=false,part::Symbol=:all,posq=nothing,s6_slot=nothing,bc=nothing)
     perm=b.perm; nsup=b.nsup
     if b.dual!==nothing
         if part!==:all
             _DUAL_MESH_HAS_PART || throw(ArgumentError("Dual mesh does not support part=:$part"))
-            return ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom,perm,nsup,virial,part,posq,s6_slot)
+            return ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom,perm,nsup,virial,part,posq,s6_slot,bc)
         elseif precleared && _DUAL_MESH_HAS_PART
-            ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom,perm,nsup,virial,part=:spread_only,posq,s6_slot)
+            ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom,perm,nsup,virial,part=:spread_only,posq,s6_slot,bc)
             return ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom,perm,nsup,virial,part=:fft)
         end
-        return ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom,perm,nsup,virial,posq,s6_slot)
+        return ES.dual_mesh_transform!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,e,order;geom,perm,nsup,virial,posq,s6_slot,bc)
     end
     if part!==:all
-        b.solver===nothing || ES.mesh_transform!(b.solver,r...,b.q,e,order;geom,perm,nsup,virial,part,posq)
-        b.dsolver===nothing || ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom,perm,nsup,virial,part,posq,s6_slot)
+        b.solver===nothing || ES.mesh_transform!(b.solver,r...,b.q,e,order;geom,perm,nsup,virial,part,posq,bc)
+        b.dsolver===nothing || ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom,perm,nsup,virial,part,posq,s6_slot,bc)
         return nothing
     elseif precleared
         if b.solver!==nothing
-            ES.mesh_transform!(b.solver,r...,b.q,e,order;geom,perm,nsup,virial,part=:spread_only,posq)
+            ES.mesh_transform!(b.solver,r...,b.q,e,order;geom,perm,nsup,virial,part=:spread_only,posq,bc)
             ES.mesh_transform!(b.solver,r...,b.q,e,order;geom,perm,nsup,virial,part=:fft)
         end
         if b.dsolver!==nothing
-            ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom,perm,nsup,virial,part=:spread_only,posq,s6_slot)
+            ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom,perm,nsup,virial,part=:spread_only,posq,s6_slot,bc)
             ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom,perm,nsup,virial,part=:fft)
         end
         return nothing
     end
-    b.solver===nothing || ES.mesh_transform!(b.solver,r...,b.q,e,order;geom,perm,nsup,virial,posq)
-    b.dsolver===nothing || ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom,perm,nsup,virial,posq,s6_slot)
+    b.solver===nothing || ES.mesh_transform!(b.solver,r...,b.q,e,order;geom,perm,nsup,virial,posq,bc)
+    b.dsolver===nothing || ES.mesh_transform!(b.dsolver,r...,b.dw,e,order;geom,perm,nsup,virial,posq,s6_slot,bc)
     return nothing
 end
 function _mesh_gather!(b::ClusterBackend,r,f,energy,e::Bool,order;geom=nothing,set::Bool=false,
-                       posq=nothing,s6_slot=nothing,f_scale::Real=1,launch::Bool=true)
+                       posq=nothing,s6_slot=nothing,bc=nothing,f_scale::Real=1,launch::Bool=true)
     perm=b.perm; nsup=b.nsup
     b.dual===nothing || return ES.dual_mesh_gather!(b.dual,b.solver,b.dsolver,r...,b.q,b.dw,f...,energy,b.Vglobal,e,order;
-                                                    geom,set,perm,nsup,posq,s6_slot,f_scale,launch)
-    b.solver===nothing || ES.mesh_gather!(b.solver,r...,b.q,f...,energy,b.Vglobal,e,order;geom,set,perm,nsup,posq,f_scale,launch)
+                                                    geom,set,perm,nsup,posq,s6_slot,bc,f_scale,launch)
+    b.solver===nothing || ES.mesh_gather!(b.solver,r...,b.q,f...,energy,b.Vglobal,e,order;geom,set,perm,nsup,posq,bc,f_scale,launch)
     b.dsolver===nothing || ES.mesh_gather!(b.dsolver,r...,b.dw,f...,energy,b.Vglobal,e,order;geom,
-                                           set=set && b.solver===nothing,add_virial=b.solver!==nothing,perm,nsup,posq,s6_slot,f_scale,launch)
+                                           set=set && b.solver===nothing,add_virial=b.solver!==nothing,perm,nsup,posq,s6_slot,bc,f_scale,launch)
     return nothing
 end
 
@@ -127,10 +127,10 @@ function _compile_respa_kernels!(run,b::ClusterBackend)
     _enqueue_respa_axpy3!(ws,run.f,b.f_slow,one(T);launch=false,guarded=true)
     L=b.eng.list
     pq_pairs=CP._use_f32_shift_active(b.eng) ?
-        ((nothing,nothing),(L.posq,b.eng.dispersion ? L.s6 : nothing)) : ((nothing,nothing),)
+        ((nothing,nothing,nothing),(L.posq,b.eng.dispersion ? L.s6 : nothing,(L.sbcx,L.sbcy,L.sbcz))) : ((nothing,nothing,nothing),)
     sets=_gather_sets(b) ? (false,true) : (false,)
-    for (pq,s6) in pq_pairs, sc in (1,M), st in sets, en in (false,true)
-        _mesh_gather!(b,r,run.f,run.energy,en,b.order;geom,set=st,posq=pq,s6_slot=s6,f_scale=sc,launch=false)
+    for (pq,s6,bcv) in pq_pairs, sc in (1,M), st in sets, en in (false,true)
+        _mesh_gather!(b,r,run.f,run.energy,en,b.order;geom,set=st,posq=pq,s6_slot=s6,bc=bcv,f_scale=sc,launch=false)
     end
     return nothing
 end
@@ -275,7 +275,12 @@ function _cluster_scatter_fuse_mode(run,b::ClusterBackend;skip_mesh::Bool=false)
         (_gather_sets(b) && engine_config().mesh_parallel) ? 1 : 0
     else
         has_bonded=any(f->f isa Union{BondFeature,BondedTermsFeature},run.features)
-        (!has_bonded && !has_exc) ? 2 : 0
+        if !has_bonded && !has_exc
+            return 2
+        elseif engine_config().mesh_parallel && !any(f->f isa ExternalPotentialFeature,run.features)
+            return 1
+        end
+        return 0
     end
 end
 
@@ -314,7 +319,7 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     no_build=fast || (prune_no_build && known===:prune)
     # Fused posq packing: on non-build Float32 cluster steps where the integrator already wrote L.posq,
     # omit the separate `_pack_posq_f32_kernel!` launch and repack only inside a conditional build.
-    self_pack=!skip_drift && !skip_pack && rw_fast_path(run) && _can_fuse_posq(run,b) && _cc_feature(run)===nothing && !event && !heun && !keep && resume==0 && known!==:build
+    self_pack=!skip_drift && !skip_pack && rw_fast_path(run) && _can_fuse_posq(run,b) && _rw_self_pack_ok(run) && !event && !heun && !keep && resume==0 && known!==:build
     do_skip_pack=skip_pack || self_pack
     hstep=hs ? (ws.state,NL.DN_STEP) : nothing
     decide=() -> CP.enqueue_decide!(eng,r...;step=hstep)
@@ -354,12 +359,16 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     early_slow=save_f_slow && _gather_sets(b) && !energy
     early_any=early || early_slow
     overlap_ok=early && !energy && !virial && !heun && !keep && resume==0 && engine_config().mesh_parallel
-    overlap_bonded=overlap_ok
-    overlap_exc_inline=overlap_ok && no_build && has_exc
-    overlap_exc_post_build=overlap_ok && !no_build && has_exc && allow_exc_post
     has_bonded=any(f->f isa Union{BondFeature,BondedTermsFeature},run.features)
+    inner_fused_bio=skip_scatter && !do_mesh && (has_bonded || has_exc) && !energy && !virial && !event &&
+                    !heun && !keep && resume==0 && engine_config().mesh_parallel &&
+                    !any(f->f isa ExternalPotentialFeature,run.features) &&
+                    (!has_exc || no_build || allow_exc_post)
+    overlap_bonded=overlap_ok || inner_fused_bio
+    overlap_exc_inline=(overlap_ok || inner_fused_bio) && no_build && has_exc
+    overlap_exc_post_build=(overlap_ok || inner_fused_bio) && !no_build && has_exc && allow_exc_post
     do_skip_scatter=skip_scatter && !save_f_slow && !energy && !virial && !heun && !keep && resume==0 &&
-                    (overlap_ok || (!do_mesh && !has_bonded && !has_exc))
+                    (overlap_ok || inner_fused_bio || (!do_mesh && !has_bonded && !has_exc))
     do_hoist_kcopy=hoist_kcopy && do_mesh && !no_build && early_any && !heun && !keep && resume==0 &&
                    engine_config().mesh_parallel
     exc_pass=() -> _enqueue_exceptions!(eng,r...,b.q,b.typ,run.f...,run.energy,run.virial,false;trace=false,in_rlist,static14=b.static14)
@@ -384,24 +393,31 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
     use_posq_mesh=no_build && do_skip_pack && CP._use_f32_shift_active(eng) && !event && !heun && !keep && resume==0
     m_posq=use_posq_mesh ? L.posq : nothing
     m_s6=(use_posq_mesh && eng.dispersion) ? L.s6 : nothing
+    m_bc=use_posq_mesh ? (L.sbcx,L.sbcy,L.sbcz) : nothing
     # the mesh virial of a trace step: the solve's energy/virial reduction, stored as the global virial
     gather(e::Bool;set::Bool=false)=() -> (do_mesh && begin
         if save_f_slow
             set || _enqueue_respa_zero3!(ws,b.f_slow)
-            _mesh_gather!(b,r,b.f_slow,run.energy,e,b.order;geom,set,posq=m_posq,s6_slot=m_s6)
+            _mesh_gather!(b,r,b.f_slow,run.energy,e,b.order;geom,set,posq=m_posq,s6_slot=m_s6,bc=m_bc)
         else
-            _mesh_gather!(b,r,run.f,run.energy,e,b.order;geom,set,posq=m_posq,s6_slot=m_s6,f_scale=mesh_f_scale)
+            _mesh_gather!(b,r,run.f,run.energy,e,b.order;geom,set,posq=m_posq,s6_slot=m_s6,bc=m_bc,f_scale=mesh_f_scale)
         end
         (virial && !e) && _store_trace_virial!(b;geom)
     end; nothing)
-    transform(e::Bool)=() -> _mesh_transform!(b,r,e || virial,b.spread_order;geom,precleared,posq=m_posq,s6_slot=m_s6)
+    transform(e::Bool)=() -> _mesh_transform!(b,r,e || virial,b.spread_order;geom,precleared,posq=m_posq,s6_slot=m_s6,bc=m_bc)
     mesh_post_fn=(overlap_bonded || overlap_exc_inline) ? (() -> begin
         overlap_bonded && features_after_force!(run;energy=false)
         overlap_exc_inline && exc_pass()
         nothing
     end) : nothing
     function mesh(e::Bool;final::Bool=false)
-        do_mesh || return nothing
+        if !do_mesh
+            return (final && inner_fused_bio) ? (() -> begin
+                _enqueue_respa_zero3!(ws,run.f)
+                mesh_post_fn===nothing || mesh_post_fn()
+                nothing
+            end) : nothing
+        end
         (final && early_any) || return transform(e)
         if split_crescale_infl && event && _can_hidden_grid_clear(b)
             # Overlap Spread + XY_fwd (`:pre_solve`) with `device_influence!`; join at Z-solve (`:post_solve`).
@@ -456,7 +472,7 @@ function cluster_step_parts(run,b::ClusterBackend;energy::Bool,resume::Integer=0
         # the list decision (it requests a rebuild) and the forces of the step
         event && (heun && throw(ArgumentError("Device pressure control does not support Euler–Heun runs")))
         cr_infl=!(split_crescale_infl && do_mesh && b.barostat isa DeviceCRescale)
-        rebuild!(() -> (enqueue_drift!(run;csvr=!sidebath,pack_posq=self_pack,opts); event && enqueue_crescale!(run,b;influence=cr_infl); dstep()),:cluster)   # Heun: the midpoint move
+        rebuild!(() -> (enqueue_drift!(run;csvr=!sidebath,pack_posq=self_pack,opts); (skip_drift && event && rw_fast_path(run) && th isa CSVRData) && enqueue_rw_bath!(run); event && enqueue_crescale!(run,b;influence=cr_infl); dstep()),:cluster)   # Heun: the midpoint move
     end
     pruning!(pack(!heun))
     if heun

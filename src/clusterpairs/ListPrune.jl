@@ -32,18 +32,18 @@ function _update_bbox_f32_kernel!(bb_lo, bb_hi, cntc, posq, nc::Int32, nsmax::In
         lx = live ? px : Inf32; ux = live ? px : -Inf32
         ly = live ? py : Inf32; uy = live ? py : -Inf32
         lz = live ? pz : Inf32; uz = live ? pz : -Inf32
-        lx = _fmin(lx, shfl_xor_sync(0xffffffff, lx, Int32(1)))
-        ux = _fmax(ux, shfl_xor_sync(0xffffffff, ux, Int32(1)))
-        ly = _fmin(ly, shfl_xor_sync(0xffffffff, ly, Int32(1)))
-        uy = _fmax(uy, shfl_xor_sync(0xffffffff, uy, Int32(1)))
-        lz = _fmin(lz, shfl_xor_sync(0xffffffff, lz, Int32(1)))
-        uz = _fmax(uz, shfl_xor_sync(0xffffffff, uz, Int32(1)))
-        lx = _fmin(lx, shfl_xor_sync(0xffffffff, lx, Int32(2)))
-        ux = _fmax(ux, shfl_xor_sync(0xffffffff, ux, Int32(2)))
-        ly = _fmin(ly, shfl_xor_sync(0xffffffff, ly, Int32(2)))
-        uy = _fmax(uy, shfl_xor_sync(0xffffffff, uy, Int32(2)))
-        lz = _fmin(lz, shfl_xor_sync(0xffffffff, lz, Int32(2)))
-        uz = _fmax(uz, shfl_xor_sync(0xffffffff, uz, Int32(2)))
+        lx = _fmin(lx, shfl_xor_sync(0xffffffff, lx, UInt32(1)))
+        ux = _fmax(ux, shfl_xor_sync(0xffffffff, ux, UInt32(1)))
+        ly = _fmin(ly, shfl_xor_sync(0xffffffff, ly, UInt32(1)))
+        uy = _fmax(uy, shfl_xor_sync(0xffffffff, uy, UInt32(1)))
+        lz = _fmin(lz, shfl_xor_sync(0xffffffff, lz, UInt32(1)))
+        uz = _fmax(uz, shfl_xor_sync(0xffffffff, uz, UInt32(1)))
+        lx = _fmin(lx, shfl_xor_sync(0xffffffff, lx, UInt32(2)))
+        ux = _fmax(ux, shfl_xor_sync(0xffffffff, ux, UInt32(2)))
+        ly = _fmin(ly, shfl_xor_sync(0xffffffff, ly, UInt32(2)))
+        uy = _fmax(uy, shfl_xor_sync(0xffffffff, uy, UInt32(2)))
+        lz = _fmin(lz, shfl_xor_sync(0xffffffff, lz, UInt32(2)))
+        uz = _fmax(uz, shfl_xor_sync(0xffffffff, uz, UInt32(2)))
         lb = vote_ballot_sync(0xffffffff, live)
         hbits = (lb >> grp) & UInt32(0xf)
         if valid && sub == Int32(0)
@@ -81,7 +81,7 @@ end
                                     smeta, ci0::Int32, wid::Int32, lane::Int32, ti::Int32, tj4::Int32)
     wadd = Int32(0)
     @inbounds begin
-        b4 = _lds_v4f32(ssh, Int32(28))
+        b4 = _lds_v4f32(ssh, Int32(33))
         bx = b4[1]; by = b4[2]; bz = b4[3]
         rp2_s = smeta[4]; cx = smeta[1]; cy = smeta[2]; cz = smeta[3]
         ovf = nslow > Int32(256)
@@ -164,7 +164,7 @@ end
     wid = tid >> Int32(5); lane = tid & Int32(31)
 
     si_posq = CuStaticSharedArray(UInt128, SUPER)
-    ssh     = CuStaticSharedArray(UInt128, 28)
+    ssh     = CuStaticSharedArray(UInt128, 33)
     s_ilo   = CuStaticSharedArray(UInt128, 8)
     s_ihi   = CuStaticSharedArray(UInt128, 8)
     slow_e  = CuStaticSharedArray(Int32, 256)
@@ -203,14 +203,15 @@ end
             lx = live ? px : Inf32; ux = live ? px : -Inf32
             ly = live ? py : Inf32; uy = live ? py : -Inf32
             lz = live ? pz : Inf32; uz = live ? pz : -Inf32
-            for off in (Int32(1), Int32(2), Int32(4))
-                lx = _fmin(lx, shfl_xor_sync(0xffffffff, lx, off))
-                ux = _fmax(ux, shfl_xor_sync(0xffffffff, ux, off))
-                ly = _fmin(ly, shfl_xor_sync(0xffffffff, ly, off))
-                uy = _fmax(uy, shfl_xor_sync(0xffffffff, uy, off))
-                lz = _fmin(lz, shfl_xor_sync(0xffffffff, lz, off))
-                uz = _fmax(uz, shfl_xor_sync(0xffffffff, uz, off))
-            end
+            lx = _fmin(lx, shfl_xor_sync(0xffffffff, lx, UInt32(1))); ux = _fmax(ux, shfl_xor_sync(0xffffffff, ux, UInt32(1)))
+            ly = _fmin(ly, shfl_xor_sync(0xffffffff, ly, UInt32(1))); uy = _fmax(uy, shfl_xor_sync(0xffffffff, uy, UInt32(1)))
+            lz = _fmin(lz, shfl_xor_sync(0xffffffff, lz, UInt32(1))); uz = _fmax(uz, shfl_xor_sync(0xffffffff, uz, UInt32(1)))
+            lx = _fmin(lx, shfl_xor_sync(0xffffffff, lx, UInt32(2))); ux = _fmax(ux, shfl_xor_sync(0xffffffff, ux, UInt32(2)))
+            ly = _fmin(ly, shfl_xor_sync(0xffffffff, ly, UInt32(2))); uy = _fmax(uy, shfl_xor_sync(0xffffffff, uy, UInt32(2)))
+            lz = _fmin(lz, shfl_xor_sync(0xffffffff, lz, UInt32(2))); uz = _fmax(uz, shfl_xor_sync(0xffffffff, uz, UInt32(2)))
+            lx = _fmin(lx, shfl_xor_sync(0xffffffff, lx, UInt32(4))); ux = _fmax(ux, shfl_xor_sync(0xffffffff, ux, UInt32(4)))
+            ly = _fmin(ly, shfl_xor_sync(0xffffffff, ly, UInt32(4))); uy = _fmax(uy, shfl_xor_sync(0xffffffff, uy, UInt32(4)))
+            lz = _fmin(lz, shfl_xor_sync(0xffffffff, lz, UInt32(4))); uz = _fmax(uz, shfl_xor_sync(0xffffffff, uz, UInt32(4)))
             grp8 = lane & ~Int32(7)
             lb = vote_ballot_sync(0xffffffff, live)
             cbits = (lb >> grp8) & UInt32(0xff)
@@ -236,17 +237,18 @@ end
                                          (h1_l ? (Int32(1) << (cid0 + Int32(16))) : Int32(0))
             end
             mr = live ? r2i : 0.0f0
-            for off in (16, 8, 4, 2, 1)
-                mr = _fmax(mr, shfl_down_sync(0xffffffff, mr, off))
-            end
+            mr = _fmax(mr, shfl_down_sync(0xffffffff, mr, UInt32(16)))
+            mr = _fmax(mr, shfl_down_sync(0xffffffff, mr, UInt32(8)))
+            mr = _fmax(mr, shfl_down_sync(0xffffffff, mr, UInt32(4)))
+            mr = _fmax(mr, shfl_down_sync(0xffffffff, mr, UInt32(2)))
+            mr = _fmax(mr, shfl_down_sync(0xffffffff, mr, UInt32(1)))
             lane == Int32(0) && (smeta[5 + wid] = mr)
-        elseif tid < Int32(SUPER + 27)
+        elseif wid == Int32(2)
             p0 = _ldg_v4f32(posq, g_base + Int32(1))
             live0 = !isnan(p0[1])
             cx = live0 ? p0[1] : 0.0f0; cy = live0 ? p0[2] : 0.0f0; cz = live0 ? p0[3] : 0.0f0
-            ksh = tid - Int32(SUPER)
-            sv = _shift_vec(ksh, Lx, Ly, Lz)
-            _sts_v4f32!(ssh, ksh + Int32(1), (sv[1] - cx, sv[2] - cy, sv[3] - cz, 0.0f0))
+            sv = _shift_vec(lane, Lx, Ly, Lz)
+            _sts_v4f32!(ssh, lane + Int32(1), (sv[1] - cx, sv[2] - cy, sv[3] - cz, 0.0f0))
         end
     end
     sync_threads()
@@ -260,7 +262,7 @@ end
         dot_pad = eps(Float32) * 32.0f0 * (mr + rp2_s + 2.0f0 * rp * smr)
         rp2_dot = rp2_s + dot_pad
         rp2_rej = rp2_dot + eps(Float32) * 64.0f0 * (mr + rp2_dot + rp * Lmax)
-        _sts_v4f32!(ssh, Int32(28), (Lx, Ly, Lz, rp2_dot))
+        _sts_v4f32!(ssh, Int32(33), (Lx, Ly, Lz, rp2_dot))
         smeta[4] = rp2_s; smeta[5] = rp2_dot; smeta[6] = rp2_rej
         sh_ctl[4] = swcnt[1] | swcnt[2] | swcnt[3] | swcnt[4] | swcnt[5] | swcnt[6] | swcnt[7] | swcnt[8]
     end
@@ -276,7 +278,7 @@ end
             if lane == Int32(0)
                 base_e = _fetch_add_blk!(pointer(sh_ctl, 2), Int32(16))
             end
-            base_e = shfl_sync(0xffffffff, base_e, Int32(1))
+            base_e = shfl_sync(0xffffffff, base_e, UInt32(1))
             base_e > eb && break
 
             e_g = base_e + k_l
@@ -379,7 +381,7 @@ end
                 end
             end
 
-            other_acc = shfl_xor_sync(0xffffffff, acc8, Int32(1))
+            other_acc = shfl_xor_sync(0xffffffff, acc8, UInt32(1))
             live_out = false
             if fast && h_e == Int32(0)
                 out_m = unsafe_trunc(UInt16, acc8 | (other_acc << Int32(8)))
@@ -447,7 +449,7 @@ function _prune_only_kernel_fast!(m8o, xs::AbstractVector{T}, ys::AbstractVector
             lx = isnan(xi0) ? T(Inf) : xi0; ux = isnan(xi0) ? T(-Inf) : xi0
             ly = isnan(yi0) ? T(Inf) : yi0; uy = isnan(yi0) ? T(-Inf) : yi0
             lz = isnan(zi0) ? T(Inf) : zi0; uz = isnan(zi0) ? T(-Inf) : zi0
-            for off in (16, 8, 4, 2, 1)
+            for off in (UInt32(16), UInt32(8), UInt32(4), UInt32(2), UInt32(1))
                 lx = min(lx, shfl_down_sync(0xffffffff, lx, off))
                 ux = max(ux, shfl_down_sync(0xffffffff, ux, off))
                 ly = min(ly, shfl_down_sync(0xffffffff, ly, off))

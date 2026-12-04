@@ -56,10 +56,10 @@ function _rw_drift_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,
                         rx[j]=p1; ry[j]=p2; rz[j]=p3
                         vx[j]=T(vk64[1]); vy[j]=T(vk64[2]); vz[j]=T(vk64[3])
                         if UNWRAP
-                            d=x64[k]-old64[k]
-                            unwrap[1][j]=T(Float64(unwrap[1][j])+d[1])
-                            unwrap[2][j]=T(Float64(unwrap[2][j])+d[2])
-                            unwrap[3][j]=T(Float64(unwrap[3][j])+d[3])
+                            d=x64[k]-old64[k]; TU=eltype(unwrap[1])
+                            unwrap[1][j]+=TU(d[1])
+                            unwrap[2][j]+=TU(d[2])
+                            unwrap[3][j]+=TU(d[3])
                         end
                         if CSVR
                             hm=sc.uniform_mass ? (k==1 ? sc.half_mA : sc.half_mB) : _half_mass_from_inv(im64[k])
@@ -162,7 +162,7 @@ function _rw_drift_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,
         n=_rw_block_sum(nc,sd,2)
         if threadIdx().x==1 && n>0
             Definitions.@red kacc[1]+=e
-            Definitions.@red nacc[1]+=Int32(n)
+            Definitions.@red nacc[1]+=unsafe_trunc(Int32,n)
         end
     end
     return nothing
@@ -244,10 +244,10 @@ function _rw_baoab_drift_kernel!(state,atoms,weights,status,solute_ids,solute_im
                             rx[j]=p1; ry[j]=p2; rz[j]=p3
                             vx[j]=T(vk64[1]); vy[j]=T(vk64[2]); vz[j]=T(vk64[3])
                             if UNWRAP
-                                d=x64[k]-old64[k]
-                                unwrap[1][j]=T(Float64(unwrap[1][j])+d[1])
-                                unwrap[2][j]=T(Float64(unwrap[2][j])+d[2])
-                                unwrap[3][j]=T(Float64(unwrap[3][j])+d[3])
+                                d=x64[k]-old64[k]; TU=eltype(unwrap[1])
+                                unwrap[1][j]+=TU(d[1])
+                                unwrap[2][j]+=TU(d[2])
+                                unwrap[3][j]+=TU(d[3])
                             end
                             if FIXED
                                 (isfinite(p1) & isfinite(p2) & isfinite(p3)) || (rb=Inf32)
@@ -339,10 +339,10 @@ function _rw_baoab_drift_kernel!(state,atoms,weights,status,solute_ids,solute_im
                 rx[j]=p1; ry[j]=p2; rz[j]=p3
                 vx[j]=T(v2[1]); vy[j]=T(v2[2]); vz[j]=T(v2[3])
                 if UNWRAP
-                    d=trial-old64
-                    unwrap[1][j]=T(Float64(unwrap[1][j])+d[1])
-                    unwrap[2][j]=T(Float64(unwrap[2][j])+d[2])
-                    unwrap[3][j]=T(Float64(unwrap[3][j])+d[3])
+                    d=trial-old64; TU=eltype(unwrap[1])
+                    unwrap[1][j]+=TU(d[1])
+                    unwrap[2][j]+=TU(d[2])
+                    unwrap[3][j]+=TU(d[3])
                 end
             else
                 inv_box=(inv(box[1]),inv(box[2]),inv(box[3]))
@@ -386,8 +386,8 @@ function _rw_baoab_drift_kernel!(state,atoms,weights,status,solute_ids,solute_im
     return nothing
 end
 
-function _rw_kick_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,v,f,geom,sc::RWC.SettleConsts,dt::T,thermo,
-                          ::Val{CSVR},::Val{F64},::Val{SOLUTE},::Val{UNIFORM}) where {T,CSVR,F64,SOLUTE,UNIFORM}
+@inline function _rw_kick_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,v,f,geom,sc::RWC.SettleConsts,dt::T,thermo,
+                          ::Val{CSVR},::Val{F64},::Val{SOLUTE},::Val{UNIFORM},::Val{REPORT}=Val(true)) where {T,CSVR,F64,SOLUTE,UNIFORM,REPORT}
     rx,ry,rz=CUDA.Const(r[1]),CUDA.Const(r[2]),CUDA.Const(r[3]); vx,vy,vz=v
     fx,fy,fz=CUDA.Const(f[1]),CUDA.Const(f[2]),CUDA.Const(f[3]); scale,Ekin,kfull,nfull=thermo
     atoms=CUDA.Const(atoms); weights=CUDA.Const(weights)
@@ -475,13 +475,13 @@ function _rw_kick_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,v
             end
         end
     end
-    if CSVR
+    if CSVR && REPORT
         sd=CuStaticSharedArray(Float64,2)
         e=_rw_block_sum(ek,sd,1)
         nb=_rw_block_sum(n,sd,2)
         if threadIdx().x==1 && nb>0
             Definitions.@red kfull[1]+=e
-            Definitions.@red nfull[1]+=Int32(nb)
+            Definitions.@red nfull[1]+=unsafe_trunc(Int32,nb)
         end
     end
     return nothing

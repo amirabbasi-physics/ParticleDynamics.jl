@@ -203,13 +203,17 @@ function _analytical_pme_cost(N::Int, box::NTuple{3,Float64}, rc::Float64,
     r_eff = rc + 0.5 * a
     n_pairs = 0.5 * Float64(N) * rho * (4.0 * pi / 3.0) * (r_eff^3)
     direct_cost = n_pairs * (dispersion ? 40.5 : 30.0)
-    # Reciprocal space: SMEM spread/gather + 3D R2C/C2R FFT + spectral solve.
-    mesh_mult = dispersion ? 1.65 : 1.0
-    smem_bonus = (P == 4 || P == 5) ? 0.75 : 1.0
+    # Reciprocal space: SMEM spread/gather (single-tile sequential + compacted heavy-atom dual) + 3D FFT.
+    mesh_mult = dispersion ? 1.45 : 1.0
+    smem_cap = dispersion ? Electrostatics._gather_dual_tile_cap_int(Float32, P) :
+                            Electrostatics._gather_tile_cap_int(Float32, P)
+    in_smem = (4 <= P <= 6) && Electrostatics._smem_mesh_dense(N, mesh[1], mesh[2], mesh[3], P, smem_cap)
+    smem_bonus = in_smem ? 0.65 : ((4 <= P <= 6) ? 0.90 : 1.15)
     sg_cost = Float64(N) * (2.0 * Float64(P)^3) * smem_bonus * mesh_mult
     M = Float64(mesh[1]) * Float64(mesh[2]) * Float64(mesh[3])
-    # Algorithmic CompactFFT boundary from Plan.jl (`_COMPACT_FFT_MAX_DIM = 128`), software constant.
-    fft_pen = maximum(mesh) <= Electrostatics._COMPACT_FFT_MAX_DIM ? 1.0 : 1.5
+    # Algorithmic CompactFFT tiers: <= 128 fused 3-kernel XYMODE, <= 256 5-kernel pencil, > 256 cuFFT.
+    kmax = maximum(mesh)
+    fft_pen = kmax <= 128 ? 1.0 : (kmax <= Electrostatics._COMPACT_FFT_MAX_DIM ? 1.25 : 1.5)
     fft_cost = M * (5.0 * log2(max(M, 2.0)) + 10.0) * 8.0 * fft_pen * mesh_mult
     return direct_cost + sg_cost + fft_cost
 end
@@ -242,8 +246,8 @@ function _cached_esp_tune_params(method::Symbol, P::Int, tol::Float64, ::Type{T}
             c_disp = Electrostatics.fewest_pswf_c2_dispersion_shape(tol)
             tol_d = clamp(tol / 8.0, 1e-10, 0.5)
             if 4 <= P <= 10
-                c_win_d = c2_esp_window_shape(tol_d, P, T)
-                u_disp_eff = c_disp * Electrostatics._si_s_star(P, tol_d)
+                c_win_d = c2_esp_window_shape(tol, P, T)
+                u_disp_eff = c_disp * max(Electrostatics._si_s_star(P, tol), Electrostatics._si_s_star(P, tol_d))
             else
                 c_win_d = _slepian_c2_window_shape(tol, P, T)
                 u_disp_eff = c_disp / 0.78
@@ -382,7 +386,7 @@ end
 """
     tune_pme_parameters(box, N, charges;
                         rc_candidates=(0.75, 0.85, 0.90, 1.00, 1.10, 1.20),
-                        tol=5e-4, order=4, method=:c2_esp, dispersion=false,
+                        tol=5e-4, order=nothing, method=:c2_esp, dispersion=false,
                         coulomb_prefactor=1.0, relative_permittivity=1.0,
                         precision=Float32, max_mesh=512,
                         state=nothing, benchmark_reps=7) -> NamedTuple
@@ -406,7 +410,7 @@ dispersion_force, dispersion_param, candidates)`.
 function tune_pme_parameters(box, N::Integer, charges;
                              rc_candidates=(0.75, 0.85, 0.90, 1.00, 1.10, 1.20),
                              tol::Real=5e-4,
-                             order::Union{Nothing,Integer,Tuple,AbstractVector}=4,
+                             order::Union{Nothing,Integer,Tuple,AbstractVector}=nothing,
                              method::Symbol=:c2_esp,
                              dispersion::Bool=false,
                              coulomb_prefactor::Real=1.0,
@@ -450,7 +454,8 @@ function tune_pme_parameters(box, N::Integer, charges;
 
     orders = if order === nothing
         if method === :c2_esp
-            (c2_esp_order_for_tolerance(tolf),)
+            P0 = c2_esp_order_for_tolerance(tolf)
+            (dispersion && P0 < 10) ? (P0, P0 + 1) : (P0,)
         elseif method === :esp
             (esp_order_for_tolerance(tolf),)
         elseif method === :pppm

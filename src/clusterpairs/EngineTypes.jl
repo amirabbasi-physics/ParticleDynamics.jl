@@ -64,6 +64,7 @@ mutable struct ClusterPairEngine{T,CP,DP,SW}
     sljp2_scalar_ok::Bool                 # true iff Val(:scalar) can reconstruct (c6, c12, esh) from ljp2_act
     coul_tab::Union{Nothing,PiecewiseCubicTableF32{<:CuVector{NTuple{4,Float32}}}}
     disp_tab::Union{Nothing,PiecewiseCubicTableF32{<:CuVector{NTuple{4,Float32}}}}
+    has_dc6::Bool                         # true iff any active dispersion pair has c6 != s6_a * s6_b
 end
 
 # ---------- LJ table analysis, active compaction & fixed64 scaling ----------
@@ -239,16 +240,6 @@ function _compact_lj_types_cp(::Type{T}, ljp_host::Vector{NTuple{4,T}}, n::Int,
            CuVector{NTuple{2,T}}(lb_act_h), CuVector{T}(s6t_act_h)
 end
 
-# Diagonal √c6_aa and single cutoff² for arbitrary (e.g. Lorentz–Berthelot) LJ pair tables.
-function _table_dispersion_weights(table, n::Int)
-    c6_diag = [Float64(table[(a - 1) * n + a][1]) for a in 1:n]
-    any(<(0), c6_diag) && throw(ArgumentError("Lattice dispersion requires nonnegative diagonal c6 coefficients."))
-    rcs = unique(Float64(table[(a - 1) * n + b][3]) for a in 1:n, b in 1:n
-                 if table[(a - 1) * n + b][1] != 0 || table[(a - 1) * n + b][2] != 0)
-    length(rcs) <= 1 || throw(ArgumentError("Lattice dispersion requires a single cutoff across all active LJ pairs."))
-    return sqrt.(c6_diag), isempty(rcs) ? 0.0 : rcs[1]
-end
-
 # (√c6, √c12, cutoff²) per type when the table factorises with one cutoff for
 # all pairs that interact (and any nonzero energy shifts equal `u(r_c)` so WCA
 # tables with custom cutoffs keep their `-ε` shift via table lookup); `nothing` otherwise.
@@ -356,7 +347,7 @@ function ClusterPairEngine(::Type{T}, N::Integer, box::NTuple{3,<:Real}; lj=noth
                            exceptions=nothing, lj_excluded::Bool=false, corrections=nothing,
                            source=nothing, dispersion=nothing, dselfc::Real=0.0,
                            ljsw=no_lj_switch(T), force_accumulation::Symbol=:float32,
-                           typ=nothing, anchor=nothing) where {T}
+                           typ=nothing, anchor=nothing, s6_weights=nothing) where {T}
     skin >= 0 && prune_buffer >= 0 && prune_buffer <= skin ||
         throw(ArgumentError("cluster pairs need 0 ≤ prune_buffer ≤ skin."))
     force_accumulation in (:float32, :fixed64, :auto) ||
@@ -490,10 +481,11 @@ function ClusterPairEngine(::Type{T}, N::Integer, box::NTuple{3,<:Real}; lj=noth
             ljp_host = shifted
             ljp = CuVector{NTuple{4,T}}(shifted)
         elseif ljk == LJ_TABLE_SHARED || ljk == LJ_TABLE_GLOBAL || ljk == LJ_LB_SHARED
-            s6_diag, rc2_tab = _table_dispersion_weights(lj.table, Int(ntypes))
+            s6_def, rc2_tab = _table_dispersion_weights(lj.table, Int(ntypes))
             isapprox(rc2_tab, Float64(disp.rc2); rtol=1e-6) || throw(ArgumentError(
                 "The Lennard-Jones cutoff ($(sqrt(rc2_tab))) must equal the dispersion real_cutoff ($(sqrt(Float64(disp.rc2))))."))
-            s6_host = T.(s6_diag)
+            s6_use = (s6_weights !== nothing && length(s6_weights) == Int(ntypes)) ? Float64.(s6_weights) : s6_def
+            s6_host = T.(s6_use)
             s6t = CuVector{T}(s6_host)
             lrc2u = T(rc2_tab)
             irc6 = T(1 / rc2_tab^3)
@@ -530,6 +522,14 @@ function ClusterPairEngine(::Type{T}, N::Integer, box::NTuple{3,<:Real}; lj=noth
                 end for a in 1:n, b in 1:n)
             end
         end
+    elseif ljk == LJ_UNIFORM || ljk == LJ_SEPARABLE || ljk == LJ_LB_SHARED
+        same_rc = lrc2u > zero(T)
+    elseif (ljk == LJ_TABLE_SHARED || ljk == LJ_TABLE_GLOBAL) && lj !== nothing
+        rc2_ref = _uniform_active_rc2(lj.table, Int(ntypes))
+        if rc2_ref > 0.0 && (dispersion === nothing || isapprox(rc2_ref, Float64(disp.rc2); rtol=(T === Float32 ? 1e-6 : 1e-12)))
+            same_rc = true
+            lrc2u == zero(T) && (lrc2u = T(rc2_ref))
+        end
     end
     use_fixed64 = (T === Float32) && (force_accumulation in (:fixed64, :auto))
     fixed_scale, inv_fixed_scale = _compute_fixed64_scale(lj, coulomb)
@@ -539,20 +539,20 @@ function ClusterPairEngine(::Type{T}, N::Integer, box::NTuple{3,<:Real}; lj=noth
     has_zero_lj = (ljk != LJ_NONE && ljk != LJ_MIXED) && any(==(UInt8(1)), has_lj_h) && any(==(UInt8(0)), has_lj_h)
     typ_map, n_act, ljk_act, ljp_act, ljp2_act, lb_ljp_act, s6t_act =
         _compact_lj_types_cp(T, ljp_host, Int(ntypes), has_lj_h, s6_host, lb_host, ljk, has_disp)
-    # Determine whether Val(:scalar) on LJ_TABLE_SHARED can safely read LDG.64 `ljp2_act`
-    # (reconstructing c6, c12, esh in registers) vs falling back to `sljp4` for non-uniform `esh`.
+    has_dc6 = _detect_has_dc6(ljp_host, s6_host, Int(ntypes), has_disp)
     swm_eng = _lj_switch_mode(ljsw)
     sljp2_scalar_ok = false
-    if ljk_act == LJ_TABLE_SHARED && same_rc && coulomb !== nothing && swm_eng != 2
-        lrc2u == zero(T) && (lrc2u = coul.rc2)
+    rc2_sc = coulomb !== nothing ? coul.rc2 : lrc2u
+    if ljk_act == LJ_TABLE_SHARED && same_rc && rc2_sc > zero(T) && swm_eng != 2
+        lrc2u == zero(T) && (lrc2u = rc2_sc)
         if has_disp || swm_eng == 1
             sljp2_scalar_ok = true
         else
             any_esh = any(e -> e[4] != zero(T), ljp_host)
             if !any_esh
                 sljp2_scalar_ok = true
-            elseif Float64(coul.rc2) > 0.0
-                irc6_cand = 1.0 / Float64(coul.rc2)^3
+            elseif Float64(rc2_sc) > 0.0
+                irc6_cand = 1.0 / Float64(rc2_sc)^3
                 unif_shift = true
                 @inbounds for e in ljp_host
                     c6f = Float64(e[1]); c12f = Float64(e[2]); eshf = Float64(e[4])
@@ -571,22 +571,8 @@ function ClusterPairEngine(::Type{T}, N::Integer, box::NTuple{3,<:Real}; lj=noth
             end
         end
     end
-    coul_tab = nothing
-    disp_tab = nothing
-    if T === Float32
-        if coulomb !== nothing
-            ct_h = _get_or_fit_coul_cubic_f32(coul)
-            if ct_h !== nothing
-                coul_tab = PiecewiseCubicTableF32(ct_h.nbins, ct_h.inv_h, CuVector{NTuple{4,Float32}}(ct_h.tab))
-            end
-        end
-        if dispersion !== nothing
-            dt_h = _get_or_fit_disp_cubic_f32(disp)
-            if dt_h !== nothing
-                disp_tab = PiecewiseCubicTableF32(dt_h.nbins, dt_h.inv_h, CuVector{NTuple{4,Float32}}(dt_h.tab))
-            end
-        end
-    end
+    coul_tab = (T === Float32 && coulomb !== nothing) ? _upload_cubic_tab(_get_or_fit_coul_cubic_f32(coul)) : nothing
+    disp_tab = (T === Float32 && dispersion !== nothing) ? _upload_cubic_tab(_get_or_fit_disp_cubic_f32(disp)) : nothing
     list = ClusterPairList(N, box, T)
     anc_h = _build_cluster_anchor(Int(N), exo, exj, anchor)
     anc_h !== nothing && (list.anchor = CuVector{Int32}(anc_h))
@@ -599,15 +585,17 @@ function ClusterPairEngine(::Type{T}, N::Integer, box::NTuple{3,<:Real}; lj=noth
         CUDA.zeros(Float64, 1), CUDA.zeros(Float64, 1), dispersion !== nothing, disp, T(dselfc), ljsw, same_rc, n_coul_nz, n_lj_nz,
         lj_uniform, has_lj_t, has_zero_lj,
         typ_map, n_act, ljk_act, ljp_act, ljp2_act, lb_ljp_act, s6t_act,
-        sljp2_scalar_ok, coul_tab, disp_tab)
+        sljp2_scalar_ok, coul_tab, disp_tab, has_dc6)
 end
 
 # ---------- setup, capability cache & low-level engine helpers ----------
 
 # Geometry and storage for this box (host boundary, allocates when it changes).
-function setup!(eng::ClusterPairEngine{T}, box) where {T}
+function setup!(eng::ClusterPairEngine{T}, box; rz=nothing) where {T}
     L = eng.list
-    changed = setup!(L, box, Float64(eng.rmax + eng.skin), eng.exj === nothing ? 0 : length(eng.exj))
+    z_ext = (rz !== nothing && Float64(box[3]) > 1.5 * max(Float64(box[1]), Float64(box[2]))) ?
+            _estimate_z_extent(rz, Float64(box[3])) : nothing
+    changed = setup!(L, box, Float64(eng.rmax + eng.skin), eng.exj === nothing ? 0 : length(eng.exj); z_extent=z_ext)
     if size(eng.fc, 1) != L.nslot
         eng.fc = CUDA.zeros(T, L.nslot, 3)
         eng.Ec = CUDA.zeros(T, L.nslot)

@@ -31,7 +31,7 @@ makedocs(
         devbranch="main",
         devurl="",
         deploy_decision=root_deploy_decision,
-        description="GPU-native molecular dynamics in pure Julia — from fluids and active matter to lipid bilayers, 4 fs HMR proteins, and GPU MLIPs.",
+        description="GPU-native molecular dynamics in pure Julia: atomic fluids, soft and active matter, interfacial LJPME slabs, 4 fs HMR biomolecules, and GPU MLIPs.",
         sidebar_drawer=true,
     ),
     checkdocs=:exports,

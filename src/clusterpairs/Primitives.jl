@@ -16,45 +16,47 @@ end
 
 # Warp-level Float64 sum reduction using warp shuffles (0 SMEM).
 @inline function _warp_sum_f64(v::Float64)
-    v += shfl_down_sync(0xffffffff, v, 16)
-    v += shfl_down_sync(0xffffffff, v, 8)
-    v += shfl_down_sync(0xffffffff, v, 4)
-    v += shfl_down_sync(0xffffffff, v, 2)
-    v += shfl_down_sync(0xffffffff, v, 1)
+    v += shfl_down_sync(0xffffffff, v, UInt32(16))
+    v += shfl_down_sync(0xffffffff, v, UInt32(8))
+    v += shfl_down_sync(0xffffffff, v, UInt32(4))
+    v += shfl_down_sync(0xffffffff, v, UInt32(2))
+    v += shfl_down_sync(0xffffffff, v, UInt32(1))
     return v
 end
 
 @inline function _warp_max(v::Float32)
-    for off in (16, 8, 4, 2, 1)
-        v = max(v, shfl_down_sync(0xffffffff, v, off))
-    end
+    v = max(v, shfl_down_sync(0xffffffff, v, UInt32(16)))
+    v = max(v, shfl_down_sync(0xffffffff, v, UInt32(8)))
+    v = max(v, shfl_down_sync(0xffffffff, v, UInt32(4)))
+    v = max(v, shfl_down_sync(0xffffffff, v, UInt32(2)))
+    v = max(v, shfl_down_sync(0xffffffff, v, UInt32(1)))
     return v
 end
 
 @inline function _sum8(v)
-    v += shfl_down_sync(0xffffffff, v, 4)
-    v += shfl_down_sync(0xffffffff, v, 2)
-    v += shfl_down_sync(0xffffffff, v, 1)
+    v += shfl_down_sync(0xffffffff, v, UInt32(4))
+    v += shfl_down_sync(0xffffffff, v, UInt32(2))
+    v += shfl_down_sync(0xffffffff, v, UInt32(1))
     return v
 end
 
 # (x, y, z) summed over the 8 lanes of a ti group; lanes ti = 0, 1, 2 return
 # the x, y, z totals.
 @inline function _reduce3(fx::T, fy::T, fz::T, ti::Int32) where {T}
-    fx += shfl_down_sync(0xffffffff, fx, 1)
-    fy += shfl_up_sync(0xffffffff, fy, 1)
-    fz += shfl_down_sync(0xffffffff, fz, 1)
+    fx += shfl_down_sync(0xffffffff, fx, UInt32(1))
+    fy += shfl_up_sync(0xffffffff, fy, UInt32(1))
+    fz += shfl_down_sync(0xffffffff, fz, UInt32(1))
     fx = ifelse((ti & Int32(1)) != Int32(0), fy, fx)
-    fx += shfl_down_sync(0xffffffff, fx, 2)
-    fz += shfl_up_sync(0xffffffff, fz, 2)
+    fx += shfl_down_sync(0xffffffff, fx, UInt32(2))
+    fz += shfl_up_sync(0xffffffff, fz, UInt32(2))
     fx = ifelse((ti & Int32(2)) != Int32(0), fz, fx)
-    fx += shfl_down_sync(0xffffffff, fx, 4)
+    fx += shfl_down_sync(0xffffffff, fx, UInt32(4))
     return fx
 end
 
 @inline function _reduce_i(v)
-    v += shfl_down_sync(0xffffffff, v, 16)
-    v += shfl_down_sync(0xffffffff, v, 8)
+    v += shfl_down_sync(0xffffffff, v, UInt32(16))
+    v += shfl_down_sync(0xffffffff, v, UInt32(8))
     return v
 end
 

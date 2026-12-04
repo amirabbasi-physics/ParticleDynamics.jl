@@ -47,19 +47,23 @@ end
 
 # Block sum of one Float64 per thread (blockDim ≤ 1024, multiple of 32).
 @inline function _block_sum(x::Float64)
-    lane = (threadIdx().x - 1) % 32; wid = (threadIdx().x - 1) ÷ 32
-    for off in (16, 8, 4, 2, 1)
-        x += CUDA.shfl_down_sync(0xffffffff, x, off)
-    end
+    lane = (threadIdx().x - Int32(1)) & Int32(31); wid = (threadIdx().x - Int32(1)) >> Int32(5)
+    x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(16))
+    x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(8))
+    x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(4))
+    x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(2))
+    x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(1))
     sh = CuStaticSharedArray(Float64, 32)
-    lane == 0 && (@inbounds sh[wid + 1] = x)
+    lane == Int32(0) && (@inbounds sh[wid + Int32(1)] = x)
     sync_threads()
-    nw = (blockDim().x + 31) ÷ 32
+    nw = (blockDim().x + Int32(31)) >> Int32(5)
     x = (threadIdx().x <= nw) ? (@inbounds sh[threadIdx().x]) : 0.0
-    if wid == 0
-        for off in (16, 8, 4, 2, 1)
-            x += CUDA.shfl_down_sync(0xffffffff, x, off)
-        end
+    if wid == Int32(0)
+        x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(16))
+        x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(8))
+        x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(4))
+        x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(2))
+        x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(1))
     end
     return x
 end
@@ -68,18 +72,22 @@ end
 @inline function _block_sum_T(x::Float32)
     lane = (threadIdx().x - Int32(1)) & Int32(31)
     wid = (threadIdx().x - Int32(1)) >> Int32(5)
-    for off in (Int32(16), Int32(8), Int32(4), Int32(2), Int32(1))
-        x += CUDA.shfl_down_sync(0xffffffff, x, off)
-    end
+    x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(16))
+    x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(8))
+    x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(4))
+    x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(2))
+    x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(1))
     sh = CuStaticSharedArray(Float32, 32)
     lane == Int32(0) && (@inbounds sh[wid + Int32(1)] = x)
     sync_threads()
     nw = (blockDim().x + Int32(31)) >> Int32(5)
     x = (threadIdx().x <= nw) ? (@inbounds sh[threadIdx().x]) : 0.0f0
     if wid == Int32(0)
-        for off in (Int32(16), Int32(8), Int32(4), Int32(2), Int32(1))
-            x += CUDA.shfl_down_sync(0xffffffff, x, off)
-        end
+        x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(16))
+        x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(8))
+        x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(4))
+        x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(2))
+        x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(1))
     end
     return x
 end
@@ -142,7 +150,7 @@ function _baro_water_fast_kernel!(buf, rx, ry, rz, fx, fy, fz, atoms, water_f23,
     acc = 0.0
     if i <= length(atoms)
         @inbounds begin
-            ids = atoms[i]; f2, f3 = water_f23[i]
+            ids = atoms[i]; f2r, f3r = water_f23[i]; f2 = T(f2r); f3 = T(f3r)
             i1 = ids[1]; i2 = ids[2]; i3 = ids[3]
             Lx = sbox[1]; Ly = sbox[2]; Lz = sbox[3]
             ix = sbox[4]; iy = sbox[5]; iz = sbox[6]
@@ -292,8 +300,10 @@ function _baro_scale_free_kernel!(rx, ry, rz, in_water, buf, geom, ::Val{WRAP}) 
     i > length(rx) && return nothing
     @inbounds begin
         (in_water !== nothing && in_water[i]) && return nothing
-        s = T(buf[_BARO_S]); L = Definitions.box_lengths(geom, Val(3))
-        x = rx[i] * s; y = ry[i] * s; z = rz[i] * s
+        sx64 = buf[_BARO_SX]; sy64 = buf[_BARO_SY]; sz64 = buf[_BARO_SZ]
+        (sx64 == 1.0 && sy64 == 1.0 && sz64 == 1.0) && return nothing
+        L = Definitions.box_lengths(geom, Val(3))
+        x = rx[i] * T(sx64); y = ry[i] * T(sy64); z = rz[i] * T(sz64)
         rx[i] = WRAP ? _wrap(x, L[1]) : x
         ry[i] = WRAP ? _wrap(y, L[2]) : y
         rz[i] = WRAP ? _wrap(z, L[3]) : z
@@ -303,71 +313,71 @@ end
 
 function _baro_scale_water_kernel!(rx, ry, rz, atoms, water_f23, buf, geom, ::Val{WRAP}) where {WRAP}
     T = eltype(rx)
-    sc = CuStaticSharedArray(T, 16)
+    sc = CuStaticSharedArray(T, 18)
     @inbounds if threadIdx().x == Int32(1)
-        s64 = buf[_BARO_S]
-        ds = T(s64 - 1.0)
+        sx64 = buf[_BARO_SX]; sy64 = buf[_BARO_SY]; sz64 = buf[_BARO_SZ]
         L = Definitions.box_lengths(geom, Val(3))
-        Lx = L[1]; Ly = L[2]; Lz = L[3]
-        Lox64 = Float64(Lx) / s64; Loy64 = Float64(Ly) / s64; Loz64 = Float64(Lz) / s64
+        Lx = T(L[1]); Ly = T(L[2]); Lz = T(L[3])
+        Lox64 = buf[_BARO_LOLD]; Loy64 = buf[_BARO_LOLD + 1]; Loz64 = buf[_BARO_LOLD + 2]
         Lox = T(Lox64); Loy = T(Loy64); Loz = T(Loz64)
-        sc[1] = ds
-        sc[2] = Lox; sc[3] = Loy; sc[4] = Loz
-        sc[5] = Lx;  sc[6] = Ly;  sc[7] = Lz
-        sc[8] = T(Float64(Lx) - Lox64); sc[9] = T(Float64(Ly) - Loy64); sc[10] = T(Float64(Lz) - Loz64)
-        sc[11] = one(T) / Lox; sc[12] = one(T) / Loy; sc[13] = one(T) / Loz
-        sc[14] = one(T) / Lx;  sc[15] = one(T) / Ly;  sc[16] = one(T) / Lz
+        sc[1] = T(sx64 - 1.0); sc[2] = T(sy64 - 1.0); sc[3] = T(sz64 - 1.0)
+        sc[4] = Lox; sc[5] = Loy; sc[6] = Loz
+        sc[7] = Lx;  sc[8] = Ly;  sc[9] = Lz
+        sc[10] = T(Float64(Lx) - Lox64); sc[11] = T(Float64(Ly) - Loy64); sc[12] = T(Float64(Lz) - Loz64)
+        sc[13] = one(T) / Lox; sc[14] = one(T) / Loy; sc[15] = one(T) / Loz
+        sc[16] = one(T) / Lx;  sc[17] = one(T) / Ly;  sc[18] = one(T) / Lz
     end
     sync_threads()
     i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     i > length(atoms) && return nothing
     @inbounds begin
-        ds = sc[1]
-        ids = atoms[i]; f2, f3 = water_f23[i]
+        dsx = sc[1]; dsy = sc[2]; dsz = sc[3]
+        (dsx == zero(T) && dsy == zero(T) && dsz == zero(T)) && return nothing
+        ids = atoms[i]; f2r, f3r = water_f23[i]; f2 = T(f2r); f3 = T(f3r)
         i1 = ids[1]; i2 = ids[2]; i3 = ids[3]
 
         # X
         x1 = rx[i1]; x2 = rx[i2]; x3 = rx[i3]
         if WRAP
-            Lold = sc[2]; Ln = sc[5]; dL = sc[8]; inv_o = sc[11]; inv_n = sc[14]
+            Lold = sc[4]; Ln = sc[7]; dL = sc[10]; inv_o = sc[13]; inv_n = sc[16]
             img2 = round((x1 - x2) * inv_o); img3 = round((x1 - x3) * inv_o)
             dx2 = muladd(img2, Lold, x2 - x1); dx3 = muladd(img3, Lold, x3 - x1)
-            sh = ds * muladd(f2, dx2, muladd(f3, dx3, x1))
+            sh = dsx * muladd(f2, dx2, muladd(f3, dx3, x1))
             rx[i1] = _mc_wrap_T_fast(x1 + sh, Ln, inv_n)
             rx[i2] = _mc_wrap_T_fast(x2 + muladd(-img2, dL, sh), Ln, inv_n)
             rx[i3] = _mc_wrap_T_fast(x3 + muladd(-img3, dL, sh), Ln, inv_n)
         else
-            sh = ds * muladd(f2, x2 - x1, muladd(f3, x3 - x1, x1))
+            sh = dsx * muladd(f2, x2 - x1, muladd(f3, x3 - x1, x1))
             rx[i1] = x1 + sh; rx[i2] = x2 + sh; rx[i3] = x3 + sh
         end
 
         # Y
         y1 = ry[i1]; y2 = ry[i2]; y3 = ry[i3]
         if WRAP
-            Lold = sc[3]; Ln = sc[6]; dL = sc[9]; inv_o = sc[12]; inv_n = sc[15]
+            Lold = sc[5]; Ln = sc[8]; dL = sc[11]; inv_o = sc[14]; inv_n = sc[17]
             img2 = round((y1 - y2) * inv_o); img3 = round((y1 - y3) * inv_o)
             dy2 = muladd(img2, Lold, y2 - y1); dy3 = muladd(img3, Lold, y3 - y1)
-            sh = ds * muladd(f2, dy2, muladd(f3, dy3, y1))
+            sh = dsy * muladd(f2, dy2, muladd(f3, dy3, y1))
             ry[i1] = _mc_wrap_T_fast(y1 + sh, Ln, inv_n)
             ry[i2] = _mc_wrap_T_fast(y2 + muladd(-img2, dL, sh), Ln, inv_n)
             ry[i3] = _mc_wrap_T_fast(y3 + muladd(-img3, dL, sh), Ln, inv_n)
         else
-            sh = ds * muladd(f2, y2 - y1, muladd(f3, y3 - y1, y1))
+            sh = dsy * muladd(f2, y2 - y1, muladd(f3, y3 - y1, y1))
             ry[i1] = y1 + sh; ry[i2] = y2 + sh; ry[i3] = y3 + sh
         end
 
         # Z
         z1 = rz[i1]; z2 = rz[i2]; z3 = rz[i3]
         if WRAP
-            Lold = sc[4]; Ln = sc[7]; dL = sc[10]; inv_o = sc[13]; inv_n = sc[16]
+            Lold = sc[6]; Ln = sc[9]; dL = sc[12]; inv_o = sc[15]; inv_n = sc[18]
             img2 = round((z1 - z2) * inv_o); img3 = round((z1 - z3) * inv_o)
             dz2 = muladd(img2, Lold, z2 - z1); dz3 = muladd(img3, Lold, z3 - z1)
-            sh = ds * muladd(f2, dz2, muladd(f3, dz3, z1))
+            sh = dsz * muladd(f2, dz2, muladd(f3, dz3, z1))
             rz[i1] = _mc_wrap_T_fast(z1 + sh, Ln, inv_n)
             rz[i2] = _mc_wrap_T_fast(z2 + muladd(-img2, dL, sh), Ln, inv_n)
             rz[i3] = _mc_wrap_T_fast(z3 + muladd(-img3, dL, sh), Ln, inv_n)
         else
-            sh = ds * muladd(f2, z2 - z1, muladd(f3, z3 - z1, z1))
+            sh = dsz * muladd(f2, z2 - z1, muladd(f3, z3 - z1, z1))
             rz[i1] = z1 + sh; rz[i2] = z2 + sh; rz[i3] = z3 + sh
         end
     end
@@ -379,28 +389,29 @@ function _baro_scale_star_cluster_kernel!(r, topo, invm, buf, geom, ::Val{WRAP})
     c_idx, h1, h2, h3, h4, k_bonds = topo
     inv_mc, inv_mh1, inv_mh2, inv_mh3, inv_mh4 = invm
     T = eltype(rx)
-    sL = CuStaticSharedArray(Float64, 13)
+    sL = CuStaticSharedArray(Float64, 15)
     tid = threadIdx().x - Int32(1)
     @inbounds if tid < Int32(3)
-        s = buf[_BARO_S]
         L = Definitions.box_lengths(geom, Val(3))
         Ln = tid == Int32(0) ? Float64(L[1]) : (tid == Int32(1) ? Float64(L[2]) : Float64(L[3]))
-        Lo = Ln / s
+        Lo = buf[_BARO_LOLD + tid]
+        sd = buf[_BARO_SX + tid]
         sL[tid + Int32(1)] = Ln
         sL[tid + Int32(4)] = inv(Ln)
         sL[tid + Int32(7)] = Lo
         sL[tid + Int32(10)] = inv(Lo)
-        tid == Int32(0) && (sL[13] = s - 1.0)
+        sL[tid + Int32(13)] = sd - 1.0
     end
     sync_threads()
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     i > length(c_idx) && return nothing
     @inbounds begin
+        dsx = sL[13]; dsy = sL[14]; dsz = sL[15]
+        (dsx == 0.0 && dsy == 0.0 && dsz == 0.0) && return nothing
         Lnew = (sL[1], sL[2], sL[3])
         invLn = (sL[4], sL[5], sL[6])
         Lold = (sL[7], sL[8], sL[9])
         invLo = (sL[10], sL[11], sL[12])
-        ds = sL[13]
         ic = c_idx[i]; k = k_bonds[i]
         mc = 1.0 / inv_mc[i]
         rc = CC._load3(rx, ry, rz, ic)
@@ -435,7 +446,7 @@ function _baro_scale_star_cluster_kernel!(r, topo, invm, buf, geom, ::Val{WRAP})
 
         inv_mtot = inv(mtot)
         com = rc + CC.SVector{3,Float64}(cx * inv_mtot, cy * inv_mtot, cz * inv_mtot)
-        d = ds * com
+        d = CC.SVector{3,Float64}(dsx * com[1], dsy * com[2], dsz * com[3])
         pc = WRAP ? CC._mic3_inv(rc + d, Lnew, invLn) : (rc + d)
         rx[ic] = T(pc[1]); ry[ic] = T(pc[2]); rz[ic] = T(pc[3])
         p1 = WRAP ? CC._mic3_inv(rc + x1 + d, Lnew, invLn) : (rc + x1 + d)
@@ -464,10 +475,11 @@ function _baro_scale_general_cluster_kernel!(r, gtopo, gbufs, buf, geom, ::Val{W
     g = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     g > length(atom_off) && return nothing
     @inbounds begin
-        s = buf[_BARO_S]
+        sx = buf[_BARO_SX]; sy = buf[_BARO_SY]; sz = buf[_BARO_SZ]
+        (sx == 1.0 && sy == 1.0 && sz == 1.0) && return nothing
         L = Definitions.box_lengths(geom, Val(3))
         Lnew = (Float64(L[1]), Float64(L[2]), Float64(L[3]))
-        Lold = (Lnew[1] / s, Lnew[2] / s, Lnew[3] / s)
+        Lold = (buf[_BARO_LOLD], buf[_BARO_LOLD + 1], buf[_BARO_LOLD + 2])
         a0 = Int(atom_off[g]); na = Int(atom_len[g])
         j0 = atoms[a0 + 1]
         r0 = CC._load3(rx, ry, rz, j0)
@@ -487,7 +499,7 @@ function _baro_scale_general_cluster_kernel!(r, gtopo, gbufs, buf, geom, ::Val{W
             mtot += mk; cx += mk * xk; cy += mk * yk; cz += mk * zk
         end
         com_x = r0[1] + cx / mtot; com_y = r0[2] + cy / mtot; com_z = r0[3] + cz / mtot
-        dx_s = (s - 1.0) * com_x; dy_s = (s - 1.0) * com_y; dz_s = (s - 1.0) * com_z
+        dx_s = (sx - 1.0) * com_x; dy_s = (sy - 1.0) * com_y; dz_s = (sz - 1.0) * com_z
         for k in 1:na
             j = atoms[a0 + k]
             px = r0[1] + ox[a0 + k] + dx_s
@@ -501,13 +513,13 @@ function _baro_scale_general_cluster_kernel!(r, gtopo, gbufs, buf, geom, ::Val{W
     return nothing
 end
 
-# After a cell change (s ≠ 1): references a quarter box from the scaled positions, so the next
-# displacement check exceeds any half skin (list radius < L/2) and requests a rebuild.
+# After a cell change (any realized axis scale ≠ 1): references a quarter box from the scaled positions,
+# so the next displacement check exceeds any half skin (list radius < L/2) and requests a rebuild.
 function _baro_invalidate_refs_kernel!(refs, r, buf, geom)
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     i > length(r[1]) && return nothing
     @inbounds begin
-        buf[_BARO_S] == 1.0 && return nothing
+        (buf[_BARO_SX] == 1.0 && buf[_BARO_SY] == 1.0 && buf[_BARO_SZ] == 1.0) && return nothing
         L = Definitions.box_lengths(geom, Val(3)); T = eltype(r[1])
         refs[1][i] = r[1][i] + T(0.25) * L[1]
         refs[2][i] = r[2][i] + T(0.25) * L[2]

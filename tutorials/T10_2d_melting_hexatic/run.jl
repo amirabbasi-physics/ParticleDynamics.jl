@@ -1,7 +1,7 @@
 #!/usr/bin/env julia
 # Tutorial T10: 2D Melting & the Hexatic Phase Transition
 # ==============================================================================
-# Showcases the full ParticleDynamics v1.0.0 2D GPU simulation stack:
+# Exercises the ParticleDynamics v1.2.0 2D GPU simulation stack:
 #   - 2D `PeriodicBox((Lx, Ly))` (`Box2`) with zero-strain commensurate aspect ratio
 #   - `InitGenerators.hex_sites_in_box_2d` (commensurate crystal) & `hex_random_2d` (liquid)
 #   - Built-in 2D `WCA` on `:ell` `CellList` + custom GPU-isbits 2D `AbstractPairPotential`

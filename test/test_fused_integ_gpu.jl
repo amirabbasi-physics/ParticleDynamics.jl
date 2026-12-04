@@ -591,8 +591,10 @@ end
                 for f in (:rx, :ry, :rz, :vx, :vy, :vz, :rx_unwrap, :ry_unwrap, :rz_unwrap, :dU, :dq)
                     @test Array(getfield(sd2, f)) == Array(getfield(sd1, f))
                 end
+                # baoab_fast (!TRACK) fuses B2+RATTLE+B1+RATTLE into a single RATTLE (P(v + dt*w*f));
+                # mathematically identical to P(P(v + h*w*f) + h*w*f), differing by ~1 Float32 ULP.
                 for f in (:rx, :ry, :rz, :vx, :vy, :vz, :rx_unwrap, :ry_unwrap, :rz_unwrap)
-                    @test Array(getfield(sd3, f)) == Array(getfield(sd2, f))
+                    @test isapprox(Array(getfield(sd3, f)), Array(getfield(sd2, f)); atol=1e-6, rtol=1e-6)
                 end
                 @test all(==(0.0f0), Array(sd3.dU)) && all(==(0.0f0), Array(sd3.dq))
             end

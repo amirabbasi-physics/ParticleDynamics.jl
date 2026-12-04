@@ -28,6 +28,15 @@ struct StarClusterData
     inv_mh2_32::CuVector{Float32}
     inv_mh3_32::CuVector{Float32}
     inv_mh4_32::CuVector{Float32}
+    d1_sq_ff::CuVector{FloatFloat}
+    d2_sq_ff::CuVector{FloatFloat}
+    d3_sq_ff::CuVector{FloatFloat}
+    d4_sq_ff::CuVector{FloatFloat}
+    inv_mc_ff::CuVector{FloatFloat}
+    inv_mh1_ff::CuVector{FloatFloat}
+    inv_mh2_ff::CuVector{FloatFloat}
+    inv_mh3_ff::CuVector{FloatFloat}
+    inv_mh4_ff::CuVector{FloatFloat}
     ref_x::CuMatrix{Float64}
     ref_y::CuMatrix{Float64}
     ref_z::CuMatrix{Float64}
@@ -112,6 +121,8 @@ star_dsq(s::StarClusterData)    = (s.d1_sq, s.d2_sq, s.d3_sq, s.d4_sq)
 star_invm(s::StarClusterData)   = (s.inv_mc, s.inv_mh1, s.inv_mh2, s.inv_mh3, s.inv_mh4)
 star_dsq32(s::StarClusterData)  = (s.d1_sq32, s.d2_sq32, s.d3_sq32, s.d4_sq32)
 star_invm32(s::StarClusterData) = (s.inv_mc32, s.inv_mh1_32, s.inv_mh2_32, s.inv_mh3_32, s.inv_mh4_32)
+star_dsq_ff(s::StarClusterData) = (s.d1_sq_ff, s.d2_sq_ff, s.d3_sq_ff, s.d4_sq_ff)
+star_invm_ff(s::StarClusterData) = (s.inv_mc_ff, s.inv_mh1_ff, s.inv_mh2_ff, s.inv_mh3_ff, s.inv_mh4_ff)
 star_refs(s::StarClusterData)   = (s.ref_x, s.ref_y, s.ref_z)
 star_range(s::StarClusterData, k::Int) = (s.k_offsets[k], s.k_offsets[k + 1] - s.k_offsets[k])
 
@@ -140,9 +151,12 @@ mutable struct ConstraintClusterWorkspace{T}
     constrained_pairs::Vector{Tuple{Int32,Int32}}
     free_cache::Any
     const constraint_f64::Bool
+    const constraint_mode::Symbol
 end
 
 @inline use_constraint_f64(ws::ConstraintClusterWorkspace{T}) where {T} = ws.constraint_f64 || (T === Float64)
+@inline effective_constraint_mode(ws::ConstraintClusterWorkspace{T}) where {T} = T === Float64 ? :f64 : ws.constraint_mode
+@inline use_high_precision(ws::ConstraintClusterWorkspace{T}) where {T} = effective_constraint_mode(ws) in (:df64, :f64)
 
 function _build_star_data(stars::Vector{HostStarCluster})
     n = length(stars)
@@ -186,6 +200,8 @@ function _build_star_data(stars::Vector{HostStarCluster})
         CuArray(inv_mc), CuArray(inv_mh1), CuArray(inv_mh2), CuArray(inv_mh3), CuArray(inv_mh4),
         CuArray(Float32.(d1_sq)), CuArray(Float32.(d2_sq)), CuArray(Float32.(d3_sq)), CuArray(Float32.(d4_sq)),
         CuArray(Float32.(inv_mc)), CuArray(Float32.(inv_mh1)), CuArray(Float32.(inv_mh2)), CuArray(Float32.(inv_mh3)), CuArray(Float32.(inv_mh4)),
+        CuArray(FloatFloat.(d1_sq)), CuArray(FloatFloat.(d2_sq)), CuArray(FloatFloat.(d3_sq)), CuArray(FloatFloat.(d4_sq)),
+        CuArray(FloatFloat.(inv_mc)), CuArray(FloatFloat.(inv_mh1)), CuArray(FloatFloat.(inv_mh2)), CuArray(FloatFloat.(inv_mh3)), CuArray(FloatFloat.(inv_mh4)),
         CUDA.zeros(Float64, m, 5), CUDA.zeros(Float64, m, 5), CUDA.zeros(Float64, m, 5),
     )
 end
@@ -237,14 +253,24 @@ end
 function ConstraintClusterWorkspace(::Type{T}, constraints, masses::AbstractVector{<:Real};
                                     tolerance::Real=(T === Float32 ? 1e-7 : 1e-13),
                                     maxiter::Integer=100,
-                                    constraint_f64::Bool=false) where {T<:AbstractFloat}
+                                    constraint_f64::Bool=false,
+                                    constraint_mode::Symbol=:auto) where {T<:AbstractFloat}
     T in (Float32, Float64) || throw(ArgumentError("ConstraintClusters requires Float32 or Float64"))
+    mode = if constraint_f64
+        :f64
+    elseif constraint_mode === :auto
+        T === Float64 ? :f64 : :df64
+    elseif constraint_mode in (:df64, :f64, :f32)
+        T === Float64 ? :f64 : constraint_mode
+    else
+        throw(ArgumentError("Invalid constraint_mode=$constraint_mode (expected :auto, :df64, :f64, or :f32)"))
+    end
     tol = Float64(tolerance)
     (isfinite(tol) && tol > 0.0 && 0 < maxiter <= typemax(Int32)) ||
         throw(ArgumentError("Invalid constraint tolerance/iteration limit"))
     stars, generals, pairs, max_dist = partition_constraints(constraints, masses)
     sdata = _build_star_data(stars)
-    gdata = _build_general_data(generals, constraint_f64 || (T === Float64))
+    gdata = _build_general_data(generals, mode in (:df64, :f64))
     n_clusters = sdata.n + gdata.n
     n_constraints = length(pairs)
     n_reduced = sum(s -> Int(s.k), stars; init=0) + sum(g -> length(g.atoms) - 1, generals; init=0)
@@ -252,7 +278,7 @@ function ConstraintClusterWorkspace(::Type{T}, constraints, masses::AbstractVect
         sdata, gdata, CUDA.zeros(Int32, n_clusters),
         tol, Int32(maxiter), max_dist, length(masses),
         n_constraints, n_reduced, n_clusters, false,
-        stars, generals, pairs, nothing, constraint_f64,
+        stars, generals, pairs, nothing, mode === :f64, mode,
     )
 end
 
@@ -262,6 +288,12 @@ general_cluster_members(ws::ConstraintClusterWorkspace) = ws.host_general
 function _validate_buffers(ws::ConstraintClusterWorkspace{T}, arrays) where {T}
     all(a -> length(a) == ws.nparticles && eltype(a) === T, arrays) ||
         throw(ArgumentError("Constraint buffers must match the workspace particle count and precision"))
+    return nothing
+end
+
+function _validate_unwrap_buffers(ws::ConstraintClusterWorkspace{T}, arrays) where {T}
+    all(a -> length(a) == ws.nparticles && (eltype(a) === T || eltype(a) === Float64), arrays) ||
+        throw(ArgumentError("Unwrapped buffers must match the workspace particle count and use state or Float64 precision"))
     return nothing
 end
 

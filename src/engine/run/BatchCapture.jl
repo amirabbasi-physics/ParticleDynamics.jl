@@ -93,6 +93,9 @@ function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=e
                  (_baoab_interstep_fusable(run) || _vv_interstep_fusable(run))
     scatter_mode_pre=can_fuse_pre ? _cluster_scatter_fuse_mode(run,run.cluster) : 0
     _compile_batch_fused!(run,scatter_mode_pre)
+    if can_fuse_pre && scatter_mode_pre==1 && !_has_mesh(run.cluster)
+        _enqueue_respa_zero3!(run.neighbors,run.f;launch=false,guarded=true)
+    end
     if mts_M>1
         _compile_respa_kernels!(run,run.cluster)
         if can_fuse_pre
@@ -139,7 +142,7 @@ function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=e
         use_vv=!use_baoab && K>=2 && _vv_interstep_fusable(run)
         use_fused=use_baoab || use_vv
         has_rw=use_fused && rw_fast_path(run)
-        cc=use_baoab ? _cc_feature(run) : nothing
+        cc=(use_baoab || use_vv) ? _cc_feature(run) : nothing
         use_cc_high=has_rw && cc!==nothing
         use_infl_high=has_event && _has_mesh(b) && b.barostat isa DeviceCRescale && engine_config().mesh_parallel
         fuse_posq_ok=_can_fuse_posq(run,b)
@@ -163,7 +166,13 @@ function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=e
             prune_no_build=(known===:prune) && fuse_in && !is_ev && !is_mc && !is_vir
             if fuse_in
                 if use_vv
-                    deps=NL._capture_into!(graph,() -> enqueue_rw_vv_fused_step!(run;solute=true,pack_posq=pack_in,scatter=scatter_in),deps;streams)
+                    if cc!==nothing
+                        ns=NL._capture_into!(graph,() -> enqueue_cc_vv_step!(run,cc;do_b2=true,pack_posq=pack_in,scatter=scatter_in),deps;high=true,streams)
+                        nw=NL._capture_into!(graph,() -> enqueue_rw_vv_fused_step!(run;solute=false,pack_posq=pack_in,scatter=scatter_in),deps;streams)
+                        deps=NL._merge_nodes(ns,nw)
+                    else
+                        deps=NL._capture_into!(graph,() -> enqueue_rw_vv_fused_step!(run;solute=true,pack_posq=pack_in,scatter=scatter_in),deps;streams)
+                    end
                 elseif has_rw && cc!==nothing
                     # Submit tiny high-priority solute/CC kernel before larger water kernel
                     ns=NL._capture_into!(graph,() -> enqueue_cc_baoab_fused_step!(run,cc;pack_posq=pack_in,scatter=scatter_in),deps;high=true,streams)
@@ -180,11 +189,11 @@ function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=e
             is_outer=(mts_M==1) || (step_i%mts_M==0)
             respa_role=if mts_M==1
                 :none
-            elseif step_i==1
+            elseif step_i==1 || (prev_mc && !is_outer)
                 :first
             elseif !is_outer
                 :mid
-            elseif step_i<K
+            elseif step_i<K && !is_mc
                 :internal_outer
             else
                 :last
@@ -200,7 +209,7 @@ function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=e
             if is_mc
                 deps=_append_mc_energy_step!(graph,deps,run,b;resume=0,fast,known,high,
                     skip_drift=fuse_in,skip_pack=pack_in,streams,
-                    mesh_clear_deps=pending_clear,precleared)
+                    mesh_clear_deps=pending_clear,precleared,respa_role)
                 pending_clear=CC_G.CUgraphNode[]
                 deps=_append_mc_fast_body!(graph,deps,run,b.barostat::DeviceMonteCarloBarostat;high,streams)
             elseif is_vir
@@ -211,7 +220,7 @@ function capture_batch_steps(run::Run,kinds::AbstractVector{Symbol};high::Bool=e
                 else
                     deps,pending_clear=_append_crescale_virial_step!(graph,deps,run,b;fast,known,high,
                         skip_drift=fuse_in,defer_kick=defer,skip_pack=pack_in,streams,
-                        mesh_clear_deps=pending_clear,precleared,emit_next_clear=emit_clear,return_clear=true)
+                        mesh_clear_deps=pending_clear,precleared,emit_next_clear=emit_clear,return_clear=true,respa_role)
                 end
             elseif is_ev
                 deps,pending_clear=_append_cluster_step!(graph,deps,run,b;energy=false,resume=0,event=true,virial=false,fast,high,known,

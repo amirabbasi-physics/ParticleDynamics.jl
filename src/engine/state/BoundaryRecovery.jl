@@ -113,22 +113,27 @@ function _launch_mc_fast_async!(e::StateEngine)
 end
 
 function _replay_cluster_flags!(e::StateEngine,st,flags)
-    ws=e.run.neighbors
+    ws=e.run.neighbors; M=_engine_respa_interval(e); b=e.run.cluster
     for f in flags
+        role=M>1 ? _respa_role_for_phase(b.respa_phase,M) : :none
         if f==5
-            CUDA.launch(e.mc_step)
+            CUDA.launch(M>1 ? _get_respa_single_graph!(e,Int8(5),role,false,:none) : e.mc_step)
             _launch_mc_fast_async!(e)
         elseif f==6
             NL.device_neighbor_status(ws;check=false).error!=0 && break
-            CUDA.launch(e.sampled)
+            CUDA.launch(M>1 ? _get_respa_single_graph!(e,Int8(6),role,false,:none) : e.sampled)
             NL.device_neighbor_status(ws;check=false).error!=0 && break
             _device_mc_barostat_fallback_core!(e,st;full_virial=true)
+            M>1 && _respa_sync_f_slow_after_mc!(e.run,b)
             if e.stale
                 _recapture!(e); e.graph_box=st.box3; e.stale=false; e.stale_storage=false
             end
         else
-            CUDA.launch(f==3 ? e.virial : f==2 ? e.event : f==1 ? e.sampled : e.plain)
+            g=M>1 ? _get_respa_single_graph!(e,f,role,false,:none) :
+                (f==3 ? e.virial : f==2 ? e.event : f==1 ? e.sampled : e.plain)
+            CUDA.launch(g)
         end
+        M>1 && (b.respa_phase=(b.respa_phase+1)%M)
     end
     return nothing
 end
@@ -171,20 +176,25 @@ function _recover_cluster!(e::StateEngine,st,status)
         enqueue_rw_bath!(run)
     end
     # the failed step resumes at its rebuild section (a pressure event before it already ran)
+    M=_engine_respa_interval(e); b=run.cluster
+    M>1 && (b.respa_phase=(status.step-e.device_step0)%M)
+    role=M>1 ? _respa_role_for_phase(b.respa_phase,M) : :none
     if flags[1]==5 && e.mc_step!==nothing
-        CUDA.launch(capture_mc_step_graph(run;resume=section,high=_fast_high(e),warm=false))
+        CUDA.launch(capture_mc_step_graph(run;resume=section,high=_fast_high(e),warm=false,respa_role=role))
         _launch_mc_fast_async!(e)
     else
         vtr_rec = flags[1]==3 && virial_trace_ok(run)
         en_rec  = flags[1]==1 || flags[1]==6 || (flags[1]==3 && !vtr_rec)
-        CUDA.launch(CUDA.instantiate(cluster_step_graph(run,run.cluster;energy=en_rec,virial=vtr_rec,resume=section)))
+        CUDA.launch(CUDA.instantiate(cluster_step_graph(run,b;energy=en_rec,virial=vtr_rec,resume=section,respa_role=role)))
         if flags[1]==6 && NL.device_neighbor_status(ws;check=false).error==0
             _device_mc_barostat_fallback_core!(e,st;full_virial=true)
+            M>1 && _respa_sync_f_slow_after_mc!(run,b)
             if e.stale
                 _recapture!(e); e.graph_box=st.box3; e.stale=false; e.stale_storage=false
             end
         end
     end
+    M>1 && (b.respa_phase=(b.respa_phase+1)%M)
     _replay_cluster_flags!(e,st,view(flags,2:length(flags)))
     e.recoveries+=1
     return nothing
@@ -210,6 +220,7 @@ function _recover_mc_fallback!(e::StateEngine,st,status)
         e.stale_storage=true; e.stale=true
     end
     _device_mc_barostat_fallback_core!(e,st;full_virial=false)
+    _engine_respa_interval(e)>1 && _respa_sync_f_slow_after_mc!(run,run.cluster)
     if e.stale
         _recapture!(e); e.graph_box=st.box3; e.stale=false; e.stale_storage=false
     end

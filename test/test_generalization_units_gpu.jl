@@ -808,9 +808,9 @@ end
             @test isapprox(SC.total_potential_energy(st32), SC.total_potential_energy(st64); rtol=1e-3)
 
             # 4 fs HMR BAOAB dynamics exercising SMEM general constraints + fused inter-step BAOAB + scatter fusion
-            # Run 160 steps so MeshTune (104 fast steps) settles and batched CUDA graphs execute in `st32.engine.batches`.
+            # Run 200 steps so MeshTune (8*20 = 160 batch steps after initial step) settles and populates `st32.engine.batches`.
             spec = SC.baoab_fast(st32; gamma=1.0f0, temperature=Float32(meta.kT))
-            SC.step_many!(st32, spec, st32.dt, 160; compute_energy=false)
+            SC.step_many!(st32, spec, st32.dt, 200; compute_energy=false)
             DE.synchronize_state!(st32)
             run = st32.engine.run
             eng = run.cluster.eng
@@ -1268,10 +1268,10 @@ end
 
             spec = SC.baoab(st; gamma=1.0, temperature=meta.kT)
             @test DE.engine_supported(st, spec)
-            # Warm engine, MeshTune (6*20 = 120 steps), and steady-state K=40 batch at phase pl=1
+            # Warm engine, MeshTune (8*20 = 160 steps), and steady-state K=40 batch at phase pl=1
             # before asserting ZERO host callbacks on subsequent step_many! replay.
             SC.step!(st, spec, st.dt; compute_energy=false)
-            SC.step_many!(st, spec, st.dt, 160; compute_energy=false)
+            SC.step_many!(st, spec, st.dt, 200; compute_energy=false)
             c0 = trap.calls[]
             SC.step_many!(st, spec, st.dt, 80; compute_energy=false)
             DE.synchronize_state!(st)

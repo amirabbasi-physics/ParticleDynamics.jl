@@ -191,7 +191,7 @@ function collect_integrator_observables(spec::CSVRSpec{T},
         weighted_error /= total_dof
     end
 
-    thermostat_energy = sum(Float64, Array(ws.cumulative_energy_exchange_per_bath))
+    thermostat_energy = sum(Array(ws.cumulative_energy_exchange_f64))
     if total_dof > 0.0
         acc = 0.0
         @inbounds for b in eachindex(scale_b)
@@ -264,7 +264,7 @@ end
 
 function _collect_bath_observables(spec::CSVRSpec{T},
                                    st::SimulationState{T}) where {T<:AbstractFloat}
-    heat_b = Float64.(Array(spec.workspace.cumulative_energy_exchange_per_bath))
+    heat_b = Array(spec.workspace.cumulative_energy_exchange_f64)
     temp_b = Float64.(spec.params.target_temperature)
     entropy_b = _bath_entropy_per_bath(heat_b, temp_b)
     return (bath_heat_total=sum(heat_b),
@@ -303,6 +303,7 @@ end
 function reset_bath_exchange_accumulators!(st::SimulationState{T},
                                            spec::CSVRSpec{T}) where {T<:AbstractFloat}
     fill!(spec.workspace.cumulative_energy_exchange_per_bath, zero(T))
+    fill!(spec.workspace.cumulative_energy_exchange_f64, 0.0)
     return _reset_particle_exchange_buffers!(st)
 end
 

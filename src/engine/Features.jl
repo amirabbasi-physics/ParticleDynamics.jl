@@ -47,7 +47,7 @@ host_forces(::EngineFeature)=false           # supplies all forces from the host
 host_force!(::EngineFeature,st,energy::Bool)=nothing
 needs_neighbors(::EngineFeature)=false       # reads the engine's neighbor list
 after_position!(run,::EngineFeature;midpoint::Bool=false,launch::Bool=true)=nothing
-after_force!(run,::EngineFeature;energy::Bool,launch::Bool=true)=nothing
+after_force!(run,::EngineFeature;energy::Bool,virial::Bool=energy,vtrace=nothing,launch::Bool=true)=nothing
 after_kick!(run,::EngineFeature;energy::Bool,launch::Bool=true)=nothing   # after the final kick (RATTLE)
 constrained_dof(::EngineFeature)=0           # holonomic constraints removed from the kinetic dof
 constrains_velocities(::EngineFeature)=false  # velocity constraints that thermostats must apply before measuring K
@@ -74,7 +74,8 @@ all_before_step!(st)=foreach(F->before_step!(F,st),ENGINE_FEATURES)
 all_after_step!(st)=foreach(F->after_step!(F,st),ENGINE_FEATURES)
 features_after_position!(run;midpoint::Bool=false,launch::Bool=true)=
     foreach(f->after_position!(run,f;midpoint,launch),run.features)
-features_after_force!(run;energy::Bool,launch::Bool=true)=foreach(f->after_force!(run,f;energy,launch),run.features)
+features_after_force!(run;energy::Bool,virial::Bool=energy,vtrace=nothing,launch::Bool=true)=
+    foreach(f->after_force!(run,f;energy,virial,vtrace,launch),run.features)
 features_after_kick!(run;energy::Bool,launch::Bool=true)=foreach(f->after_kick!(run,f;energy,launch),run.features)
 features_constrained_dof(run)=sum(constrained_dof,run.features;init=0)
 features_at_boundary!(run)=foreach(at_boundary!,run.features)

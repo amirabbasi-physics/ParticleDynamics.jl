@@ -1,10 +1,10 @@
-# Tutorial T09: Confined Fluids in Slit Nanopores — Oscillatory Solvation Layering & Anisotropic Diffusion
+# Tutorial T09: Confined Fluids in Slit Nanopores
 
 **Scripts:** [`tutorials/T09_slit_nanopore_confinement/run.jl`](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/tutorials/T09_slit_nanopore_confinement/run.jl) · [`analyze.jl`](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/tutorials/T09_slit_nanopore_confinement/analyze.jl) · [`plot.py`](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/tutorials/T09_slit_nanopore_confinement/plot.py)
 
 When a dense simple liquid is confined between two parallel solid walls separated by only a few molecular diameters ``H``, packing constraints break translational symmetry along the wall normal (``z``). The fluid organizes into oscillatory solvation layers, the normal pressure ``P_{zz}(H)`` alternates between repulsion and net attraction with a period near the molecular diameter ``\sigma``, and single-particle transport splits into unbounded (confinement-hindered) lateral diffusion ``D_\parallel(H)`` versus bounded transverse motion ``\langle \Delta z^2(t) \rangle``.
 
-This tutorial examines confined Lennard-Jones (LJ) slit-pore phenomenology motivated by **Snook & Henderson (1978)**, **Snook & van Megen (1980)**, and **Magda, Tirrell & Davis (1985)**, while exercising four ParticleDynamics v1.0.0 capabilities:
+This tutorial examines confined Lennard-Jones (LJ) slit-pore phenomenology motivated by **Snook & Henderson (1978)**, **Snook & van Megen (1980)**, and **Magda, Tirrell & Davis (1985)**, while exercising four `ParticleDynamics v1.2.0` capabilities:
 
 1. **Zero-sync GPU-capturable `:additive` `AbstractExternalPotential`** implementing the 9–3 Steele slit wall with `provides_virial = true`, composed additively with bulk `LennardJones` pair forces inside `DeviceEngine` CUDA graphs (**0 host callbacks per 100 steps**).
 2. **Explicit atomistic crystalline FCC(100) walls via `FreezeGroup(wall; mode=:hold)`** and multi-type `PairTable` (with ``\varepsilon_{\mathrm{WW}} = 0`` eliminating redundant frozen–frozen pair work and directly exposing fluid-on-wall mechanical forces).
@@ -31,7 +31,7 @@ This tutorial examines confined Lennard-Jones (LJ) slit-pore phenomenology motiv
 All quantities are expressed in reduced Lennard-Jones units (``\sigma = 1``, ``\varepsilon = 1``, ``m = 1``, ``\tau = \sigma\sqrt{m/\varepsilon} = 1``). Fluid–fluid interactions use a potential-shifted 12–6 LJ potential truncated at ``r_c = 2.5\,\sigma`` compared against a bulk liquid reference at ``T^* = 1.0``, ``\rho_b^* = 0.72`` (``P_{\mathrm{bulk}} = 0.693 \pm 0.012\,\varepsilon/\sigma^3``, ``\mu_{\mathrm{bulk}} = -2.187 \pm 0.121\,\varepsilon``, ``D_{\mathrm{bulk}} = 0.0978 \pm 0.0021\,\sigma^2/\tau``).
 
 !!! note "Constant-μ loading caveat"
-    The recorded slit-width sweep uses pre-tabulated pore loadings ``N(H) = \Gamma(H) A`` rather than a closed-loop grand-canonical Monte Carlo (GCMC) or iteratively calibrated Widom ``\mu``-matching loop. Moreover, the recorded bulk Widom chemical potential carries ``\pm 0.121\,\varepsilon`` uncertainty (``\mu_{\mathrm{bulk}} = -2.187 \pm 0.121\,\varepsilon``). At the widest pore ``H = 8.0\,\sigma``, the measured normal pressures ``P_{zz}^{\mathrm{wall}} = 0.579 \pm 0.039`` (``\Delta P = -0.114 \pm 0.041``, ``-2.79\sigma``) and ``P_{zz}^{\mathrm{vir}} = 0.584 \pm 0.012`` (``\Delta P = -0.109 \pm 0.017``, ``-6.42\sigma``) sit significantly below ``P_{\mathrm{bulk}} = 0.693 \pm 0.012``, confirming that ``H = 8.0\,\sigma`` was slightly underloaded relative to the bulk reservoir. Fresh runs in `run.jl` use higher Widom insertion counts and `analyze.jl` reports ``\mu(H) \pm \mathrm{SEM}`` and ``\mu(H) - \mu_{\mathrm{bulk}} \pm \sigma_{\mathrm{comb}}`` for every slit width.
+    The recorded slit-width sweep uses pre-tabulated pore loadings ``N(H) = \Gamma(H) A`` rather than a closed-loop grand-canonical Monte Carlo (GCMC) or iteratively calibrated Widom ``\mu``-matching loop, and the recorded bulk Widom chemical potential carries ``\pm 0.121\,\varepsilon`` uncertainty (``\mu_{\mathrm{bulk}} = -2.187 \pm 0.121\,\varepsilon``). At the widest pore ``H = 8.0\,\sigma``, the measured normal pressures ``P_{zz}^{\mathrm{wall}} = 0.579 \pm 0.039`` (``\Delta P = -0.114 \pm 0.041``, ``-2.79\sigma``) and ``P_{zz}^{\mathrm{vir}} = 0.584 \pm 0.012`` (``\Delta P = -0.109 \pm 0.017``, ``-6.42\sigma``) sit significantly below ``P_{\mathrm{bulk}} = 0.693 \pm 0.012``, confirming that ``H = 8.0\,\sigma`` was slightly underloaded relative to the bulk reservoir. Fresh runs in `run.jl` use higher Widom insertion counts and `analyze.jl` reports ``\mu(H) \pm \mathrm{SEM}`` and ``\mu(H) - \mu_{\mathrm{bulk}} \pm \sigma_{\mathrm{comb}}`` for every slit width.
 
 ### 9–3 Steele Slit-Pore Wall Potential
 
@@ -75,11 +75,11 @@ In a slit pore, lateral displacements grow diffusively at long times, ``\langle 
 \lim_{t \to \infty} \langle \Delta z^2(t) \rangle = 2\,\mathrm{Var}_{\rho(z)}(z) = \frac{2\int_{-H/2}^{H/2} z^2 \rho(z)\,\mathrm{d}z}{\int_{-H/2}^{H/2} \rho(z)\,\mathrm{d}z}.
 ```
 
-For a hypothetical *uniform* density profile over width ``H - \sigma``, ``2\,\mathrm{Var}_{\mathrm{unif}}(z) = (H - \sigma)^2 / 6``. However, ``(H - \sigma)^2 / 6`` is **not** an upper bound on ``\lim_{t\to\infty}\langle\Delta z^2(t)\rangle``: strongly wetting walls push probability density outward into sharp contact layers near ``z \approx \pm(H/2 - 0.86\,\sigma)``, making the true equilibrium limit ``2\,\mathrm{Var}_{\rho(z)}(z) > (H - \sigma)^2 / 6`` in wider pores. Furthermore, transverse diffusive equilibration across effective width ``L_{\mathrm{eff}} = H - \sigma`` takes ``\tau_z \sim L_{\mathrm{eff}}^2 / (2 D)``. At ``H = 8.0\,\sigma`` (``L_{\mathrm{eff}} = 7\,\sigma``, ``D \approx 0.098\text{–}0.102\,\sigma^2/\tau``), ``\tau_z \approx 245\text{–}250\,\tau``, exceeding the ``160\,\tau`` production run; over the lag window ``t \in [35, 53]\,\tau``, ``\langle \Delta z^2 \rangle = 4.368\,\sigma^2`` has reached only ``\sim 52\%`` of the equilibrium ``2\,\mathrm{Var}(z)`` plateau (so comparing against ``(H - \sigma)^2 / 6`` would have passed solely because the curve was unconverged). Accordingly, `analyze.jl` compares ``\langle \Delta z^2 \rangle`` against the empirical ``2\,\mathrm{Var}(z)`` computed from ``\rho(z)`` and flags finite-time convergence explicitly.
+For a hypothetical *uniform* density profile over width ``H - \sigma``, ``2\,\mathrm{Var}_{\mathrm{unif}}(z) = (H - \sigma)^2 / 6``. However, ``(H - \sigma)^2 / 6`` is **not** an upper bound on ``\lim_{t\to\infty}\langle\Delta z^2(t)\rangle``: strongly wetting walls push probability density outward into sharp contact layers near ``z \approx \pm(H/2 - 0.86\,\sigma)``, making the true equilibrium limit ``2\,\mathrm{Var}_{\rho(z)}(z) > (H - \sigma)^2 / 6`` in wider pores. In addition, transverse diffusive equilibration across effective width ``L_{\mathrm{eff}} = H - \sigma`` takes ``\tau_z \sim L_{\mathrm{eff}}^2 / (2 D)``. At ``H = 8.0\,\sigma`` (``L_{\mathrm{eff}} = 7\,\sigma``, ``D \approx 0.098\text{–}0.102\,\sigma^2/\tau``), ``\tau_z \approx 245\text{–}250\,\tau``, exceeding the ``160\,\tau`` production run; over the lag window ``t \in [35, 53]\,\tau``, ``\langle \Delta z^2 \rangle = 4.368\,\sigma^2`` has reached only ``\sim 52\%`` of the equilibrium ``2\,\mathrm{Var}(z)`` plateau (so comparing against ``(H - \sigma)^2 / 6`` would have passed solely because the curve was unconverged). Accordingly, `analyze.jl` compares ``\langle \Delta z^2 \rangle`` against the empirical ``2\,\mathrm{Var}(z)`` computed from ``\rho(z)`` and flags finite-time convergence explicitly.
 
 ---
 
-## 2. ParticleDynamics v1.0.0 API Walkthrough
+## 2. `ParticleDynamics v1.2.0` API Walkthrough
 
 ### Zero-Sync `:additive` GPU-Capturable External Potential
 
@@ -166,7 +166,7 @@ prepare!(sim)
 run!(sim, Stage(:prod, steps=40_000; reset_step=0, reset_observables=true, progress=false))
 ```
 
-Switching from `BAOAB` to `CSVR` for production avoids artificial Langevin velocity damping of ``D_\parallel(H)`` while maintaining canonical temperature control strictly on the mobile fluid degrees of freedom (``T^*_{\mathrm{fluid}} = 1.003 \pm 0.003``).
+Switching from `BAOAB` to `CSVR` for production avoids artificial Langevin velocity damping of ``D_\parallel(H)`` while maintaining canonical temperature control strictly on the mobile fluid degrees of freedom (``T^*_{\mathrm{fluid}} = 1.003 \pm 0.003``). Because a confinement wall (`Steele93SlitWall` external potential or `FreezeGroup`) breaks translational invariance, `ParticleDynamics v1.2.0` automatically disables `CSVR`'s periodic COM-momentum removal so fluid–wall momentum exchange is preserved.
 
 ---
 
@@ -214,7 +214,7 @@ Production parameters: ``T^* = 1.0``, ``\rho_b^* = 0.72``, ``L_x = L_y = 12.0\,\
 
 ### Software, API & Mechanical-Identity Checks
 
-| Software / Identity Check | Measured (ParticleDynamics v1.0.0) | Expected | Status |
+| Software / Identity Check | Measured (ParticleDynamics v1.2.0) | Expected | Status |
 |---|---|---|---|
 | CUDA-graph host callbacks / 100 steps (`Steele93SlitWall`) | `0` | `0` (zero-sync `:additive` capture) | CHECK_OK |
 | `FIRE` minimization convergence (13/13 systems) | `100%` | `100%` (`:force_tolerance`) | CHECK_OK |
@@ -223,7 +223,7 @@ Production parameters: ``T^* = 1.0``, ``\rho_b^* = 0.72``, ``L_x = L_y = 12.0\,\
 
 ### Physical Validation & Quantitative Diagnostics
 
-| Physical Metric / Diagnostic | Measured (ParticleDynamics v1.0.0) | Reference / Context | Category |
+| Physical Metric / Diagnostic | Measured (ParticleDynamics v1.2.0) | Reference / Context | Category |
 |---|---|---|---|
 | Wall-contact layering peak ``\min(\rho_{\max}/\bar{\rho}_{\text{eff}})`` | `2.97` (`3.67` at ``H=8\sigma``) | ``> 2.0`` (Snook & Henderson 1978) | Validation (PASS) |
 | Layer spacing ``\Delta z_{\text{layer}}`` (``H = 3.5\sigma``, ``8.0\sigma``) | `0.925 σ`, `0.907 σ` | ``0.85\text{–}0.95\,\sigma`` (Magda et al. 1985) | Validation (PASS) |

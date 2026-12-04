@@ -17,9 +17,29 @@
 # Compile-time EV mode helpers:
 #   Val(false)   -> forces only
 #   Val(:energy) -> forces + scalar energy (no virial compute/zero/atomics)
+#   Val(:vtrace) -> forces + warp-reduced scalar virial trace Σ r·f into V[1] (no energy, no per-atom virial)
 #   Val(true)    -> forces + energy + virial (backward-compatible default)
 @inline _bonded_do_e(::Val{EV}) where {EV} = (EV === true) || (EV === :energy)
 @inline _bonded_do_v(::Val{EV}) where {EV} = (EV === true)
+@inline _bonded_do_vtr(::Val{EV}) where {EV} = (EV === :vtrace)
+
+@inline _vtr_dot(p::SVector{2,T}, f::SVector{2,T}) where {T} =
+    Float64(p[1]) * Float64(f[1]) + Float64(p[2]) * Float64(f[2])
+@inline _vtr_dot(p::SVector{3,T}, f::SVector{3,T}) where {T} =
+    muladd(Float64(p[1]), Float64(f[1]), muladd(Float64(p[2]), Float64(f[2]), Float64(p[3]) * Float64(f[3])))
+
+@inline function _bonded_reduce_vtrace!(V, w::Float64, ::Val{EV}) where {EV}
+    if _bonded_do_vtr(Val(EV))
+        w += CUDA.shfl_down_sync(0xffffffff, w, UInt32(16))
+        w += CUDA.shfl_down_sync(0xffffffff, w, UInt32(8))
+        w += CUDA.shfl_down_sync(0xffffffff, w, UInt32(4))
+        w += CUDA.shfl_down_sync(0xffffffff, w, UInt32(2))
+        w += CUDA.shfl_down_sync(0xffffffff, w, UInt32(1))
+        lane = (Int32(threadIdx().x) - Int32(1)) & Int32(31)
+        lane == Int32(0) && w != 0.0 && (@inbounds Definitions.@red V[1] += w)
+    end
+    return nothing
+end
 
 function _bonded_interaction_kernel!(kind, coeffs, atoms::NTuple{K,<:Any}, ptype,
                                      rx, ry, rz, box::Union{NTuple{D,T},AbstractVector{T}}, ::Val{D},
@@ -123,7 +143,7 @@ end
 # -------------------- direct single-pass & grouped kernels --------------------
 
 const _BONDED_DIRECT_THREADS = 128
-const _BONDED_GROUP_MAX = 4
+const _BONDED_GROUP_MAX = 8
 
 @inline function _add_force_direct!(fx, fy, fz, s::Int, f::SVector{2,T}) where {T}
     @inbounds begin
@@ -226,6 +246,7 @@ end
                                      slot_of, t::Int, fam_idx::Int, ::Val{EV}) where {D,T,EV}
     do_e = _bonded_do_e(Val(EV))
     do_v = _bonded_do_v(Val(EV))
+    do_vtr = _bonded_do_vtr(Val(EV))
     @inbounds begin
         slots, p = _load_packed_slots_p(packed_atoms, ptype, t, slot_of, Val(2))
         r = _load_coords(rx, ry, rz, slots, Val(D))
@@ -233,10 +254,12 @@ end
         F, U, ok = _local_forces_vecs(kind, coeffs, p, d12, Val(do_e))
         if !ok
             _record_bonded_error!(status, state, err_idx, err_code, fam_idx, t)
-            return nothing
+            return 0.0
         end
         _scatter_forces_direct!(fx, fy, fz, slots, F)
-        if do_e
+        if do_vtr
+            return _vtr_dot(d12, F[2])
+        elseif do_e
             lE !== nothing && (lE[t] = U)
             invK = inv(T(2))
             if do_v
@@ -248,7 +271,7 @@ end
             end
         end
     end
-    return nothing
+    return 0.0
 end
 
 @inline function _eval_arity_direct!(::Val{3}, kind, coeffs, packed_atoms, ptype, lE,
@@ -257,6 +280,7 @@ end
                                      slot_of, t::Int, fam_idx::Int, ::Val{EV}) where {D,T,EV}
     do_e = _bonded_do_e(Val(EV))
     do_v = _bonded_do_v(Val(EV))
+    do_vtr = _bonded_do_vtr(Val(EV))
     @inbounds begin
         slots, p = _load_packed_slots_p(packed_atoms, ptype, t, slot_of, Val(3))
         r = _load_coords(rx, ry, rz, slots, Val(D))
@@ -265,10 +289,12 @@ end
         F, U, ok = _local_forces_vecs(kind, coeffs, p, a, b)
         if !ok
             _record_bonded_error!(status, state, err_idx, err_code, fam_idx, t)
-            return nothing
+            return 0.0
         end
         _scatter_forces_direct!(fx, fy, fz, slots, F)
-        if do_e
+        if do_vtr
+            return _vtr_dot(a, F[1]) + _vtr_dot(b, F[3])
+        elseif do_e
             lE !== nothing && (lE[t] = U)
             invK = inv(T(3))
             if do_v
@@ -280,7 +306,7 @@ end
             end
         end
     end
-    return nothing
+    return 0.0
 end
 
 @inline function _eval_arity_direct!(::Val{4}, kind, coeffs, packed_atoms, ptype, lE,
@@ -289,6 +315,7 @@ end
                                      slot_of, t::Int, fam_idx::Int, ::Val{EV}) where {D,T,EV}
     do_e = _bonded_do_e(Val(EV))
     do_v = _bonded_do_v(Val(EV))
+    do_vtr = _bonded_do_vtr(Val(EV))
     @inbounds begin
         slots, p = _load_packed_slots_p(packed_atoms, ptype, t, slot_of, Val(4))
         r = _load_coords(rx, ry, rz, slots, Val(D))
@@ -298,10 +325,13 @@ end
         F, U, ok = _local_forces_vecs(kind, coeffs, p, b1, b2, b3)
         if !ok
             _record_bonded_error!(status, state, err_idx, err_code, fam_idx, t)
-            return nothing
+            return 0.0
         end
         _scatter_forces_direct!(fx, fy, fz, slots, F)
-        if do_e
+        if do_vtr
+            p3 = b1 + b2
+            return _vtr_dot(b1, F[2]) + _vtr_dot(p3, F[3]) + _vtr_dot(p3 + b3, F[4])
+        elseif do_e
             lE !== nothing && (lE[t] = U)
             invK = inv(T(4))
             if do_v
@@ -314,14 +344,14 @@ end
             end
         end
     end
-    return nothing
+    return 0.0
 end
 
 @inline function _eval_family_direct!(kind, coeffs, packed_atoms, ptype, lE,
                                       rx, ry, rz, L::NTuple{D,T}, h::NTuple{D,T},
                                       fx, fy, fz, E, V, status, state, err_idx::Int, err_code::Int64,
                                       slot_of, t::Int, fam_idx::Int, ::Val{EV}) where {D,T,EV}
-    t > length(packed_atoms) && return nothing
+    t > length(packed_atoms) && return 0.0
     return _eval_arity_direct!(_arity_val(kind), kind, coeffs, packed_atoms, ptype, lE,
                                rx, ry, rz, L, h, fx, fy, fz, E, V, status, state,
                                err_idx, err_code, slot_of, t, fam_idx, Val(EV))
@@ -332,15 +362,18 @@ function _bonded_direct_kernel!(kind, coeffs, packed_atoms, ptype, lE,
                                 status, state, err_idx::Int, err_code::Int64,
                                 fam_idx::Int, slot_of, ::Val{D}, ::Val{EV}) where {D,EV}
     t = (Int(blockIdx().x) - 1) * Int(blockDim().x) + Int(threadIdx().x)
-    t > length(packed_atoms) && return nothing
+    if !_bonded_do_vtr(Val(EV)) && t > length(packed_atoms)
+        return nothing
+    end
     T = eltype(rx)
     L = @inbounds Definitions.box_lengths(box, Val(D))
     h = map(x -> T(0.5) * x, L)
     rx_c = CUDA.Const(rx); ry_c = CUDA.Const(ry); rz_c = CUDA.Const(rz)
     slot_c = _const_arr(slot_of)
-    _eval_family_direct!(kind, coeffs, packed_atoms, ptype, lE, rx_c, ry_c, rz_c, L, h,
-                         fx, fy, fz, E, V, status, state, err_idx, err_code,
-                         slot_c, t, fam_idx, Val(EV))
+    w = _eval_family_direct!(kind, coeffs, packed_atoms, ptype, lE, rx_c, ry_c, rz_c, L, h,
+                             fx, fy, fz, E, V, status, state, err_idx, err_code,
+                             slot_c, t, fam_idx, Val(EV))
+    _bonded_reduce_vtrace!(V, w, Val(EV))
     return nothing
 end
 
@@ -356,17 +389,18 @@ function _grouped_bonded_kernel!(fams::NTuple{NF,Any}, ends::NTuple{NF,Int},
     bdim = Int(blockDim().x)
     rx_c = CUDA.Const(rx); ry_c = CUDA.Const(ry); rz_c = CUDA.Const(rz)
     slot_c = _const_arr(slot_of)
-    @inbounds Base.Cartesian.@nexprs 4 k -> begin
+    @inbounds Base.Cartesian.@nexprs 8 k -> begin
         if k <= NF
             c_end = ends[k]
             prev_end = k == 1 ? 0 : ends[k - 1]
             if bx > prev_end && bx <= c_end
                 fam_k = fams[k]
                 t = (bx - prev_end - 1) * bdim + tx
-                _eval_family_direct!(fam_k[1], fam_k[2], fam_k[3], fam_k[4], fam_k[5],
-                                     rx_c, ry_c, rz_c, L, h,
-                                     fx, fy, fz, E, V, status, state, err_idx, err_code,
-                                     slot_c, t, fam_k[6], Val(EV))
+                w = _eval_family_direct!(fam_k[1], fam_k[2], fam_k[3], fam_k[4], fam_k[5],
+                                         rx_c, ry_c, rz_c, L, h,
+                                         fx, fy, fz, E, V, status, state, err_idx, err_code,
+                                         slot_c, t, fam_k[6], Val(EV))
+                _bonded_reduce_vtrace!(V, w, Val(EV))
                 return nothing
             end
         end
@@ -412,8 +446,9 @@ function _evaluate_families_direct!(terms::BondedTerms, rx, ry, rz, box::NTuple{
     threads = _BONDED_DIRECT_THREADS
     do_e = _bonded_do_e(ev)
     do_v = _bonded_do_v(ev)
+    do_vtr = _bonded_do_vtr(ev)
     E_arg = do_e ? E : nothing
-    V_arg = do_v ? V : nothing
+    V_arg = (do_v || do_vtr) ? V : nothing
     for chunk in _bonded_direct_chunks(terms.families, threads, do_e)
         if chunk[1]
             fams_t, ends_t, total_blocks = chunk[2], chunk[3], chunk[4]
@@ -428,7 +463,7 @@ function _evaluate_families_direct!(terms::BondedTerms, rx, ry, rz, box::NTuple{
             k = CUDA.@cuda launch=false _bonded_direct_kernel!(kind, coeffs, atoms, ptype, lE,
                 rx, ry, rz, box, fx, fy, fz, E_arg, V_arg,
                 terms.status, nothing, 0, Int64(0), fam_idx, nothing, Val(D), ev)
-            t_launch = min(threads, n)
+            t_launch = do_vtr ? threads : min(threads, n)
             k(kind, coeffs, atoms, ptype, lE, rx, ry, rz, box, fx, fy, fz, E_arg, V_arg,
               terms.status, nothing, 0, Int64(0), fam_idx, nothing, Val(D), ev;
               threads=t_launch, blocks=cld(n, t_launch))

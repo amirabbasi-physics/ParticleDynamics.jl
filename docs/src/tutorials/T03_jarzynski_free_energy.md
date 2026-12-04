@@ -1,9 +1,9 @@
 # Tutorial T03: Nonequilibrium Work & Free Energy Reconstruction via the Jarzynski Equality
 
-This tutorial demonstrates how to implement a **custom, native-Julia, CUDA-graph-capturable** `AbstractExternalPotential` in `ParticleDynamics v1.0.0`, combine it with `BAOAB` Langevin dynamics and on-the-fly work/heat tracking (`ExternalPotentialForce`, `BathExchangeObservable`), and use GPU ensemble parallelization to evaluate two central results of nonequilibrium statistical mechanics:
+This tutorial implements a native-Julia, CUDA-graph-capturable `AbstractExternalPotential` in `ParticleDynamics v1.2.0`, combines it with `BAOAB` Langevin dynamics and on-the-fly work/heat tracking (`ExternalPotentialForce`, `BathExchangeObservable`), and runs GPU ensemble parallelization to test two results of nonequilibrium statistical mechanics:
 
-1. **Jarzynski (1997)** — *Nonequilibrium Equality for Free Energy Differences*, *Phys. Rev. Lett.* **78**, 2690–2693: estimating an equilibrium Helmholtz free energy difference ``\Delta F`` to within ``< 0.05\,k_B T`` from irreversible finite-time pulling across an asymmetric double-well barrier, even when the mean work ``\langle W \rangle`` reverses sign and the 2nd-order cumulant approximation fails due to non-Gaussian barrier-crossing tails.
-2. **Hummer & Szabo (2001)** — *Free Energy Reconstruction from Nonequilibrium Single-Molecule Pulling Experiments*, *Proc. Natl. Acad. Sci. USA* **98**, 3658–3661: reconstructing the underlying equilibrium potential of mean force ``G_0(x)`` across both wells and the barrier peak to within ``< 0.15\,k_B T`` from irreversible pulling trajectories.
+1. **Jarzynski (1997)** (*Phys. Rev. Lett.* **78**, 2690–2693): estimating an equilibrium Helmholtz free energy difference ``\Delta F`` within ``< 0.05\,k_B T`` from irreversible finite-time pulling across an asymmetric double-well barrier, even when the mean work ``\langle W \rangle`` reverses sign and the 2nd-order cumulant approximation fails due to non-Gaussian barrier-crossing tails.
+2. **Hummer & Szabo (2001)** (*Proc. Natl. Acad. Sci. USA* **98**, 3658–3661): reconstructing the equilibrium potential of mean force ``G_0(x)`` across both wells and the barrier peak within ``< 0.15\,k_B T`` from irreversible pulling trajectories.
 
 ## Trajectory Visualization
 
@@ -64,7 +64,7 @@ e^{-\beta \Delta F} = \left\langle e^{-\beta W} \right\rangle \quad \Longleftrig
 Two important statistical properties govern practical estimation:
 
 1. **Non-Gaussian breakdown of the 2nd-order cumulant:** Truncating at second order, ``\Delta F_{\text{cum2}} = \langle W \rangle - \frac{\beta}{2} \sigma_W^2``, is exact only for Gaussian ``P(W)`` and becomes biased once barrier crossing generates skewness ``\gamma_1 \ne 0``.
-2. **Positive finite-sample bias of ``\Delta F_{\text{JE}}(M)`` (Gore, Ritort & Bustamante 2003):** Because ``-\beta^{-1}\ln(\cdot)`` is convex, Jensen's inequality implies that any finite-sample Jarzynski estimate is systematically biased **upward**, ``\mathbb{E}[\Delta F_{\text{JE}}(M)] \ge \Delta F``, whenever the rare low-work tail is undersampled (as measured by a falling Kish effective sample size ``N_{\text{eff}} = (\sum_i w_i)^2 / \sum_i w_i^2``, ``w_i = e^{-\beta W_i}``). Crucially, **bootstrap standard errors (`SE_boot`) measure sampling variance around the finite-sample mean but do NOT capture this systematic positive bias**. `analyze.jl` therefore also reports the sub-ensemble scaling shift ``\overline{\Delta F}_{\text{JE}}(M/8) - \Delta F_{\text{JE}}(M)`` alongside ``N_{\text{eff}}`` to monitor finite-sample bias directly.
+2. **Positive finite-sample bias of ``\Delta F_{\text{JE}}(M)`` (Gore, Ritort & Bustamante 2003):** Because ``-\beta^{-1}\ln(\cdot)`` is convex, Jensen's inequality implies that any finite-sample Jarzynski estimate is systematically biased **upward**, ``\mathbb{E}[\Delta F_{\text{JE}}(M)] \ge \Delta F``, whenever the rare low-work tail is undersampled (as measured by a falling Kish effective sample size ``N_{\text{eff}} = (\sum_i w_i)^2 / \sum_i w_i^2``, ``w_i = e^{-\beta W_i}``). Bootstrap standard errors (`SE_boot`) measure sampling variance around the finite-sample mean but do not capture this systematic positive bias. `analyze.jl` therefore also reports the sub-ensemble scaling shift ``\overline{\Delta F}_{\text{JE}}(M/8) - \Delta F_{\text{JE}}(M)`` alongside ``N_{\text{eff}}`` to monitor finite-sample bias directly.
 
 ### Hummer–Szabo (2001) Equilibrium PMF Reconstruction
 
@@ -78,7 +78,7 @@ The normalization factor ``\langle e^{-\beta W(t_m)} \rangle = e^{-\beta \Delta 
 
 ---
 
-## 2. `ParticleDynamics v1.0.0` API Walkthrough
+## 2. `ParticleDynamics v1.2.0` API Walkthrough
 
 ### Single-Simulation GPU Ensemble Parallelization
 
@@ -112,7 +112,7 @@ ParticleDynamics.provides_virial(::MovingTrapDoubleWell) = false
 
 Inside `enqueue_external_forces!(p, run, energy, virial)`, two lightweight CUDA kernels are launched through `NL._device_if_valid!`:
 
-1. `_moving_trap_dw_kernel!` reads `s = state[NL.DN_STEP]`, evaluates ``\lambda(s)`` on-device, writes `f[1][i]` (with `f[2][i] = f[3][i] = 0`) and optional `energy[i]`, and—whenever `step_start < s <= step_start + n_pull` and `s > last_step[1]`—accumulates the trapezoidal work increment ``\delta W_n`` into `p.work[i]`.
+1. `_moving_trap_dw_kernel!` reads `s = state[NL.DN_STEP]`, evaluates ``\lambda(s)`` on-device, writes `f[1][i]` (with `f[2][i] = f[3][i] = 0`) and optional `energy[i]`, and accumulates the trapezoidal work increment ``\delta W_n`` into `p.work[i]` whenever `step_start < s <= step_start + n_pull` and `s > last_step[1]`.
 2. `_advance_last_step_kernel!` updates `p.last_step[1] = s` with a single thread, guaranteeing race-free idempotency if `evaluate_configuration!` is invoked outside stepping.
 
 We also implement `ParticleDynamics.external_energy(p, st)` as a read-only GPU energy evaluation and check its consistency (`\le 1.6 \times 10^{-16}` relative error) against `total_potential_energy(st)` via `verify_check`.
@@ -163,9 +163,9 @@ Panel **(b)** contrasts three estimators against the Gauss–Legendre reference 
 
 - **Mean work ``\langle W \rangle`` (2nd Law):** rises monotonically above ``\Delta F_{\text{exact}}``, with dissipated work ``W_{\text{diss}}`` increasing from ``0.566\,k_B T`` to ``2.830\,k_B T``.
 - **2nd-order cumulant ``\Delta F_{\text{cum2}}``:** stays close near equilibrium (``+0.0118\,k_B T`` error at ``v = 0.025``), then diverges systematically as non-Gaussianity grows, reaching a bias of ``+0.4438\,k_B T`` at ``v = 0.167``.
-- **Jarzynski estimator ``\Delta F_{\text{JE}}``:** remains statistically consistent with ``\Delta F_{\text{exact}}`` across all four speeds (``|z| \le 1.20`` and ``|\Delta F_{\text{JE}} - \Delta F_{\text{exact}}| \le 0.035\,k_B T``). At the fastest speed (``v = 0.1667``), Kish effective sample size drops to ``N_{\text{eff}} = 641`` (``1.0\%`` of ``M``) and ``\Delta F_{\text{JE}}`` sits ``+0.0349 \pm 0.0389\,k_B T`` (``+0.90\sigma``) above ``\Delta F_{\text{exact}}``—consistent with both sampling variance and the onset of positive finite-sample exponential bias (Gore, Ritort & Bustamante 2003).
+- **Jarzynski estimator ``\Delta F_{\text{JE}}``:** remains statistically consistent with ``\Delta F_{\text{exact}}`` across all four speeds (``|z| \le 1.20`` and ``|\Delta F_{\text{JE}} - \Delta F_{\text{exact}}| \le 0.035\,k_B T``). At the fastest speed (``v = 0.1667``), Kish effective sample size drops to ``N_{\text{eff}} = 641`` (``1.0\%`` of ``M``) and ``\Delta F_{\text{JE}}`` sits ``+0.0349 \pm 0.0389\,k_B T`` (``+0.90\sigma``) above ``\Delta F_{\text{exact}}``, consistent with both sampling variance and the onset of positive finite-sample exponential bias (Gore, Ritort & Bustamante 2003).
 
-#### Table 1 — Jarzynski Equality, 2nd Law, Cumulant Breakdown & Discrete Shadow Work (M = 65,536, ΔF_exact = −2.559248 k_B T)
+#### Table 1: Jarzynski Equality, 2nd Law, Cumulant Breakdown & Discrete Shadow Work (M = 65,536, ΔF_exact = −2.559248 k_B T)
 
 | Protocol | ``\tau`` | Velocity ``v`` | ``\langle W \rangle`` (``k_B T``) | ``W_{\text{diss}}`` (``k_B T``) | ``\sigma_W`` | Skew ``\gamma_1`` | ``\Delta F_{\text{cum2}}`` (``\Delta``) | ``\Delta F_{\text{JE}} \pm \text{SE}_{\text{boot}}`` (``\Delta``, ``z``) | Kish ``N_{\text{eff}}`` | Shadow Work ``\|\langle\Delta E - W - Q\rangle\|`` | Pull Time |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -186,7 +186,7 @@ Panel **(a)** shows the Hummer–Szabo (2001) reconstruction of the equilibrium 
 
 Panel **(b)** compares the cumulative mean work ``\langle W(\lambda) \rangle`` and time-dependent Jarzynski free energy ``\Delta F_{\text{JE}}(\lambda)`` against ``\Delta F_{\text{exact}}(\lambda)`` along the trap center ``\lambda \in [-1.5, +1.5]``. The mean work tracks ``\Delta F_{\text{exact}}(\lambda)`` closely in the initial left well (``\lambda < -0.3``), then diverges upward across the shaded barrier-crossing zone (``\lambda \in [-0.25, +0.35]``) where nonequilibrium barrier escape generates dissipation, while ``\Delta F_{\text{JE}}(\lambda)`` recovers ``\Delta F_{\text{exact}}(\lambda)``.
 
-#### Table 2 — Hummer–Szabo (2001) Equilibrium PMF Accuracy vs. Analytical U₀(x) (x ∈ [−1.35, 1.35])
+#### Table 2: Hummer–Szabo (2001) Equilibrium PMF Accuracy vs. Analytical U₀(x) (x ∈ [−1.35, 1.35])
 
 | Protocol | ``W_{\text{diss}}`` (``k_B T``) | Max Error ``\max_x \|G_0 - U_0\|`` (``k_B T``) | Barrier Region Error (``\|x\| \le 0.35``) (``k_B T``) | RMSE (``k_B T``) | Target (``< 0.15\,k_B T``) |
 |---|---:|---:|---:|---:|:---:|
@@ -214,9 +214,9 @@ python3 tutorials/T03_jarzynski_free_energy/plot.py
 
 ### Files
 
-- `tutorials/T03_jarzynski_free_energy/run.jl` — GPU simulation with custom `MovingTrapDoubleWell <: AbstractExternalPotential`.
-- `tutorials/T03_jarzynski_free_energy/analyze.jl` — 128-point Gauss–Legendre quadrature, exact double-well extrema/frequencies, bootstrap & 8-block uncertainty analysis, finite-sample bias diagnostics, and Jarzynski/Hummer–Szabo validation checks.
-- `tutorials/T03_jarzynski_free_energy/plot.py` — 300-DPI Matplotlib figure generator.
+- `tutorials/T03_jarzynski_free_energy/run.jl`: GPU simulation with custom `MovingTrapDoubleWell <: AbstractExternalPotential`.
+- `tutorials/T03_jarzynski_free_energy/analyze.jl`: 128-point Gauss–Legendre quadrature, exact double-well extrema/frequencies, bootstrap & 8-block uncertainty analysis, finite-sample bias diagnostics, and Jarzynski/Hummer–Szabo validation checks.
+- `tutorials/T03_jarzynski_free_energy/plot.py`: 300-DPI Matplotlib figure generator.
 
 ## References
 

@@ -1,14 +1,14 @@
-# Tutorial T06: Why Long-Range Dispersion Matters — Liquid–Vapor Surface Tension with `DispersionESP` (`LJPME`)
+# Tutorial T06: Liquid–Vapor Surface Tension with `DispersionESP` (`LJPME`)
 
 **Scripts:** [`tutorials/T06_ljpme_surface_tension/run.jl`](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/tutorials/T06_ljpme_surface_tension/run.jl) · [`analyze.jl`](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/tutorials/T06_ljpme_surface_tension/analyze.jl) · [`plot.py`](https://github.com/amirabbasi-physics/ParticleDynamics.jl/blob/main/tutorials/T06_ljpme_surface_tension/plot.py)
 
-In a homogeneous bulk liquid, truncating the attractive ``-C_6 / r^6`` Lennard-Jones dispersion tail at a finite cutoff ``r_c`` can be repaired *a posteriori* with an isotropic analytic tail correction assuming ``g(r) = 1`` for ``r > r_c``. At a **liquid–vapor interface**, however, the local density drops by two to three orders of magnitude across a few molecular diameters, breaking translational invariance along the surface normal (``z``). Standard **isotropic bulk tail corrections** are invalid across such interfaces: without an inhomogeneous long-range treatment, truncating dispersion lowers the effective critical temperature ``T_c``, thins the liquid core, inflates the vapor pressure, broadens the interface, and systematically **underestimates the liquid–vapor surface tension ``\gamma``** by 10–60%—even at extended cutoffs (``r_c = 4.0\,\sigma`` for simple liquids or ``r_c = 1.20\text{ nm}`` for water). While slab-specific inhomogeneous tail corrections exist for planar 1D density profiles (**Blokhuis et al. 1995**; **Janeček 2006**), **Lennard-Jones Particle Mesh Ewald (`DispersionESP` / LJPME)** evaluates the full 3D periodic ``-C_6/r^6`` lattice sum directly without assuming planar slab symmetry, generalizing seamlessly to droplets, curved bilayers, pores, and arbitrary heterogeneous geometries.
+In a homogeneous bulk liquid, truncating the attractive ``-C_6 / r^6`` Lennard-Jones dispersion tail at a finite cutoff ``r_c`` can be repaired *a posteriori* with an isotropic analytic tail correction assuming ``g(r) = 1`` for ``r > r_c``. At a **liquid–vapor interface**, however, the local density drops by two to three orders of magnitude across a few molecular diameters, breaking translational invariance along the surface normal (``z``). Standard isotropic bulk tail corrections are invalid across such interfaces: without an inhomogeneous long-range treatment, truncating dispersion lowers the effective critical temperature ``T_c``, thins the liquid core, inflates the vapor pressure, broadens the interface, and systematically **underestimates the liquid–vapor surface tension ``\gamma``** by 10–60%, even at extended cutoffs (``r_c = 4.0\,\sigma`` for simple liquids or ``r_c = 1.20\text{ nm}`` for water). While slab-specific inhomogeneous tail corrections exist for planar 1D density profiles (**Blokhuis et al. 1995**; **Janeček 2006**), **Lennard-Jones Particle Mesh Ewald (`DispersionESP` / LJPME)** evaluates the full 3D periodic ``-C_6/r^6`` lattice sum directly without assuming planar slab symmetry, applying equally to droplets, curved bilayers, pores, and arbitrary heterogeneous geometries.
 
-This tutorial reproduces interfacial dispersion benchmarks from **Trokhymchuk & Alejandre (1999)**, **Vega & de Miguel (2007)**, **Isele-Holder, Mitchell & Ismail (2012)**, and **Wennberg et al. (2013)** across both a reduced-unit Lennard-Jones slab and an atomistic SPC/E rigid water slab, exercising the `ParticleDynamics` long-range dispersion and slab-interface stack:
+This tutorial reproduces interfacial dispersion benchmarks from **Trokhymchuk & Alejandre (1999)**, **Vega & de Miguel (2007)**, **Isele-Holder, Mitchell & Ismail (2012)**, and **Wennberg et al. (2013)** across both a reduced-unit Lennard-Jones slab and an atomistic SPC/E rigid water slab, exercising the `ParticleDynamics v1.2.0` long-range dispersion and slab-interface stack:
 
-1. **Standalone `DispersionESP` (`LJPME`) on uncharged Lennard-Jones fluids** — ``C^2``-continuous prolate lattice summation of the full periodic ``-C_6/r^6`` sum (including the ``k = 0`` mode in energy and diagonal virial), restoring cutoff-independent surface tension and coexistence densities across ``r_c = 2.5\,\sigma`` and ``3.5\,\sigma``.
-2. **Automatic co-gridded fused dual-mesh ``(q, \sqrt{c_6})`` `ESP(continuity=:c2)` + `DispersionESP`** — sharing one ``C^2`` prolate mesh, window, and compact FFT pipeline between electrostatics and dispersion on SPC/E rigid water (`717–773 ns/day` for `1,000` waters on an RTX A5000), delivering cutoff-independent ``\gamma = 62.37 \pm 1.09`` and ``62.38 \pm 1.03\text{ mN/m}`` down to ``r_c = 0.70\text{ nm}``.
-3. **Empirical force-accuracy tuning via `tune_dispersion`** — measuring the relative RMS force error against a tight reference on the GPU and selecting the coarsest mesh satisfying ``\varepsilon_F \le 10^{-4}``.
+1. **Standalone `DispersionESP` (`LJPME`) on uncharged Lennard-Jones fluids:** ``C^2``-continuous prolate lattice summation of the full periodic ``-C_6/r^6`` sum (including the ``k = 0`` mode in energy and diagonal virial), restoring cutoff-independent surface tension and coexistence densities across ``r_c = 2.5\,\sigma`` and ``3.5\,\sigma``.
+2. **Automatic co-gridded fused dual-mesh ``(q, \sqrt{c_6})`` `ESP(continuity=:c2)` + `DispersionESP`:** Sharing one ``C^2`` prolate mesh, `B2ProlateWindow`, and `CompactFFT` pipeline between electrostatics and dispersion on SPC/E rigid water (`717–773 ns/day` for `1,000` waters on an RTX A5000, with single-tile `P = 4..6` dual-mesh kernels and heavy-atom compaction in `v1.2.0`), delivering cutoff-independent ``\gamma = 62.37 \pm 1.09`` and ``62.38 \pm 1.03\text{ mN/m}`` down to ``r_c = 0.70\text{ nm}``.
+3. **Empirical force-accuracy tuning via `tune_dispersion`:** Measuring the relative RMS force error against a tight reference on the GPU and selecting the coarsest mesh satisfying ``\varepsilon_F \le 10^{-4}``.
 4. **Lennard-Jones cutoff modifiers (`vdw_modifier = :none`, `:force_switch`, `:potential_switch`)**, non-cubic `1:1:3` slab geometry, **`PressureObservable`** (`:surface_tension`), **`ClusterPairList(force_accumulation=:fixed64)`**, **`RigidWaterConstraint` (`SETTLE`, `:df64`)**, **`BAOABFast`**, **`CSVR`**, and GPU-batched **`step_many!`**.
 
 ## Trajectory Visualization
@@ -36,7 +36,7 @@ For a liquid slab centered in an orthorhombic periodic simulation cell ``(L_x, L
 \gamma = \frac{L_z}{2}\left\langle P_{zz} - \frac{1}{2}\bigl(P_{xx} + P_{yy}\bigr) \right\rangle, \qquad P_{\alpha\beta} = \frac{1}{V}\left(\sum_{i=1}^{N} m_i v_{i\alpha} v_{i\beta} + W_{\alpha\beta}\right),
 ```
 
-where ``W_{\alpha\beta}`` is the full configurational virial tensor combining short-range pair virials, reciprocal-space electrostatic and dispersion virials, the ``k = 0`` dispersion virial (``-\frac{1}{2}\hat{\Phi}_6(0)(\sum_i \sqrt{c_{6,i}})^2 / V\,\delta_{\alpha\beta}``), and—for rigid water—the holonomic `SETTLE` constraint virial.
+where ``W_{\alpha\beta}`` is the full configurational virial tensor combining short-range pair virials, reciprocal-space electrostatic and dispersion virials, the ``k = 0`` dispersion virial (``-\frac{1}{2}\hat{\Phi}_6(0)(\sum_i \sqrt{c_{6,i}})^2 / V\,\delta_{\alpha\beta}``), and (for rigid water) the holonomic `SETTLE` constraint virial.
 
 In `ParticleDynamics`, `PressureObservable` computes `:surface_tension` directly from `total_configurational_virial(st)` and the instantaneous kinetic tensor. In GROMACS units (``\text{nm}``, ``\text{kJ}\cdot\text{mol}^{-1}``, ``\text{u}``, ``\text{ps}``), surface tension converts to ``\text{mN}\cdot\text{m}^{-1}`` via:
 
@@ -77,7 +77,7 @@ and fitted to the symmetric hyperbolic-tangent coexistence profile to extract th
 
 ## 2. `ParticleDynamics` API Walkthrough
 
-### Empirical Tuning & Standalone `DispersionESP` (Part A — LJ Slab)
+### Empirical Tuning & Standalone `DispersionESP` (Part A: LJ Slab)
 
 `tune_dispersion` evaluates a candidate `DispersionESP` descriptor directly on the GPU against a tight reference at the same `real_cutoff` and returns the coarsest mesh meeting `target`:
 
@@ -115,7 +115,7 @@ sim = Simulation(
 
 For truncated comparisons at `rc = 2.5 σ`, switching `vdw_modifier` between `:none`, `:force_switch`, and `:potential_switch` requires changing only a single keyword argument on `LennardJones`.
 
-### Automatic Fused Dual-Mesh `(q, √c₆)` `C²-ESP` + `DispersionESP` (Part B — SPC/E Water)
+### Automatic Fused Dual-Mesh `(q, √c₆)` `C²-ESP` + `DispersionESP` (Part B: SPC/E Water)
 
 When `ESP(continuity=:c2)` and `DispersionESP` are combined in the same force list without pinning conflicting meshes or windows, `Workflow.compile_forces` automatically co-grids them onto a shared ``C^2`` prolate mesh and activates the fused dual-mesh ``(q, \sqrt{c_6})`` spread/FFT/gather pipeline in `ClusterBackend`:
 
@@ -156,13 +156,13 @@ sim = Simulation(
 Between observable samples (`sample_every = 50` steps), GPU-batched `step_many!(st, spec, dt, 49; compute_energy=false)` runs inside captured CUDA graphs with zero host synchronization, followed by a single `step!(st, spec, dt; compute_energy=true)` step and `sample_observable(sim, press; fields=[:pressure, :pressure_tensor, :surface_tension, :box])`.
 
 !!! note "Half-step CSVR shadow temperature in rigid water (Δt = 2 fs)"
-    `ParticleDynamics`'s `CSVR` thermostats the leapfrog half-step kinetic energy ``K(t + \Delta t/2)`` (matching GROMACS's `v-rescale` leapfrog convention) so that the configurational temperature targets ``300.0\text{ K}`` rather than overheating high-frequency water librations (``\tilde{\nu} \approx 650\text{ cm}^{-1}``). As established in Tutorial T02, the reported full-step Velocity-Verlet kinetic temperature therefore sits at ``T_{\text{full}} = 297.8 \pm 0.1\text{ K}`` (``\approx T(1 - \omega_{\text{lib}}^2\Delta t^2/8)``), while the LJPME slab liquid core density reaches ``\rho_l = 996.5 \pm 1.3\text{ kg/m}^3``.
+    `CSVR` in `ParticleDynamics` thermostats the leapfrog half-step kinetic energy ``K(t + \Delta t/2)`` (matching GROMACS's `v-rescale` leapfrog convention) so that the configurational temperature targets ``300.0\text{ K}`` rather than overheating high-frequency water librations (``\tilde{\nu} \approx 650\text{ cm}^{-1}``). As established in Tutorial T02, the reported full-step Velocity-Verlet kinetic temperature therefore sits at ``T_{\text{full}} = 297.8 \pm 0.1\text{ K}`` (``\approx T(1 - \omega_{\text{lib}}^2\Delta t^2/8)``), while the LJPME slab liquid core density reaches ``\rho_l = 996.5 \pm 1.3\text{ kg/m}^3``.
 
 ---
 
 ## 3. Results & Visual Verification
 
-### Part A — Lennard-Jones Liquid–Vapor Slab (T* = 0.85)
+### Part A: Lennard-Jones Liquid–Vapor Slab (T* = 0.85)
 
 ![Lennard-Jones slab surface tension, cumulative convergence, and coexistence density profiles with standalone DispersionESP](../assets/tutorials/t06_lj_slab_ljpme.png)
 
@@ -170,12 +170,12 @@ Between observable samples (`sample_every = 50` steps), GPU-batched `step_many!(
 - **Statistical convergence across ``800\,\tau_{\text{LJ}}`` (Panel b):** All six cumulative running means ``\bar{\gamma}^*(t)`` plateau over ``160{,}000`` production steps, with `LJPME` (``r_c = 2.5`` and ``3.5\,\sigma``) converging inside the full-LJ reference band while all four truncated/switched schemes converge to distinct, lower plateaus.
 - **Coexistence densities & vapor-phase structure (Panel c):** `DispersionESP` gives cutoff-independent coexistence densities (``\rho_l^* = 0.7742 \pm 0.0013`` at ``r_c = 2.5`` vs. ``0.7734 \pm 0.0011`` at ``r_c = 3.5``, ``\Delta = +0.0008 \pm 0.0017``, ``0.47\sigma``; ``\rho_v^* = 0.0089\text{–}0.0110``; interfacial width ``d = 2.14\text{ vs. }2.12\,\sigma``), consistent with full-LJ coexistence (``\rho_l^* = 0.776``, ``\rho_v^* = 0.010``). Truncated ``r_c = 2.5\,\sigma`` expands the liquid to ``\rho_l^* = 0.697`` (`:none`) / ``0.672`` (`:force_switch`), inflates vapor density ``3\text{–}4\times`` (``\rho_v^* = 0.029\text{–}0.039``, inset), and broadens the interface to ``2.79\text{–}3.02\,\sigma``.
 
-### Part B — SPC/E Rigid Water Liquid–Vapor Slab (T = 300 K, Δt = 2 fs)
+### Part B: SPC/E Rigid Water Liquid–Vapor Slab (T = 300 K, Δt = 2 fs)
 
 ![SPC/E rigid water slab surface tension, cumulative convergence, and mass density profile with fused dual-mesh C2-ESP and DispersionESP](../assets/tutorials/t06_spce_water_ljpme.png)
 
 - **Cutoff-independent water surface tension down to ``r_c = 0.70\text{ nm}`` (Panels a & b):** Truncating oxygen–oxygen LJ dispersion at ``r_c = 0.90\text{ nm}`` underestimates SPC/E surface tension at ``\gamma = 54.84 \pm 0.96\text{ mN/m}`` (``\Delta = -7.54 \pm 1.41\text{ mN/m}``, ``-12.1\%``, ``5.36\sigma`` below LJPME at ``r_c = 0.90\text{ nm}``). Increasing the cutoff to ``r_c = 1.20\text{ nm}`` raises ``\gamma`` to ``58.26 \pm 0.80\text{ mN/m}`` (still ``\Delta = -4.12 \pm 1.30\text{ mN/m}``, ``-6.6\%``, ``3.16\sigma`` below LJPME). Activating the **fused dual-mesh ``(q, \sqrt{c_6})`` `ESP(continuity=:c2)` + `DispersionESP`** pipeline removes the cutoff dependence: ``r_c = 0.70\text{ nm}`` yields ``62.37 \pm 1.09\text{ mN/m}`` and ``r_c = 0.90\text{ nm}`` yields ``62.38 \pm 1.03\text{ mN/m}`` (``\Delta = -0.01 \pm 1.50\text{ mN/m}``, ``0.01\sigma``), consistent with **Vega & de Miguel (2007)** (``63.6 \pm 1.5\text{ mN/m}``, ``\Delta = -1.22 \pm 1.82\text{ mN/m}``, ``0.67\sigma``), **Isele-Holder et al. (2012)** (``62\text{–}64\text{ mN/m}``), and **Wennberg et al. (2013)** (``63\text{–}64\text{ mN/m}``).
-- **Bulk liquid water core density (Panel c & inset):** Truncated ``r_c = 0.90\text{ nm}`` underestimates the slab liquid core density at ``985.1 \pm 1.0\text{ kg/m}^3``, and ``r_c = 1.20\text{ nm}`` remains low at ``992.9 \pm 2.2\text{ kg/m}^3``. Dual-mesh `DispersionESP` yields cutoff-independent core densities of ``995.6 \pm 1.1\text{ kg/m}^3`` (``r_c = 0.70\text{ nm}``) and ``996.5 \pm 1.3\text{ kg/m}^3`` (``r_c = 0.90\text{ nm}``; ``\Delta = -0.9 \pm 1.7\text{ kg/m}^3``, ``0.53\sigma``), with Gibbs interfaces at ``z_0 = \pm 1.46\text{ nm}`` (``d = 0.30\text{ nm}``). For reference, **experimental liquid water** at ``300\text{ K}`` has ``\rho = 996.5\text{ kg/m}^3``, while **full-dispersion SPC/E bulk density** spans ``994\text{–}998\text{ kg/m}^3`` across literature setups (e.g., Vega & Abascal 2011: ``994\text{ kg/m}^3`` at ``298\text{ K}``; Berendsen et al. 1987: ``998\text{ kg/m}^3`` at ``300\text{ K}``; NIST SRSW: ``998.1\text{ kg/m}^3`` at ``300\text{ K}``—consistent with Tutorials T04 and T07).
+- **Bulk liquid water core density (Panel c & inset):** Truncated ``r_c = 0.90\text{ nm}`` underestimates the slab liquid core density at ``985.1 \pm 1.0\text{ kg/m}^3``, and ``r_c = 1.20\text{ nm}`` remains low at ``992.9 \pm 2.2\text{ kg/m}^3``. Dual-mesh `DispersionESP` yields cutoff-independent core densities of ``995.6 \pm 1.1\text{ kg/m}^3`` (``r_c = 0.70\text{ nm}``) and ``996.5 \pm 1.3\text{ kg/m}^3`` (``r_c = 0.90\text{ nm}``; ``\Delta = -0.9 \pm 1.7\text{ kg/m}^3``, ``0.53\sigma``), with Gibbs interfaces at ``z_0 = \pm 1.46\text{ nm}`` (``d = 0.30\text{ nm}``). For reference, **experimental liquid water** at ``300\text{ K}`` has ``\rho = 996.5\text{ kg/m}^3``, while **full-dispersion SPC/E bulk density** spans ``994\text{–}998\text{ kg/m}^3`` across literature setups (e.g., Vega & Abascal 2011: ``994\text{ kg/m}^3`` at ``298\text{ K}``; Berendsen et al. 1987: ``998\text{ kg/m}^3`` at ``300\text{ K}``; NIST SRSW: ``998.1\text{ kg/m}^3`` at ``300\text{ K}``, consistent with Tutorials T04 and T07).
 - **Software/numerical invariants:** Across all ``2.4\text{ ns}`` of dual-mesh production (`4.8 ns` total across all 4 water runs) at `717–1,269 ns/day` on an RTX A5000, `RigidWaterConstraint(settle_mode=:df64)` holds ``\max|\Delta r_{\text{OH}}| \le 2.25 \times 10^{-7}\text{ nm}`` and ``\max|\Delta r_{\text{HH}}| \le 2.30 \times 10^{-7}\text{ nm}`` (software check ``< 10^{-6}\text{ nm}``), `PressureObservable` matches ``\frac{L_z}{2}(P_{zz} - \frac{1}{2}(P_{xx} + P_{yy}))`` to ``0.00\text{e}+00``, and `0` NaNs occur.
 
 ---
@@ -184,7 +184,7 @@ Between observable samples (`sample_every = 50` steps), GPU-batched `step_many!(
 
 Measured on an **NVIDIA RTX A5000** (`Float32`, `ClusterPairList(force_accumulation=:fixed64)`), with 8-block standard errors of the mean.
 
-### Part A — Lennard-Jones Slab (T* = 0.85, N = 1,400, 12 × 12 × 36 σ³, Δt = 0.005 τ, 800 τ prod.)
+### Part A: Lennard-Jones Slab (T* = 0.85, N = 1,400, 12 × 12 × 36 σ³, Δt = 0.005 τ, 800 τ prod.)
 
 | Configuration | ``r_c / \sigma`` | Mesh | ``\gamma^*`` | ``T^*`` | ``\rho_l^*`` | ``\rho_v^*`` | ``d / \sigma`` | Throughput |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
@@ -196,7 +196,7 @@ Measured on an **NVIDIA RTX A5000** (`Float32`, `ClusterPairList(force_accumulat
 | **`DispersionESP` (`LJPME`)** | **3.50** | **``14\times 14\times 40``** | **``0.802 \pm 0.021``** | **``0.8489 \pm 0.0009``** | **``0.7734 \pm 0.0011``** | **``0.0110 \pm 0.0001``** | **2.12** | **15,163 steps/s** |
 | *Literature (full LJ, ``T^*=0.85``)* | *``\infty``* | — | *``0.78\text{–}0.84``* | *``0.850``* | *``0.776``* | *``0.010``* | *``\approx 2.1``* | — |
 
-### Part B — SPC/E Rigid Water Slab (T = 300 K, 1,000 H₂O, 3.2 × 3.2 × 9.6 nm³, Δt = 2 fs, 1.2 ns prod.)
+### Part B: SPC/E Rigid Water Slab (T = 300 K, 1,000 H₂O, 3.2 × 3.2 × 9.6 nm³, Δt = 2 fs, 1.2 ns prod.)
 
 | Configuration | ``r_c`` (nm) | Dual-Mesh | Mesh | ``\gamma`` (mN/m) | ``\rho_l`` (kg/m³) | ``\max\lvert\Delta r_{\text{OH}}\rvert`` (nm) | Throughput |
 |---|---:|---|---|---:|---:|---:|---:|

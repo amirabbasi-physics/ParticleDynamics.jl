@@ -1,6 +1,6 @@
 # Tutorial T07: Aqueous NaCl Electrolytes — Hydration Shells, Solution Density & Ionic Transport (0–5 m)
 # ======================================================================================================
-# Showcases the ParticleDynamics v1.0.0 high-level Workflow API for multi-component aqueous electrolytes:
+# Exercises the ParticleDynamics v1.2.0 Workflow API for multi-component aqueous electrolytes:
 #   - Multi-type `PairTable` with automatic Lorentz-Berthelot mixing across 4 types (`:OW, :HW, :Na, :Cl`)
 #     and active LJ type compaction (`HW` compacted out: 4 types -> 3 active LJ types)
 #   - `ClusterPairList(force_accumulation=:fixed64)` associative 64-bit fixed-point pair accumulation on Float32

@@ -199,8 +199,9 @@ end
 
 # Warp-level shuffle helpers for CUDA device kernels (src is 1-based lane index 1..32).
 @inline function shfl_ff(x::FloatFloat, src::Int32)
-    return FloatFloat(CUDA.shfl_sync(0xffffffff, x.hi, src),
-                      CUDA.shfl_sync(0xffffffff, x.lo, src))
+    u = src % UInt32
+    return FloatFloat(CUDA.shfl_sync(0xffffffff, x.hi, u),
+                      CUDA.shfl_sync(0xffffffff, x.lo, u))
 end
 
 @inline function shfl_ff3(x::FloatFloat, y::FloatFloat, z::FloatFloat, src::Int32)

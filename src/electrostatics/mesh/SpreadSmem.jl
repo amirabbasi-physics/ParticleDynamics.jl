@@ -673,6 +673,8 @@ function _launch_spread_supercluster!(grid, rx, ry, rz, q, perm, nsup, box,
         else
             _launch_spread_p5_cap!(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, nsmax, _spread_tile_cap(T); posq, s6_slot, bc)
         end
+    elseif P == 6
+        _launch_spread_p6_supercluster!(grid, rx, ry, rz, q, perm, nsup, box, K1, K2, K3, stencil, nsmax; posq, s6_slot, bc)
     else
         cap = _spread_tile_cap(T)
         k = @cuda launch=false _spread_supercluster_kernel!(

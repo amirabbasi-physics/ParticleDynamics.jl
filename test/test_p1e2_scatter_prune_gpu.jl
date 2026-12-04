@@ -32,6 +32,18 @@ function _max_ulp(a::Vector{Float32}, b::Vector{Float32})
     end
     return Int(mx)
 end
+function _max_ulp(a::Vector{Float64}, b::Vector{Float64})
+    mx = UInt64(0)
+    @inbounds for i in eachindex(a, b)
+        ua = reinterpret(UInt64, a[i]); ub = reinterpret(UInt64, b[i])
+        ua == ub && continue
+        ia = (ua & 0x8000000000000000) != 0 ? (0x8000000000000000 - (ua & 0x7fffffffffffffff)) : (ua + 0x8000000000000000)
+        ib = (ub & 0x8000000000000000) != 0 ? (0x8000000000000000 - (ub & 0x7fffffffffffffff)) : (ub + 0x8000000000000000)
+        d = ia >= ib ? (ia - ib) : (ib - ia)
+        d > mx && (mx = d)
+    end
+    return Int(mx)
+end
 
 function _zero_local(fn, args...)
     ca = CUDA.cudaconvert.(args)
@@ -528,11 +540,11 @@ end
         _check_parity!(st_p, spec_p, 0.002f0, 10; expected_scatter=1)
         DE._dispose!(st_p.engine)
 
-        # 2c. Dry :cluster pure-pair (SCATTER == 2 REPLACE mode): baoab_fast, dry+CC (stars+general), and dry+bonded fallback (SCATTER == 0)
+        # 2c. Dry :cluster pure-pair (SCATTER == 2 REPLACE mode): baoab_fast, dry+CC (stars+general), and dry+bonded (SCATTER == 1 ADD mode)
         for (with_b, with_cc, exp_sc) in (
             (false, false, 2),
             (false, true,  2),
-            (true,  false, 0),
+            (true,  false, 1),
         )
             st_d, meta_d = _build_dry_lj(Float32; nx=7, spacing=0.42, rc=0.70, with_bonded=with_b, with_cc=with_cc,
                 unwrap=false, intervals=(8, 4), seed=2400 + exp_sc + Int(with_cc))
@@ -677,12 +689,12 @@ end
                 im_arr, scalar_im, rp.r, rp.v, f_arg, rp.r, rp.neighbors.geom,
                 ctrl, lcfg_cc, lflags, lref0, lpref0, pq_c, Float32(tb2), Float32(tp2), Int32(s4), Int32(n4),
                 Val(false), Val(false), Val(true), Val(false), Val(lfixed), Val(false), Val(true), Val(ch_c))
-            sc_m != 1 && @test _zero_local(DE._dry_baoab_fused_step_kernel!,
+            @test _zero_local(DE._dry_baoab_fused_step_kernel!,
                 rp.neighbors.state, im_arr, scalar_im, rp.r, rp.v, f_arg, rp.r, rp.neighbors.geom,
                 dtT, inv(dtT), lcfg_cc, lflags, lref0, lpref0, pq_c, Float32(tb2), Float32(tp2),
                 Val(true), Val(false), Val(lfixed), Val(false), Val(true), Val(ch_c))
             @test _zero_local(DE._cc_general_kick_save_kernel!,
-                g.atoms, CC.gen_refs(g), im_arr, scalar_im, rp.r, rp.v, f_arg, dtT, th.dU,
+                g.atoms, CC.gen_refs(g), im_arr, scalar_im, rp.r, rp.v, f_arg, dtT,
                 Val(false), Val(true), Val(false))
         end
         DE._dispose!(st_p.engine)

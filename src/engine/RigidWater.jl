@@ -93,9 +93,10 @@ end
 
 function after_kick!(run,f::RigidWaterFeature;energy::Bool,launch::Bool=true)
     ws=f.ws; n=length(ws.atoms); box=_box3(run)
-    # the fast path's W2 already applied RATTLE, and its W1 reads the entry positions
+    # the fast path's W2 already applied RATTLE, and CSVR's `_csvr_kick!` already called
+    # `constrain_velocities!` right before measuring `Ekin`/`kfull` (avoid double RATTLE).
     if !rw_fast_path(run)
-        constrain_velocities!(run,f;launch)
+        !(run.thermostat isa CSVRData) && constrain_velocities!(run,f;launch)
         _feature_launch!(run,RWC._save_water_kernel!,(ws.reference,ws.atoms,run.r...),n;launch,threads=128)
     end
     if energy   # constraint virial at the completed step (staged: on demand at r, v, f)

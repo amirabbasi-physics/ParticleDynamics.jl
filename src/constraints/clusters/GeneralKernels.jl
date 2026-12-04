@@ -34,11 +34,11 @@ end
 
 @inline function _warp_incl_scan_i32(val::Int32, lane::Int32, mask::UInt32)
     x = val
-    v1 = shfl_up_sync(mask, x, Int32(1));   lane >= Int32(1)  && (x += v1)
-    v2 = shfl_up_sync(mask, x, Int32(2));   lane >= Int32(2)  && (x += v2)
-    v4 = shfl_up_sync(mask, x, Int32(4));   lane >= Int32(4)  && (x += v4)
-    v8 = shfl_up_sync(mask, x, Int32(8));   lane >= Int32(8)  && (x += v8)
-    v16 = shfl_up_sync(mask, x, Int32(16)); lane >= Int32(16) && (x += v16)
+    v1 = shfl_up_sync(mask, x, UInt32(1));   lane >= Int32(1)  && (x += v1)
+    v2 = shfl_up_sync(mask, x, UInt32(2));   lane >= Int32(2)  && (x += v2)
+    v4 = shfl_up_sync(mask, x, UInt32(4));   lane >= Int32(4)  && (x += v4)
+    v8 = shfl_up_sync(mask, x, UInt32(8));   lane >= Int32(8)  && (x += v8)
+    v16 = shfl_up_sync(mask, x, UInt32(16)); lane >= Int32(16) && (x += v16)
     return x
 end
 
@@ -221,9 +221,10 @@ end
                 vz[j] = T(fma(ddz, inv_h, P(vz[j])))
             end
             if UNWRAP
-                rxu[j] = T(P(rxu[j]) + ddx)
-                ryu[j] = T(P(ryu[j]) + ddy)
-                rzu[j] = T(P(rzu[j]) + ddz)
+                TU = eltype(rxu)
+                rxu[j] += TU(ddx)
+                ryu[j] += TU(ddy)
+                rzu[j] += TU(ddz)
             end
         end
         return true
@@ -318,9 +319,10 @@ end
                     vz[j] = T(fma(ddz, inv_h, Float64(vz[j])))
                 end
                 if UNWRAP
-                    rxu[j] = T(Float64(rxu[j]) + ddx)
-                    ryu[j] = T(Float64(ryu[j]) + ddy)
-                    rzu[j] = T(Float64(rzu[j]) + ddz)
+                    TU = eltype(rxu)
+                    rxu[j] += TU(ddx)
+                    ryu[j] += TU(ddy)
+                    rzu[j] += TU(ddz)
                 end
             end
             rx[j] = T(_mic_inv(r0x + lxk, L1, iL1))

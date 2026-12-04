@@ -159,25 +159,33 @@ end
     sig = [0.2439 0.3458; 0.3458 0.4477] .* 0.9
     epsm = [0.3658 0.2340; 0.2340 0.1497]
     c6m = 4 .* epsm .* sig .^ 6; c12m = 4 .* epsm .* sig .^ 12
-    s6t = sqrt.([c6m[1, 1], c6m[2, 2]])
-    @test !isapprox(c6m[1, 2], s6t[1] * s6t[2]; rtol=1e-3)           # genuinely non-geometric
+    s6_diag = sqrt.([c6m[1, 1], c6m[2, 2]])
+    @test !isapprox(c6m[1, 2], s6_diag[1] * s6_diag[2]; rtol=1e-3)     # genuinely non-geometric
     H = Matrix(Diagonal(collect(L)))
-    Ed, Fd, Wd = dispersion_reference(R, [s6t[t] for t in ty], H)
     for frac in (0.85, 0.7)
-        Es, Fs, Ws = lb_reference(R, ty, c6m, c12m, s6t, rc, frac * rc, L)
-        Eref = Ed + Es; Fref = Fd .+ Fs; Wref = Wd .+ Ws
         st = build_simulation(; N=N, box=L, nonbonded=:lj, epsilon=maximum(epsm), sigma=maximum(sig), cutoff=rc,
                               skin=0.1, cap=Int32(256), precision=:f64, spatial_reorder=false, use_neighborlist=false)
         copyto!(st.rx, R[1, :]); copyto!(st.ry, R[2, :]); copyto!(st.rz, R[3, :])
         copyto!(st.typeid, ty)
         st.sigma_pair = CuArray(sig); st.epsilon_pair = CuArray(epsm); st.rcut_pair = CuArray(fill(rc, 2, 2))
         attach_dispersion!(st, DispersionESP(real_cutoff=rc, tolerance=1e-5, lb_switch_fraction=frac))
+        s6t = Float64.(Array(st.dispersion_s6))
+        s6_atom = [s6t[t] for t in ty]
+        if frac == 0.85
+            # Rank-1 SVD mesh weights minimize composition-weighted long-range C6 residual vs diagonal √c6_aa
+            res_svd  = sum((c6m[a, b] - s6t[a] * s6t[b])^2 for a in 1:2, b in 1:2)
+            res_diag = sum((c6m[a, b] - s6_diag[a] * s6_diag[b])^2 for a in 1:2, b in 1:2)
+            @test res_svd < 0.5 * res_diag
+        end
+        Ed, Fd, Wd = dispersion_reference(R, s6_atom, H)
+        Es, Fs, Ws = lb_reference(R, ty, c6m, c12m, s6t, rc, frac * rc, L)
+        Eref = Ed + Es; Fref = Fd .+ Fs; Wref = Wd .+ Ws
         SC.evaluate_forces_into_f!(st, true)
         F = Float64.(vcat(Array(st.fx)', Array(st.fy)', Array(st.fz)'))
         E = Float64(SC.total_potential_energy(st))
         w = virial_tensor(st); Wm = [w.xx w.xy w.xz; w.xy w.yy w.yz; w.xz w.yz w.zz]
         ferr = relrms(F, Fref); eerr = abs(E - Eref) / abs(Ed); werr = norm(Wm - Wref) / norm(Wd)
-        @info "LB DispersionESP" frac total_force_err = ferr energy_err = eerr virial_err = werr
+        @info "LB DispersionESP (Rank-1 SVD)" frac total_force_err = ferr energy_err = eerr virial_err = werr
         @test ferr < 1e-4
         @test eerr < 1e-4
         @test werr < 2e-4
@@ -228,7 +236,9 @@ end
                 ES.mesh_transform!(b.dsolver, st.rx, st.ry, st.rz, b.dw, true, b.order; perm=b.perm, nsup=b.nsup)
                 ES.mesh_gather!(b.dsolver, st.rx, st.ry, st.rz, b.dw, fx_s, fy_s, fz_s, ep_s, V_s, true, b.order; set=false, add_virial=true, perm=b.perm, nsup=b.nsup)
                 CUDA.synchronize()
-                tol_dir = T === Float64 ? 1e-12 : 2e-6
+                # For P = 8 on a 32³ Float32 grid, G_Nyquist ≈ 2.4e7 amplifies 1-ULP (~8e-8)
+                # atomic-spread ordering variance to ~2e-6 after gathering.
+                tol_dir = T === Float64 ? 1e-12 : 5e-6
                 Fd = Float64.(vcat(Array(fx_d)', Array(fy_d)', Array(fz_d)'))
                 Fs = Float64.(vcat(Array(fx_s)', Array(fy_s)', Array(fz_s)'))
                 @test relrms(Fd, Fs) < tol_dir

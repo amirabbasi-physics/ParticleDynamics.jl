@@ -112,7 +112,7 @@ function detach_electrostatics!(st::SimulationState{T}) where {T}
     cfg = st.cluster_config
     # an uncharged state returns to ELL when the cluster backend came from attaching charges
     (cfg !== nothing && get(cfg, :auto, false) && st.dispersion === nothing && isempty(st.lj_exceptions)) && set_nonbonded_backend!(st, :ell)
-    st.dispersion === nothing && (fill!(st.virial_global, zero(T)); fill!(st.virial_global_accum, zero(T)))
+    st.dispersion === nothing && (fill!(st.virial_global, zero(T)); fill!(st.virial_global_accum, 0.0))
     st.cluster = nothing
     invalidate_forces!(st)
     return st

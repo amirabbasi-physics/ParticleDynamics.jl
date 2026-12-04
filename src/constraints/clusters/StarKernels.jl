@@ -44,9 +44,10 @@ end
             vz[j] = T(fma(dx[3], inv_h, P(vz[j])))
         end
         if UNWRAP
-            rxu[j] = T(P(rxu[j]) + dx[1])
-            ryu[j] = T(P(ryu[j]) + dx[2])
-            rzu[j] = T(P(rzu[j]) + dx[3])
+            TU = eltype(rxu)
+            rxu[j] += TU(dx[1])
+            ryu[j] += TU(dx[2])
+            rzu[j] += TU(dx[3])
         end
     end
     return nothing
