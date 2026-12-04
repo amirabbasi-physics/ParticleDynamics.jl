@@ -10,7 +10,7 @@ This tutorial runs a **Joung & Cheatham (2008, 2009)** aqueous NaCl concentratio
 2. **Deterministic [`ClusterPairList`](@ref) (`force_accumulation=:fixed64`):** 8×8 tile Newton-3 traversal in `Float32` with 64-bit fixed-point associative slot force accumulation (`2⁻³⁰` resolution).
 3. **Smooth ``C^2``-continuous [`ESP`](@ref) (`continuity=:c2`) + `CompactFFT`:** Prolate-spheroidal Ewald splitting whose real-space force and curvature vanish at ``r_c = 1.00\,\text{nm}``, paired with intramolecular exclusions via `Topology(exclusions=...)`.
 4. **Double-float [`RigidWaterConstraint`](@ref) (`settle_mode=:df64`):** Analytic `SETTLE` / `RATTLE` rigid SPC/E water geometry at ``\Delta t = 2\,\text{fs}`` (`max|Δr| <= 1.49e-7 nm` in `Float32`).
-5. **GPU-resident [`StochasticCellRescaling`](@ref) (`DeviceCRescale`):** Zero-sync NPT density equilibration with molecular virials, rigid water COM volume scaling, and a `Float64` shadow box in `v1.2.0` (`8,626–8,880 steps/s`, `~1,500 ns/day` on a single RTX A5000).
+5. **GPU-resident [`StochasticCellRescaling`](@ref) (`DeviceCRescale`):** Zero-sync NPT density equilibration with molecular virials, rigid water COM volume scaling, and a `Float64` shadow box in `v1.2.0` (`8,626–8,880 steps/s` on a single RTX A5000).
 6. **Per-species [`TypeSelection`](@ref) [`MSDObservable`](@ref) + [`GSDWriter`](@ref) (`write_unwrapped=true`):** Simultaneous GPU self-diffusion for `OW`, `Na+`, and `Cl-` backed by `Float64` unwrapped tracking in `v1.2.0`, cross-checked against unwrapped GSD trajectories for multi-origin diffusion, partial RDFs, Nernst–Einstein conductivity ``\sigma_{\mathrm{NE}}``, and collective Einstein–Helfand conductivity ``\sigma_{\mathrm{EH}}``.
 
 ## Trajectory Visualization
@@ -185,7 +185,7 @@ gsd_writer = GSDWriter(gsd_path; every=500, write_unwrapped=true, write_start=fa
 
 ## 3. Results & Literature Validation
 
-All recorded production results below were executed on an NVIDIA RTX A5000 (`Float32`, `ClusterPairList(:fixed64)`, `ESP(:c2)` with `CompactFFT` meshes `(15, 15, 15)` / `(16, 16, 16)`, `RigidWaterConstraint(:df64)` with ``\max|\Delta r| \le 1.49 \times 10^{-7}\,\text{nm}``, `DeviceCRescale` NPT throughput `8,626–8,880 steps/s` ``\approx 1{,}500\,\text{ns/day}``). Uncertainties are 8-block standard errors of the mean (SEM).
+All recorded production results below were executed on an NVIDIA RTX A5000 (`Float32`, `ClusterPairList(:fixed64)`, `ESP(:c2)` with `CompactFFT` meshes `(15, 15, 15)` / `(16, 16, 16)`, `RigidWaterConstraint(:df64)` with ``\max|\Delta r| \le 1.49 \times 10^{-7}\,\text{nm}``, `DeviceCRescale` NPT throughput `8,626–8,880 steps/s`). Uncertainties are 8-block standard errors of the mean (SEM).
 
 ### Part A: Hydration Structure, Metastable Dispersion & Solution Density
 

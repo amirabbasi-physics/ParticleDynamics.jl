@@ -68,27 +68,27 @@ A declarative workflow layer (`ParticleSystem`, `Force`, `Integrator`, `Observab
 
 ## Performance & Numerical Accuracy (`v1.2.0`)
 
-Single-GPU wall-clock throughput measured on an **NVIDIA GeForce RTX 3090** (`Float32`, `:fixed64` force accumulation, `:df64` rigid-water and solute constraints, Julia 1.13.4, clock-locked warmup, median of 3 replicates; `v1.2.0` vs. `v1.1.0` on identical fixtures and dependencies):
+Single-GPU wall-clock throughput measured on an **NVIDIA GeForce RTX 3090** (`Float32`, `:fixed64` force accumulation, `:df64` rigid-water and solute constraints, Julia 1.13.4, clock-locked warmup, median of 3 replicates):
 
-| System | Atoms | Configuration | $P$ | Mesh | `v1.1.0` (ns/day) | `v1.2.0` (ns/day) | `v1.2.0` (ms/step) | Gain |
-|---|---:|---|---:|---|---:|---:|---:|---:|
-| **DHFR** | 23,558 | LJPME `0.70 nm` `5e-4`, BAOAB (4 fs HMR) | 5 | `36³` | 2,722.4 | **3,071.0** | 0.1125 | **+12.8%** |
-| **DHFR** | 23,558 | LJPME `0.70 nm` `5e-4`, RESPA `M=2` (4 fs HMR) | 5 | `36³` | 3,075.9 | **3,331.5** | 0.1037 | **+8.3%** |
-| **DHFR** | 23,558 | LJPME `0.70 nm` `1e-4`, BAOAB (4 fs HMR) | 6 | `36³` | 2,013.3 | **2,818.9** | 0.1226 | **+40.0%** |
-| **DHFR** | 23,558 | ESP `0.90 nm` `5e-4`, CSVR (4 fs HMR) | 5 | `27³` | 2,243.4 | **3,161.3** | 0.1093 | **+40.9%** |
-| **BACE** | 69,983 | LJPME `0.70 nm` `5e-4`, NPT-MC `M=1` / `M=2` | 5 | `48³` | 1,088.7 / 1,022.0 | **1,222.1 / 1,338.3** | 0.2828 / 0.2582 | **+12.3% / +30.9%** |
-| **BACE** | 69,983 | LJPME `0.70 nm` `5e-4`, NPT-CR `M=1` / `M=2` | 5 | `48³` | 1,128.8 / 1,197.6 | **1,273.9 / 1,381.2** | 0.2713 / 0.2502 | **+12.9% / +15.3%** |
-| **ApoA1** | 92,224 | LJPME `0.70 nm` `5e-4`, BAOAB / RESPA `M=2` | 5 | `60³` | 828.0 / 991.5 | **939.3 / 1,037.4** | 0.3679 / 0.3331 | **+13.4% / +4.6%** |
-| **ApoA1** | 92,224 | ESP `0.90 nm` `5e-4`, CSVR (4 fs HMR) | 5 | `48³` | 849.2 | **982.2** | 0.3519 | **+15.7%** |
-| **Water 100k** | 100,002 | LJPME `0.70 nm` `5e-4`, BAOAB / NPT-CR (4 fs) | 5 | `54³` | 944.5 / 934.2 | **1,097.3 / 1,078.9** | 0.3149 / 0.3203 | **+16.2% / +15.5%** |
-| **Water Slab** | 8,100 | LJPME `1.00 nm` `1e-4` (2 fs, `4.5×4.5×16 nm`) | 5 | `24×24×84` | 1,946.5 | **2,623.8** | 0.0659 | **+34.8%** |
-| **Water 24k** | 24,000 | LJPME `0.90 nm` `1e-4`, BAOAB / CSVR (2 fs) | 5 | `36³` | 1,399.7 / 1,377.0 | **1,504.4 / 1,488.2** | 0.1149 / 0.1161 | **+7.5% / +8.1%** |
+| System | Atoms | Configuration | $P$ | Mesh | Throughput (steps/s) |
+|---|---:|---|---:|---|---:|
+| **DHFR** | 23,558 | LJPME `0.70 nm` `5e-4`, BAOAB (4 fs HMR) | 5 | `36³` | **8,886** |
+| **DHFR** | 23,558 | LJPME `0.70 nm` `5e-4`, RESPA `M=2` (4 fs HMR) | 5 | `36³` | **9,640** |
+| **DHFR** | 23,558 | LJPME `0.70 nm` `1e-4`, BAOAB (4 fs HMR) | 6 | `36³` | **8,157** |
+| **DHFR** | 23,558 | ESP `0.90 nm` `5e-4`, CSVR (4 fs HMR) | 5 | `27³` | **9,147** |
+| **BACE** | 69,983 | LJPME `0.70 nm` `5e-4`, NPT-MC `M=1` / `M=2` | 5 | `48³` | **3,536 / 3,872** |
+| **BACE** | 69,983 | LJPME `0.70 nm` `5e-4`, NPT-CR `M=1` / `M=2` | 5 | `48³` | **3,686 / 3,997** |
+| **ApoA1** | 92,224 | LJPME `0.70 nm` `5e-4`, BAOAB / RESPA `M=2` | 5 | `60³` | **2,718 / 3,002** |
+| **ApoA1** | 92,224 | ESP `0.90 nm` `5e-4`, CSVR (4 fs HMR) | 5 | `48³` | **2,842** |
+| **Water 100k** | 100,002 | LJPME `0.70 nm` `5e-4`, BAOAB / NPT-CR (4 fs) | 5 | `54³` | **3,175 / 3,122** |
+| **Water Slab** | 8,100 | LJPME `1.00 nm` `1e-4` (2 fs, `4.5×4.5×16 nm`) | 5 | `24×24×84` | **15,184** |
+| **Water 24k** | 24,000 | LJPME `0.90 nm` `1e-4`, BAOAB / CSVR (2 fs) | 5 | `36³` | **8,706 / 8,612** |
 
-Numerical precision upgrades introduced in `v1.2.0`:
+Key numerical accuracy properties:
 
 - **Rank-1 SVD Lorentz–Berthelot dispersion charges:** Reduces heterogeneous $C_6$ cross-term reciprocal error by **15.6×** (`36.53%` → `2.35%`) and Frobenius error by **4.3×** (`10.37%` → `2.40%`) on size-asymmetric mixtures at zero runtime cost.
-- **`Float64` unwrapped coordinates:** Eliminates `Float32` displacement stagnation during long MSD/diffusion runs (`1.000 nm` lost at $10^4\text{ nm}$ offset in `v1.1.0` → `4.75e-8 nm` error in `v1.2.0`).
-- **Compensated `DF64` constraints by default:** Both `RigidWaterConstraint` and `ConstraintClusters` solve in `DF64` for `Float32` states (`0 B` local memory spill).
+- **`Float64` unwrapped coordinates:** Eliminates `Float32` displacement stagnation during long MSD/diffusion runs (`4.75e-8 nm` error at $10^4\text{ nm}$ displacement).
+- **Compensated `DF64` constraints by default:** Both `RigidWaterConstraint` and `ConstraintClusters` solve in `DF64` for `Float32` states to prevent long-run drift in rigid water and constrained X–H bonds.
 - **Long-run NPT and COM stability:** `StochasticCellRescaling` tracks a `Float64` shadow box to eliminate cumulative `Float32` volume rounding, and workflow `CSVR` / `NoseHooverChain` remove center-of-mass momentum every `nstcomm = 100` steps by default (subtracting $D$ translational DOF; set `nstcomm = 0` to disable).
 
 See [CHANGELOG.md](CHANGELOG.md), [ARCHITECTURE.md](ARCHITECTURE.md), and the [testing & benchmarking guide](docs/src/developer/testing_and_benchmarking.md) for full details and external engine comparisons.
@@ -246,8 +246,8 @@ Run the test suite:
 julia --project -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
 ```
 
-- **CPU suite (`54,947` assertions, 13 files):** Runs without a GPU on every push in GitHub Actions (`.github/workflows/ci-cpu.yml`), covering host neighbor oracles, rigid-water/PBC algebra, octant reciprocal math, `P = 4..10` `B2ProlateWindow` / fewest-PSWF quadrature, `verlet_buffer_skin` / `tune_pme_parameters`, `BAOAB-RESPA` stability, public exports, and static source hygiene (`<= 700` LOC/file, `0` `@noinline`, `0` raw `CUDA.@atomic`).
-- **GPU suite (132 files):** Self-contained physics, accuracy, zero-spill (`0 B` local memory), unit-invariance, NPT, constraint, MLIP, and GSD tests on CUDA hardware, plus a 4-tool NVIDIA `compute-sanitizer` audit (`memcheck`, `initcheck`, `synccheck`, `racecheck`: `0` errors). Optional historical golden checks activate when `PD_GOLDEN_ROOT` is set (see [`test/README.md`](test/README.md)).
+- **CPU tests:** Run on every push in GitHub Actions (`.github/workflows/ci-cpu.yml`), verifying host neighbor oracles, rigid-water/PBC algebra, octant reciprocal math, spectral window quadrature, analytical tuners, `BAOAB-RESPA` stability, public exports, and static source hygiene.
+- **GPU tests:** Verify direct-space pair kernels, spectral electrostatics and dispersion accuracy, unit invariance, NPT barostats, constraints, GPU MLIP hooks, and GSD round-trip restarts on CUDA hardware (see [`test/README.md`](test/README.md)).
 
 ---
 

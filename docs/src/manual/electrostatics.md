@@ -147,7 +147,7 @@ spectral solve (`CompactFFT`) using orthorhombic octant influence tables
 and fused dual-mesh `(q, √c6)` solvers, matching cuFFT to floating-point
 round-off while eliminating external FFT launch overhead. Both `P = 4` and
 `P = 5` use scaled-`Int32` shared-memory spreading, and out-of-place NPT-MC
-uses a dedicated `0 B`-spill energy-only spectral reduction. Larger or
+uses a dedicated energy-only spectral reduction. Larger or
 non-smooth grids continue to use cuFFT transparently.
 
 ## Lattice dispersion

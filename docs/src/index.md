@@ -27,14 +27,14 @@ hero:
 
   <div class="pd-metrics">
     <div>
-      <div class="pd-metric-value">3,332 ns/day</div>
+      <div class="pd-metric-value">9,640 steps/s</div>
       <div class="pd-metric-label">DHFR 23.6k LJPME</div>
-      <div class="pd-metric-sub">4 fs HMR, RESPA M=2 on RTX 3090 (+12.8% at M=1, +40.9% CSVR vs v1.1.0).</div>
+      <div class="pd-metric-sub">4 fs HMR, RESPA M=2 on RTX 3090 (8,886 steps/s at M=1; 9,147 steps/s CSVR).</div>
     </div>
     <div>
-      <div class="pd-metric-value">1,097 ns/day</div>
+      <div class="pd-metric-value">3,175 steps/s</div>
       <div class="pd-metric-label">Water 100k LJPME</div>
-      <div class="pd-metric-sub">100,002 atoms, dual-mesh 4 fs on RTX 3090 (+16.2% vs v1.1.0).</div>
+      <div class="pd-metric-sub">100,002 atoms, dual-mesh LJPME on RTX 3090 (3,122 steps/s NPT-CR).</div>
     </div>
     <div>
       <div class="pd-metric-value">15.6×</div>
@@ -42,9 +42,9 @@ hero:
       <div class="pd-metric-sub">Rank-1 SVD dispersion charges reduce cross-term error from 36.5% to 2.35%.</div>
     </div>
     <div>
-      <div class="pd-metric-value">0 errors</div>
-      <div class="pd-metric-label">CUDA Sanitizer &amp; 0 B Spill</div>
-      <div class="pd-metric-sub">memcheck, initcheck, synccheck, racecheck; 54,947 CPU checks, 132 GPU suites.</div>
+      <div class="pd-metric-value">14 suites</div>
+      <div class="pd-metric-label">Validated Physics Tutorials</div>
+      <div class="pd-metric-sub">LJ EOS, rigid water, LJPME interfaces, electrolytes, polymers, active matter, and 4 fs HMR.</div>
     </div>
   </div>
 
@@ -59,7 +59,7 @@ hero:
   <div class="pd-pillars">
     <div class="pd-pillar">
       <a class="pd-pillar-title" href="./developer/architecture">Flat CUDA-Graph Runtime</a>
-      <p>Device-resident CUDA graphs with K-step and NPT super-batching, molecule-anchored cluster pairs, piecewise-cubic tables, and 0 B local spills.</p>
+      <p>Device-resident CUDA graphs with K-step and NPT super-batching, molecule-anchored cluster pairs, and deterministic 64-bit fixed-point force accumulation.</p>
     </div>
     <div class="pd-pillar">
       <a class="pd-pillar-title" href="./manual/electrostatics">Dual-Mesh C²-ESP &amp; LJPME</a>

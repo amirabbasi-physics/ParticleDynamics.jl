@@ -18,7 +18,7 @@ This tutorial validates the `ParticleDynamics` rigid-water, smooth long-range el
 ## What You Will Learn
 
 - Running multi-box-size rigid-water GPU sweeps with [`step_many!`](@ref), [`ClusterPairList`](@ref)`(force_accumulation=:fixed64)`, and [`PairTable`](@ref) zero-LJ hydrogen segregation.
-- Sharing a single power-of-2 [`ESP`](@ref)`(continuity=:c2, mesh=(32, 32, 32))` `CompactFFT` plan across all box sizes and water models so GPU PTX kernels compile once and run at **1,550–2,520 ns/day**.
+- Sharing a single power-of-2 [`ESP`](@ref)`(continuity=:c2, mesh=(32, 32, 32))` `CompactFFT` plan across all box sizes and water models so GPU PTX kernels compile once and run at **9,016–14,560 steps/s**.
 - Enforcing analytical rigid-water geometry with [`RigidWaterConstraint`](@ref)`(settle_mode=:df64)` (`SETTLE`, ``\max|\Delta r_{OH}| \le 2.69 \times 10^{-7}\text{ nm}`` in `Float32`, zero NaNs).
 - Equilibrating rigid water with [`CSVR`](@ref) and transitioning to microcanonical [`ConstantVolume`](@ref) (`VelocityVerlet()`) `NVE` for momentum-conserving transport properties.
 - Recording continuous unwrapped coordinates with [`GSDWriter`](@ref)`(...; write_unwrapped=true)` and cross-checking offline [`read_gsd_frame!`](@ref) MSDs (oxygen sites and molecular ``\text{H}_2\text{O}`` centers of mass) against online [`MSDObservable`](@ref).
@@ -216,15 +216,15 @@ Panel **(b)** shows that adding the Yeh–Hummer hydrodynamic correction ``\Delt
 
 | Run (`model / ens`) | ``N_{\text{mol}}`` | ``L`` (nm) | ``1/L`` (``\text{nm}^{-1}``) | Prod. (ns) | ``\langle T_{\text{full}} \rangle`` (K) | ``D_{\text{PBC}}`` (``10^{-5}\text{ cm}^2/\text{s}``) | Drag ``\Delta D_{\text{YH}}`` | ``D_{\text{corr}}`` (``10^{-5}\text{ cm}^2/\text{s}``) | ``\|\Delta E/E\|_{\text{rms}}`` | ``\max\|\Delta r_{OH}\|`` (nm) | GPU Speed |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `spce / nve` | 256 | 1.9731 | 0.5068 | 1.26 | ``296.04 \pm 0.42`` | ``2.346 \pm 0.014`` | ``-15.3\%`` | ``2.771 \pm 0.045`` | ``1.04 \times 10^{-4}`` | ``6.78 \times 10^{-8}`` | 2,441 ns/day |
-| `spce / nve` | 512 | 2.4859 | 0.4023 | 1.02 | ``295.26 \pm 0.35`` | ``2.448 \pm 0.031`` | ``-12.2\%`` | ``2.786 \pm 0.046`` | ``1.08 \times 10^{-4}`` | ``1.15 \times 10^{-7}`` | 2,404 ns/day |
-| `spce / nve` | 1024 | 3.1321 | 0.3193 | 0.80 | ``295.84 \pm 0.32`` | ``2.526 \pm 0.026`` | ``-9.7\%`` | ``2.794 \pm 0.038`` | ``9.22 \times 10^{-5}`` | ``1.39 \times 10^{-7}`` | 1,660 ns/day |
-| `spce / nve` | 4096 | 4.9719 | 0.2011 | 0.55 | ``295.67 \pm 0.20`` | ``2.593 \pm 0.024`` | ``-6.1\%`` | ``2.762 \pm 0.030`` | ``5.99 \times 10^{-5}`` | ``2.69 \times 10^{-7}`` | 1,558 ns/day |
-| `tip3p / nve` | 256 | 1.9804 | 0.5050 | 1.26 | ``295.18 \pm 0.41`` | ``5.006 \pm 0.030`` | ``-17.2\%`` | ``6.050 \pm 0.067`` | ``1.73 \times 10^{-4}`` | ``8.30 \times 10^{-8}`` | 2,516 ns/day |
-| `tip3p / nve` | 512 | 2.4951 | 0.4008 | 1.02 | ``296.16 \pm 0.54`` | ``5.257 \pm 0.029`` | ``-13.7\%`` | ``6.086 \pm 0.056`` | ``1.43 \times 10^{-4}`` | ``1.27 \times 10^{-7}`` | 2,404 ns/day |
-| `tip3p / nve` | 1024 | 3.1437 | 0.3181 | 0.80 | ``295.78 \pm 0.42`` | ``5.469 \pm 0.042`` | ``-10.8\%`` | ``6.127 \pm 0.057`` | ``1.39 \times 10^{-4}`` | ``1.53 \times 10^{-7}`` | 1,702 ns/day |
-| `tip3p / nve` | 4096 | 4.9903 | 0.2004 | 0.55 | ``296.11 \pm 0.23`` | ``5.650 \pm 0.016`` | ``-6.8\%`` | ``6.065 \pm 0.029`` | ``8.93 \times 10^{-5}`` | ``2.52 \times 10^{-7}`` | 1,565 ns/day |
-| `spce / csvr_weak` | 512 | 2.4859 | 0.4023 | 0.45 | ``297.47 \pm 1.24`` | ``2.524 \pm 0.058`` | — | — | NVT (``\tau=2\text{ ps}``) | ``1.20 \times 10^{-7}`` | 2,259 ns/day |
+| `spce / nve` | 256 | 1.9731 | 0.5068 | 1.26 | ``296.04 \pm 0.42`` | ``2.346 \pm 0.014`` | ``-15.3\%`` | ``2.771 \pm 0.045`` | ``1.04 \times 10^{-4}`` | ``6.78 \times 10^{-8}`` | 14,126 steps/s |
+| `spce / nve` | 512 | 2.4859 | 0.4023 | 1.02 | ``295.26 \pm 0.35`` | ``2.448 \pm 0.031`` | ``-12.2\%`` | ``2.786 \pm 0.046`` | ``1.08 \times 10^{-4}`` | ``1.15 \times 10^{-7}`` | 13,912 steps/s |
+| `spce / nve` | 1024 | 3.1321 | 0.3193 | 0.80 | ``295.84 \pm 0.32`` | ``2.526 \pm 0.026`` | ``-9.7\%`` | ``2.794 \pm 0.038`` | ``9.22 \times 10^{-5}`` | ``1.39 \times 10^{-7}`` | 9,606 steps/s |
+| `spce / nve` | 4096 | 4.9719 | 0.2011 | 0.55 | ``295.67 \pm 0.20`` | ``2.593 \pm 0.024`` | ``-6.1\%`` | ``2.762 \pm 0.030`` | ``5.99 \times 10^{-5}`` | ``2.69 \times 10^{-7}`` | 9,016 steps/s |
+| `tip3p / nve` | 256 | 1.9804 | 0.5050 | 1.26 | ``295.18 \pm 0.41`` | ``5.006 \pm 0.030`` | ``-17.2\%`` | ``6.050 \pm 0.067`` | ``1.73 \times 10^{-4}`` | ``8.30 \times 10^{-8}`` | 14,560 steps/s |
+| `tip3p / nve` | 512 | 2.4951 | 0.4008 | 1.02 | ``296.16 \pm 0.54`` | ``5.257 \pm 0.029`` | ``-13.7\%`` | ``6.086 \pm 0.056`` | ``1.43 \times 10^{-4}`` | ``1.27 \times 10^{-7}`` | 13,912 steps/s |
+| `tip3p / nve` | 1024 | 3.1437 | 0.3181 | 0.80 | ``295.78 \pm 0.42`` | ``5.469 \pm 0.042`` | ``-10.8\%`` | ``6.127 \pm 0.057`` | ``1.39 \times 10^{-4}`` | ``1.53 \times 10^{-7}`` | 9,850 steps/s |
+| `tip3p / nve` | 4096 | 4.9903 | 0.2004 | 0.55 | ``296.11 \pm 0.23`` | ``5.650 \pm 0.016`` | ``-6.8\%`` | ``6.065 \pm 0.029`` | ``8.93 \times 10^{-5}`` | ``2.52 \times 10^{-7}`` | 9,057 steps/s |
+| `spce / csvr_weak` | 512 | 2.4859 | 0.4023 | 0.45 | ``297.47 \pm 1.24`` | ``2.524 \pm 0.058`` | — | — | NVT (``\tau=2\text{ ps}``) | ``1.20 \times 10^{-7}`` | 13,073 steps/s |
 
 *All 9 runs executed with `compact_fft=true`, `rw_fast_path=true`, `0` NaNs, per-box Einstein MSD linearity ``R^2 \ge 0.999985`` across ``[3, 8]\text{ ps}``, and `SETTLE` bond errors ``\max|\Delta r_{OH}| \le 2.69 \times 10^{-7}\text{ nm}`` (software check ``< 10^{-6}\text{ nm}``). Notice that ``|\Delta E/E|_{\text{rms}}`` is tightest at ``N = 4096`` where the shared ``32^3`` mesh (`h = 0.155–0.156 nm`) remains 12% finer than the automatic ``C^2``-ESP spacing (`h_auto = 0.1762 nm`).*
 
