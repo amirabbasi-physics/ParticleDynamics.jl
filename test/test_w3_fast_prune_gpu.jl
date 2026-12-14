@@ -42,9 +42,11 @@ function _exact_pair_prune_ref(eng::CP.ClusterPairEngine{T}, rp::Real) where {T}
     L = eng.list
     ne_outer = Int(Array(L.counts)[CP.CL_NE])
     k = CP._split_factor_prune(L.NSmax)
+    off_arg = L.ranged_outer ? L.sc_off : L.scio
+    len_arg = L.ranged_outer ? L.sc_len : L.scio
     @cuda threads=4*CP.SUPER blocks=L.NSmax * Int(k) CP._prune_only_kernel_fast!(
-        L.m8o, L.xs, L.ys, L.zs, L.qs, L.scio, L.cjf, L.m8f, L.xido, L.masks,
-        L.counts, L.geom, T(rp)^2, k, Val(4), Val(k != Int32(1)))
+        L.m8o, L.xs, L.ys, L.zs, L.qs, off_arg, len_arg, L.cjf, L.m8f, L.xido, L.masks,
+        L.counts, L.geom, T(rp)^2, k, Val(4), Val(k != Int32(1)), Val(L.ranged_outer), Val(L.triclinic))
     CUDA.synchronize()
     return Array(L.m8o)[1:2*ne_outer]
 end
@@ -58,8 +60,34 @@ function _eval_direct_list(eng::CP.ClusterPairEngine{T}, rx, ry, rz, q; outer::B
         rp2 = nextfloat(max(T(Float64(eng.rmax)^2), eng.lrc2u, eng.coul.rc2, eng.disp.rc2))
         ljk_fb, ljp_fb, n_fb = CP._fallback_lj_args(eng)
         k = CP._split_factor(L.NSmax)
+        scio_arg, cjf_arg, m8f_arg, xido_arg = L.scio, L.cjf, L.m8f, L.xido
+        if L.ranged_outer
+            NS = Int(Array(L.counts)[CP.CL_NS])
+            off_h = Array(L.sc_off)[1:NS]; len_h = Array(L.sc_len)[1:NS]
+            cjf_h = Array(L.cjf); m8f_h = Array(L.m8f); xido_h = Array(L.xido)
+            scio_h = zeros(Int32, L.NSmax + 1)
+            tot = Int32(0)
+            for S in 1:NS; tot += len_h[S]; scio_h[S + 1] = tot; end
+            for S in (NS + 1):L.NSmax; scio_h[S + 1] = tot; end
+            cjf_o = Vector{UInt32}(undef, max(Int(tot), 1))
+            m8f_o = Vector{UInt8}(undef, max(2 * Int(tot), 2))
+            xido_o = Vector{Int32}(undef, max(Int(tot), 1))
+            pos = 0
+            for S in 1:NS
+                e0 = Int(off_h[S]); n = Int(len_h[S])
+                for t in 1:n
+                    pos += 1
+                    cjf_o[pos] = cjf_h[e0 + t]
+                    m8f_o[2pos - 1] = m8f_h[2(e0 + t) - 1]
+                    m8f_o[2pos]     = m8f_h[2(e0 + t)]
+                    xido_o[pos]     = xido_h[e0 + t]
+                end
+            end
+            scio_arg = CuArray(scio_h); cjf_arg = CuArray(cjf_o)
+            m8f_arg = CuArray(m8f_o); xido_arg = CuArray(xido_o)
+        end
         args = (CP._slot_forces(eng), eng.Ec, eng.Vc, L.xs, L.ys, L.zs, L.qs, L.ts, L.s6, L.s12,
-                L.scio, L.cjf, L.m8f, L.xido, L.masks, L.counts, L.geom,
+                scio_arg, cjf_arg, m8f_arg, xido_arg, L.masks, L.counts, L.geom,
                 ljp_fb, eng.lj_uniform, n_fb, eng.lrc2u, eng.irc6, eng.coul, eng.disp, eng.ljsw,
                 k, L.m8o, rp2, Val(k != Int32(1)), Val(ljk_fb), Val(eng.lj_excluded), Val(eng.coulomb),
                 Val(true), Val(eng.irc6 != zero(T)), Val(false), eng.vtrace, Val(false),
@@ -84,10 +112,19 @@ function _cpu_outer_list_oracle(eng::CP.ClusterPairEngine{T}) where {T}
     Lx, Ly, Lz = L.box
     hx, hy, hz = T(0.5) * Lx, T(0.5) * Ly, T(0.5) * Lz
     rl2 = T(L.rlist)^2
-    bcx, bcy, bcz = Array(L.bcx), Array(L.bcy), Array(L.bcz)
-    bhx, bhy, bhz = Array(L.bhx), Array(L.bhy), Array(L.bhz)
-    sbcx, sbcy, sbcz = Array(L.sbcx), Array(L.sbcy), Array(L.sbcz)
-    sbhx, sbhy, sbhz = Array(L.sbhx), Array(L.sbhy), Array(L.sbhz)
+    if T === Float32
+        nc = 8 * NS
+        bblo = Array(L.bb_lo); bbhi = Array(L.bb_hi)
+        bcx = T[bblo[2c - 1][1] for c in 1:nc]; bcy = T[bblo[2c - 1][2] for c in 1:nc]; bcz = T[bblo[2c - 1][3] for c in 1:nc]
+        bhx = T[bblo[2c - 1][4] for c in 1:nc]; bhy = T[bblo[2c][1]     for c in 1:nc]; bhz = T[bblo[2c][2]     for c in 1:nc]
+        sbcx = T[bbhi[2s - 1][1] for s in 1:NS]; sbcy = T[bbhi[2s - 1][2] for s in 1:NS]; sbcz = T[bbhi[2s - 1][3] for s in 1:NS]
+        sbhx = T[bbhi[2s - 1][4] for s in 1:NS]; sbhy = T[bbhi[2s][1]     for s in 1:NS]; sbhz = T[bbhi[2s][2]     for s in 1:NS]
+    else
+        bcx, bcy, bcz = Array(L.bcx), Array(L.bcy), Array(L.bcz)
+        bhx, bhy, bhz = Array(L.bhx), Array(L.bhy), Array(L.bhz)
+        sbcx, sbcy, sbcz = Array(L.sbcx), Array(L.sbcy), Array(L.sbcz)
+        sbhx, sbhy, sbhz = Array(L.sbhx), Array(L.sbhy), Array(L.sbhz)
+    end
     sc_col = Array(L.sc_col); col_sc_off = Array(L.col_sc_off)
     ncx, ncy, mx, my = Int(L.ncx), Int(L.ncy), Int(L.mx), Int(L.my)
     nxr = min(2 * mx + 1, ncx); nyr = min(2 * my + 1, ncy)
@@ -170,14 +207,21 @@ function _working_list_tile_coverage(eng::CP.ClusterPairEngine)
     L = eng.list
     c = Array(L.counts)
     NS = Int(c[CP.CL_NS])
-    sciw = Array(L.sciw)[1:NS+1]
-    nw = sciw[end]
+    if L.ranged_work
+        scw_off = Array(L.scw_off)[1:NS]; scw_len = Array(L.scw_len)[1:NS]
+        nw = Int(c[CP.CL_NW])
+    else
+        sciw = Array(L.sciw)[1:NS+1]
+        scw_off = sciw[1:NS]; scw_len = sciw[2:NS+1] .- sciw[1:NS]
+        nw = sciw[end]
+    end
     cjw = Array(L.cjw)[1:nw]
     m8w = Array(L.m8w)[1:2nw]
     perm = Array(L.perm)
     covered = Set{Tuple{Int32,Int32}}()
     for S in 0:(NS-1)
-        for e in (sciw[S+1]+1):sciw[S+2]
+        e0 = scw_off[S+1]; elen = scw_len[S+1]
+        for e in (e0+1):(e0+elen)
             ent = cjw[e]
             cj = Int(ent >> 6)
             m0 = m8w[2 * e - 1]; m1 = m8w[2 * e]
@@ -236,9 +280,16 @@ end
                 copyto!(st.rx, R[1, :]); copyto!(st.ry, R[2, :]); copyto!(st.rz, R[3, :])
                 set_nonbonded_backend!(st, :cluster; skin=skin, prune_buffer=pbuf)
                 SC.evaluate_forces_into_f!(st, false)
-                eng = st.cluster; L = eng.list
+                tab1 = CP.lj_type_table(fill(0.31, 1, 1), fill(0.65, 1, 1), fill(Float64(rc), 1, 1); T=Float32)
+                eng = CP.ClusterPairEngine(Float32, N, Lb; lj=(table=tab1, ntypes=1), rmax=rc, skin=skin,
+                                           prune_buffer=pbuf, force_accumulation=:fixed64, c_size=8)
+                CP.setup!(eng, Lb)
+                L = eng.list
 
                 CP.enqueue_build!(eng, st.rx, st.ry, st.rz)
+                while CP.ensure_capacity!(L)
+                    CP.enqueue_build!(eng, st.rx, st.ry, st.rz)
+                end
                 CP._pack!(eng, st.rx, st.ry, st.rz, st.charge, st.typeid)
                 CUDA.synchronize()
                 c_arr = Array(L.counts)
@@ -250,8 +301,6 @@ end
 
                 CP.enqueue_prune!(eng, st.rx, st.ry, st.rz; mark=false)
                 CUDA.synchronize()
-                m8o_new = Array(L.m8o)[1:2*ne_outer]
-                cntc_base = Array(L.cntc)[1:NS]
                 covered = _working_list_tile_coverage(eng)
 
                 # Brute-force check: EVERY pair with r < rc + pbuf MUST be in working list
@@ -264,24 +313,36 @@ end
                         ((Int32(i), Int32(j)) in covered) || (missed_bf += 1)
                     end
                 end
-                tot_ref_tiles = max(1, sum(count_ones, m8o_ref))
-                missed_tiles = sum(k -> count_ones(m8o_ref[k] & ~m8o_new[k]), eachindex(m8o_ref))
-                extra_tiles  = sum(k -> count_ones(m8o_new[k] & ~m8o_ref[k]), eachindex(m8o_ref))
                 @test missed_bf == 0
-                @test missed_tiles == 0
-                @test extra_tiles / tot_ref_tiles <= 1e-4
 
-                # Multi-block kp=1,2,4 split invariance check on the SAME outer list
+                # Multi-block kp=1,2,4 split invariance check on the SAME outer list (legacy 2-pass AABB prune kernel)
                 th, bl = CP._launch1(L.nslot)
+                off_arg = L.ranged_outer ? L.sc_off : L.scio
+                len_arg = L.ranged_outer ? L.sc_len : L.scio
+                vr = Val(L.ranged_outer); vt = Val(L.triclinic)
+                m8o_kp1 = UInt8[]; cntc_kp1 = Int32[]
                 for kp in (1, 2, 4)
                     kp_sh = Int32(trailing_zeros(kp))
                     @cuda threads=th blocks=bl CP._update_bbox_f32_kernel!(L.bb_lo, L.bb_hi, L.cntc, L.posq, Int32(CP.CLUSTER * L.NSmax), Int32(L.NSmax))
                     @cuda threads=4*CP.SUPER blocks=(L.NSmax, kp) CP._prune_aabb_f32_kernel!(L.m8o, L.cntc, L.posq, L.bb_lo, L.bb_hi,
-                        L.scio, L.cjf, L.m8f, L.xido, L.masks, L.counts, L.geom, Float32(rp), kp_sh)
+                        off_arg, len_arg, L.cjf, L.m8f, L.xido, L.masks, L.counts, L.geom, Float32(rp), kp_sh, Val(false), vr, vt)
                     CUDA.synchronize()
-                    @test Array(L.m8o)[1:2*ne_outer] == m8o_new
-                    @test Array(L.cntc)[1:NS] == cntc_base
+                    if kp == 1
+                        m8o_kp1 = Array(L.m8o)[1:2*ne_outer]
+                        cntc_kp1 = Array(L.cntc)[1:NS]
+                        tot_ref_tiles = max(1, sum(count_ones, m8o_ref))
+                        missed_tiles = sum(k -> count_ones(m8o_ref[k] & ~m8o_kp1[k]), eachindex(m8o_ref))
+                        extra_tiles  = sum(k -> count_ones(m8o_kp1[k] & ~m8o_ref[k]), eachindex(m8o_ref))
+                        @test missed_tiles == 0
+                        @test extra_tiles / tot_ref_tiles <= 1e-4
+                    else
+                        @test Array(L.m8o)[1:2*ne_outer] == m8o_kp1
+                        @test Array(L.cntc)[1:NS] == cntc_kp1
+                    end
                 end
+                # Restore working list via enqueue_prune! for subsequent force parity check
+                CP.enqueue_prune!(eng, st.rx, st.ry, st.rz; mark=false)
+                CUDA.synchronize()
 
                 # Force/energy/virial parity vs unpruned outer list AND independent all-pairs GPU reference
                 E_ref, F_ref, W_ref = _eval_direct_list(eng, st.rx, st.ry, st.rz, st.charge; outer=true)
@@ -358,26 +419,61 @@ end
                 attach_dispersion!(st, dspec)
             end
             SC.evaluate_forces_into_f!(st, false)
-            eng = st.cluster; L = eng.list
+            st_eng = st.cluster
+            if T === Float32
+                tab2 = CP.lj_type_table(sig_m, eps_m, rc_m; T=T)
+                exc2 = (st_eng.exo, st_eng.exj, st_eng.exs, st_eng.exlj)
+                eng = CP.ClusterPairEngine(T, N, T.(Lb); lj=(table=tab2, ntypes=3),
+                                           coulomb=st_eng.coul, selfc=st_eng.selfc,
+                                           dispersion=(use_disp ? st_eng.disp : nothing),
+                                           dselfc=st_eng.dselfc, rmax=rc, skin=0.20, prune_buffer=0.09,
+                                           exceptions=exc2, lj_excluded=st_eng.lj_excluded,
+                                           corrections=st_eng.corrections,
+                                           force_accumulation=:fixed64, typ=st.typeid, c_size=8)
+                CP.setup!(eng, T.(Lb))
+            else
+                eng = st_eng
+            end
+            L = eng.list
 
             # Exact bit-for-bit outer-list & exclusion verification against independent CPU oracle
-            # (tests V2 1-warp S2-sorted _search_sort_1pass_kernel! + 2-pass edge exclusions)
+            # (tests V2 1-warp S2-sorted _search_sort_direct_kernel! + 2-pass edge exclusions)
             CP.enqueue_build!(eng, st.rx, st.ry, st.rz)
+            while CP.ensure_capacity!(L)
+                CP.enqueue_build!(eng, st.rx, st.ry, st.rz)
+            end
             CP._pack!(eng, st.rx, st.ry, st.rz, st.charge, st.typeid)
             CUDA.synchronize()
             c_new = Array(L.counts); ns_new = Int(c_new[CP.CL_NS]); ne_new = Int(c_new[CP.CL_NE])
             ref = _cpu_outer_list_oracle(eng)
             @test ne_new == length(ref.cjo)
-            @test Array(L.scio)[1:ns_new+1] == ref.scio
-            @test Array(L.cjo)[1:ne_new] == ref.cjo
             @test Int(c_new[CP.CL_NP]) == ref.np
             @test Int(c_new[CP.CL_NLJ]) == ref.nlj
-            xido_h = Array(L.xido)[1:ne_new]
-            masks_h = Array(L.masks)
-            for (e, mv_ref) in ref.masks
-                xid = Int(xido_h[e])
-                @test xid > 0
-                @test masks_h[((xid - 1) * 8 + 1):(xid * 8)] == mv_ref
+            cjo_h = Array(L.cjo); xido_h = Array(L.xido); masks_h = Array(L.masks)
+            if L.ranged_outer
+                off_h = Array(L.sc_off)[1:ns_new]; len_h = Array(L.sc_len)[1:ns_new]
+                for S in 1:ns_new
+                    lo_r = Int(ref.scio[S]) + 1; hi_r = Int(ref.scio[S + 1])
+                    @test Int(len_h[S]) == (hi_r - lo_r + 1)
+                    lo_g = Int(off_h[S]) + 1; hi_g = Int(off_h[S]) + Int(len_h[S])
+                    @test cjo_h[lo_g:hi_g] == ref.cjo[lo_r:hi_r]
+                    for k in 0:(hi_r - lo_r)
+                        e_ref = lo_r + k
+                        if haskey(ref.masks, e_ref)
+                            xid = Int(xido_h[lo_g + k])
+                            @test xid > 0
+                            @test masks_h[((xid - 1) * 8 + 1):(xid * 8)] == ref.masks[e_ref]
+                        end
+                    end
+                end
+            else
+                @test Array(L.scio)[1:ns_new+1] == ref.scio
+                @test cjo_h[1:ne_new] == ref.cjo
+                for (e, mv_ref) in ref.masks
+                    xid = Int(xido_h[e])
+                    @test xid > 0
+                    @test masks_h[((xid - 1) * 8 + 1):(xid * 8)] == mv_ref
+                end
             end
 
             # Prune and verify far outer-shell excluded pair survives in working list + exact force/energy/virial parity
@@ -433,20 +529,28 @@ end
             @test abs(E_bnew - E_bref) / max(abs(E_bref), 1.0) < 1e-5
 
             # Also test direct _prune_aabb_f32_kernel! on huge box (bypasses _use_f32_shift_active 40*rlist guard!)
-            L_big = st_big.cluster.list
+            Lb_huge = (60.0f0, 60.0f0, 60.0f0)
+            tab_big = CP.lj_type_table(fill(0.3, 1, 1), fill(0.5, 1, 1), fill(1.0, 1, 1); T=Float32)
+            eng_big8 = CP.ClusterPairEngine(Float32, N_big, Lb_huge; lj=(table=tab_big, ntypes=1),
+                                            rmax=1.0f0, skin=0.3f0, prune_buffer=0.1f0,
+                                            force_accumulation=:fixed64, c_size=8)
+            CP.update_list!(eng_big8, st_big.rx, st_big.ry, st_big.rz, st_big.charge, st_big.typeid, Lb_huge)
+            L_big = eng_big8.list
             th, bl = CP._launch1(L_big.nslot)
             @cuda threads=th blocks=bl CP._pack_posq_f32_kernel!(L_big.posq, L_big.bcx_f, L_big.bcy_f, L_big.bcz_f,
                 L_big.perm, st_big.rx, st_big.ry, st_big.rz, st_big.charge, L_big.geom, Val(false))
             @cuda threads=th blocks=bl CP._update_bbox_f32_kernel!(L_big.bb_lo, L_big.bb_hi, L_big.cntc, L_big.posq,
                 Int32(CP.CLUSTER * L_big.NSmax), Int32(L_big.NSmax))
+            off_b = L_big.ranged_outer ? L_big.sc_off : L_big.scio
+            len_b = L_big.ranged_outer ? L_big.sc_len : L_big.scio
             @cuda threads=4*CP.SUPER blocks=(L_big.NSmax, 1) CP._prune_aabb_f32_kernel!(L_big.m8o, L_big.cntc, L_big.posq,
-                L_big.bb_lo, L_big.bb_hi, L_big.scio, L_big.cjf, L_big.m8f, L_big.xido, L_big.masks, L_big.counts,
-                L_big.geom, 1.1f0, Int32(0))
+                L_big.bb_lo, L_big.bb_hi, off_b, len_b, L_big.cjf, L_big.m8f, L_big.xido, L_big.masks, L_big.counts,
+                L_big.geom, 1.1f0, Int32(0), Val(false), Val(L_big.ranged_outer), Val(L_big.triclinic))
             CUDA.synchronize()
             ne_big = Int(Array(L_big.counts)[CP.CL_NE])
             m8o_sh27 = Array(L_big.m8o)[1:2*ne_big]
             # Huge box > 40*rlist automatically routes enqueue_prune! through exact pairwise _prune_only_kernel_fast!
-            CP.enqueue_prune!(st_big.cluster, st_big.rx, st_big.ry, st_big.rz; mark=false)
+            CP.enqueue_prune!(eng_big8, st_big.rx, st_big.ry, st_big.rz; mark=false)
             CUDA.synchronize()
             m8o_sh27_ref = Array(L_big.m8o)[1:2*ne_big]
             @test sum(k -> count_ones(m8o_sh27_ref[k] & ~m8o_sh27[k]), eachindex(m8o_sh27_ref)) == 0
@@ -541,8 +645,11 @@ end
             @test _count_ptx_local_spills(CP._update_bbox_f32_kernel!,
                 (L.bb_lo, L.bb_hi, L.cntc, L.posq, Int32(CP.CLUSTER * L.NSmax), Int32(L.NSmax))) == 0
             @test _count_ptx_local_spills(CP._prune_aabb_f32_kernel!,
-                (L.m8o, L.cntc, L.posq, L.bb_lo, L.bb_hi, L.scio, L.cjf, L.m8f, L.xido, L.masks,
-                 L.counts, L.geom, 1.0f0, Int32(0))) == 0
+                (L.m8o, L.cntc, L.posq, L.bb_lo, L.bb_hi, L.sc_off, L.sc_len, L.cjf, L.m8f, L.xido, L.masks,
+                 L.counts, L.geom, 1.0f0, Int32(0), Val(false), Val(true), Val(false))) == 0
+            @test _count_ptx_local_spills(CP._prune_aabb_c4_kernel!,
+                (L.m8o, L.cntc, L.posq, L.bb_lo, L.bb_hi, L.sc_off, L.sc_len, L.cjf, L.m8f, L.xido, L.masks16,
+                 L.counts, L.geom, 1.0f0, Int32(0), Val(true), Val(false))) == 0
             @test _count_ptx_local_spills(CP._compact_from_cjf_kernel!,
                 (L.cntc, L.cjw, L.m8w, L.xidw, L.sciw, L.counts, L.cjf, L.m8o, L.xido, L.scio, Val(true))) == 0
             @test _count_ptx_local_spills(CP._scan_sciw_1block_kernel!,

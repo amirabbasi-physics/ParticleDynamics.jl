@@ -160,6 +160,7 @@ end
                                    tb2::Float32,tp2::Float32,counts_w::NTuple{9,Int32},
                                    ::Val{DO_B2},::Val{CSVR},::Val{PER_MASS},::Val{UNWRAP},::Val{FIXED},
                                    ::Val{PACK_POSQ},::Val{CHARGED}) where {DO_B2,CSVR,PER_MASS,UNWRAP,FIXED,PACK_POSQ,CHARGED}
+    _rw_fc_abort_guard!(state,f) && return nothing
     DF64=eltype(dsqs[1])===RWC.FloatFloat
     c_idx=CUDA.Const(topo[1]); h1=CUDA.Const(topo[2]); h2=CUDA.Const(topo[3]); h3=CUDA.Const(topo[4])
     d1_sq=DF64 ? dsqs[1] : CUDA.Const(dsqs[1]); d2_sq=DF64 ? dsqs[2] : CUDA.Const(dsqs[2]); d3_sq=DF64 ? dsqs[3] : CUDA.Const(dsqs[3])
@@ -494,24 +495,41 @@ function enqueue_cc_vv_step!(run,cc::ConstraintClustersFeature;do_b2::Bool=true,
     w1=cld(n1,16); w2=cld(n2,10); w3=cld(n3,8); wfree=cld(nfree,32)
     tw=w1+w2+w3+wfree
     tw==0 && return nothing
-    T=eltype(run.r[1]); ws=run.neighbors; eng=run.cluster.eng; th=run.thermostat
+    T=eltype(run.r[1]); Tf=force_eltype(run); ws=run.neighbors; eng=run.cluster.eng; th=run.thermostat
     csvr=th isa CSVRData
     lflags,lref0,lpref0,tb2,tp2,lfixed=_rw_list_args(T,eng)
     u=_rw_unwrap(run); un=u===nothing ? run.r : u
-    f_arg=scatter==0 ? _rw_scatter_force_arg(run,Val(0)) : (scatter==1 ? _rw_scatter_force_arg(run,Val(1)) : _rw_scatter_force_arg(run,Val(2)))
-    dtT=Float32(run.dt); dt64=Float64(dtT); inv_dt64=inv(dt64)
-    use_df64=(_cc_mode(T,cws)===:df64)
-    dsqs_w=use_df64 ? CC.star_dsq_ff(s) : CC.star_dsq32(s)
-    invm_w=use_df64 ? CC.star_invm_ff(s) : CC.star_invm32(s)
-    tol_w=use_df64 ? max(Float32(cws.tolerance),1.0f-11) : max(Float32(cws.tolerance),8.0f0*eps(Float32))
-    ctrl_w=(tol_w,cws.maxiter,dtT,RWC.FloatFloat(dt64),RWC.FloatFloat(inv_dt64),Float32(inv_dt64))
+    f_arg=scatter==0 ? _rw_scatter_force_arg(run,Val(0)) : (scatter==1 ? _rw_scatter_force_arg(run,Val(1)) : (scatter==2 ? _rw_scatter_force_arg(run,Val(2)) : _rw_scatter_force_arg(run,Val(3))))
     bid,sc_arr,kacc,nacc=csvr ? (th.bath_id,th.scale,th.kacc,th.nacc) : (cws.status,run.r[1],lflags,cws.status)
     mi=findfirst(f->f isa MassFeature,run.features)
     per_mass=mi!==nothing
     im_arr=per_mass ? run.features[mi].im : run.r[1]
-    scalar_im=inv(Float32(run.mass))
     posq_cfg,charged=_rw_posq_cfg(run,pack_posq)
     counts_w=(Int32(s1),Int32(n1),Int32(s2),Int32(n2),Int32(s3),Int32(n3),Int32(w1),Int32(w2),Int32(w3))
+    if T===Float64 && Tf===Float32
+        dt64=Float64(run.dt); inv_dt64=inv(dt64)
+        dsqs_w=CC.star_dsq_ff(s); invm_w=CC.star_invm_ff(s)
+        tol_w=max(Float32(cws.tolerance),1.0f-13)
+        ctrl_w=(tol_w,cws.maxiter,RWC.FloatFloat(dt64),RWC.FloatFloat(0.5*dt64),RWC.FloatFloat(inv_dt64),dt64)
+        args=(ws.state,CC.star_topo(s),dsqs_w,invm_w,cws.status,free_ids,free_imass,im_arr,inv(Float64(run.mass)),
+              run.r,run.v,f_arg,un,ws.geom,ctrl_w,(bid,sc_arr,kacc,nacc),lflags,
+              lref0,lpref0,posq_cfg,Float64(tb2),Float64(tp2),counts_w,
+              Val(csvr),Val(per_mass),Val(u!==nothing),Val(lfixed),Val(pack_posq),Val(charged))
+        wk=do_b2 ? _cc_vv_fused_step_mixed_warp_kernel! : _cc_vv_drift_mixed_warp_kernel!
+        k=@cuda launch=false maxregs=RW_DF64_MAXREGS NL._device_if_valid!(ws.state,wk,args...)
+        if launch
+            thr,bl=_cc_warp_launch_cfg(k,tw)
+            k(ws.state,wk,args...;threads=thr,blocks=bl)
+        end
+        return nothing
+    end
+    dtT=Float32(run.dt); dt64=Float64(dtT); inv_dt64=inv(dt64)
+    use_df64=(_cc_mode(T,cws,Tf)===:df64)
+    dsqs_w=use_df64 ? CC.star_dsq_ff(s) : CC.star_dsq32(s)
+    invm_w=use_df64 ? CC.star_invm_ff(s) : CC.star_invm32(s)
+    tol_w=use_df64 ? max(Float32(cws.tolerance),1.0f-11) : max(Float32(cws.tolerance),8.0f0*eps(Float32))
+    ctrl_w=(tol_w,cws.maxiter,dtT,RWC.FloatFloat(dt64),RWC.FloatFloat(inv_dt64),Float32(inv_dt64))
+    scalar_im=inv(Float32(run.mass))
     args=(ws.state,CC.star_topo(s),dsqs_w,invm_w,cws.status,free_ids,free_imass,im_arr,scalar_im,
           run.r,run.v,f_arg,un,ws.geom,ctrl_w,(bid,sc_arr,kacc,nacc),lflags,
           lref0,lpref0,posq_cfg,Float32(tb2),Float32(tp2),counts_w,
@@ -551,3 +569,5 @@ function enqueue_cc_csvr_kick!(run,cc::ConstraintClustersFeature;launch::Bool=tr
     do_rep && kr(ws.state,_csvr_report_kernel!,ar...;threads=32,blocks=1)
     return advance
 end
+
+include("MixedDF64ClusterVVKernels.jl")

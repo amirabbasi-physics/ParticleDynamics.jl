@@ -77,7 +77,7 @@ function _eval_v3_forces(eng::CP.ClusterPairEngine{Float32}, rx, ry, rz, q)
     cap = ljk_use == CP.LJ_TABLE_SHARED ? (nn <= 256 ? 256 : (nn <= 400 ? 400 : (nn <= 576 ? 576 : 1024))) : 256
     c_v3 = CP._fast_coul_arg(eng.coul)
     d_v3 = eng.dispersion ? CP._fast_disp_arg(eng.disp) : eng.disp
-    lst = (L.sciw, L.cjw, L.m8w, L.xidw)
+    lst = (CP._wlist_sci(L), L.cjw, L.m8w, L.xidw)
     f32_args = (CP._slot_forces(eng), eng.E_scalar, L.posq, L.ts, L.s6, L.s12, lst..., L.masks, L.counts,
                 L.geom, ljp_arg, eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, eng.lrc2u, eng.irc6,
                 c_v3, d_v3, eng.ljsw, ks_sh, rp2,
@@ -98,7 +98,7 @@ function _eval_dualrc_forces(eng::CP.ClusterPairEngine{Float32}, rx, ry, rz, q)
     mr = CP._f32shift_maxregs()
     ljk_use = eng.ljk_act
     n_arg = ljk_use == CP.LJ_TABLE_SHARED ? eng.n_act : eng.ntypes
-    lst = (L.sciw, L.cjw, L.m8w, L.xidw)
+    lst = (CP._wlist_sci(L), L.cjw, L.m8w, L.xidw)
     ok = CP._launch_f32shift_dualrc_disp!(eng, lst, rp2, mr, ljk_use, n_arg)
     @test ok
     CP.enqueue_scatter!(eng, rx, ry, rz, q, fx, fy, fz, Ep, V, Val(:none))
@@ -115,7 +115,7 @@ function _compile_dualrc_spill(eng::CP.ClusterPairEngine{Float32})
     n_arg = eng.ljk_act == CP.LJ_TABLE_SHARED ? eng.n_act : eng.ntypes
     mr = eng.ljk_act == CP.LJ_UNIFORM ? min(64, CP._f32shift_maxregs()) : CP._f32shift_maxregs()
     kobj = @cuda launch=false maxregs=mr CP._cluster_pair_kernel_f32shift_dualrc!(
-        CP._slot_forces(eng), L.posq, L.ts, L.s6, L.sciw, L.cjw, L.m8w, L.xidw, L.masks, L.counts, L.geom,
+        CP._slot_forces(eng), L.posq, L.ts, L.s6, CP._wlist_sci(L), L.cjw, L.m8w, L.xidw, L.masks, L.counts, L.geom,
         eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, lrc2u, c_fast, d_fast, Int32(0), rp2,
         Val(eng.ljk_act), Val(eng.lj_excluded), Val(eng.dispersion), Val(c_fast.rc2 < lrc2u), Val(256))
     return CUDA.memory(kobj).local, CUDA.registers(kobj)
@@ -192,7 +192,7 @@ end
                         eng = CP.ClusterPairEngine(Float32, N, Lbox; lj=lj_arg, coulomb=cp,
                                                    dispersion=disp_arg, rmax=rmax, skin=0.18,
                                                    exceptions=exc_rows, lj_excluded=lj_excl,
-                                                   force_accumulation=:fixed64, typ=tyg)
+                                                   force_accumulation=:fixed64, typ=tyg, c_size=8)
                         @test !eng.same_rc
                         @test eng.ljk_act in (CP.LJ_UNIFORM, CP.LJ_TABLE_SHARED)
                         CP.update_list!(eng, rx, ry, rz, qg, tyg, Lbox)
@@ -219,7 +219,7 @@ end
         c_sp = ES.C2ProlateSplit(0.75, ES.generalized_prolate_shape_for_tolerance(5e-4, 2))
         cp = CP.coulomb_polynomial(c_sp, 138.935458; T=Float32, cutoff=0.75)
         eng_het = CP.ClusterPairEngine(Float32, N, Lbox; lj=(table=tab_het, ntypes=2), coulomb=cp,
-                                       rmax=1.00, skin=0.18, typ=CuArray(Int32[isodd(i) ? 1 : 2 for i in 1:N]))
+                                       rmax=1.00, skin=0.18, typ=CuArray(Int32[isodd(i) ? 1 : 2 for i in 1:N]), c_size=8)
         @test CP._dualrc_uniform_lrc2(eng_het) == 0.0f0
     end
 

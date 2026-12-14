@@ -174,20 +174,21 @@ end
     return nothing
 end
 
-@inline function _gather_ad_smem_body(i::Int32, xi::T, yi::T, zi::T, qi::T, active::Bool,
-                                      grid, inv_Lx::T, inv_Ly::T, inv_Lz::T,
+@inline function _gather_ad_smem_body(i::Int32, xi::Tr, yi::Tr, zi::Tr, qi::T, active::Bool,
+                                      grid, box, inv_Lx_r::Tr, inv_Ly_r::Tr, inv_Lz_r::Tr,
+                                      inv_Lx::T, inv_Ly::T, inv_Lz::T,
                                       K1::Int32, K2::Int32, K3::Int32, stencil::S,
                                       S_id::Int32, tid0::Int32, warp_id::Int32, lane::Int32,
-                                      bc, ::Val{CAP}, ::Val{ENERGY}) where {T,S,CAP,ENERGY}
+                                      bc, cap, ::Val{ENERGY}) where {Tr,T,S,ENERGY}
     P = _stencil_order(stencil)
-    tile = CuStaticSharedArray(T, CAP)
+    cp_v = _grid_cpasync_val(grid); grid_raw = _unwrap_grid_raw(grid); grid_ro = _const_ro(grid_raw)
+    tile = _gather_smem_tile_alloc(T, cap, cp_v)
 
-    b1, t1 = active ? _grid_cell_tpa1(stencil, xi, inv_Lx, K1) : (Int32(0), zero(T))
-    b2, t2 = active ? _grid_cell_tpa1(stencil, yi, inv_Ly, K2) : (Int32(0), zero(T))
-    b3, t3 = active ? _grid_cell_tpa1(stencil, zi, inv_Lz, K3) : (Int32(0), zero(T))
+    b1, t1, b2, t2, b3, t3 = active ? _mesh_xyz_cells(stencil, xi, yi, zi, box, inv_Lx_r, inv_Ly_r, inv_Lz_r, K1, K2, K3, T) :
+                                      (Int32(0), zero(T), Int32(0), zero(T), Int32(0), zero(T))
 
-    ref1, ref2, ref3 = _smem_ref_or_pick(bc, b1, b2, b3, active, inv_Lx, inv_Ly, inv_Lz,
-                                         K1, K2, K3, stencil, S_id, lane, warp_id, Val(2))
+    ref1, ref2, ref3 = _smem_ref_or_pick_box(bc, b1, b2, b3, active, box, inv_Lx, inv_Ly, inv_Lz,
+                                             K1, K2, K3, stencil, S_id, lane, warp_id, Val(2))
     if ref1 < Int32(0)
         return i, zero(T), zero(T), zero(T), zero(T), zero(T), inv_Lx, inv_Ly, inv_Lz
     end
@@ -199,16 +200,10 @@ end
         return i, zero(T), zero(T), zero(T), zero(T), zero(T), inv_Lx, inv_Ly, inv_Lz
     end
 
-    use_smem = (nx <= K1) & (ny <= K2) & (nz <= K3) & (nvox64 <= Int64(CAP))
-    nxy = nx * ny
     k1k2 = K1 * K2
-
-    # Issue global tile loads before window evaluation so load latency hides behind Hermite/Horner math.
-    if use_smem
-        _smem_load_tile!(tile, grid, ref1, ref2, ref3, dmin1, dmin2, dmin3,
-                         nx, ny, nz, nxy, unsafe_trunc(Int32, nvox64),
-                         K1, K2, K3, k1k2, tid0, Val(GATHER_SMEM_THREADS))
-    end
+    use_smem, use_cp, x_shift, nx_t, nxy_t = _smem_preload_gather_tile!(
+        tile, grid_raw, grid_ro, ref1, ref2, ref3, dmin1, dmin2, dmin3, nx, ny, nz, nvox64,
+        K1, K2, K3, k1k2, tid0, Val(GATHER_SMEM_THREADS), cap, cp_v)
 
     w1, dw1 = _stencil_tpa1(stencil, t1)
     w2, dw2 = _stencil_tpa1(stencil, t2)
@@ -216,62 +211,56 @@ end
 
     phi = zero(T); gx = zero(T); gy = zero(T); gz = zero(T)
     if use_smem
+        use_cp && _cp_async_wait_all!()
         sync_threads()
         if active
-            base0 = (d1 - dmin1) + nx * ((d2 - dmin2) + ny * (d3 - dmin3)) + Int32(1)
-            phi, gx, gy, gz = _gather3d_smem(tile, base0, nx, nxy, w1, dw1, w2, dw2, w3, dw3, Val(ENERGY))
+            base0 = (d1 - dmin1 + x_shift) + nx_t * ((d2 - dmin2) + ny * (d3 - dmin3)) + Int32(1)
+            phi, gx, gy, gz = _gather3d_smem(tile, base0, nx_t, nxy_t, w1, dw1, w2, dw2, w3, dw3, Val(ENERGY))
         end
-    else
-        if active
-            phi, gx, gy, gz = _gather3d_glob(grid, b1, b2, b3, K1, K2, K3, k1k2, w1, dw1, w2, dw2, w3, dw3, Val(ENERGY))
-        end
+    elseif active
+        phi, gx, gy, gz = _gather3d_glob(grid_ro, b1, b2, b3, K1, K2, K3, k1k2, w1, dw1, w2, dw2, w3, dw3, Val(ENERGY))
     end
     return i, qi, phi, gx, gy, gz, inv_Lx, inv_Ly, inv_Lz
 end
 
 @inline function _gather_ad_smem_sums(rx, ry, rz, q, perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
                                       grid, box, K1::Int32, K2::Int32, K3::Int32,
-                                      stencil::S, ::Val{CAP}, ::Val{ENERGY}) where {S,CAP,ENERGY}
+                                      stencil::S, cap, ::Val{ENERGY}) where {S,ENERGY}
     rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz); q = _const_ro(q)
     perm = _const_ro(perm); nsup = _const_ro(nsup); grid = _const_ro(grid); box = _const_ro(box)
-    T = eltype(rx)
-    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
-    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
+    T = eltype(grid); Tr = eltype(rx)
+    tid0 = threadIdx().x - Int32(1)
+    warp_id = tid0 >> Int32(5); lane = tid0 & Int32(31)
+    inv_Lx_r, inv_Ly_r, inv_Lz_r, inv_Lx, inv_Ly, inv_Lz = _mesh_box_inv_warp(box, Tr, T, lane)
     @inbounds ns = nsup[1]
     S_id = blockIdx().x
     if S_id > ns
         return Int32(0), zero(T), zero(T), zero(T), zero(T), zero(T), inv_Lx, inv_Ly, inv_Lz
     end
-    tid0 = threadIdx().x - Int32(1)
-    warp_id = tid0 >> Int32(5); lane = tid0 & Int32(31)
     slot = (S_id - Int32(1)) * Int32(64) + tid0 + Int32(1)
     @inbounds i = perm[slot]
-    xi = zero(T); yi = zero(T); zi = zero(T); qi = zero(T)
+    xi = zero(Tr); yi = zero(Tr); zi = zero(Tr); qi = zero(T)
     if i != Int32(0)
-        @inbounds begin
-            xi = rx[i]; yi = ry[i]; zi = rz[i]; qi = q[i]
-        end
+        @inbounds (xi = rx[i]; yi = ry[i]; zi = rz[i]; qi = T(q[i]))
     end
     active = (i != Int32(0)) & (qi != zero(T))
-    return _gather_ad_smem_body(i, xi, yi, zi, qi, active, grid, inv_Lx, inv_Ly, inv_Lz,
-                                K1, K2, K3, stencil, S_id, tid0, warp_id, lane, nothing, Val(CAP), Val(ENERGY))
+    return _gather_ad_smem_body(i, xi, yi, zi, qi, active, grid, box, inv_Lx_r, inv_Ly_r, inv_Lz_r,
+                                inv_Lx, inv_Ly, inv_Lz, K1, K2, K3, stencil, S_id, tid0, warp_id, lane, nothing, cap, Val(ENERGY))
 end
 
 @inline function _write_single_gather_out!(fx, fy, fz, Epot, i::Int32, qi::T, phi::T,
                                            gx::T, gy::T, gz::T, K1::Int32, K2::Int32, K3::Int32,
                                            inv_Lx::T, inv_Ly::T, inv_Lz::T,
-                                           bg_v::Float64, f_scale, ::Val{ENERGY}, ::Val{SET}) where {T,ENERGY,SET}
+                                           bg_v::Float64, f_scale, ::Val{ENERGY}, ::Val{SET},
+                                           box=nothing) where {T,ENERGY,SET}
     bg = (ENERGY && bg_v != 0.0) ? T(bg_v * (Float64(inv_Lx) * Float64(inv_Ly) * Float64(inv_Lz))) : zero(T)
     qfs = _apply_fscale(qi, f_scale)
+    cx, cy, cz = _mesh_grad_to_cart(qfs * gx, qfs * gy, qfs * gz, K1, K2, K3, box, inv_Lx, inv_Ly, inv_Lz)
     @inbounds if SET && i != Int32(0)
-        fx[i] = -(qfs * gx * (T(K1) * inv_Lx))
-        fy[i] = -(qfs * gy * (T(K2) * inv_Ly))
-        fz[i] = -(qfs * gz * (T(K3) * inv_Lz))
+        fx[i] = -cx; fy[i] = -cy; fz[i] = -cz
         ENERGY && (Epot[i] = T(0.5) * qi * phi + bg * qi)
     elseif !SET && i != Int32(0) && qi != zero(T)
-        fx[i] -= qfs * gx * (T(K1) * inv_Lx)
-        fy[i] -= qfs * gy * (T(K2) * inv_Ly)
-        fz[i] -= qfs * gz * (T(K3) * inv_Lz)
+        fx[i] -= cx; fy[i] -= cy; fz[i] -= cz
         ENERGY && (Epot[i] += T(0.5) * qi * phi + bg * qi)
     end
     return nothing
@@ -280,18 +269,18 @@ end
 @inline function _gather_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q,
                                        perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
                                        grid, box, K1::Int32, K2::Int32, K3::Int32,
-                                       stencil::S, bg_v::Float64, ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}, f_scale) where {S,CAP,ENERGY,SET}
+                                       stencil::S, bg_v::Float64, cap, ::Val{ENERGY}, ::Val{SET}, f_scale) where {S,ENERGY,SET}
     i, qi, phi, gx, gy, gz, inv_Lx, inv_Ly, inv_Lz = _gather_ad_smem_sums(
-        rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3, stencil, Val(CAP), Val(ENERGY))
+        rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3, stencil, cap, Val(ENERGY))
     _write_single_gather_out!(fx, fy, fz, Epot, i, qi, phi, gx, gy, gz, K1, K2, K3,
-                              inv_Lx, inv_Ly, inv_Lz, bg_v, f_scale, Val(ENERGY), Val(SET))
+                              inv_Lx, inv_Ly, inv_Lz, bg_v, f_scale, Val(ENERGY), Val(SET), box)
     return
 end
 function _gather_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q,
                                        perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
                                        grid, box, K1::Int32, K2::Int32, K3::Int32,
-                                       stencil::S, bg_v::Float64, ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}) where {S,CAP,ENERGY,SET}
-    _gather_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3, stencil, bg_v, Val(CAP), Val(ENERGY), Val(SET), nothing)
+                                       stencil::S, bg_v::Float64, cap, ::Val{ENERGY}, ::Val{SET}) where {S,ENERGY,SET}
+    _gather_ad_lines_smem_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3, stencil, bg_v, cap, Val(ENERGY), Val(SET), nothing)
     return
 end
 
@@ -300,7 +289,7 @@ end
                                             perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
                                             grid, box, K1::Int32, K2::Int32, K3::Int32,
                                             stencil::S, bg_v::Float64, bc,
-                                            ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}, f_scale) where {S,CAP,ENERGY,SET}
+                                            cap, ::Val{ENERGY}, ::Val{SET}, f_scale) where {S,ENERGY,SET}
     perm = _const_ro(perm); nsup = _const_ro(nsup); grid = _const_ro(grid); box = _const_ro(box)
     @inbounds ns = nsup[1]
     S_id = blockIdx().x
@@ -312,22 +301,21 @@ end
     xi, yi, zi, qi = _ldg_posq(posq, slot)
     @inbounds i = perm[slot]
     T = typeof(xi)
-    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
-    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
+    inv_Lx_r, inv_Ly_r, inv_Lz_r, inv_Lx, inv_Ly, inv_Lz = _mesh_box_inv_warp(box, T, T, lane)
     active = (i != Int32(0)) & isfinite(xi) & (qi != zero(T))
     i, qi, phi, gx, gy, gz, inv_Lx, inv_Ly, inv_Lz = _gather_ad_smem_body(
-        i, xi, yi, zi, qi, active, grid, inv_Lx, inv_Ly, inv_Lz,
-        K1, K2, K3, stencil, S_id, tid0, warp_id, lane, bc, Val(CAP), Val(ENERGY))
+        i, xi, yi, zi, qi, active, grid, box, inv_Lx_r, inv_Ly_r, inv_Lz_r, inv_Lx, inv_Ly, inv_Lz,
+        K1, K2, K3, stencil, S_id, tid0, warp_id, lane, bc, cap, Val(ENERGY))
     _write_single_gather_out!(fx, fy, fz, Epot, i, qi, phi, gx, gy, gz, K1, K2, K3,
-                              inv_Lx, inv_Ly, inv_Lz, bg_v, f_scale, Val(ENERGY), Val(SET))
+                              inv_Lx, inv_Ly, inv_Lz, bg_v, f_scale, Val(ENERGY), Val(SET), box)
     return
 end
 function _gather_ad_lines_posq_smem_kernel!(fx, fy, fz, Epot, posq,
                                             perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
                                             grid, box, K1::Int32, K2::Int32, K3::Int32,
                                             stencil::S, bg_v::Float64, bc,
-                                            ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}) where {S,CAP,ENERGY,SET}
-    _gather_ad_lines_posq_smem_kernel!(fx, fy, fz, Epot, posq, perm, nsup, grid, box, K1, K2, K3, stencil, bg_v, bc, Val(CAP), Val(ENERGY), Val(SET), nothing)
+                                            cap, ::Val{ENERGY}, ::Val{SET}) where {S,ENERGY,SET}
+    _gather_ad_lines_posq_smem_kernel!(fx, fy, fz, Epot, posq, perm, nsup, grid, box, K1, K2, K3, stencil, bg_v, bc, cap, Val(ENERGY), Val(SET), nothing)
     return
 end
 
@@ -336,7 +324,7 @@ end
                                                perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
                                                grid, box, K1::Int32, K2::Int32, K3::Int32,
                                                stencil::S, bg_v::Float64, bc,
-                                               ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}, f_scale) where {S,CAP,ENERGY,SET}
+                                               cap, ::Val{ENERGY}, ::Val{SET}, f_scale) where {S,ENERGY,SET}
     s6_slot = _const_ro(s6_slot); perm = _const_ro(perm); nsup = _const_ro(nsup)
     grid = _const_ro(grid); box = _const_ro(box)
     @inbounds ns = nsup[1]
@@ -350,108 +338,180 @@ end
     @inbounds wi = s6_slot[slot]
     @inbounds i = perm[slot]
     T = typeof(xi)
-    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
-    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
+    inv_Lx_r, inv_Ly_r, inv_Lz_r, inv_Lx, inv_Ly, inv_Lz = _mesh_box_inv_warp(box, T, T, lane)
     active = (i != Int32(0)) & isfinite(xi) & (wi != zero(T))
     i, wi, phi, gx, gy, gz, inv_Lx, inv_Ly, inv_Lz = _gather_ad_smem_body(
-        i, xi, yi, zi, wi, active, grid, inv_Lx, inv_Ly, inv_Lz,
-        K1, K2, K3, stencil, S_id, tid0, warp_id, lane, bc, Val(CAP), Val(ENERGY))
+        i, xi, yi, zi, wi, active, grid, box, inv_Lx_r, inv_Ly_r, inv_Lz_r, inv_Lx, inv_Ly, inv_Lz,
+        K1, K2, K3, stencil, S_id, tid0, warp_id, lane, bc, cap, Val(ENERGY))
     _write_single_gather_out!(fx, fy, fz, Epot, i, wi, phi, gx, gy, gz, K1, K2, K3,
-                              inv_Lx, inv_Ly, inv_Lz, bg_v, f_scale, Val(ENERGY), Val(SET))
+                              inv_Lx, inv_Ly, inv_Lz, bg_v, f_scale, Val(ENERGY), Val(SET), box)
     return
 end
 function _gather_ad_lines_posq_s6_smem_kernel!(fx, fy, fz, Epot, posq, s6_slot,
                                                perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
                                                grid, box, K1::Int32, K2::Int32, K3::Int32,
                                                stencil::S, bg_v::Float64, bc,
-                                               ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}) where {S,CAP,ENERGY,SET}
-    _gather_ad_lines_posq_s6_smem_kernel!(fx, fy, fz, Epot, posq, s6_slot, perm, nsup, grid, box, K1, K2, K3, stencil, bg_v, bc, Val(CAP), Val(ENERGY), Val(SET), nothing)
+                                               cap, ::Val{ENERGY}, ::Val{SET}) where {S,ENERGY,SET}
+    _gather_ad_lines_posq_s6_smem_kernel!(fx, fy, fz, Epot, posq, s6_slot, perm, nsup, grid, box, K1, K2, K3, stencil, bg_v, bc, cap, Val(ENERGY), Val(SET), nothing)
+    return
+end
+
+function _gather_ad_lines_smem_fc_kernel!(fc_out, fc_scale::Float32, Epot, rx, ry, rz, q,
+                                          perm::CuDeviceVector{Int32}, nsup::CuDeviceVector{Int32},
+                                          grid, box, K1::Int32, K2::Int32, K3::Int32,
+                                          stencil::S, bg_v::Float64, cap, ::Val{ENERGY}, ::Val{SET}, f_scale) where {S,ENERGY,SET}
+    S_id = blockIdx().x
+    S_id > (@inbounds _const_ro(nsup)[1]) && return
+    tid0 = threadIdx().x - Int32(1)
+    slot = (S_id - Int32(1)) * Int32(64) + tid0 + Int32(1)
+    i, qi, phi, gx, gy, gz, inv_Lx, inv_Ly, inv_Lz = _gather_ad_smem_sums(
+        rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3, stencil, cap, Val(ENERGY))
+    active = (i != Int32(0)) & (qi != zero(eltype(grid)))
+    _write_single_fc_out!(fc_out, fc_scale, Epot, perm, slot, qi, active, phi, gx, gy, gz,
+                          K1, K2, K3, inv_Lx, inv_Ly, inv_Lz, bg_v, f_scale, Val(ENERGY), Val(SET), box)
+    return
+end
+
+function _gather_ad_lines_posq_smem_fc_kernel!(fc_out, fc_scale::Float32, Epot, posq, s6_slot, perm,
+                                               nsup::CuDeviceVector{Int32}, grid, box, K1::Int32, K2::Int32, K3::Int32,
+                                               stencil::S, bg_v::Float64, bc, cap, ::Val{ENERGY}, ::Val{SET}, f_scale) where {S,ENERGY,SET}
+    nsup = _const_ro(nsup); grid = _const_ro(grid); box = _const_ro(box)
+    s6_slot !== nothing && (s6_slot = _const_ro(s6_slot))
+    S_id = blockIdx().x
+    S_id > (@inbounds nsup[1]) && return
+    tid0 = threadIdx().x - Int32(1); warp_id = tid0 >> Int32(5); lane = tid0 & Int32(31)
+    slot = (S_id - Int32(1)) * Int32(64) + tid0 + Int32(1)
+    xi, yi, zi, q_raw = _ldg_posq(posq, slot)
+    wi = s6_slot === nothing ? q_raw : (@inbounds s6_slot[slot])
+    T = typeof(xi)
+    inv_Lx_r, inv_Ly_r, inv_Lz_r, inv_Lx, inv_Ly, inv_Lz = _mesh_box_inv_warp(box, T, T, lane)
+    active = isfinite(xi) & (wi != zero(T))
+    _, wi, phi, gx, gy, gz, inv_Lx, inv_Ly, inv_Lz = _gather_ad_smem_body(
+        Int32(0), xi, yi, zi, wi, active, grid, box, inv_Lx_r, inv_Ly_r, inv_Lz_r, inv_Lx, inv_Ly, inv_Lz,
+        K1, K2, K3, stencil, S_id, tid0, warp_id, lane, bc, cap, Val(ENERGY))
+    _write_single_fc_out!(fc_out, fc_scale, Epot, perm, slot, wi, active, phi, gx, gy, gz,
+                          K1, K2, K3, inv_Lx, inv_Ly, inv_Lz, bg_v, f_scale, Val(ENERGY), Val(SET), box)
     return
 end
 
 function _launch_gather_cap!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup,
                              grid, box, K1::Int32, K2::Int32, K3::Int32,
                              stencil, bg_v::Float64, nsmax::Int,
-                             ::Val{CAP}, ::Val{ENERGY}, ::Val{SET};
+                             cap::Integer, ::Val{ENERGY}, ::Val{SET};
                              posq=nothing, s6_slot=nothing, bc=nothing,
-                             f_scale=nothing, launch::Bool=true) where {CAP,ENERGY,SET}
-    bc_use = (bc !== nothing && length(bc[1]) >= nsmax) ? bc : nothing
+                             f_scale=nothing, launch::Bool=true,
+                             fc_out=nothing, fc_scale::Real=0.0) where {ENERGY,SET}
+    T = eltype(grid); cap_i32 = Int32(cap); shmem = _mesh_tile_shmem_bytes(T, cap_i32, 1)
+    bc_use = (bc !== nothing && length(bc[1]) >= nsmax) ? (bc[1], bc[2], bc[3]) : nothing
+    grid = _maybe_cpasync_grid(grid, K1)
+    if fc_out !== nothing
+        fcs = _resolve_fc_scale(fc_out, fc_scale)
+        perm_e = ENERGY ? perm : nothing
+        if posq !== nothing
+            box_d = _prep_mesh_box(box, T, T)
+            k = @cuda launch=false _gather_ad_lines_posq_smem_fc_kernel!(
+                fc_out, fcs, Epot, posq, s6_slot, perm_e, nsup, grid, box_d, K1, K2, K3,
+                stencil, bg_v, bc_use, cap_i32, Val(ENERGY), Val(SET), f_scale)
+            _configure_mesh_smem!(k, shmem)
+            launch && k(fc_out, fcs, Epot, posq, s6_slot, perm_e, nsup, grid, box_d, K1, K2, K3,
+                        stencil, bg_v, bc_use, cap_i32, Val(ENERGY), Val(SET), f_scale;
+                        threads=GATHER_SMEM_THREADS, blocks=nsmax, shmem)
+        else
+            box_d = _prep_mesh_box(box, eltype(rx), T)
+            k = @cuda launch=false _gather_ad_lines_smem_fc_kernel!(
+                fc_out, fcs, Epot, rx, ry, rz, q, perm, nsup, grid, box_d, K1, K2, K3,
+                stencil, bg_v, cap_i32, Val(ENERGY), Val(SET), f_scale)
+            _configure_mesh_smem!(k, shmem)
+            launch && k(fc_out, fcs, Epot, rx, ry, rz, q, perm, nsup, grid, box_d, K1, K2, K3,
+                        stencil, bg_v, cap_i32, Val(ENERGY), Val(SET), f_scale;
+                        threads=GATHER_SMEM_THREADS, blocks=nsmax, shmem)
+        end
+        return nothing
+    end
     fs_tail = f_scale === nothing ? () : (f_scale,)
     if posq !== nothing && s6_slot !== nothing
+        box_d = _prep_mesh_box(box, T, T)
         k = @cuda launch=false _gather_ad_lines_posq_s6_smem_kernel!(
-            fx, fy, fz, Epot, posq, s6_slot, perm, nsup, grid, box, K1, K2, K3,
-            stencil, bg_v, bc_use, Val(CAP), Val(ENERGY), Val(SET), fs_tail...)
-        _configure_mesh_smem!(k)
-        launch && k(fx, fy, fz, Epot, posq, s6_slot, perm, nsup, grid, box, K1, K2, K3,
-                    stencil, bg_v, bc_use, Val(CAP), Val(ENERGY), Val(SET), fs_tail...;
-                    threads=GATHER_SMEM_THREADS, blocks=nsmax)
+            fx, fy, fz, Epot, posq, s6_slot, perm, nsup, grid, box_d, K1, K2, K3,
+            stencil, bg_v, bc_use, cap_i32, Val(ENERGY), Val(SET), fs_tail...)
+        _configure_mesh_smem!(k, shmem)
+        launch && k(fx, fy, fz, Epot, posq, s6_slot, perm, nsup, grid, box_d, K1, K2, K3,
+                    stencil, bg_v, bc_use, cap_i32, Val(ENERGY), Val(SET), fs_tail...;
+                    threads=GATHER_SMEM_THREADS, blocks=nsmax, shmem)
     elseif posq !== nothing
+        box_d = _prep_mesh_box(box, T, T)
         k = @cuda launch=false _gather_ad_lines_posq_smem_kernel!(
-            fx, fy, fz, Epot, posq, perm, nsup, grid, box, K1, K2, K3,
-            stencil, bg_v, bc_use, Val(CAP), Val(ENERGY), Val(SET), fs_tail...)
-        _configure_mesh_smem!(k)
-        launch && k(fx, fy, fz, Epot, posq, perm, nsup, grid, box, K1, K2, K3,
-                    stencil, bg_v, bc_use, Val(CAP), Val(ENERGY), Val(SET), fs_tail...;
-                    threads=GATHER_SMEM_THREADS, blocks=nsmax)
+            fx, fy, fz, Epot, posq, perm, nsup, grid, box_d, K1, K2, K3,
+            stencil, bg_v, bc_use, cap_i32, Val(ENERGY), Val(SET), fs_tail...)
+        _configure_mesh_smem!(k, shmem)
+        launch && k(fx, fy, fz, Epot, posq, perm, nsup, grid, box_d, K1, K2, K3,
+                    stencil, bg_v, bc_use, cap_i32, Val(ENERGY), Val(SET), fs_tail...;
+                    threads=GATHER_SMEM_THREADS, blocks=nsmax, shmem)
     else
+        box_d = _prep_mesh_box(box, eltype(rx), T)
         k = @cuda launch=false _gather_ad_lines_smem_kernel!(
-            fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
-            stencil, bg_v, Val(CAP), Val(ENERGY), Val(SET), fs_tail...)
-        _configure_mesh_smem!(k)
-        launch && k(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
-                    stencil, bg_v, Val(CAP), Val(ENERGY), Val(SET), fs_tail...;
-                    threads=GATHER_SMEM_THREADS, blocks=nsmax)
+            fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box_d, K1, K2, K3,
+            stencil, bg_v, cap_i32, Val(ENERGY), Val(SET), fs_tail...)
+        _configure_mesh_smem!(k, shmem)
+        launch && k(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box_d, K1, K2, K3,
+                    stencil, bg_v, cap_i32, Val(ENERGY), Val(SET), fs_tail...;
+                    threads=GATHER_SMEM_THREADS, blocks=nsmax, shmem)
     end
     return nothing
+end
+_launch_gather_cap!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup,
+                    grid, box, K1::Int32, K2::Int32, K3::Int32,
+                    stencil, bg_v::Float64, nsmax::Int,
+                    ::Val{CAP}, ::Val{ENERGY}, ::Val{SET}; kwargs...) where {CAP,ENERGY,SET} =
+    _launch_gather_cap!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
+                        stencil, bg_v, nsmax, CAP, Val(ENERGY), Val(SET); kwargs...)
+
+function _launch_gather_tpa1_dispatch!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup,
+                                       grid, box, K1::Int32, K2::Int32, K3::Int32,
+                                       stencil, bg_v::Float64, nsmax::Int, cap::Int,
+                                       ::Val{ENERGY}, ::Val{SET};
+                                       posq=nothing, s6_slot=nothing, bc=nothing,
+                                       f_scale=nothing, launch::Bool=true,
+                                       fc_out=nothing, fc_scale::Real=0.0) where {ENERGY,SET}
+    return _launch_gather_cap!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
+                               stencil, bg_v, nsmax, cap, Val(ENERGY), Val(SET);
+                               posq, s6_slot, bc, f_scale, launch, fc_out, fc_scale)
 end
 
 function _launch_gather_supercluster!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup,
                                       grid, box, K1::Int32, K2::Int32, K3::Int32,
                                       stencil, bg_v::Float64, nsmax::Int,
                                       ::Val{ENERGY}, ::Val{SET};
-                                      posq=nothing, s6_slot=nothing, bc=nothing,
-                                      f_scale=nothing, launch::Bool=true) where {ENERGY,SET}
-    T = eltype(rx)
+                                      posq=nothing, s6_slot=nothing, bc=nothing, nvox_act=nothing,
+                                      f_scale=nothing, launch::Bool=true,
+                                      fc_out=nothing, fc_scale::Real=0.0) where {ENERGY,SET}
+    T = eltype(grid)
     P = _stencil_order(stencil)
-    if T === Float32 && P == 4
-        tier = _p4_single_tile_tier(length(rx), K1, K2, K3)
-        if tier == 1
-            _launch_gather_cap!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
-                                stencil, bg_v, nsmax, Val(GATHER_P4_SMALL_TILE_CAP_F32), Val(ENERGY), Val(SET); posq, s6_slot, bc, f_scale, launch)
-        elseif tier == 2
-            _launch_gather_cap!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
-                                stencil, bg_v, nsmax, Val(GATHER_TILE_CAP_F32), Val(ENERGY), Val(SET); posq, s6_slot, bc, f_scale, launch)
+    N = rx !== nothing ? length(rx) : (perm !== nothing ? length(perm) : length(posq))
+    cap = _mesh_dyn_cap(P, T, N, K1, K2, K3, nvox_act)
+    if P == 4 || P == 5 || P == 6
+        tpa = _select_mesh_tpa_v15_dev(P, cld(N, 64), cap, T)
+        if tpa == 1
+            _launch_gather_tpa1_dispatch!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
+                                          stencil, bg_v, nsmax, cap, Val(ENERGY), Val(SET);
+                                          posq, s6_slot, bc, f_scale, launch, fc_out, fc_scale)
+        elseif P == 4
+            _launch_gather_tpa_dispatch!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
+                                         stencil, bg_v, nsmax, Val(4), cap, tpa, Val(ENERGY), Val(SET);
+                                         posq, s6_slot, bc, f_scale, launch, fc_out, fc_scale)
+        elseif P == 5
+            _launch_gather_tpa_dispatch!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
+                                         stencil, bg_v, nsmax, Val(5), cap, tpa, Val(ENERGY), Val(SET);
+                                         posq, s6_slot, bc, f_scale, launch, fc_out, fc_scale)
         else
-            _launch_gather_cap!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
-                                stencil, bg_v, nsmax, Val(GATHER_P4_LARGE_TILE_CAP_F32), Val(ENERGY), Val(SET); posq, s6_slot, bc, f_scale, launch)
-        end
-    elseif T === Float32 && P == 5
-        tier = _p5_single_tile_tier(length(rx), K1, K2, K3)
-        if tier == 1
-            _launch_gather_cap!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
-                                stencil, bg_v, nsmax, Val(GATHER_TILE_CAP_F32), Val(ENERGY), Val(SET); posq, s6_slot, bc, f_scale, launch)
-        elseif tier == 2
-            _launch_gather_cap!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
-                                stencil, bg_v, nsmax, Val(GATHER_P4_LARGE_TILE_CAP_F32), Val(ENERGY), Val(SET); posq, s6_slot, bc, f_scale, launch)
-        else
-            _launch_gather_cap!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
-                                stencil, bg_v, nsmax, Val(GATHER_LARGE_TILE_CAP_F32), Val(ENERGY), Val(SET); posq, s6_slot, bc, f_scale, launch)
-        end
-    elseif T === Float32 && P >= 6
-        tier = _p6_single_tile_tier(length(rx), K1, K2, K3)
-        if tier == 1
-            _launch_gather_cap!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
-                                stencil, bg_v, nsmax, Val(GATHER_P4_LARGE_TILE_CAP_F32), Val(ENERGY), Val(SET); posq, s6_slot, bc, f_scale, launch)
-        elseif tier == 2
-            _launch_gather_cap!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
-                                stencil, bg_v, nsmax, Val(GATHER_LARGE_TILE_CAP_F32), Val(ENERGY), Val(SET); posq, s6_slot, bc, f_scale, launch)
-        else
-            _launch_gather_cap!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
-                                stencil, bg_v, nsmax, Val(GATHER_P6_TILE_CAP_F32), Val(ENERGY), Val(SET); posq, s6_slot, bc, f_scale, launch)
+            _launch_gather_tpa_dispatch!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
+                                         stencil, bg_v, nsmax, Val(6), cap, tpa, Val(ENERGY), Val(SET);
+                                         posq, s6_slot, bc, f_scale, launch, fc_out, fc_scale)
         end
     else
         _launch_gather_cap!(fx, fy, fz, Epot, rx, ry, rz, q, perm, nsup, grid, box, K1, K2, K3,
-                            stencil, bg_v, nsmax, _gather_tile_cap(T), Val(ENERGY), Val(SET); posq, s6_slot, bc, f_scale, launch)
+                            stencil, bg_v, nsmax, cap, Val(ENERGY), Val(SET);
+                            posq, s6_slot, bc, f_scale, launch, fc_out, fc_scale)
     end
     return nothing
 end
@@ -503,4 +563,113 @@ end
     end
     push!(ex.args, :(return sy0, syx, syy))
     return ex
+end
+
+# Actual-bbox slab tiering (`sbhx/y/z`) with zero-stall device probe cache.
+const _SBH_BBOX_CACHE = Dict{Tuple{UInt,NTuple{3,Int},Int},Union{Nothing,Float64}}()
+
+@inline function _unpack_bc_sbh(bc, sbh)
+    bc isa NTuple{6,Any} && return (bc[1], bc[2], bc[3]), (sbh === nothing ? (bc[4], bc[5], bc[6]) : sbh)
+    return bc, sbh
+end
+
+function _actual_bbox_nvox(sbhx::AbstractVector, sbhy::AbstractVector, sbhz::AbstractVector,
+                           ns::Int, Lx::Float64, Ly::Float64, Lz::Float64,
+                           K1::Integer, K2::Integer, K3::Integer, P::Integer)
+    n = min(ns, length(sbhx), length(sbhy), length(sbhz))
+    n <= 0 && return nothing
+    kx = 2.0 * Float64(K1) / Lx; ky = 2.0 * Float64(K2) / Ly; kz = 2.0 * Float64(K3) / Lz
+    p1 = Float64(P) + 1.0
+    vals = Float64[]; sizehint!(vals, n)
+    @inbounds for s in 1:n
+        hx = Float64(sbhx[s]); hy = Float64(sbhy[s]); hz = Float64(sbhz[s])
+        (isfinite(hx) && isfinite(hy) && isfinite(hz) && (hx > 0.0 || hy > 0.0 || hz > 0.0)) || continue
+        (hx < 0.35 * Lx && hy < 0.35 * Ly && hz < 0.35 * Lz) || continue
+        push!(vals, (hx * kx + p1) * (hy * ky + p1) * (hz * kz + p1))
+    end
+    isempty(vals) && return nothing
+    sort!(vals)
+    return vals[clamp(ceil(Int, 0.95 * length(vals)), 1, length(vals))]
+end
+
+@inline function _actual_bbox_nvox(hx::Real, hy::Real, hz::Real,
+                                   Lx::Float64, Ly::Float64, Lz::Float64,
+                                   K1::Integer, K2::Integer, K3::Integer, P::Integer)
+    (isfinite(hx) && isfinite(hy) && isfinite(hz) && hx >= 0 && hy >= 0 && hz >= 0) || return nothing
+    p1 = Float64(P) + 1.0
+    return (2.0 * Float64(hx) * Float64(K1) / Lx + p1) *
+           (2.0 * Float64(hy) * Float64(K2) / Ly + p1) *
+           (2.0 * Float64(hz) * Float64(K3) / Lz + p1)
+end
+
+function _occupied_nvox_from_bc(bcx::AbstractVector, bcy::AbstractVector, bcz::AbstractVector,
+                                ns::Int, N::Int, Lx::Float64, Ly::Float64, Lz::Float64,
+                                K1::Integer, K2::Integer, K3::Integer, P::Integer)
+    n = min(ns, length(bcx), length(bcy), length(bcz))
+    (n <= 0 || N <= 0) && return nothing
+    mnx = Inf; mxx = -Inf; mny = Inf; mxy = -Inf; mnz = Inf; mxz = -Inf; cnt = 0
+    @inbounds for s in 1:n
+        x = Float64(bcx[s]); y = Float64(bcy[s]); z = Float64(bcz[s])
+        (isfinite(x) && isfinite(y) && isfinite(z)) || continue
+        mnx = min(mnx, x); mxx = max(mxx, x); mny = min(mny, y); mxy = max(mxy, y)
+        mnz = min(mnz, z); mxz = max(mxz, z); cnt += 1
+    end
+    cnt == 0 && return nothing
+    pad = cbrt((Lx * Ly * Lz) / max(Float64(cnt), 1.0)) * 0.5
+    focc = clamp((mxx - mnx + pad) / Lx, 0.05, 1.0) * clamp((mxy - mny + pad) / Ly, 0.05, 1.0) *
+           clamp((mxz - mnz + pad) / Lz, 0.05, 1.0)
+    focc >= 0.80 && return nothing
+    side = cbrt(64.0 * focc * Float64(K1) * Float64(K2) * Float64(K3) / Float64(N)) + Float64(P - 1)
+    return 1.35 * side * side * side
+end
+
+function _resolve_actual_nvox(sbh, bc, nsup, N::Int, box_h::Union{NTuple{3,<:Real},Definitions.TriclinicBox3},
+                              K1::Integer, K2::Integer, K3::Integer, P::Integer;
+                              allow_bc_fallback::Bool=false)
+    Lx, Ly, Lz = _host_box_lengths(box_h); v = nothing
+    if sbh isa NTuple{3,<:Real}
+        v = _actual_bbox_nvox(sbh[1], sbh[2], sbh[3], Lx, Ly, Lz, K1, K2, K3, P)
+    elseif sbh isa NTuple{3,<:AbstractVector}
+        if sbh[1] isa CuArray
+            key = (objectid(sbh[1]), (Int(K1), Int(K2), Int(K3)), Int(P))
+            if haskey(_SBH_BBOX_CACHE, key)
+                v = _SBH_BBOX_CACHE[key]
+            elseif !_stream_is_capturing()
+                ns = min(nsup !== nothing ? Int(Array(view(nsup, 1:1))[1]) : length(sbh[1]),
+                         length(sbh[1]), length(sbh[2]), length(sbh[3]))
+                if ns > 0
+                    v = _actual_bbox_nvox(Array(view(sbh[1], 1:ns)), Array(view(sbh[2], 1:ns)),
+                                          Array(view(sbh[3], 1:ns)), ns, Lx, Ly, Lz, K1, K2, K3, P)
+                    _SBH_BBOX_CACHE[key] = v
+                end
+            end
+        else
+            ns = nsup isa AbstractVector ? Int(nsup[1]) : length(sbh[1])
+            v = _actual_bbox_nvox(sbh[1], sbh[2], sbh[3], ns, Lx, Ly, Lz, K1, K2, K3, P)
+        end
+    end
+    v !== nothing && return v
+    if allow_bc_fallback && bc isa NTuple{3,<:AbstractVector}
+        if bc[1] isa CuArray
+            key = (objectid(bc[1]), (Int(K1), Int(K2), Int(K3)), Int(P))
+            haskey(_SBH_BBOX_CACHE, key) && return _SBH_BBOX_CACHE[key]
+            _stream_is_capturing() && return nothing
+            ns = min(nsup !== nothing ? Int(Array(view(nsup, 1:1))[1]) : length(bc[1]),
+                     length(bc[1]), length(bc[2]), length(bc[3]))
+            ns <= 0 && return nothing
+            v = _occupied_nvox_from_bc(Array(view(bc[1], 1:ns)), Array(view(bc[2], 1:ns)),
+                                       Array(view(bc[3], 1:ns)), ns, N, Lx, Ly, Lz, K1, K2, K3, P)
+            _SBH_BBOX_CACHE[key] = v
+            return v
+        end
+        ns = nsup isa AbstractVector ? Int(nsup[1]) : length(bc[1])
+        return _occupied_nvox_from_bc(bc[1], bc[2], bc[3], ns, N, Lx, Ly, Lz, K1, K2, K3, P)
+    end
+    return nothing
+end
+
+@inline function _smem_mesh_dense_bbox(N::Integer, K1::Integer, K2::Integer, K3::Integer,
+                                       P::Integer, cap::Integer, nvox_act::Union{Nothing,Float64})
+    nvox_act !== nothing && return nvox_act <= 1.05 * Float64(cap)
+    return _smem_mesh_dense(N, K1, K2, K3, P, cap)
 end

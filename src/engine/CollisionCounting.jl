@@ -84,7 +84,7 @@ function _events2_pair_excl_tag!(
     tag::CuDeviceVector{Int32},
     bin_lut::CuDeviceMatrix{Int32},
     counts_bins::CuDeviceVector{Int64},
-    rcut2_pair::CuDeviceMatrix{T}, Lx::T, Ly::T) where {T<:AbstractFloat}
+    rcut2_pair::CuDeviceMatrix{Tf}, Lx::T, Ly::T) where {T<:AbstractFloat,Tf<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx); i > N && return
     @inbounds begin
@@ -97,7 +97,7 @@ function _events2_pair_excl_tag!(
             if i < j
                 Collisions._is_bonded_cached(tag[j], bbase, bnb, b1, b2, bflat) && continue
                 tj = typeid[j]
-                rc = rcut2_pair[ti, tj]
+                rc = T(rcut2_pair[ti, tj])
                 cutoff2 = rc * rc
                 dx = Definitions.periodic_delta(rx[i], rx[j], halfLx, Lx)
                 dy = Definitions.periodic_delta(ry[i], ry[j], halfLy, Ly)
@@ -162,7 +162,7 @@ function _events3_pair_excl_tag!(
     tag::CuDeviceVector{Int32},
     bin_lut::CuDeviceMatrix{Int32},
     counts_bins::CuDeviceVector{Int64},
-    rcut2_pair::CuDeviceMatrix{T}, Lx::T, Ly::T, Lz::T) where {T<:AbstractFloat}
+    rcut2_pair::CuDeviceMatrix{Tf}, Lx::T, Ly::T, Lz::T) where {T<:AbstractFloat,Tf<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx); i > N && return
     @inbounds begin
@@ -175,7 +175,7 @@ function _events3_pair_excl_tag!(
             if i < j
                 Collisions._is_bonded_cached(tag[j], bbase, bnb, b1, b2, bflat) && continue
                 tj = typeid[j]
-                rc = rcut2_pair[ti, tj]
+                rc = T(rcut2_pair[ti, tj])
                 cutoff2 = rc * rc
                 dx = Definitions.periodic_delta(rx[i], rx[j], halfLx, Lx)
                 dy = Definitions.periodic_delta(ry[i], ry[j], halfLy, Ly)

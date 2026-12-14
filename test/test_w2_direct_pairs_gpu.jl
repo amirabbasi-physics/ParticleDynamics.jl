@@ -72,7 +72,7 @@ function _eval_general_pair_ref!(eng::CP.ClusterPairEngine{T}, rx, ry, rz, q,
     cx, cy, cz = CP._use_f32_shift_active(eng) ? (L.posq, L.posq, L.posq) : (L.xs, L.ys, L.zs)
     k = CP._split_factor(L.NSmax)
     args = (CP._slot_forces(eng), eng.Ec, eng.Vc, cx, cy, cz, L.qs, L.ts, L.s6, L.s12,
-            L.sciw, L.cjw, L.m8w, L.xidw, L.masks, L.counts, L.geom,
+            CP._wlist_sci(L), L.cjw, L.m8w, L.xidw, L.masks, L.counts, L.geom,
             ljp_fb, eng.lj_uniform, n_fb, eng.lrc2u, eng.irc6, eng.coul, eng.disp, eng.ljsw,
             k, L.m8o, rp2, Val(k != Int32(1)), Val(ljk_fb), Val(eng.lj_excluded), Val(eng.coulomb),
             Val(true), Val(eng.irc6 != zero(T)), Val(false), eng.vtrace, Val(false),
@@ -173,7 +173,7 @@ end
             sig = [0.315061 0.0; 0.0 0.0]; eps = [0.636386 0.0; 0.0 0.0]; rcm = [0.9 0.0; 0.0 0.0]
             tab = CP.lj_type_table(sig, eps, rcm; T=Float32)
             eng_u = CP.ClusterPairEngine(Float32, N, L; lj=(table=tab, ntypes=2), rmax=0.9, skin=0.2,
-                                         force_accumulation=:fixed64, typ=CuArray(ty))
+                                         force_accumulation=:fixed64, typ=CuArray(ty), c_size=8)
             @test eng_u.ljk == CP.LJ_UNIFORM
             @test eng_u.has_zero_lj == true
             @test Array(eng_u.has_lj_t) == UInt8[1, 0]
@@ -183,7 +183,7 @@ end
             # All-zero LJ table -> LJ_NONE
             tab0 = CP.lj_type_table(zeros(2, 2), zeros(2, 2), zeros(2, 2); T=Float32)
             eng_0 = CP.ClusterPairEngine(Float32, N, L; lj=(table=tab0, ntypes=2), rmax=0.9, skin=0.2,
-                                         force_accumulation=:fixed64)
+                                         force_accumulation=:fixed64, c_size=8)
             @test eng_0.ljk == CP.LJ_NONE
             @test eng_0.has_zero_lj == false
 
@@ -192,7 +192,7 @@ end
             N_ar = size(R_ar, 2)
             tab_ar = CP.lj_type_table(fill(0.34, 1, 1), fill(0.996, 1, 1), fill(0.9, 1, 1); T=Float32, shift=true)
             eng_ar = CP.ClusterPairEngine(Float32, N_ar, L_ar; lj=(table=tab_ar, ntypes=1), rmax=0.9, skin=0.2,
-                                          force_accumulation=:fixed64, typ=CUDA.ones(Int32, N_ar))
+                                          force_accumulation=:fixed64, typ=CUDA.ones(Int32, N_ar), c_size=8)
             @test eng_ar.ljk == CP.LJ_UNIFORM
             @test eng_ar.has_zero_lj == false
             rx_ar = CuArray(Float32.(R_ar[1, :])); ry_ar = CuArray(Float32.(R_ar[2, :])); rz_ar = CuArray(Float32.(R_ar[3, :]))
@@ -208,7 +208,7 @@ end
             # Non-uniform 2-type (distinct active types) -> NOT LJ_UNIFORM
             sig2 = [0.30 0.35; 0.35 0.40]; eps2 = [0.5 0.7; 0.7 1.0]; rcm2 = fill(0.9, 2, 2)
             tab2 = CP.lj_type_table(sig2, eps2, rcm2; T=Float32)
-            eng_2 = CP.ClusterPairEngine(Float32, N, L; lj=(table=tab2, ntypes=2), rmax=0.9, skin=0.2)
+            eng_2 = CP.ClusterPairEngine(Float32, N, L; lj=(table=tab2, ntypes=2), rmax=0.9, skin=0.2, c_size=8)
             @test eng_2.ljk != CP.LJ_UNIFORM
         end
 
@@ -227,7 +227,7 @@ end
             exc_rows = ESX._exception_rows(Float32, N, ex)
 
             eng = CP.ClusterPairEngine(Float32, N, L; lj=(table=tab, ntypes=2), coulomb=cp, rmax=0.9, skin=0.2,
-                                       exceptions=exc_rows, force_accumulation=:fixed64, typ=tyg)
+                                       exceptions=exc_rows, force_accumulation=:fixed64, typ=tyg, c_size=8)
             CP.update_list!(eng, rx, ry, rz, qg, tyg, L)
             CUDA.synchronize()
 
@@ -284,7 +284,7 @@ end
 
             # 1. LJ_NONE (pure Coulomb + exclusions)
             eng_none = CP.ClusterPairEngine(Float32, N, L; lj=nothing, coulomb=cp, rmax=rc, skin=0.2,
-                                            exceptions=exc_w, force_accumulation=:fixed64)
+                                            exceptions=exc_w, force_accumulation=:fixed64, c_size=8)
             @test eng_none.ljk == CP.LJ_NONE
             r = _eval_direct_modes(eng_none, rx, ry, rz, qg, CUDA.ones(Int32, N), L)
             @test r.dF_none < 2e-6 && r.dF_scal < 2e-6 && r.dE_scal < 2e-6 && r.dV_tr < 2e-5
@@ -301,7 +301,7 @@ end
                 eng = CP.ClusterPairEngine(Float32, N, L; lj=(table=tab_u, ntypes=2), coulomb=cp,
                                            dispersion=disp_arg, ljsw=sw_arg, rmax=rc, skin=0.2,
                                            exceptions=exc_w, lj_excluded=(disp_arg !== nothing),
-                                           force_accumulation=fa, typ=tyg_w)
+                                           force_accumulation=fa, typ=tyg_w, c_size=8)
                 @test eng.ljk == CP.LJ_UNIFORM
                 res = _eval_direct_modes(eng, rx, ry, rz, qg, tyg_w, L)
                 @test res.dF_none < 2e-6
@@ -312,7 +312,7 @@ end
             # SAME_RC=false
             tab_u_s = CP.lj_type_table([0.315061 0.0; 0.0 0.0], [0.636386 0.0; 0.0 0.0], [0.80 0.0; 0.0 0.0]; T=Float32)
             eng_src = CP.ClusterPairEngine(Float32, N, L; lj=(table=tab_u_s, ntypes=2), coulomb=cp, rmax=rc, skin=0.2,
-                                           exceptions=exc_w, force_accumulation=:fixed64, typ=tyg_w)
+                                           exceptions=exc_w, force_accumulation=:fixed64, typ=tyg_w, c_size=8)
             @test eng_src.same_rc == false
             res_src = _eval_direct_modes(eng_src, rx, ry, rz, qg, tyg_w, L)
             @test res_src.dF_none < 2e-6 && res_src.dF_scal < 2e-6 && res_src.dE_scal < 2e-6
@@ -334,7 +334,7 @@ end
             for disp_arg in (nothing, dp)
                 eng = CP.ClusterPairEngine(Float32, N_liq, L_liq; lj=(table=tab_sep, ntypes=3), coulomb=cp,
                                            dispersion=disp_arg, rmax=rc, skin=0.2, exceptions=exc_l,
-                                           lj_excluded=(disp_arg !== nothing), force_accumulation=:fixed64, typ=tyg3)
+                                           lj_excluded=(disp_arg !== nothing), force_accumulation=:fixed64, typ=tyg3, c_size=8)
                 @test eng.ljk == CP.LJ_SEPARABLE
                 res = _eval_direct_modes(eng, rx_l, ry_l, rz_l, qg_l, tyg3, L_liq)
                 @test res.dF_none < 2e-6 && res.dF_scal < 2e-6 && res.dE_scal < 2e-6 && res.dV_tr < 2e-5
@@ -354,7 +354,7 @@ end
                 eng = CP.ClusterPairEngine(Float32, N, L; lj=(table=tab4, ntypes=4), coulomb=cp,
                                            dispersion=disp_arg, rmax=rc, skin=0.2,
                                            exceptions=ex_lj_rows, lj_excluded=true, corrections=corr4,
-                                           force_accumulation=:fixed64, typ=tyg4)
+                                           force_accumulation=:fixed64, typ=tyg4, c_size=8)
                 @test eng.ljk == CP.LJ_TABLE_SHARED
                 @test eng.has_zero_lj == true
                 res = _eval_direct_modes(eng, rx, ry, rz, qg, tyg4, L)
@@ -365,14 +365,14 @@ end
                 ks = Int(CP._split_factor_128(L_e.NSmax))
                 rp2 = nextfloat(max(Float32(Float64(eng.rmax)^2), eng.lrc2u, eng.coul.rc2, eng.disp.rc2))
                 kargs_fast = (CP._slot_forces(eng), L_e.posq, L_e.ts, L_e.s6,
-                              L_e.sciw, L_e.cjw, L_e.m8w, L_e.xidw, L_e.masks, L_e.counts, L_e.geom,
+                              CP._wlist_sci(L_e), L_e.cjw, L_e.m8w, L_e.xidw, L_e.masks, L_e.counts, L_e.geom,
                               eng.ljp2_act, eng.s6t_act, eng.lj_uniform, eng.n_act,
                               eng.coul, eng.disp, Int32(trailing_zeros(ks)), rp2,
                               Val(eng.ljk_act), Val(eng.lj_excluded), Val(eng.dispersion), Val(256))
                 kobj_fast = @cuda launch=false maxregs=CP._f32shift_maxregs() CP._cluster_pair_kernel_f32shift_fast!(kargs_fast...)
                 @test CUDA.memory(kobj_fast).local == 0
                 kargs_v3 = (CP._slot_forces(eng), eng.E_scalar, L_e.posq, L_e.ts, L_e.s6, L_e.s12,
-                            L_e.sciw, L_e.cjw, L_e.m8w, L_e.xidw, L_e.masks, L_e.counts, L_e.geom,
+                            CP._wlist_sci(L_e), L_e.cjw, L_e.m8w, L_e.xidw, L_e.masks, L_e.counts, L_e.geom,
                             eng.ljp_act, eng.ljp2_act, eng.s6t_act, eng.lj_uniform, eng.n_act, eng.lrc2u, eng.irc6,
                             eng.coul, eng.disp, eng.ljsw, Int32(trailing_zeros(ks)), rp2,
                             Val(eng.ljk_act), Val(eng.lj_excluded), Val(eng.coulomb), Val(eng.irc6 != 0.0f0),
@@ -395,7 +395,7 @@ end
                 eng_lb = CP.ClusterPairEngine(Float32, N_liq, L_liq; lj=(table=tab20_lb, ntypes=nt20, sigma=sig20, epsilon=eps20, rcut=rcm20),
                                               coulomb=cp, dispersion=disp_arg, rmax=rc, skin=0.2,
                                               exceptions=exc_l, lj_excluded=(disp_arg !== nothing),
-                                              force_accumulation=:fixed64, typ=tyg20)
+                                              force_accumulation=:fixed64, typ=tyg20, c_size=8)
                 @test eng_lb.ljk == CP.LJ_LB_SHARED
                 res_lb = _eval_direct_modes(eng_lb, rx_l, ry_l, rz_l, qg_l, tyg20, L_liq)
                 @test res_lb.dF_none < 2e-6 && res_lb.dF_scal < 2e-6 && res_lb.dE_scal < 2e-6
@@ -407,7 +407,7 @@ end
                 eng_gl = CP.ClusterPairEngine(Float32, N_liq, L_liq; lj=(table=tab20_g, ntypes=nt20),
                                               coulomb=cp, dispersion=disp_arg, rmax=rc, skin=0.2,
                                               exceptions=exc_l, lj_excluded=(disp_arg !== nothing),
-                                              force_accumulation=:fixed64, typ=tyg20)
+                                              force_accumulation=:fixed64, typ=tyg20, c_size=8)
                 @test eng_gl.ljk == CP.LJ_TABLE_GLOBAL
                 res_gl = _eval_direct_modes(eng_gl, rx_l, ry_l, rz_l, qg_l, tyg20, L_liq)
                 @test res_gl.dF_none < 2e-6 && res_gl.dF_scal < 2e-6 && res_gl.dE_scal < 2e-6
@@ -418,14 +418,14 @@ end
             eng_mx = CP.ClusterPairEngine(Float32, N_liq, L_liq;
                                           lj=(mixed=(sigma=sig_p, epsilon=0.6, factor=2.5, energy_shift=0.0),),
                                           coulomb=cp, rmax=rc, skin=0.2, exceptions=exc_l,
-                                          force_accumulation=:fixed64)
+                                          force_accumulation=:fixed64, c_size=8)
             @test eng_mx.ljk == CP.LJ_MIXED
             res_mx = _eval_direct_modes(eng_mx, rx_l, ry_l, rz_l, qg_l, CUDA.ones(Int32, N_liq), L_liq)
             @test res_mx.dF_none < 2e-6 && res_mx.dF_scal < 2e-6 && res_mx.dE_scal < 2e-6
 
             # 8. Explicit `sh_id == 27` periodic wrap sentinel test!
             eng_wrap = CP.ClusterPairEngine(Float32, N, L; lj=(table=tab4, ntypes=4), coulomb=cp,
-                                            rmax=rc, skin=0.2, exceptions=exc_w, force_accumulation=:fixed64, typ=tyg4)
+                                            rmax=rc, skin=0.2, exceptions=exc_w, force_accumulation=:fixed64, typ=tyg4, c_size=8)
             CP.update_list!(eng_wrap, rx, ry, rz, qg, tyg4, L)
             CP.enqueue_prune!(eng_wrap, rx, ry, rz; mark=true)
             eng_wrap.list.prune_pending = false
@@ -439,7 +439,7 @@ end
             Ew0 = Array(eng_wrap.E_scalar)[1]
             # Force every entry's 5-bit shift field `(ent >> 1) & 31` to sentinel `27`!
             cjw_h = Array(eng_wrap.list.cjw)
-            nw_w = Int(Array(eng_wrap.list.sciw)[Int(Array(eng_wrap.list.counts)[CP.CL_NS]) + 1])
+            nw_w = eng_wrap.list.ranged_work ? Int(Array(eng_wrap.list.counts)[CP.CL_NW]) : Int(Array(eng_wrap.list.sciw)[Int(Array(eng_wrap.list.counts)[CP.CL_NS]) + 1])
             for e in 1:nw_w
                 cjw_h[e] = (cjw_h[e] & ~UInt32(31 << 1)) | UInt32(27 << 1)
             end
@@ -455,7 +455,7 @@ end
 
             # 9. Bitwise `:fixed64` determinism across 5 runs (`Val(:none)` & `Val(:scalar)`)
             eng_det = CP.ClusterPairEngine(Float32, N, L; lj=(table=tab_u, ntypes=2), coulomb=cp, rmax=rc, skin=0.2,
-                                           exceptions=exc_w, force_accumulation=:fixed64, typ=tyg_w)
+                                           exceptions=exc_w, force_accumulation=:fixed64, typ=tyg_w, c_size=8)
             CP.update_list!(eng_det, rx, ry, rz, qg, tyg_w, L)
             CP.enqueue_prune!(eng_det, rx, ry, rz; mark=true); eng_det.list.prune_pending = false
             fx_d0 = CUDA.zeros(Float32, N); fy_d0 = CUDA.zeros(Float32, N); fz_d0 = CUDA.zeros(Float32, N)
@@ -476,20 +476,20 @@ end
             for disp_arg in (nothing, dp)
                 eng_sp = CP.ClusterPairEngine(Float32, N, L; lj=(table=tab_u, ntypes=2), coulomb=cp,
                                               dispersion=disp_arg, rmax=rc, skin=0.2,
-                                              exceptions=exc_w, force_accumulation=:fixed64, typ=tyg_w)
+                                              exceptions=exc_w, force_accumulation=:fixed64, typ=tyg_w, c_size=8)
                 CP.update_list!(eng_sp, rx, ry, rz, qg, tyg_w, L)
                 L_e = eng_sp.list
                 ks = Int(CP._split_factor_128(L_e.NSmax))
                 rp2 = nextfloat(max(Float32(Float64(eng_sp.rmax)^2), eng_sp.lrc2u, eng_sp.coul.rc2, eng_sp.disp.rc2))
                 kargs_fast = (CP._slot_forces(eng_sp), L_e.posq, L_e.ts, L_e.s6,
-                              L_e.sciw, L_e.cjw, L_e.m8w, L_e.xidw, L_e.masks, L_e.counts, L_e.geom,
+                              CP._wlist_sci(L_e), L_e.cjw, L_e.m8w, L_e.xidw, L_e.masks, L_e.counts, L_e.geom,
                               eng_sp.ljp2_act, eng_sp.s6t_act, eng_sp.lj_uniform, eng_sp.ntypes,
                               eng_sp.coul, eng_sp.disp, Int32(trailing_zeros(ks)), rp2,
                               Val(eng_sp.ljk_act), Val(eng_sp.lj_excluded), Val(eng_sp.dispersion), Val(256))
                 kobj_fast = @cuda launch=false maxregs=CP._f32shift_maxregs() CP._cluster_pair_kernel_f32shift_fast!(kargs_fast...)
                 @test CUDA.memory(kobj_fast).local == 0
                 kargs_v3 = (CP._slot_forces(eng_sp), eng_sp.E_scalar, L_e.posq, L_e.ts, L_e.s6, L_e.s12,
-                            L_e.sciw, L_e.cjw, L_e.m8w, L_e.xidw, L_e.masks, L_e.counts, L_e.geom,
+                            CP._wlist_sci(L_e), L_e.cjw, L_e.m8w, L_e.xidw, L_e.masks, L_e.counts, L_e.geom,
                             eng_sp.ljp, eng_sp.ljp2_act, eng_sp.s6t_act, eng_sp.lj_uniform, eng_sp.ntypes, eng_sp.lrc2u, eng_sp.irc6,
                             eng_sp.coul, eng_sp.disp, eng_sp.ljsw, Int32(trailing_zeros(ks)), rp2,
                             Val(eng_sp.ljk_act), Val(eng_sp.lj_excluded), Val(eng_sp.coulomb), Val(eng_sp.irc6 != 0.0f0),

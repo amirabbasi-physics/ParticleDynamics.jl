@@ -53,9 +53,8 @@ end
 
 # ik: out = −i k_d spec (Nyquist component of the derivative operator zeroed).
 function _ik_field_kernel!(out::CuDeviceVector{Complex{T}}, spec::CuDeviceVector{Complex{T}},
-                           K1::Int32, K2::Int32, K3::Int32, box::Union{NTuple{3,T},AbstractVector{T}}, dim::Int32) where {T}
+                           K1::Int32, K2::Int32, K3::Int32, box, dim::Int32) where {T}
     spec = _const_ro(spec); box = _const_ro(box)
-    @inbounds L = Definitions.box_lengths(box, Val(3))[dim]   # tuple or device geometry
     idx = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     K1h = K1 ÷ Int32(2) + Int32(1)
     idx > K1h * K2 * K3 && return
@@ -64,9 +63,20 @@ function _ik_field_kernel!(out::CuDeviceVector{Complex{T}}, spec::CuDeviceVector
         rest = (idx - Int32(1)) ÷ K1h
         m2 = rest % K2
         m3 = rest ÷ K2
-        m, K = dim == Int32(1) ? (m1, K1) : (dim == Int32(2) ? (m2, K2) : (m3, K3))
-        s = (iseven(K) & (m == K ÷ Int32(2))) ? Int32(0) : (m <= K ÷ Int32(2) ? m : m - K)
-        kd = T(2pi) * T(s) / L
+        kd = if box isa Definitions.TriclinicBox3 || box isa _TriclinicGeomVec
+            tb = _load_triclinic_mesh_box(box, T)
+            s1 = (iseven(K1) & (m1 == K1 ÷ Int32(2))) ? zero(T) : T(m1)
+            s2 = (iseven(K2) & (m2 == K2 ÷ Int32(2))) ? zero(T) : T(m2 <= K2 ÷ Int32(2) ? m2 : m2 - K2)
+            s3 = (iseven(K3) & (m3 == K3 ÷ Int32(2))) ? zero(T) : T(m3 <= K3 ÷ Int32(2) ? m3 : m3 - K3)
+            kx, ky, kz = triclinic_kvec(tb, s1, s2, s3)
+            dim == Int32(1) ? kx : (dim == Int32(2) ? ky : kz)
+        else
+            _, _, _, inv_Lx, inv_Ly, inv_Lz = _mesh_box_inv(box, T, T)
+            inv_L = dim == Int32(1) ? inv_Lx : (dim == Int32(2) ? inv_Ly : inv_Lz)
+            m, K = dim == Int32(1) ? (m1, K1) : (dim == Int32(2) ? (m2, K2) : (m3, K3))
+            s = (iseven(K) & (m == K ÷ Int32(2))) ? Int32(0) : (m <= K ÷ Int32(2) ? m : m - K)
+            T(2pi) * T(s) * inv_L
+        end
         z = spec[idx]
         out[idx] = Complex{T}(imag(z) * kd, -real(z) * kd)
     end
@@ -77,20 +87,23 @@ end
 @inline function _gather_ik_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order,
                             ex::CuDeviceVector{T}, ey::CuDeviceVector{T}, ez::CuDeviceVector{T},
                             pot::CuDeviceVector{T},
-                            box::Union{NTuple{3,T},AbstractVector{T}}, K1::Int32, K2::Int32, K3::Int32,
+                            box, K1::Int32, K2::Int32, K3::Int32,
                             stencil::S, bg_v::Float64, ::Val{ENERGY}, f_scale) where {T,S,ENERGY}
     rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz); q = _const_ro(q); order = _const_ro(order)
     ex = _const_ro(ex); ey = _const_ro(ey); ez = _const_ro(ez); pot = _const_ro(pot); box = _const_ro(box)
-    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
+    Tr = eltype(rx)
+    lane = (threadIdx().x - Int32(1)) & Int32(31)
+    inv_Lx_r, inv_Ly_r, inv_Lz_r, inv_Lx, inv_Ly, inv_Lz = _mesh_box_inv_warp(box, Tr, T, lane)
     t = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     t > length(rx) && return
     @inbounds begin
         i = order[t]
-        qi = q[i]
+        qi = T(q[i])
         qi == zero(T) && return
-        k1, w1, _ = window_stencil(stencil, _grid_coordinate(rx[i], Lx, K1))
-        k2, w2, _ = window_stencil(stencil, _grid_coordinate(ry[i], Ly, K2))
-        k3, w3, _ = window_stencil(stencil, _grid_coordinate(rz[i], Lz, K3))
+        u1, u2, u3 = _mesh_xyz_grid_u(rx[i], ry[i], rz[i], box, inv_Lx_r, inv_Ly_r, inv_Lz_r, K1, K2, K3, T)
+        k1, w1, _ = window_stencil(stencil, u1)
+        k2, w2, _ = window_stencil(stencil, u2)
+        k3, w3, _ = window_stencil(stencil, u3)
         P = length(w1)
         sx = zero(T); sy = zero(T); sz = zero(T); phi = zero(T)
         for j3 in 1:P
@@ -115,7 +128,7 @@ end
         fy[i] += qfs * sy
         fz[i] += qfs * sz
         if ENERGY
-            bg = bg_v != 0.0 ? T(bg_v / (Float64(Lx) * Float64(Ly) * Float64(Lz))) : zero(T)
+            bg = bg_v != 0.0 ? T(bg_v * (Float64(inv_Lx) * Float64(inv_Ly) * Float64(inv_Lz))) : zero(T)
             Epot[i] += T(0.5) * qi * phi + bg * qi
         end
     end
@@ -124,7 +137,7 @@ end
 function _gather_ik_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order,
                             ex::CuDeviceVector{T}, ey::CuDeviceVector{T}, ez::CuDeviceVector{T},
                             pot::CuDeviceVector{T},
-                            box::Union{NTuple{3,T},AbstractVector{T}}, K1::Int32, K2::Int32, K3::Int32,
+                            box, K1::Int32, K2::Int32, K3::Int32,
                             stencil::S, bg_v::Float64, ::Val{ENERGY}) where {T,S,ENERGY}
     _gather_ik_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order, ex, ey, ez, pot, box, K1, K2, K3, stencil, bg_v, Val(ENERGY), nothing)
     return
@@ -183,9 +196,10 @@ end
 end
 
 @inline function _sum16(v)
-    for off in (8, 4, 2, 1)
-        v += shfl_down_sync(0xffffffff, v, off, 16)
-    end
+    v += shfl_down_sync(0xffffffff, v, UInt32(8), 16)
+    v += shfl_down_sync(0xffffffff, v, UInt32(4), 16)
+    v += shfl_down_sync(0xffffffff, v, UInt32(2), 16)
+    v += shfl_down_sync(0xffffffff, v, UInt32(1), 16)
     return v
 end
 
@@ -242,22 +256,22 @@ end
 end
 
 function _spread_lines_kernel!(grid::CuDeviceVector{T}, rx, ry, rz, q, order,
-                               box::Union{NTuple{3,T},AbstractVector{T}}, K1::Int32, K2::Int32, K3::Int32,
+                               box, K1::Int32, K2::Int32, K3::Int32,
                                stencil::S, xq) where {T,S}
     rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz); q = _const_ro(q); order = _const_ro(order); box = _const_ro(box)
-    P = _stencil_order(stencil)
-    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
-    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
+    P = _stencil_order(stencil); Tr = eltype(rx)
+    wlane = (threadIdx().x - Int32(1)) & Int32(31)
+    inv_Lx_r, inv_Ly_r, inv_Lz_r, _, _, _ = _mesh_box_inv_warp(box, Tr, T, wlane)
     tid = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x - Int32(1)
     t = tid ÷ Int32(MESH_LANES) + Int32(1); lane = tid % Int32(MESH_LANES)
     active = t <= length(order)
     @inbounds begin
         i = order[active ? t : Int32(1)]
-        qi = active ? q[i] : zero(T)
+        qi = active ? T(q[i]) : zero(T)
         xi = rx[i]; yi = ry[i]; zi = rz[i]
         # packed (x, y, z, q) for the device engine's pair kernel (it follows the spread)
-        (xq !== nothing && active && lane == Int32(0)) && (xq[i] = (VecElement(xi), VecElement(yi), VecElement(zi), VecElement(qi)))
-        u1 = _grid_coordinate_inv(xi, inv_Lx, K1); u2 = _grid_coordinate_inv(yi, inv_Ly, K2); u3 = _grid_coordinate_inv(zi, inv_Lz, K3)
+        (xq !== nothing && active && lane == Int32(0)) && (xq[i] = (VecElement(T(xi)), VecElement(T(yi)), VecElement(T(zi)), VecElement(qi)))
+        u1, u2, u3 = _mesh_xyz_grid_u(xi, yi, zi, box, inv_Lx_r, inv_Ly_r, inv_Lz_r, K1, K2, K3, T)
         wl, o = _lane_weights_val(stencil, u1, u2, u3, lane)
         k1 = _window_base(stencil, u1); k2 = _window_base(stencil, u2); k3 = _window_base(stencil, u3)
         w3 = ntuple(k -> _lane_shfl(wl[3], o[3] + Int32(k)), Val(P))
@@ -282,17 +296,19 @@ end
                                        box, K1::Int32, K2::Int32, K3::Int32, stencil::S) where {T,S}
     rx = _const_ro(rx); ry = _const_ro(ry); rz = _const_ro(rz); q = _const_ro(q)
     order = _const_ro(order); grid = _const_ro(grid); box = _const_ro(box)
-    P = _stencil_order(stencil)
-    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
-    inv_Lx = one(T) / Lx; inv_Ly = one(T) / Ly; inv_Lz = one(T) / Lz
+    P = _stencil_order(stencil); Tr = eltype(rx)
+    wlane = (threadIdx().x - Int32(1)) & Int32(31)
+    @inbounds Lx_b, Ly_b, Lz_b = _mesh_box_lengths(box)
+    Lx = T(Lx_b); Ly = T(Ly_b); Lz = T(Lz_b)
+    inv_Lx_r, inv_Ly_r, inv_Lz_r, _, _, _ = _mesh_box_inv_warp(box, Tr, T, wlane)
     tid = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x - Int32(1)
     t = tid ÷ Int32(MESH_LANES) + Int32(1); lane = tid % Int32(MESH_LANES)
     active = t <= length(order)
     phi = zero(T); gx = zero(T); gy = zero(T); gz = zero(T)
     @inbounds begin
         i = order[active ? t : Int32(1)]
-        qi = active ? q[i] : zero(T)
-        u1 = _grid_coordinate_inv(rx[i], inv_Lx, K1); u2 = _grid_coordinate_inv(ry[i], inv_Ly, K2); u3 = _grid_coordinate_inv(rz[i], inv_Lz, K3)
+        qi = active ? T(q[i]) : zero(T)
+        u1, u2, u3 = _mesh_xyz_grid_u(rx[i], ry[i], rz[i], box, inv_Lx_r, inv_Ly_r, inv_Lz_r, K1, K2, K3, T)
         wl, dl, o = _lane_weights(stencil, u1, u2, u3, lane)
         k1 = _window_base(stencil, u1); k2 = _window_base(stencil, u2); k3 = _window_base(stencil, u3)
         w3 = ntuple(k -> _lane_shfl(wl[3], o[3] + Int32(k)), Val(P)); d3 = ntuple(k -> _lane_shfl(dl[3], o[3] + Int32(k)), Val(P))
@@ -315,30 +331,32 @@ end
 end
 
 @inline function _gather_ad_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order, grid::CuDeviceVector{T},
-                                  box::Union{NTuple{3,T},AbstractVector{T}}, K1::Int32, K2::Int32, K3::Int32,
+                                  box, K1::Int32, K2::Int32, K3::Int32,
                                   stencil::S, bg_v::Float64, ::Val{ENERGY}, ::Val{SET}, f_scale) where {T,S,ENERGY,SET}
     t, lane, i, qi, phi, gx, gy, gz, Lx, Ly, Lz = _gather_ad_lines_sums(rx, ry, rz, q, order, grid, box, K1, K2, K3, stencil)
     gx = _sum16(gx); gy = _sum16(gy); gz = _sum16(gz)
     ENERGY && (phi = _sum16(phi))
+    _, _, _, inv_Lx, inv_Ly, inv_Lz = _mesh_box_inv(box, T, T)
     bg = (ENERGY && bg_v != 0.0) ? T(bg_v / (Float64(Lx) * Float64(Ly) * Float64(Lz))) : zero(T)
     qfs = _apply_fscale(qi, f_scale)
+    cx, cy, cz = _mesh_grad_to_cart(qfs * gx, qfs * gy, qfs * gz, K1, K2, K3, box, inv_Lx, inv_Ly, inv_Lz)
     # SET: the mesh force (and energy) replaces the slot, for every particle of `order`
     # (zero when uncharged); the pair scatter then adds to it
     @inbounds if SET && lane == Int32(0) && t <= length(order)
-        fx[i] = -(qfs * gx * (T(K1) / Lx))
-        fy[i] = -(qfs * gy * (T(K2) / Ly))
-        fz[i] = -(qfs * gz * (T(K3) / Lz))
+        fx[i] = -cx
+        fy[i] = -cy
+        fz[i] = -cz
         ENERGY && (Epot[i] = T(0.5) * qi * phi + bg * qi)
     elseif !SET && lane == Int32(0) && t <= length(order) && qi != zero(T)
-        fx[i] -= qfs * gx * (T(K1) / Lx)
-        fy[i] -= qfs * gy * (T(K2) / Ly)
-        fz[i] -= qfs * gz * (T(K3) / Lz)
+        fx[i] -= cx
+        fy[i] -= cy
+        fz[i] -= cz
         ENERGY && (Epot[i] += T(0.5) * qi * phi + bg * qi)
     end
     return
 end
 function _gather_ad_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order, grid::CuDeviceVector{T},
-                                  box::Union{NTuple{3,T},AbstractVector{T}}, K1::Int32, K2::Int32, K3::Int32,
+                                  box, K1::Int32, K2::Int32, K3::Int32,
                                   stencil::S, bg_v::Float64, ::Val{ENERGY}, ::Val{SET}) where {T,S,ENERGY,SET}
     _gather_ad_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, order, grid, box, K1, K2, K3, stencil, bg_v, Val(ENERGY), Val(SET), nothing)
     return

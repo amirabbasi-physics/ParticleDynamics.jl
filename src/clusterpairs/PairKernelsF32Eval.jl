@@ -8,9 +8,17 @@
 # fast-path evaluators (`_f32_eval_fast_coul`, `_f32_eval_fast_lj`,
 # `_f32_eval_fast_excl_inrc`, `_f32_eval_fast_slow`).
 
-@inline _read_sljp2(sljp2::CuDeviceVector{NTuple{2,Float32}}, idx::Int32) = _ldg_v2f32(sljp2, idx)
-@inline _read_sljp2(sljp2::CuDeviceVector{UInt64}, idx::Int32) = _lds_v2f32(sljp2, idx)
+@inline _read_sljp2(sljp2::CuDeviceVector{NTuple{2,Float32},CUDA.AS.Global}, idx::Int32) = _ldg_v2f32(sljp2, idx)
+@inline _read_sljp2(sljp2::CuDeviceVector{UInt64,CUDA.AS.Shared}, idx::Int32) = _lds_v2f32(sljp2, idx)
 @inline _read_sljp2(sljp2::AbstractVector{NTuple{2,Float32}}, idx::Int32) = @inbounds sljp2[idx]
+@inline function _read_sljp2(tup::NTuple{4,NTuple{2,Float32}}, idx::Int32)
+    p1 = ifelse(idx == Int32(2), tup[2], tup[1])
+    p2 = ifelse(idx == Int32(4), tup[4], tup[3])
+    return ifelse(idx > Int32(2), p2, p1)
+end
+@inline function _read_sljp2(tup::NTuple{16,NTuple{2,Float32}}, idx::Int32)
+    Base.Cartesian.@nif 16 k -> (idx == Int32(k)) k -> tup[k]
+end
 
 # Compact force-only Float32 polynomial and uniform-r² piecewise cubic descriptors.
 # `_FastCoul`/`_FastDisp` keep exact centered `x = muladd(r2, sx, -1.0f0)` conditioning for
@@ -58,81 +66,8 @@ struct _FastDispTab{A<:AbstractVector{NTuple{4,Float32}},B<:AbstractVector{Float
     e0::B
 end
 
-# Direct-`r²` monomial force-only descriptors (no `x = muladd(r2, sx, -1.0f0)` shift;
-# host-verified in Float32 to `<= 1.5e-6` relative error before selection).
-struct _FastCoulR2{NF}
-    C::Float32
-    rc2::Float32
-    has_mesh::Bool
-    pf::NTuple{NF,Float32}
-end
-
-struct _FastDispR2{NF}
-    rc2::Float32
-    rsw::Float32
-    rsw2::Float32
-    inv_dw::Float32
-    active::Bool
-    pf::NTuple{NF,Float32}
-end
-
-const _COUL_R2_CACHE = Dict{Any,Any}()
-const _DISP_R2_CACHE = Dict{Any,Any}()
-
-function _fast_coul_r2_arg(coul::CoulombPolynomial{Float32,NE,NF,true}) where {NE,NF}
-    NF <= 10 || return _fast_coul_arg(coul)
-    cached = lock(_CUBIC_CACHE_LOCK) do
-        get(_COUL_R2_CACHE, coul, missing)
-    end
-    cached !== missing && return cached
-    rc2 = Float64(coul.rc2)
-    pf64 = Float64.(coul.pf)
-    sx64 = Float64(coul.sx)
-    f = s -> begin
-        x = muladd(s, sx64, -1.0)
-        acc = pf64[NF]
-        @inbounds for k in (NF - 1):-1:1
-            acc = muladd(acc, x, pf64[k])
-        end
-        acc
-    end
-    mt = _fit_r2_monomial_f32(f, rc2, NF - 1, 2.5e-7)
-    res = mt === nothing ? _fast_coul_arg(coul) : _FastCoulR2{NF}(coul.C, coul.rc2, coul.has_mesh, mt)
-    lock(_CUBIC_CACHE_LOCK) do
-        length(_COUL_R2_CACHE) >= 64 && empty!(_COUL_R2_CACHE)
-        _COUL_R2_CACHE[coul] = res
-    end
-    return res
-end
-@inline _fast_coul_r2_arg(coul) = _fast_coul_arg(coul)
-
-function _fast_disp_r2_arg(disp::DispersionPolynomial{Float32,NE,NF,true}) where {NE,NF}
-    (disp.active && NF <= 10) || return _fast_disp_arg(disp)
-    cached = lock(_CUBIC_CACHE_LOCK) do
-        get(_DISP_R2_CACHE, disp, missing)
-    end
-    cached !== missing && return cached
-    rc2 = Float64(disp.rc2)
-    pf64 = Float64.(disp.pf)
-    sx64 = Float64(disp.sx)
-    f = s -> begin
-        x = muladd(s, sx64, -1.0)
-        acc = pf64[NF]
-        @inbounds for k in (NF - 1):-1:1
-            acc = muladd(acc, x, pf64[k])
-        end
-        acc
-    end
-    mt = _fit_r2_monomial_f32(f, rc2, NF - 1, 2.5e-7)
-    res = mt === nothing ? _fast_disp_arg(disp) :
-          _FastDispR2{NF}(disp.rc2, disp.rsw, disp.rsw * disp.rsw, disp.inv_dw, disp.active, mt)
-    lock(_CUBIC_CACHE_LOCK) do
-        length(_DISP_R2_CACHE) >= 64 && empty!(_DISP_R2_CACHE)
-        _DISP_R2_CACHE[disp] = res
-    end
-    return res
-end
-@inline _fast_disp_r2_arg(disp) = _fast_disp_arg(disp)
+# Direct-`r²` monomial descriptors (`_FastCoulR2`, `_FastDispR2`, `_fast_coul_r2_arg`, `_fast_disp_r2_arg`)
+# are defined in `PairTableNonUniform.jl`.
 
 _PTAdapt.adapt_structure(to, c::_FastCoulTab) =
     _FastCoulTab(c.C, c.rc2, c.eshift, c.has_mesh, c.nbins, c.inv_h, c.half_h,
@@ -156,8 +91,9 @@ _PTAdapt.adapt_structure(to, d::_FastDispTab) =
     _FastDispTab(disp.rc2, disp.rsw, disp.rsw * disp.rsw, disp.inv_dw, disp.active, t.nbins, t.inv_h, t.half_h, t.tab, t.e0)
 
 # Launch-time descriptor selectors: keep 0-LDG `r²` monomials for short fits (`NF <= 9`,
-# matching `eng.coul` to `< 2.5e-7`), and wire `PiecewiseCubicTableF32` for high-degree
-# Coulomb (`NF >= 10` or Clenshaw) and all active dispersion splits (3 FMAs + 1 `LDG.128`).
+# matching `eng.coul` to `< 2.5e-7`), and wire `PiecewiseCubicTableF32` (with SMEM staging
+# on `LJ_UNIFORM` `<= 32` bins) for high-degree Coulomb (`NF >= 10` or Clenshaw) and all
+# active dispersion splits (3 FMAs + 1 `LDS.128`/`LDG.128`).
 @inline function _select_f32_coul(coul::CoulombPolynomial{Float32,NE,NF,MONO}, tab, ::Bool,
                                   force_only::Bool) where {NE,NF,MONO}
     if tab !== nothing && (NF >= 10 || !MONO)
@@ -166,6 +102,11 @@ _PTAdapt.adapt_structure(to, d::_FastDispTab) =
     return force_only ? _fast_coul_r2_arg(coul) : coul
 end
 @inline _select_f32_coul(coul, ::Any, ::Bool, force_only::Bool) = force_only ? _fast_coul_r2_arg(coul) : coul
+@inline function _select_f32_coul(coul, tab, has_disp::Bool, force_only::Bool,
+                                  sq::Union{Nothing,_FastCoulSqCubic})
+    (force_only && sq !== nothing) && return sq
+    return _select_f32_coul(coul, tab, has_disp, force_only)
+end
 
 @inline function _select_f32_disp(disp::DispersionPolynomial{Float32}, tab, force_only::Bool)
     disp.active || return disp
@@ -204,12 +145,14 @@ end
 
 @inline _has_coul_x(::_FastCoulTab) = false
 @inline _has_coul_x(::_FastCoulR2) = false
+@inline _has_coul_x(::_FastCoulSqCubic) = false
 @inline _has_coul_x(::Any) = true
 @inline _has_disp_x(::_FastDispTab) = false
 @inline _has_disp_x(::_FastDispR2) = false
 @inline _has_disp_x(::Any) = true
 @inline _f32_coul_x(::_FastCoulTab, ::Float32) = 0.0f0
 @inline _f32_coul_x(::_FastCoulR2, ::Float32) = 0.0f0
+@inline _f32_coul_x(::_FastCoulSqCubic, ::Float32) = 0.0f0
 @inline _f32_coul_x(coul::_FastCoul, r2::Float32) = muladd(r2, coul.sx, -1.0f0)
 @inline _f32_coul_x(coul::CoulombPolynomial{Float32}, r2::Float32) = muladd(r2, coul.sx, -1.0f0)
 
@@ -226,6 +169,15 @@ end
 @inline _f32_eval_disp_x(disp::DispersionPolynomial{Float32}, x::Float32, vf::Val{F}) where {F} =
     poly_eval(disp, disp.pf, x, vf)
 
+@inline function _f32_eval_coul_sq_fx(coul::_FastCoulSqCubic, r2::Float32, rinv::Float32, ir2::Float32)
+    v = muladd(r2, muladd(r2, muladd(r2, coul.p3, coul.p2), coul.p1), coul.p0)
+    return muladd(-v, v, muladd(rinv, ir2, coul.c0))
+end
+
+@inline function _f32_eval_coul_pf(coul::_FastCoulSqCubic, r2::Float32, ::Float32, ::Val{F}) where {F}
+    v = muladd(r2, muladd(r2, muladd(r2, coul.p3, coul.p2), coul.p1), coul.p0)
+    return muladd(v, v, -coul.c0)
+end
 @inline _f32_eval_coul_pf(coul::_FastCoulTab, r2::Float32, ::Float32, ::Val{F}) where {F} =
     _eval_cubic_tab(coul.tab, coul.nbins, coul.inv_h, r2)
 @inline _f32_eval_coul_pf(coul::_FastCoulR2, r2::Float32, ::Float32, vf::Val{F}) where {F} =
@@ -278,13 +230,17 @@ end
 
 # Coulomb-first lean slow-path evaluator (1-register Horner or piecewise cubic, supports all
 # 7 `LJK` modes, exclusions, `DISP`, `VDWMOD ∈ {0,1,2}`, `SAME_RC`, `SLJP2` with `E_SC`, and `E_SC`).
-@inline function _dc6_switch_f(dc6::Float32, r2::Float32, rinv::Float32, ir6::Float32, ir8::Float32, disp)
-    _f32_disp_has_rsw2(disp) && (r2 <= _f32_disp_rsw2(disp)) && return -6.0f0 * dc6 * ir8
+@inline function _dc6_switch_outer_f(dc6::Float32, r2::Float32, rinv::Float32, ir6::Float32, ir8::Float32, disp)
     t = clamp((r2 * rinv - disp.rsw) * disp.inv_dw, 0.0f0, 1.0f0)
     t2 = t * t; om = 1.0f0 - t
     sw = 1.0f0 + (t2 * t) * muladd(t, muladd(-6.0f0, t, 15.0f0), -10.0f0)
     dsw = -30.0f0 * t2 * om * om * disp.inv_dw
     return sw * (-6.0f0 * dc6 * ir8) - (dsw * rinv) * (-dc6 * ir6)
+end
+
+@inline function _dc6_switch_f(dc6::Float32, r2::Float32, rinv::Float32, ir6::Float32, ir8::Float32, disp)
+    _f32_disp_has_rsw2(disp) && (r2 <= _f32_disp_rsw2(disp)) && return -6.0f0 * dc6 * ir8
+    return _dc6_switch_outer_f(dc6, r2, rinv, ir6, ir8, disp)
 end
 
 @inline function _dc6_switch_fe(dc6::Float32, r2::Float32, rinv::Float32, ir6::Float32, ir8::Float32, disp)
@@ -479,90 +435,118 @@ end
     return f, en
 end
 
-# Lean fast-path pair evaluators for dedicated 23-arg production force kernel
-# (`EM === :none`, `VT=false`, `COUL=true`, `SAME_RC=true`, `SWM=0`,
-# `LJK ∈ {LJ_UNIFORM, LJ_TABLE_SHARED}`).
+# Lean fast-path pair evaluators (supports SMEM-staged cubic tables, shared LJPME `(k, u)`,
+# general non-geometric inner-sphere `dc6` algebraic fold, and loop-hoisted `ljsw_rsw2`).
+@inline function _f32_eval_coul_fx(coul::CP, r2::Float32, rinv::Float32, ir2::Float32,
+                                   veo::Val{USE_EO}) where {CP,USE_EO}
+    if coul isa _FastCoulSqCubic
+        return _f32_eval_coul_sq_fx(coul, r2, rinv, ir2), 0.0f0
+    end
+    x_c = _f32_coul_x(coul, r2)
+    pf = _f32_eval_coul_pf(coul, r2, x_c, veo)
+    return muladd(rinv, ir2, -pf), x_c
+end
+
 @inline function _f32_eval_fast_coul(r2::Float32, qi::Float32, qj::Float32, coul::CP,
                                      veo::Val{USE_EO}) where {CP,USE_EO}
     rinv = _rsqrt_ftz(r2)
     ir2 = rinv * rinv
+    fx, x_c = _f32_eval_coul_fx(coul, r2, rinv, ir2, veo)
+    return (qi * qj) * fx, rinv, ir2, x_c
+end
+
+@inline function _f32_eval_fast_coul_smem(r2::Float32, qi::Float32, qj::Float32, coul::CP, ctab_s,
+                                          veo::Val{USE_EO}, ::Val{SMEM_C}, ::Val{SHARE_KU}) where {CP,USE_EO,SMEM_C,SHARE_KU}
+    rinv = _rsqrt_ftz(r2)
+    ir2 = rinv * rinv
+    if coul isa _FastCoulSqCubic
+        return (qi * qj) * _f32_eval_coul_sq_fx(coul, r2, rinv, ir2), rinv, ir2, 0.0f0, Int32(0), 0.0f0
+    elseif coul isa _FastCoulTab
+        k, u = _cubic_bin_ku(coul.nbins, coul.inv_h, r2)
+        pf = SMEM_C ? _eval_cubic_tab_ku(ctab_s, k, u) : _eval_cubic_tab_ku(coul.tab, k, u)
+        return (qi * qj) * muladd(rinv, ir2, -pf), rinv, ir2, 0.0f0, k, u
+    end
     x_c = _f32_coul_x(coul, r2)
     pf = _f32_eval_coul_pf(coul, r2, x_c, veo)
-    f = (qi * qj) * muladd(rinv, ir2, -pf)
-    return f, rinv, ir2, x_c
+    return (qi * qj) * muladd(rinv, ir2, -pf), rinv, ir2, x_c, Int32(0), 0.0f0
+end
+
+@inline function _f32_apply_ljsw(flj::Float32, r2::Float32, rinv::Float32, ir6::Float32,
+                                 c6::Float32, c12::Float32, ljsw::LJClusterSwitch{Float32,VDWMOD},
+                                 ::Float32=0.0f0) where {VDWMOD}
+    if VDWMOD == 1
+        # Branchless GROMACS C² force switch on prefolded (6*c6, 12*c12):
+        # for r <= rsw, xs == 0 => df == 0 => returns `flj` bit-exact with zero warp divergence.
+        xs = _fmax(muladd(r2, rinv, -ljsw.rsw), 0.0f0)
+        xs2 = xs * xs
+        df = muladd(c12, muladd(ljsw.B12, xs, ljsw.A12), -c6 * muladd(ljsw.B6, xs, ljsw.A6)) * xs2
+        return muladd(-df, rinv, flj)
+    elseif VDWMOD == 2
+        # Branchless OpenMM quintic potential switch S(x) on prefolded (6*c6, 12*c12) from `sljp2`:
+        # u12 = 12*u0 = (12*c12*ir6 - 2*(6*c6))*ir6; -S'(x)/12 = x²*(2.5x² - 5x + 2.5) (exact binary constants).
+        # For r <= rsw, x == 0 => sw == 1, neg_dsw12 == 0 => returns `flj` bit-exact with zero warp divergence.
+        x = _fmin(_fmax(muladd(r2, rinv, -ljsw.rsw) * ljsw.inv_d, 0.0f0), 1.0f0)
+        x2 = x * x
+        sw = muladd(x2 * x, muladd(x, muladd(-6.0f0, x, 15.0f0), -10.0f0), 1.0f0)
+        neg_dsw12 = (x2 * muladd(x, muladd(2.5f0, x, -5.0f0), 2.5f0)) * ljsw.inv_d
+        u12 = muladd(c12, ir6, -(c6 + c6)) * ir6
+        return muladd(sw, flj, (neg_dsw12 * rinv) * u12)
+    end
+    return flj
+end
+
+@inline function _f32_eval_fast_lj_ex(r2::Float32, rinv::Float32, ir2::Float32, x_c::Float32,
+                                      k_sh::Int32, u_sh::Float32,
+                                      ti_off::Int32, tyj::Int32, s6i::Float32,
+                                      c6_u::Float32, c12_u::Float32, c6m_u::Float32,
+                                      sljp2, ss6t, disp::DPL, dtab_s, ljsw::LJClusterSwitch{Float32,VDWMOD},
+                                      ljsw_rsw2::Float32,
+                                      ::Val{LJK}, ::Val{DISP}, veo::Val{USE_EO},
+                                      vcx::Val{SHARE_X}, ::Val{HAS_DC6},
+                                      ::Val{SMEM_D}, ::Val{SHARE_KU}) where {DPL,VDWMOD,LJK,DISP,USE_EO,SHARE_X,HAS_DC6,SMEM_D,SHARE_KU}
+    ir6 = ir2 * ir2 * ir2
+    if DISP
+        ir8 = ir6 * ir2
+        pf6 = if disp isa _FastDispTab
+            if SHARE_KU
+                SMEM_D ? _eval_cubic_tab_ku(dtab_s, k_sh, u_sh) : _eval_cubic_tab_ku(disp.tab, k_sh, u_sh)
+            else
+                SMEM_D ? _eval_cubic_tab(dtab_s, disp.nbins, disp.inv_h, r2) : _eval_cubic_tab(disp.tab, disp.nbins, disp.inv_h, r2)
+            end
+        else
+            _f32_eval_disp_pf(disp, r2, x_c, vcx, veo)
+        end
+        if LJK == LJ_UNIFORM
+            return muladd(c12_u * ir6, ir8, -c6m_u * muladd(6.0f0, ir8, -pf6))
+        end
+        c6, c12 = _read_sljp2(sljp2, ti_off + tyj)
+        if HAS_DC6
+            c6m = s6i * (@inbounds ss6t[tyj])
+            if _f32_disp_has_rsw2(disp) && (r2 <= _f32_disp_rsw2(disp))
+                return muladd(muladd(c12, ir6, -6.0f0 * c6), ir8, c6m * pf6)
+            end
+            flj = muladd(c12 * ir6, ir8, -c6m * muladd(6.0f0, ir8, -pf6))
+            dc6 = c6 - c6m
+            abs(dc6) > 5.0f-7 * c6m && (flj += _dc6_switch_outer_f(dc6, r2, rinv, ir6, ir8, disp))
+            return flj
+        end
+        return muladd(c12 * ir6, ir8, -c6 * muladd(6.0f0, ir8, -pf6))
+    else
+        c6, c12 = (LJK == LJ_UNIFORM) ? (c6_u, c12_u) : _read_sljp2(sljp2, ti_off + tyj)
+        flj = muladd(c12, ir6, -c6) * (ir6 * ir2)
+        return VDWMOD == 0 ? flj : _f32_apply_ljsw(flj, r2, rinv, ir6, c6, c12, ljsw, ljsw_rsw2)
+    end
 end
 
 @inline function _f32_eval_fast_lj(r2::Float32, rinv::Float32, ir2::Float32, x_c::Float32,
                                    ti_off::Int32, tyj::Int32, s6i::Float32,
                                    c6_u::Float32, c12_u::Float32, c6m_u::Float32,
                                    sljp2, ss6t, disp::DPL, ljsw::LJClusterSwitch{Float32,VDWMOD},
-                                   ::Val{LJK}, ::Val{DISP}, veo::Val{USE_EO},
-                                   vcx::Val{SHARE_X}, ::Val{HAS_DC6}=Val(true)) where {DPL,VDWMOD,LJK,DISP,USE_EO,SHARE_X,HAS_DC6}
-    ir6 = ir2 * ir2 * ir2
-    if LJK == LJ_UNIFORM
-        if DISP
-            ir8 = ir6 * ir2
-            pf6 = _f32_eval_disp_pf(disp, r2, x_c, vcx, veo)
-            return muladd(c12_u * ir6, ir8, -c6m_u * muladd(6.0f0, ir8, -pf6))
-        else
-            flj = muladd(c12_u, ir6, -c6_u) * (ir6 * ir2)
-            if VDWMOD == 1
-                if r2 > ljsw.rsw * ljsw.rsw
-                    xs = max(muladd(r2, rinv, -ljsw.rsw), 0.0f0)
-                    xs2 = xs * xs
-                    df = muladd(c12_u, muladd(ljsw.B12, xs, ljsw.A12),
-                                -c6_u * muladd(ljsw.B6, xs, ljsw.A6)) * xs2
-                    flj = muladd(-df, rinv, flj)
-                end
-            elseif VDWMOD == 2
-                if r2 > ljsw.rsw * ljsw.rsw
-                    t = clamp(muladd(r2, rinv, -ljsw.rsw) * ljsw.inv_d, 0.0f0, 1.0f0)
-                    t2 = t * t; om = 1.0f0 - t
-                    sw = 1.0f0 + (t2 * t) * muladd(t, muladd(-6.0f0, t, 15.0f0), -10.0f0)
-                    dsw = -30.0f0 * t2 * om * om * ljsw.inv_d
-                    u0 = muladd(c12_u * (1.0f0 / 12.0f0), ir6, -c6_u * (1.0f0 / 6.0f0)) * ir6
-                    flj = muladd(sw, flj, -(dsw * rinv) * u0)
-                end
-            end
-            return flj
-        end
-    else
-        c6, c12 = _read_sljp2(sljp2, ti_off + tyj)
-        if DISP
-            c6m = HAS_DC6 ? (s6i * (@inbounds ss6t[tyj])) : c6
-            ir8 = ir6 * ir2
-            pf6 = _f32_eval_disp_pf(disp, r2, x_c, vcx, veo)
-            flj = muladd(c12 * ir6, ir8, -c6m * muladd(6.0f0, ir8, -pf6))
-            if HAS_DC6
-                dc6 = c6 - c6m
-                if abs(dc6) > 5.0f-7 * c6m
-                    flj += _dc6_switch_f(dc6, r2, rinv, ir6, ir8, disp)
-                end
-            end
-            return flj
-        else
-            flj = muladd(c12, ir6, -c6) * (ir6 * ir2)
-            if VDWMOD == 1
-                if r2 > ljsw.rsw * ljsw.rsw
-                    xs = max(muladd(r2, rinv, -ljsw.rsw), 0.0f0)
-                    xs2 = xs * xs
-                    df = muladd(c12, muladd(ljsw.B12, xs, ljsw.A12),
-                                -c6 * muladd(ljsw.B6, xs, ljsw.A6)) * xs2
-                    flj = muladd(-df, rinv, flj)
-                end
-            elseif VDWMOD == 2
-                if r2 > ljsw.rsw * ljsw.rsw
-                    t = clamp(muladd(r2, rinv, -ljsw.rsw) * ljsw.inv_d, 0.0f0, 1.0f0)
-                    t2 = t * t; om = 1.0f0 - t
-                    sw = 1.0f0 + (t2 * t) * muladd(t, muladd(-6.0f0, t, 15.0f0), -10.0f0)
-                    dsw = -30.0f0 * t2 * om * om * ljsw.inv_d
-                    u0 = muladd(c12 * (1.0f0 / 12.0f0), ir6, -c6 * (1.0f0 / 6.0f0)) * ir6
-                    flj = muladd(sw, flj, -(dsw * rinv) * u0)
-                end
-            end
-            return flj
-        end
-    end
+                                   vlj::Val{LJK}, vd::Val{DISP}, veo::Val{USE_EO},
+                                   vcx::Val{SHARE_X}, vh::Val{HAS_DC6}=Val(true)) where {DPL,VDWMOD,LJK,DISP,USE_EO,SHARE_X,HAS_DC6}
+    return _f32_eval_fast_lj_ex(r2, rinv, ir2, x_c, Int32(0), 0.0f0, ti_off, tyj, s6i,
+                                c6_u, c12_u, c6m_u, sljp2, ss6t, disp, nothing, ljsw, ljsw.rsw * ljsw.rsw,
+                                vlj, vd, veo, vcx, vh, Val(false), Val(false))
 end
 
 @inline function _f32_eval_fast_lj(r2::Float32, rinv::Float32, ir2::Float32, x_c::Float32,
@@ -625,7 +609,7 @@ end
     pos = r2 > 0.0f0
     need_rinv = COUL || VDWMOD != 0 || (DISP && HAS_DC6)
     rinv = (need_rinv && pos) ? _rsqrt_ftz(r2) : 0.0f0
-    ir2 = need_rinv ? (rinv * rinv) : (pos ? (1.0f0 / r2) : 0.0f0)
+    ir2 = need_rinv ? (rinv * rinv) : (pos ? _rcp_ftz(r2) : 0.0f0)
     inr_c = r2 < rc2
     inr_c_pos = pos & inr_c
     x_c = 0.0f0
@@ -651,13 +635,15 @@ end
             if (c6m != 0.0f0) | (c12 != 0.0f0) | (c6 != 0.0f0)
                 ir6 = ir2 * ir2 * ir2; ir8 = ir6 * ir2
                 pf6 = (_has_disp_x(disp) || inr_c) ? _f32_eval_disp_pf(disp, r2, x_c, Val(COUL && _has_coul_x(coul)), Val(false)) : 0.0f0
-                f += ifelse(use, c12 * ir6 * ir8, 0.0f0)
-                f += ifelse(exl, ifelse(inr_c, c6m * pf6, ifelse(pos, 6.0f0 * c6m * ir8, 0.0f0)),
-                            ifelse(inr_c_pos, -c6m * muladd(6.0f0, ir8, -pf6), 0.0f0))
-                if HAS_DC6 && LJK != LJ_UNIFORM && use
-                    dc6 = c6 - c6m
-                    if abs(dc6) > 5.0f-7 * c6m
-                        f += _dc6_switch_f(dc6, r2, rinv, ir6, ir8, disp)
+                if HAS_DC6 && LJK != LJ_UNIFORM && use && _f32_disp_has_rsw2(disp) && (r2 <= _f32_disp_rsw2(disp))
+                    f += muladd(muladd(c12, ir6, -6.0f0 * c6), ir8, c6m * pf6)
+                else
+                    f += ifelse(use, c12 * ir6 * ir8, 0.0f0)
+                    f += ifelse(exl, ifelse(inr_c, c6m * pf6, ifelse(pos, 6.0f0 * c6m * ir8, 0.0f0)),
+                                ifelse(inr_c_pos, -c6m * muladd(6.0f0, ir8, -pf6), 0.0f0))
+                    if HAS_DC6 && LJK != LJ_UNIFORM && use
+                        dc6 = c6 - c6m
+                        abs(dc6) > 5.0f-7 * c6m && (f += _dc6_switch_f(dc6, r2, rinv, ir6, ir8, disp))
                     end
                 end
             end

@@ -1,14 +1,14 @@
 # 2D Systems: Current Support & Feature Parity Roadmap
 
-`ParticleDynamics` provides native GPU support for 2D periodic systems across soft matter, active matter, polymers, and custom potentials. Because several high-density biomolecular subsystems (`ClusterPairs`, 3D `Electrostatics`, holonomic constraints, and NPT barostats) were engineered for 3D first, this page records **exact 2D capabilities in `v1.2.0`** alongside the **tracked 2D feature parity roadmap** and concrete codebase touchpoints.
+`ParticleDynamics` provides native GPU support for 2D periodic systems across soft matter, active matter, polymers, and custom potentials. Because several high-density biomolecular subsystems (`ClusterPairs`, 3D `Electrostatics`, holonomic constraints, and NPT barostats) were engineered for 3D first, this page records **exact 2D capabilities in `v1.3.0`** alongside the **tracked 2D feature parity roadmap** and concrete codebase touchpoints.
 
 ---
 
-## 1. What 2D Systems Support in `v1.2.0`
+## 1. What 2D Systems Support in `v1.3.0`
 
 Everything listed below runs natively on GPU via `DeviceEngine` CUDA graphs (`step!`, `step_graph!`, `step_many!`, and `Workflow.run!`) and is covered by `test/test_device_engine_2d_gpu.jl`, `test/test_p1de_custom_potentials_gpu.jl`, `test/test_io_gsd.jl`, and `examples/2D_*.jl`:
 
-| Category | Supported in 2D (`v1.2.0`) | Key APIs / Implementation |
+| Category | Supported in 2D (`v1.3.0`) | Key APIs / Implementation |
 | :--- | :--- | :--- |
 | **Neighbor Lists & Traversal** | 2D dense cell-list ELL (`NeighborMatrix`), typed `StencilNeighborMatrix` (mapped to single max-`rc` ELL), and small-box `AllPairsNeighborMatrix`; cooperative warp pair traversal (`force_lanes` auto-selected by `engine_settings`), **2D ELL control-kernel fusion** (`Fusion.jl` for NVE, single-bath CSVR, and BAOAB/BAOABFast), and `spatial_reorder=true` (`OrderingWorkspace`). | `CellList`, `NeighborLists.DeviceNeighborWorkspace{T,2}`, `src/engine/PairTraversal.jl`, `src/engine/Fusion.jl`, `src/engine/Ordering.jl` |
 | **Built-In Short-Range Pairs** | Lennard-Jones (`:lj`, `:none` / `:potential_shift` / `:force_switch` / `:potential_switch`), WCA (`:wca`), uniform soft repulsion (`:soft_repulsive`), per-particle mixed `σ` (`MixedSigmaLJ` / `MixedSigmaWCA`), and per-type `PairTable` (`PairMatrixLJ` / `PairMatrixWCA` / `PairMatrixSwitchedLJ`). | `LennardJones`, `WCA`, `SoftRepulsive`, `PairTable`, `src/engine/PairModels.jl` |
@@ -26,7 +26,7 @@ Everything listed below runs natively on GPU via `DeviceEngine` CUDA graphs (`st
 
 ## 2. Future 2D Feature Parity Roadmap
 
-The five items below track every 3D-only subsystem that is intentionally deferred in `v1.2.0`, with exact architectural touchpoints and engineering scope so future contributors can implement each item cleanly without rediscovering the codebase.
+The five items below track every 3D-only subsystem that is intentionally deferred in `v1.3.0`, with exact architectural touchpoints and engineering scope so future contributors can implement each item cleanly without rediscovering the codebase.
 
 ### Roadmap 1: 2D NPT Barostats (Area Coupling & 2D Virial)
 - **Goal**: Enable GPU-resident `DeviceCRescale` (`StochasticCellRescaling`) and `DeviceMonteCarloBarostat` (`MonteCarloBarostatSpec` / `MonteCarloBarostat`) in 2D with area-coupling modes `:isotropic` (uniform `Lx, Ly`), `:x` (fixed `Ly`), and `:y` (fixed `Lx`), using the exact 2D virial pressure `P = (2K + W_xx + W_yy) / (2A)` and 2D Metropolis acceptance factor `(N_units + 1) ln(A'/A)` (or `N_units ln(A'/A)` for uniform `ΔA` proposals).

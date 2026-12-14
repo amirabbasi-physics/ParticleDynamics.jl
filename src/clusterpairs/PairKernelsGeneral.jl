@@ -81,7 +81,7 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
     S = SPLIT ? (blockIdx().x - Int32(1)) ÷ nsplit : blockIdx().x - Int32(1)
     # launched at the super-cluster bound; blocks beyond the device count and
     # every block after an outer-list overflow do nothing (uniform per block)
-    @inbounds (S >= counts[CL_NS] || _list_invalid(counts)) && return
+    @inbounds (S >= counts[CL_NS] || _list_invalid_or_promote!(counts)) && return
     sxq = CuStaticSharedArray(NTuple{4,T}, SUPER)
     sab = CuStaticSharedArray(NTuple{2,T}, (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || (DISP && LJK != LJ_UNIFORM)) ? SUPER : 1)
     stb = CuStaticSharedArray(Int32, (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL || LJK == LJ_UNIFORM) ? SUPER : 1)
@@ -97,7 +97,7 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
         if F32S
             pq = xs[a]
             sxq[tid + 1] = (pq[1], pq[2], pq[3], PREFOLD_C ? coul.C * pq[4] : pq[4])
-            tid < Int32(27) && (ssh[tid + 1] = _shift_vec(tid, Lx, Ly, Lz))
+            tid < Int32(27) && (ssh[tid + 1] = _shift_vec_box(T, tid, box))
         else
             q_smem = PREFOLD_C ? (coul.C * qs[a]) : qs[a]
             sxq[tid + 1] = (xs[a], ys[a], zs[a], q_smem)
@@ -150,10 +150,10 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
         end
         if SPLIT
             part = (blockIdx().x - Int32(1)) % nsplit
-            e0 = sci[S + 1]; ne = sci[S + 2] - e0
+            e0, e1_sc = _sci_range(sci, S + Int32(1)); ne = e1_sc - e0
             ea = e0 + (ne * part) ÷ nsplit; eb = e0 + (ne * (part + Int32(1))) ÷ nsplit
         else
-            ea = sci[S + 1]; eb = sci[S + 2]
+            ea, eb = _sci_range(sci, S + Int32(1))
         end
         for e in (ea + Int32(1)):eb
             imask = UInt32(m8[Int32(2) * e - Int32(1) + w])
@@ -191,11 +191,15 @@ function _cluster_pair_kernel!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::AbstractV
                     if F32S
                         if use_shift
                             dx = xi - xj; dy = yi - yj; dz = zi - zj
+                        elseif _is_triclinic_box(box)
+                            dx, dy, dz = _mic_vec_box(T, xi - xjr, yi - yjr, zi - zjr, box)
                         else
                             dx = periodic_delta(force_coordinate(xi, Lx), force_coordinate(xjr, Lx), hx, Lx)
                             dy = periodic_delta(force_coordinate(yi, Ly), force_coordinate(yjr, Ly), hy, Ly)
                             dz = periodic_delta(force_coordinate(zi, Lz), force_coordinate(zjr, Lz), hz, Lz)
                         end
+                    elseif _is_triclinic_box(box)
+                        dx, dy, dz = _mic_vec_box(T, xi - xj, yi - yj, zi - zj, box)
                     else
                         dx = xi - xj; dy = yi - yj; dz = zi - zj
                         if vote_any_sync(0xffffffff, (abs(dx) > hx) | (abs(dy) > hy) | (abs(dz) > hz))
@@ -379,10 +383,9 @@ end
 # pairs (`lin[k] == 1`), and `(1 − ls[k]) · c6m / r⁶` for out-of-list dispersion pairs
 # (`lin[k] == 0`, cancelling the mesh's `−c6m / r⁶` to leave `−ls[k] · c6m / r⁶`).
 function _lj_restore_kernel!(fx, fy, fz, Epot, V, li, lj, ls, lin, rx, ry, rz, typ, s6t, ljp, ntypes::Int32,
-                             box::Union{NTuple{3,T},AbstractVector{T}}, counts, disp::DPL,
+                             box::Union{NTuple{3,T},TriclinicBox3{T},AbstractVector{T}}, counts, disp::DPL,
                              ljsw::LJClusterSwitch{T,VDWMOD}, vlj::Val{LJK}, ve::Val{E}, vd::Val{DISP},
                              vtr) where {T,DPL,VDWMOD,LJK,E,DISP}
-    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
     @inbounds _list_invalid(counts) && return
     n_lj = @inbounds counts[CL_NLJ]
     k = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
@@ -390,9 +393,7 @@ function _lj_restore_kernel!(fx, fy, fz, Epot, V, li, lj, ls, lin, rx, ry, rz, t
     while k <= n_lj
         @inbounds begin
             i = li[k]; j = lj[k]; sc = ls[k]; inl = lin[k] != UInt8(0)
-            dx = periodic_delta(rx[i], rx[j], Lx)
-            dy = periodic_delta(ry[i], ry[j], Ly)
-            dz = periodic_delta(rz[i], rz[j], Lz)
+            dx, dy, dz = _mic_pair_box(T, rx[i], ry[i], rz[i], rx[j], ry[j], rz[j], box)
             r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
             if r2 > zero(T)
                 if LJK == LJ_MIXED   # `s6t` holds σ by particle; ljp[1] = (4ε, –, factor², shift)
@@ -431,10 +432,9 @@ function _lj_restore_kernel!(fx, fy, fz, Epot, V, li, lj, ls, lin, rx, ry, rz, t
 end
 
 function _lj_restore_scalar_kernel!(fx, fy, fz, E_scalar, li, lj, ls, lin, rx, ry, rz, typ, s6t, ljp, ntypes::Int32,
-                                    box::Union{NTuple{3,T},AbstractVector{T}}, counts, disp::DPL,
+                                    box::Union{NTuple{3,T},TriclinicBox3{T},AbstractVector{T}}, counts, disp::DPL,
                                     ljsw::LJClusterSwitch{T,VDWMOD}, vlj::Val{LJK}, vd::Val{DISP},
                                     vtr) where {T,DPL,VDWMOD,LJK,DISP}
-    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
     @inbounds _list_invalid(counts) && return
     n_lj = @inbounds counts[CL_NLJ]
     tid = threadIdx().x - Int32(1)
@@ -445,9 +445,7 @@ function _lj_restore_scalar_kernel!(fx, fy, fz, E_scalar, li, lj, ls, lin, rx, r
     while k <= n_lj
         @inbounds begin
             i = li[k]; j = lj[k]; sc = ls[k]; inl = lin[k] != UInt8(0)
-            dx = periodic_delta(rx[i], rx[j], Lx)
-            dy = periodic_delta(ry[i], ry[j], Ly)
-            dz = periodic_delta(rz[i], rz[j], Lz)
+            dx, dy, dz = _mic_pair_box(T, rx[i], ry[i], rz[i], rx[j], ry[j], rz[j], box)
             r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
             if r2 > zero(T)
                 if LJK == LJ_MIXED
@@ -478,15 +476,12 @@ end
 # Bonded pairs restored to full Coulomb with scale 1 (no shift, as exception pairs):
 # the potential shift an ordinary pair inside the cutoff carries (energy only).
 function _coulomb_shift_kernel!(Epot, ci, cj, rx, ry, rz, q, C::T, rc2::T, eshift::T,
-                                box::Union{NTuple{3,T},AbstractVector{T}}, counts) where {T}
-    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
+                                box::Union{NTuple{3,T},TriclinicBox3{T},AbstractVector{T}}, counts) where {T}
     k = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     @inbounds (k > length(ci) || _list_invalid(counts)) && return
     @inbounds begin
         i = ci[k]; j = cj[k]
-        dx = periodic_delta(rx[i], rx[j], Lx)
-        dy = periodic_delta(ry[i], ry[j], Ly)
-        dz = periodic_delta(rz[i], rz[j], Lz)
+        dx, dy, dz = _mic_pair_box(T, rx[i], ry[i], rz[i], rx[j], ry[j], rz[j], box)
         r2 = dx * dx + dy * dy + dz * dz
         r2 < rc2 || return
         h = -T(0.5) * C * q[i] * q[j] * eshift
@@ -497,8 +492,7 @@ function _coulomb_shift_kernel!(Epot, ci, cj, rx, ry, rz, q, C::T, rc2::T, eshif
 end
 
 function _coulomb_shift_scalar_kernel!(E_scalar, ci, cj, rx, ry, rz, q, C::T, rc2::T, eshift::T,
-                                       box::Union{NTuple{3,T},AbstractVector{T}}, counts) where {T}
-    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+                                       box::Union{NTuple{3,T},TriclinicBox3{T},AbstractVector{T}}, counts) where {T}
     @inbounds _list_invalid(counts) && return
     tid = threadIdx().x - Int32(1)
     lane = tid & Int32(31)
@@ -506,9 +500,7 @@ function _coulomb_shift_scalar_kernel!(E_scalar, ci, cj, rx, ry, rz, q, C::T, rc
     e_acc = 0.0
     @inbounds if k <= length(ci)
         i = ci[k]; j = cj[k]
-        dx = periodic_delta(rx[i], rx[j], Lx)
-        dy = periodic_delta(ry[i], ry[j], Ly)
-        dz = periodic_delta(rz[i], rz[j], Lz)
+        dx, dy, dz = _mic_pair_box(T, rx[i], ry[i], rz[i], rx[j], ry[j], rz[j], box)
         r2 = dx * dx + dy * dy + dz * dz
         if r2 < rc2
             e_acc = -Float64(C * q[i] * q[j] * eshift)
@@ -521,8 +513,7 @@ end
 
 # coef · C qᵢqⱼ / r for scaled pairs inside the list and exception pairs outside it.
 function _scaled_pairs_kernel!(fx, fy, fz, Epot, V, pi, pj, pc, rx, ry, rz, q, C::T,
-                               box::Union{NTuple{3,T},AbstractVector{T}}, counts, ::Val{E}, vtr) where {T,E}
-    Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))   # tuple or device geometry
+                               box::Union{NTuple{3,T},TriclinicBox3{T},AbstractVector{T}}, counts, ::Val{E}, vtr) where {T,E}
     @inbounds _list_invalid(counts) && return
     n_sp = @inbounds counts[CL_NP]
     k = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
@@ -530,9 +521,7 @@ function _scaled_pairs_kernel!(fx, fy, fz, Epot, V, pi, pj, pc, rx, ry, rz, q, C
     while k <= n_sp
         @inbounds begin
             i = pi[k]; j = pj[k]
-            dx = periodic_delta(rx[i], rx[j], Lx)
-            dy = periodic_delta(ry[i], ry[j], Ly)
-            dz = periodic_delta(rz[i], rz[j], Lz)
+            dx, dy, dz = _mic_pair_box(T, rx[i], ry[i], rz[i], rx[j], ry[j], rz[j], box)
             r2 = dx * dx + dy * dy + dz * dz
             if r2 > zero(T)
                 rinv = one(T) / sqrt(r2)
@@ -562,8 +551,7 @@ function _scaled_pairs_kernel!(fx, fy, fz, Epot, V, pi, pj, pc, rx, ry, rz, q, C
 end
 
 function _scaled_pairs_scalar_kernel!(fx, fy, fz, E_scalar, pi, pj, pc, rx, ry, rz, q, C::T,
-                                      box::Union{NTuple{3,T},AbstractVector{T}}, counts, vtr) where {T}
-    @inbounds Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
+                                      box::Union{NTuple{3,T},TriclinicBox3{T},AbstractVector{T}}, counts, vtr) where {T}
     @inbounds _list_invalid(counts) && return
     n_sp = @inbounds counts[CL_NP]
     tid = threadIdx().x - Int32(1)
@@ -574,9 +562,7 @@ function _scaled_pairs_scalar_kernel!(fx, fy, fz, E_scalar, pi, pj, pc, rx, ry, 
     while k <= n_sp
         @inbounds begin
             i = pi[k]; j = pj[k]
-            dx = periodic_delta(rx[i], rx[j], Lx)
-            dy = periodic_delta(ry[i], ry[j], Ly)
-            dz = periodic_delta(rz[i], rz[j], Lz)
+            dx, dy, dz = _mic_pair_box(T, rx[i], ry[i], rz[i], rx[j], ry[j], rz[j], box)
             r2 = dx * dx + dy * dy + dz * dz
             if r2 > zero(T)
                 rinv = one(T) / sqrt(r2)

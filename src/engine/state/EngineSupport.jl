@@ -36,22 +36,13 @@ _ell_charged_ok(st)=st.electrostatics!==nothing && st.charge!==nothing && st.rz!
     length(st.electrostatics.exj)==0 && isempty(st.electrostatics.lj_exceptions) && isempty(st.lj_exceptions) &&
     !(st.bonds!==nothing && st.exclude_bonded)
 
-# Temporarily hide an `:additive` external potential while querying cluster-backend
-# helpers (`SC._cluster_supported` / `SC._cluster_engine!`) that predate `:additive` mode.
-function _with_additive_hidden(f,st::SC.SimulationState)
-    pot=st.external_potential
-    (pot===nothing || SC.external_force_mode(pot)!==:additive) && return f()
-    st.external_potential=nothing
-    try
-        return f()
-    finally
-        st.external_potential=pot
-    end
-end
+# Cluster-backend helpers (`SC._cluster_supported` / `SC._cluster_engine!`) now handle
+# `:additive` and `:replace_pairs` natively (including attaching `cluster_edge_specs`).
+_with_additive_hidden(f,st::SC.SimulationState)=f()
 
 """Device pair model, its coefficient arrays and the neighbor-list cutoff
 (largest pair cutoff) for the state's nonbonded description."""
-function pair_model(st::SC.SimulationState{T}) where {T}
+function pair_model(st::SC.SimulationState{T,Tf}) where {T,Tf}
     if st.external_potential!==nothing && SC.external_force_mode(st.external_potential)===:replace
         pot=st.external_potential
         if SC.needs_neighbor_list(pot)
@@ -68,13 +59,15 @@ function pair_model(st::SC.SimulationState{T}) where {T}
     m,data,rc=_lj_pair_model(st)
     s=st.electrostatics
     (s===nothing || st.nonbonded_backend===:cluster) && return m,data,rc
-    coul=ClusterPairs.coulomb_polynomial(s.spec.split,Float64(s.C);T=T,cutoff=s.spec.real_cutoff,eshift=Float64(s.eshift))
-    return ChargedPairs(m,coul,T(0.5*Float64(s.C)*Float64(s.selfc))),(data...,st.charge),max(rc,Float64(s.spec.real_cutoff))
+    coul=SC._coulomb_poly_for_solver(s,Tf)
+    return ChargedPairs(m,coul,Tf(0.5*Float64(s.C)*Float64(s.selfc))),(data...,st.charge),max(rc,Float64(s.spec.real_cutoff))
 end
 
-function _lj_pair_model(st::SC.SimulationState{T}) where {T}
+function _lj_pair_model(st::SC.SimulationState{T,Tf}) where {T,Tf}
     if st.pair_potential!==nothing
         pot=st.pair_potential
+        pot isa SC.AbstractPairPotential ||
+            throw(ArgumentError("AbstractClusterPairFunctor runs on the :cluster nonbonded backend (set_nonbonded_backend!(st, :cluster))."))
         return CustomPairModel(pot),SC.pair_data(pot,st),Float64(SC.pair_cutoff(pot))
     end
     lj=st.pair_lj
@@ -90,27 +83,27 @@ function _lj_pair_model(st::SC.SimulationState{T}) where {T}
     mod=st.vdw_modifier
     shift=SC._lj_shifted(st)   # potential-shift modifier (LJ only)
     switched=!wca && mod in (:force_switch,:potential_switch)
-    rsw=T(st.vdw_switch_distance)
+    rsw=Tf(st.vdw_switch_distance)
     if st.sigma_pair!==nothing
         if switched
             mode=mod===:force_switch ? 1 : 2
-            return PairMatrixSwitchedLJ{T,mode}(rsw,rsw*rsw),(st.typeid,st.sigma_pair,st.epsilon_pair,st.rcut_pair),
+            return PairMatrixSwitchedLJ{Tf,mode}(rsw,rsw*rsw),(st.typeid,st.sigma_pair,st.epsilon_pair,st.rcut_pair),
                 Float64(maximum(st.rcut_pair))
         end
         return (wca ? PairMatrixWCA() : PairMatrixLJ{shift}()),(st.typeid,st.sigma_pair,st.epsilon_pair,st.rcut_pair),
             Float64(maximum(st.rcut_pair))
     elseif st.sigma_particle!==nothing
         switched && throw(ArgumentError("vdw_modifier=:$(mod) does not support per-particle mixed sigma LJ on the :ell backend."))
-        return (wca ? MixedSigmaWCA{T}(lj.ϵ,st.rcut_factor) :
-                MixedSigmaLJ{T}(lj.ϵ,st.rcut_factor,shift ? lj_cutoff_energy(one(T),lj.ϵ,st.rcut_factor) : zero(T))),
+        return (wca ? MixedSigmaWCA{Tf}(lj.ϵ,st.rcut_factor) :
+                MixedSigmaLJ{Tf}(lj.ϵ,st.rcut_factor,shift ? lj_cutoff_energy(one(Tf),lj.ϵ,st.rcut_factor) : zero(Tf))),
             (st.sigma_particle,),Float64(st.rcut_factor)*Float64(maximum(st.sigma_particle))
     elseif wca
         m=UniformWCA(lj.ϵ,lj.σ)
         return m,(),max(Float64(lj.rcut),sqrt(Float64(m.rc2)))
     elseif switched
-        return UniformSwitchedLJ(T,lj.ϵ,lj.σ,rsw,lj.rcut,mod),(),Float64(lj.rcut)
+        return UniformSwitchedLJ(Tf,lj.ϵ,lj.σ,rsw,lj.rcut,mod),(),Float64(lj.rcut)
     end
-    return UniformLJ{T}(lj.ϵ,lj.σ,lj.rcut^2,shift ? lj_cutoff_energy(lj.σ,lj.ϵ,lj.rcut) : zero(T)),(),Float64(lj.rcut)
+    return UniformLJ{Tf}(lj.ϵ,lj.σ,lj.rcut^2,shift ? lj_cutoff_energy(lj.σ,lj.ϵ,lj.rcut) : zero(Tf)),(),Float64(lj.rcut)
 end
 
 """Configurations the device engine runs: 2D/3D, every integrator family,
@@ -122,19 +115,38 @@ external force providers with a split graph per step (see
 `external_supported`); the cluster-pair backend with or without electrostatics (see `cluster_supported`); small boxes with all-pairs rows; states with typed
 stencil lists, whose per-type cutoffs the pair models apply on one list of the
 largest radius."""
+function _triclinic_sheared_reason(st::SC.SimulationState)
+    sheared = st.triclinic_box !== nothing && !Definitions.is_orthorhombic(st.triclinic_box)
+    tri_baro = st.pressure_control !== nothing && hasproperty(st.pressure_control.control, :mode) &&
+               st.pressure_control.control.mode === :triclinic
+    (sheared || tri_baro) || return nothing
+    st.nonbonded_backend === :cluster ||
+        return "sheared triclinic cells and :triclinic barostats require the :cluster nonbonded backend"
+    (st.electrostatics === nothing && st.dispersion === nothing) ||
+        return "sheared triclinic cells and :triclinic barostats do not support long-range mesh solvers yet"
+    (st.rigid_water === nothing && st.constraint_clusters === nothing) ||
+        return "sheared triclinic cells and :triclinic barostats do not support holonomic constraints (rigid water / constraint clusters) yet"
+    st.freeze_mode == SC.FREEZE_NONE ||
+        return "sheared triclinic cells do not support freeze constraints yet"
+    return nothing
+end
+
 function engine_supported(st::SC.SimulationState,spec)
     # lattice dispersion runs on the cluster-pair backend only
     (st.dispersion===nothing || st.nonbonded_backend===:cluster) || return false
+    _triclinic_sheared_reason(st)===nothing || return false
     spec isa SC.NVESpec || langevin_supported(st,spec) || csvr_supported(st,spec) || nhc_supported(st,spec) ||
         brownian_supported(st,spec) || return false
     _pressure_control_reason(st,spec)===nothing || return false   # device pressure control
     if st.external_potential!==nothing
         mode=SC.external_force_mode(st.external_potential)
         mode===:replace && return external_supported(st,spec)
-        mode===:additive || return false
+        mode in (:additive,:replace_pairs) || return false
+        (mode===:replace_pairs && st.nonbonded_backend!==:cluster) && return false
         (SC.is_device_capturable(st.external_potential) || st.tag===nothing) || return false
     end
     st.nonbonded_backend===:cluster && return cluster_supported(st,spec)
+    st.pair_potential isa ClusterPairs.AbstractClusterPairFunctor && return false
     kind_ok=st.pair_potential!==nothing ||
         st.nb_kind in (SC.NB_KIND_LJ,SC.NB_KIND_WCA,SC.NB_KIND_NONE) ||
         (st.nb_kind==SC.NB_KIND_SOFTREP && st.softrep!==nothing && st.sigma_pair===nothing && st.sigma_particle===nothing)
@@ -152,6 +164,7 @@ public step runs on the engine (no staged fallback), so these become errors."""
 function engine_unsupported_reason(st::SC.SimulationState,spec)
     r=_integrator_reason(st,spec); r===nothing || return r
     r=_pressure_control_reason(st,spec); r===nothing || return r
+    r=_triclinic_sheared_reason(st); r===nothing || return r
     if st.external_potential!==nothing
         mode=SC.external_force_mode(st.external_potential)
         if mode===:replace
@@ -159,8 +172,13 @@ function engine_unsupported_reason(st::SC.SimulationState,spec)
             return "external force providers with external_force_mode=:replace need an unsorted :ell state without bonds, " *
                 "electrostatics or dispersion (rigid water / constraint clusters require is_device_capturable=true); " *
                 "collision counting with a provider needs the cell-list backend"
+        elseif mode===:replace_pairs
+            st.nonbonded_backend===:cluster ||
+                return "external_force_mode=:replace_pairs runs on the cluster-pair backend (set_nonbonded_backend!(st, :cluster))"
+            (!SC.is_device_capturable(st.external_potential) && st.tag!==nothing) &&
+                return "host-synced :replace_pairs external potentials require spatial_reorder=false"
         elseif mode!==:additive
-            return "external_force_mode must be :replace or :additive; got :$(mode)"
+            return "external_force_mode must be :replace, :additive or :replace_pairs; got :$(mode)"
         elseif !SC.is_device_capturable(st.external_potential) && st.tag!==nothing
             return "host-synced additive external potentials require spatial_reorder=false"
         end
@@ -169,12 +187,13 @@ function engine_unsupported_reason(st::SC.SimulationState,spec)
         return "long-range dispersion runs on the cluster-pair backend (set_nonbonded_backend!(st, :cluster))"
     if st.nonbonded_backend===:cluster
         cluster_supported(st,spec) && return nothing
-        st.pair_potential===nothing || return "custom AbstractPairPotential runs on the :ell nonbonded backend"
-        try _with_additive_hidden(() -> SC._cluster_supported(st), st) catch err; return sprint(showerror,err) end
+        try SC._cluster_supported(st) catch err; return sprint(showerror,err) end
         bonded_supported(st) || return _bonded_reason(st)
         _rigid_ok(st,spec) || return _rigid_reason()
         return "this cluster-pair configuration (charges without a solver?) is not supported"
     end
+    st.pair_potential isa ClusterPairs.AbstractClusterPairFunctor &&
+        return "AbstractClusterPairFunctor runs on the cluster-pair backend (set_nonbonded_backend!(st, :cluster))"
     (st.rz!==nothing ? st.box3!==nothing : st.box2!==nothing) || return "the state has no periodic box"
     st.nb_kind==SC.NB_KIND_SOFTREP && (st.sigma_pair!==nothing || st.sigma_particle!==nothing) &&
         return "soft repulsion supports uniform parameters only (no pair matrices or per-particle σ)"
@@ -231,8 +250,8 @@ function _pressure_control_reason(st,spec)
             (SC.is_device_capturable(pot) || SC._has_custom_external_energy(pot,st)) ||
                 return "device Monte Carlo barostat with an external potential requires is_device_capturable(pot)=true or a specialized external_energy(pot, st) method"
         else
-            (SC.is_device_capturable(pot) && SC.provides_virial(pot)) ||
-                return "device pressure control with an external potential requires is_device_capturable(pot)=true and provides_virial(pot)=true"
+            (SC.is_device_capturable(pot) && (SC.provides_virial(pot) || SC.provides_vtrace(pot))) ||
+                return "device pressure control with an external potential requires is_device_capturable(pot)=true and provides_virial(pot)=true or provides_vtrace(pot)=true"
         end
     end
     st.coll_enabled && return "device pressure control does not support collision counting"
@@ -260,16 +279,17 @@ function _pressure_control_reason(st,spec)
 end
 
 """cluster-pair states (`set_nonbonded_backend!(st, :cluster)`): 3D, LJ (uniform or
-pair table) or no vdW term, with or without an electrostatics solver; supports
-`:additive` external potentials (rejects `:replace` providers and custom ELL pair
-potentials). Euler–Heun runs two cluster evaluations per step."""
+pair table), custom `AbstractPairPotential` / `AbstractClusterPairFunctor`, or no vdW term,
+with or without an electrostatics/dispersion solver; supports `:additive` and `:replace_pairs`
+external potentials (rejects `:replace` providers). Euler–Heun runs two cluster evaluations per step."""
 function cluster_supported(st::SC.SimulationState,spec)
     st.rz!==nothing && st.box3!==nothing || return false
-    st.pair_potential===nothing || return false
     _pressure_control_reason(st,spec)===nothing || return false
-    ext_ok = st.external_potential===nothing || SC.external_force_mode(st.external_potential)===:additive
+    _triclinic_sheared_reason(st)===nothing || return false
+    ext_ok = st.external_potential===nothing ||
+        SC.external_force_mode(st.external_potential) in (:additive,:replace_pairs)
     ext_ok || return false
-    (try _with_additive_hidden(() -> SC._cluster_supported(st), st); true catch; false end) || return false
+    (try SC._cluster_supported(st); true catch; false end) || return false
     return bonded_supported(st) && _rigid_ok(st,spec) &&
         (st.electrostatics===nothing || st.charge!==nothing)
 end
@@ -378,3 +398,173 @@ _coords(st)=st.rz===nothing ? (st.rx,st.ry) : (st.rx,st.ry,st.rz)
 _velocities(st)=st.rz===nothing ? (st.vx,st.vy) : (st.vx,st.vy,st.vz)
 _forces(st)=st.rz===nothing ? (st.fx,st.fy) : (st.fx,st.fy,st.fz)
 _old_forces(st)=st.rz===nothing ? (st.f0x,st.f0y) : (st.f0x,st.f0y,st.f0z)
+
+"""Choice of mesh priority (`high=false` vs `high=true`):
+- In `step_many!` (production path), tunes directly on the actual K-step batched CUDA graph
+  by alternating `high=true` and `high=false` on matched-workload batches (after 1 warm batch),
+  timed with `CuEvent`s, picking the lower median in ~5–7 batches (<15 ms on typical systems).
+- In single-step `step!`, alternates `e.fast` and `t.alt` after `MESH_TUNE_WARM` launches.
+The physics is identical either way."""
+mutable struct MeshTune
+    alt::Any                    # high-priority single-step fast graph (lazy; until decided)
+    n::Int                      # single-step fast launches seen
+    samples::Vector{Any}        # (start event, stop event, high) for single-step tuning
+    decided::Bool
+    high::Bool                  # the choice once decided
+    bn::Int                     # batch launches seen during batch tuning
+    bsig::Any                   # matched batch workload signature (K, nbuilds, nprunes)
+    bsamples::Vector{Any}       # (start event, stop event, high) for batch tuning
+    bcache::Dict{Any,Any}       # (key, high) => CuGraphExec during batch tuning
+    brepeat::Bool               # true when batch key repeats every launch
+end
+MeshTune(alt=nothing)=MeshTune(alt,0,Any[],false,false,0,nothing,Any[],Dict{Any,Any}(),false)
+const MESH_TUNE_WARM=40
+const MESH_TUNE_BLOCK=8
+const MESH_TUNE_ROUNDS=4
+
+_fast_high(e)=e.tune===nothing ? engine_config().mesh_priority : e.tune.decided && e.tune.high
+
+function _clear_batch_tune!(t::MeshTune)
+    t.bn=0; t.bsig=nothing; empty!(t.bsamples); empty!(t.bcache); t.brepeat=false
+    return nothing
+end
+
+function _apply_mesh_tune_winner!(e,t::MeshTune;from_batch::Bool=false)
+    if t.high
+        if !from_batch
+            r_ev=_respa_default_role(e.run,:event); r_vi=_respa_default_role(e.run,:virial); r_f=_respa_default_role(e.run,:fast)
+            e.fast===nothing || (e.fast=t.alt!==nothing ? t.alt : capture_fast_graph(e.run;high=true,respa_role=r_f))
+            e.prune===nothing || (e.prune=capture_known_graph(e.run,:prune;high=true,respa_role=r_f))
+            e.build===nothing || (e.build=capture_known_graph(e.run,:build;high=true,respa_role=r_f))
+            e.event===nothing || (e.event=capture_event_graph(e.run;high=true,respa_role=r_ev))
+            e.virial===nothing || (e.virial=virial_trace_ok(e.run) ? capture_virial_graph(e.run;high=true,respa_role=r_vi) : capture_crescale_virial_graph(e.run;high=true,warm=false,respa_role=r_vi))
+            e.mc_step===nothing || (e.mc_step=capture_mc_step_graph(e.run;high=true,warm=false,respa_role=r_ev))
+        end
+        e.respa_singles===nothing || empty!(e.respa_singles)
+        if _has_barostat(e.run)
+            bar=_baro_ctx(e.run).barostat
+            bar isa DeviceMonteCarloBarostat && (bar.mc_fast_graph[]=nothing)
+        end
+    end
+    t.alt=nothing; empty!(t.samples); _clear_batch_tune!(t); t.decided=true
+    return nothing
+end
+
+@inline function _respa_default_role(run,kind::Symbol)
+    (run.cluster===nothing || !_respa_active(run.cluster)) && return :none
+    kind===:event && return :last
+    kind===:virial && return run.cluster.mts_interval==2 ? :first : :mid
+    return :first
+end
+
+function _batch_tune_sig(kinds::AbstractVector{Symbol})
+    nb=0; np=0
+    @inbounds for k in kinds
+        if k===:build || k===:mc_build || k===:virial_build || k===:event_build
+            nb+=1
+        elseif k===:prune || k===:mc_prune || k===:virial_prune || k===:event_prune
+            np+=1
+        end
+    end
+    return (length(kinds),nb,np)
+end
+
+@inline function _batch_key_repeating(key)
+    key isa Tuple || return false
+    tag=key[1]
+    (tag===:list_cycle || tag===:plain_batch) && return true
+    if (tag===:npt_mc_cycle || tag===:npt_cr_cycle) && length(key)>=5
+        return key[2]%key[5]==0
+    end
+    return false
+end
+
+@inline function _batch_tune_eligible(key)
+    key isa Tuple || return false
+    tag=key[1]
+    return tag===:list_cycle || tag===:npt_mc_cycle || tag===:npt_cr_cycle ||
+           tag===:npt_mc_plain || tag===:npt_cr_plain || tag===:plain_batch
+end
+
+function _tuned_batch_launch!(t::MeshTune,e,key,kinds::AbstractVector{Symbol};warm::Bool=true)
+    if t.bn==0
+        g=get!(t.bcache,(key,false)) do
+            capture_batch_steps(e.run,kinds;high=false,warm)
+        end
+        CUDA.launch(g)
+        t.bn+=1
+        return nothing
+    end
+    if !_batch_tune_eligible(key)
+        g=get!(t.bcache,(key,false)) do
+            capture_batch_steps(e.run,kinds;high=false,warm)
+        end
+        CUDA.launch(g)
+        t.bn+=1
+        return nothing
+    end
+    sig=_batch_tune_sig(kinds)
+    if t.bsig===nothing
+        t.bsig=sig
+        t.brepeat=_batch_key_repeating(key)
+    end
+    if sig!=t.bsig
+        g=get!(t.bcache,(key,false)) do
+            capture_batch_steps(e.run,kinds;high=false,warm)
+        end
+        CUDA.launch(g)
+        t.bn+=1
+        return nothing
+    end
+    if t.brepeat
+        if !haskey(t.bcache,(key,false))
+            g=capture_batch_steps(e.run,kinds;high=false,warm)
+            t.bcache[(key,false)]=g
+            CUDA.launch(g)
+            t.bn+=1
+            return nothing
+        elseif !haskey(t.bcache,(key,true))
+            g=capture_batch_steps(e.run,kinds;high=true,warm)
+            t.bcache[(key,true)]=g
+            CUDA.launch(g)
+            t.bn+=1
+            return nothing
+        end
+    end
+    sidx=length(t.bsamples)+1
+    h=iseven(sidx)
+    g=get!(()->capture_batch_steps(e.run,kinds;high=h,warm),t.bcache,(key,h))
+    a=CUDA.CuEvent(); b=CUDA.CuEvent()
+    CUDA.record(a); CUDA.launch(g); CUDA.record(b)
+    push!(t.bsamples,(a,b,h))
+    t.bn+=1
+    target_pairs=3
+    length(t.bsamples)<2*target_pairs && return nothing
+    CUDA.device_synchronize()
+    med_hi(hi)=(xs=sort!([CUDA.elapsed(s[1],s[2]) for s in t.bsamples if s[3]==hi]); xs[cld(length(xs),2)])
+    t.high=med_hi(true)<0.996*med_hi(false)
+    maxc=engine_config().max_cached_batches
+    empty!(e.batches)
+    for ((bk,bh),bg) in t.bcache
+        bh==t.high && length(e.batches)<maxc && (e.batches[bk]=bg)
+    end
+    _apply_mesh_tune_winner!(e,t;from_batch=true)
+    return nothing
+end
+
+function _tuned_launch!(t::MeshTune,e)
+    t.n+=1
+    k=t.n-MESH_TUNE_WARM
+    k<=0 && (CUDA.launch(e.fast); return nothing)
+    t.alt===nothing && (t.alt=capture_fast_graph(e.run;high=true))
+    high=isodd(cld(k,MESH_TUNE_BLOCK))
+    a=CUDA.CuEvent(); b=CUDA.CuEvent()
+    CUDA.record(a); CUDA.launch(high ? t.alt : e.fast); CUDA.record(b)
+    push!(t.samples,(a,b,high))
+    k<2*MESH_TUNE_BLOCK*MESH_TUNE_ROUNDS && return nothing
+    CUDA.device_synchronize()
+    med(h)=(x=sort([CUDA.elapsed(s[1],s[2]) for s in t.samples if s[3]==h]); x[cld(length(x),2)])
+    t.high=med(true)<med(false)
+    _apply_mesh_tune_winner!(e,t)
+    return nothing
+end

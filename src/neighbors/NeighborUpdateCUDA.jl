@@ -240,10 +240,13 @@ function _displacement_partial_kernel!(scratch::CuDeviceVector{T}, coords, refs,
     value = zero(T)
     if i <= length(coords[1])
         @inbounds begin
-            dx = mic_fast(coords[1][i] - refs[1][i], T(0.5)*box[1], box[1])
-            dy = mic_fast(coords[2][i] - refs[2][i], T(0.5)*box[2], box[2])
+            Tr = eltype(coords[1])
+            L1 = Tr(box[1]); L2 = Tr(box[2])
+            dx = T(mic_fast(coords[1][i] - Tr(refs[1][i]), Tr(0.5)*L1, L1))
+            dy = T(mic_fast(coords[2][i] - Tr(refs[2][i]), Tr(0.5)*L2, L2))
             if D == 3
-                dz = mic_fast(coords[3][i] - refs[3][i], T(0.5)*box[3], box[3])
+                L3 = Tr(box[3])
+                dz = T(mic_fast(coords[3][i] - Tr(refs[3][i]), Tr(0.5)*L3, L3))
                 value = muladd(dx, dx, muladd(dy, dy, dz*dz))
             else
                 value = muladd(dx, dx, dy*dy)

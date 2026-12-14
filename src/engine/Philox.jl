@@ -110,3 +110,14 @@ end
     c,d=philox_normals2(Float64,seed,step,i,UInt32(2)*stream+UInt32(1))
     return D==3 ? (a,b,c) : (a,b,c,d)
 end
+
+"""Fast-SFU Gaussian draw helper for mixed-precision (`Tf === Float32`): draws `Float32`
+Box-Muller normals using single-cycle PTX `MUFU` intrinsics and promotes to `T`
+(`Float64` or `Float32`), keeping strict 53-bit `Float64` draws when `Tf === Float64`."""
+@inline function philox_normals_fast(::Type{T},::Val{D},seed::UInt64,step::UInt64,i::Integer,
+                                     stream::UInt32,::Type{Tf}=T) where {T,D,Tf}
+    if Tf === Float32
+        return map(T, philox_normals(Float32, Val(D), seed, step, i, stream))
+    end
+    return philox_normals(T, Val(D), seed, step, i, stream)
+end

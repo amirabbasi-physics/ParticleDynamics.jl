@@ -320,8 +320,10 @@ end
         vx[j]=T(fma(dx[1],inv_dtP,P(v2T[1])))
         vy[j]=T(fma(dx[2],inv_dtP,P(v2T[2])))
         vz[j]=T(fma(dx[3],inv_dtP,P(v2T[3])))
-        if T===Float32 && PACK_POSQ
-            _rw_pack_posq!(posq_cfg,j,p1,p2,p3,box[1],box[2],box[3],inv_boxT[1],inv_boxT[2],inv_boxT[3],Val(true),Val(CHARGED))
+        if PACK_POSQ
+            _rw_pack_posq!(posq_cfg,j,Float32(p1),Float32(p2),Float32(p3),
+                           Float32(box[1]),Float32(box[2]),Float32(box[3]),
+                           Float32(inv_boxT[1]),Float32(inv_boxT[2]),Float32(inv_boxT[3]),Val(true),Val(CHARGED))
         end
         if UNWRAP
             TU=eltype(unwrap[1])
@@ -605,8 +607,10 @@ end
                         unwrap[1][j]+=d[1]; unwrap[2][j]+=d[2]; unwrap[3][j]+=d[3]
                     end
                 end
-                if T===Float32 && PACK_POSQ
-                    _rw_pack_posq!(posq_cfg,j,p1,p2,p3,box[1],box[2],box[3],inv_boxT[1],inv_boxT[2],inv_boxT[3],Val(true),Val(CHARGED))
+                if PACK_POSQ
+                    _rw_pack_posq!(posq_cfg,j,Float32(p1),Float32(p2),Float32(p3),
+                                   Float32(box[1]),Float32(box[2]),Float32(box[3]),
+                                   Float32(inv_boxT[1]),Float32(inv_boxT[2]),Float32(inv_boxT[3]),Val(true),Val(CHARGED))
                 end
                 if FIXED
                     bad=!(isfinite(p1) & isfinite(p2) & isfinite(p3))

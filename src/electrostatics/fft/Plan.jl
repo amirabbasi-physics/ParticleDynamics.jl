@@ -76,6 +76,16 @@ function _device_smem_caps()
     return max_bytes, two_blk_cap, max_thr_sm, regs_sm
 end
 
+const _ES_DEV_MAX_THR_BLK_MAP = Dict{Int,Int}()
+
+function _device_max_threads_per_block()
+    dev = CUDA.device()
+    did = Int(CUDA.deviceid(dev))
+    return get!(_ES_DEV_MAX_THR_BLK_MAP, did) do
+        Int(CUDA.attribute(dev, CUDA.DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK))
+    end
+end
+
 abstract type CompactFFTPlan end
 
 struct CompactPencilFFTPlan{T<:AbstractFloat,EVENX,FX,FY,FZ,TX,SPX,XYMODE} <: CompactFFTPlan
@@ -96,6 +106,8 @@ struct CompactPencilFFTPlan{T<:AbstractFloat,EVENX,FX,FY,FZ,TX,SPX,XYMODE} <: Co
     tw_x_rc::CuArray{Complex{T},1}
     tw_y::CuArray{Complex{T},1}
     tw_z::CuArray{Complex{T},1}
+    max_smem_bytes::Int
+    barrier::CuArray{UInt32,1}
 end
 
 function _make_twiddles(::Type{T}, n::Int) where {T<:AbstractFloat}
@@ -149,12 +161,17 @@ function _build_compact_pencil_plan(::Type{T}, mesh::NTuple{3,Int},
     K1h = K1 ÷ 2 + 1
     _, two_blk_cap_dev, max_thr_sm, regs_sm = _device_smem_caps()
     two_blk_cap = min(max_bytes, two_blk_cap_dev)
+    per_sm_est = 2 * (two_blk_cap_dev + _COMPACT_FFT_STATIC_HEADROOM)
+    three_blk_cap = min(max_bytes, (per_sm_est ÷ 3) - _COMPACT_FFT_STATIC_HEADROOM)
     two_blk_thr_cap = min(768, (max_thr_sm ÷ 2) & ~31)
+    three_blk_thr_cap = min(512, (max_thr_sm ÷ 3) & ~31)
     if tx == 0
         if T === Float32
-            # Use TX = 8 when TX = 16 leaves a large empty tail (e.g. 70^3 K1h=36, 72^3 K1h=37),
+            nyq16 = _z_nyq_packed(K1h, 16)
+            # Use TX = 8 when TX = 16 leaves a large empty tail (except K1h % 16 == 1, which
+            # Nyquist-packs kx = K1/2 into cld(K2, 16) full tiles: e.g. 64^3 320 -> 132 Z-tiles!),
             # on compact odd-K1 meshes (35^3, 45^3, 63^3), or on 50..56 meshes with K1h <= 28 (54^3).
-            tx = (K3 <= 76 && ((!even_x && K3 <= 64) || cld(K1h, 16) * 16 - K1h >= 10 || (50 <= K3 <= 56 && K1h <= 28))) ? 8 : 16
+            tx = (K3 <= 76 && ((!even_x && K3 <= 64) || (!nyq16 && cld(K1h, 16) * 16 - K1h >= 10) || (50 <= K3 <= 56 && K1h <= 28))) ? 8 : 16
         else
             tx = 8
         end
@@ -177,15 +194,7 @@ function _build_compact_pencil_plan(::Type{T}, mesh::NTuple{3,Int},
     if allow_fuse_xy && even_x
         s2bcf = _xy2bcf_smem_elems(K1_fft, K1h, K2) * sizeof(Complex{T})
         s15 = _xy15_smem_elems(K1_fft, K1h, K2) * sizeof(Complex{T})
-        if s2bcf <= two_blk_cap
-            xymode = 3; smem_xy = s2bcf
-        elseif s15 <= two_blk_cap
-            xymode = 2; smem_xy = s15
-        elseif s2bcf <= max_bytes
-            xymode = 3; smem_xy = s2bcf
-        elseif s15 <= max_bytes
-            xymode = 2; smem_xy = s15
-        end
+        xymode, smem_xy = _select_xy_mode_even(s2bcf, s15, max_bytes, two_blk_cap, three_blk_cap)
     elseif allow_fuse_xy
         s2odd = _xy2bcf_odd_smem_elems(K1, K1h, K2) * sizeof(Complex{T})
         if s2odd <= max_bytes
@@ -221,9 +230,9 @@ function _build_compact_pencil_plan(::Type{T}, mesh::NTuple{3,Int},
             128
         end
     else
-        # xymode == 2 (XY15)
+        # xymode == 2 (XY15): cap threads at three_blk_thr_cap when SMEM fits 3 blk/SM (64^3-72^3 -> +50% occ!)
         if K2 * K1h >= 1600 && T === Float32
-            two_blk_thr_cap
+            smem_xy <= three_blk_cap ? three_blk_thr_cap : two_blk_thr_cap
         elseif K2 * K1h >= 512
             min(256, two_blk_thr_cap)
         else
@@ -246,11 +255,13 @@ function _build_compact_pencil_plan(::Type{T}, mesh::NTuple{3,Int},
     tw_x_rc = even_x ? _make_twiddles(T, K1) : CuArray(Complex{T}[one(Complex{T})])
     tw_y = _make_twiddles(T, K2)
     tw_z = _make_twiddles(T, K3)
+    barrier = CUDA.zeros(UInt32, 1)
     return CompactPencilFFTPlan{T,even_x,fx,fy,fz,tx,spx,xymode}(
         Int32(K1), Int32(K2), Int32(K3),
         threads_xy, threads_x, threads_y, threads_z, threads_z_vir, maxregs_xy,
         smem_xy, smem_x, smem_y, smem_z,
-        tw_x, tw_x_rc, tw_y, tw_z)
+        tw_x, tw_x_rc, tw_y, tw_z,
+        max_bytes, barrier)
 end
 
 function maybe_compact_fft_plan(::Type{T}, mesh::NTuple{3,Int}) where {T<:AbstractFloat}
@@ -290,6 +301,130 @@ end
     return nothing
 end
 
+# Channel-aware batch helpers (`Val(NF)` supporting both legacy `Bool` and `Int >= 1`).
+@inline _nf_count(::Val{false}) = 1
+@inline _nf_count(::Val{true}) = 2
+@inline _nf_count(::Val{N}) where {N} = Int(N)
+@inline _nf_val(::Val{false}) = Val(1)
+@inline _nf_val(::Val{true}) = Val(2)
+@inline _nf_val(v::Val{N}) where {N} = v
+
+@generated _nf_is_batched(::Val{N}) where {N} =
+    Expr(:block, Expr(:meta, :inline), :(return Val($(N isa Bool ? N : (Int(N) > 1)))))
+
+@inline _const_ch(a::CuDeviceArray) = CUDA.Const(a)
+@inline _const_ch(n::NegatedTable) = NegatedTable(_const_ch(n.a))
+@inline _const_ch(t::Tuple) = map(_const_ch, t)
+@inline _const_ch(a) = a
+
+# Nyquist kx = K1/2 tail packing (K1h % TX == 1): packs all K2 rows of kx = K1/2 into
+# cld(K2, TX) full Z-tiles instead of K2 1-lane tiles (e.g. 64^3 Z-tiles 320 -> 132, -59%).
+@inline _z_nyq_packed(K1h::Integer, TX::Integer) = (Int(K1h) > 1) && (Int(K1h) % Int(TX) == 1)
+@inline _z_tiles_per_ch(K1h::Integer, K2::Integer, TX::Integer) =
+    _z_nyq_packed(K1h, TX) ? ((Int(K1h) ÷ Int(TX)) * Int(K2) + cld(Int(K2), Int(TX))) : (cld(Int(K1h), Int(TX)) * Int(K2))
+
+# Pure CPU-testable even-K1 XY mode selector (prefers XY15 at 64^3-72^3 to unlock 3 blk/SM).
+@inline function _select_xy_mode_even(s2bcf::Int, s15::Int, max_bytes::Int,
+                                      two_blk_cap::Int, three_blk_cap::Int)
+    s2bcf <= three_blk_cap && return 3, s2bcf
+    s15 <= three_blk_cap && return 2, s15
+    s2bcf <= two_blk_cap && return 3, s2bcf
+    s15 <= two_blk_cap && return 2, s15
+    s2bcf <= max_bytes && return 3, s2bcf
+    s15 <= max_bytes && return 2, s15
+    return 0, 0
+end
+
+# Compile-time channel-indexed G / Vc accessors (0 B PTX spill):
+#   - 1D G / 2D Vc: single shared table across all channels (NF=1 or PIMD beads)
+#   - NTuple{NF, ...}: heterogeneous per-channel tuple (NF=2 Dual LJPME, NF=3 Rank-2 C6)
+#   - 2D G / 3D Vc: stacked per-replica buffers (column/slice ch + 1)
+@inline _ch_g(G::AbstractVector, ch::Int32, mr::Int32) = @inbounds G[mr]
+@inline _ch_g(G::AbstractMatrix, ch::Int32, mr::Int32) = @inbounds G[mr, ch + Int32(1)]
+@generated function _ch_g(Gs::NTuple{NF,Any}, ch::Int32, mr::Int32) where {NF}
+    if NF == 1
+        return Expr(:block, Expr(:meta, :inline), :(@inbounds return Gs[1][mr]))
+    elseif NF == 2
+        return Expr(:block, Expr(:meta, :inline), :(@inbounds return ch == Int32(1) ? Gs[2][mr] : Gs[1][mr]))
+    end
+    ex = :(@inbounds Gs[$NF][mr])
+    for k in (NF - 1):-1:1
+        ex = :(ch == Int32($(k - 1)) ? (@inbounds Gs[$k][mr]) : $ex)
+    end
+    return Expr(:block, Expr(:meta, :inline), :(return $ex))
+end
+
+@inline _ch_vc(Vc::AbstractMatrix, c::Int32, ch::Int32, mr::Int32) = @inbounds Vc[c, mr]
+@inline _ch_vc(Vc::AbstractArray{T,3}, c::Int32, ch::Int32, mr::Int32) where {T} = @inbounds Vc[c, mr, ch + Int32(1)]
+@generated function _ch_vc(Vcs::NTuple{NF,Any}, c::Int32, ch::Int32, mr::Int32) where {NF}
+    if NF == 1
+        return Expr(:block, Expr(:meta, :inline), :(@inbounds return Vcs[1][c, mr]))
+    elseif NF == 2
+        return Expr(:block, Expr(:meta, :inline), :(@inbounds return ch == Int32(1) ? Vcs[2][c, mr] : Vcs[1][c, mr]))
+    end
+    ex = :(@inbounds Vcs[$NF][c, mr])
+    for k in (NF - 1):-1:1
+        ex = :(ch == Int32($(k - 1)) ? (@inbounds Vcs[$k][c, mr]) : $ex)
+    end
+    return Expr(:block, Expr(:meta, :inline), :(return $ex))
+end
+
+@inline _block_accumulate_ch1!(acc::AbstractVector{Float64}, ::Int32, val::Float64) = _block_accumulate1!(acc, val)
+@inline _block_accumulate_ch7!(acc::AbstractVector{Float64}, ::Int32, vals::NTuple{7,Float64}) = _block_accumulate7!(acc, vals)
+
+@inline function _block_accumulate_ch1!(acc::AbstractMatrix{Float64}, ch::Int32, val::Float64)
+    shared = CuStaticSharedArray(Float64, 32)
+    tid0 = threadIdx().x - Int32(1)
+    lane = (tid0 & Int32(31)) + Int32(1)
+    warp = (tid0 >> Int32(5)) + Int32(1)
+    nwarps = (blockDim().x + Int32(31)) >> Int32(5)
+    s = _warp_sum(val)
+    lane == Int32(1) && (@inbounds shared[warp] = s)
+    sync_threads()
+    if warp == Int32(1)
+        s = _warp_sum(lane <= nwarps ? (@inbounds shared[lane]) : 0.0)
+        lane == Int32(1) && Definitions.@red acc[1, ch + Int32(1)] += s
+    end
+    return nothing
+end
+
+@inline function _block_accumulate_ch7!(acc::AbstractMatrix{Float64}, ch::Int32, vals::NTuple{7,Float64})
+    shared = CuStaticSharedArray(Float64, (7, 32))
+    tid0 = threadIdx().x - Int32(1)
+    lane = (tid0 & Int32(31)) + Int32(1)
+    warp = (tid0 >> Int32(5)) + Int32(1)
+    nwarps = (blockDim().x + Int32(31)) >> Int32(5)
+    s1 = _warp_sum(vals[1]); s2 = _warp_sum(vals[2]); s3 = _warp_sum(vals[3]); s4 = _warp_sum(vals[4])
+    s5 = _warp_sum(vals[5]); s6 = _warp_sum(vals[6]); s7 = _warp_sum(vals[7])
+    if lane == Int32(1)
+        @inbounds begin
+            shared[1, warp] = s1; shared[2, warp] = s2; shared[3, warp] = s3; shared[4, warp] = s4
+            shared[5, warp] = s5; shared[6, warp] = s6; shared[7, warp] = s7
+        end
+    end
+    sync_threads()
+    if warp == Int32(1)
+        ok = lane <= nwarps
+        @inbounds begin
+            t1 = _warp_sum(ok ? shared[1, lane] : 0.0)
+            t2 = _warp_sum(ok ? shared[2, lane] : 0.0)
+            t3 = _warp_sum(ok ? shared[3, lane] : 0.0)
+            t4 = _warp_sum(ok ? shared[4, lane] : 0.0)
+            t5 = _warp_sum(ok ? shared[5, lane] : 0.0)
+            t6 = _warp_sum(ok ? shared[6, lane] : 0.0)
+            t7 = _warp_sum(ok ? shared[7, lane] : 0.0)
+        end
+        if lane == Int32(1)
+            col = ch + Int32(1)
+            Definitions.@red acc[1, col] += t1; Definitions.@red acc[2, col] += t2
+            Definitions.@red acc[3, col] += t3; Definitions.@red acc[4, col] += t4
+            Definitions.@red acc[5, col] += t5; Definitions.@red acc[6, col] += t6
+            Definitions.@red acc[7, col] += t7
+        end
+    end
+    return nothing
+end
+
 const _COMPACT_FFT_CONFIGURED = Dict{UInt,Int}()
 
 # Configure opt-in dynamic SMEM (> standard block limit) and high-SMEM carveout once per compiled CuFunction.
@@ -306,3 +441,155 @@ const _COMPACT_FFT_CONFIGURED = Dict{UInt,Int}()
     _COMPACT_FFT_CONFIGURED[key] = smem
     return nothing
 end
+
+# Spectral solve tuple helpers (shared by PencilKernels and SmallMeshFFT, 0 B PTX spill).
+function _emit_vc_acc!(ex::Expr, asym::Symbol, as3sym::Symbol)
+    push!(ex.args, :(@inbounds begin
+        vt1 = muladd($asym, _ch_vc(Vcs, Int32(1), ch, mr), vt1); vt2 = muladd($asym, _ch_vc(Vcs, Int32(2), ch, mr), vt2)
+        vt3 = muladd($asym, _ch_vc(Vcs, Int32(3), ch, mr), vt3); vt4 = muladd($asym, _ch_vc(Vcs, Int32(4), ch, mr), vt4)
+        vt5 = muladd($as3sym, _ch_vc(Vcs, Int32(5), ch, mr), vt5); vt6 = muladd($as3sym, _ch_vc(Vcs, Int32(6), ch, mr), vt6)
+    end))
+end
+
+@generated function _load_g_oct_tuple(Gs, ch::Int32, m_lx::Int32, g_stride_oct::Int32, j::Int32,
+                                      ::Val{N}, ::Val{M}, ::Val{R}) where {N,M,R}
+    rh = R ÷ 2; nh = N >> 1
+    exs = Expr[]; syms = Symbol[]
+    for r in 0:(R - 1)
+        gsym = Symbol(:g_, r); push!(syms, gsym)
+        if r < rh
+            push!(exs, :(kz_o = j + Int32($(r * M))))
+        elseif iseven(R) || r > rh
+            push!(exs, :(kz_o = Int32($(N - r * M)) - j))
+        else
+            push!(exs, :(kz_r = j + Int32($(r * M))), :(kz_o = kz_r > Int32($nh) ? (Int32($N) - kz_r) : kz_r))
+        end
+        push!(exs, :($gsym = _ch_g(Gs, ch, m_lx + kz_o * g_stride_oct)))
+    end
+    push!(exs, :(return $(Expr(:tuple, syms...))))
+    return Expr(:block, Expr(:meta, :inline), exs...)
+end
+
+@generated function _solve_scale_store!(dst, out0::Int32, ostep::Int32, y::NTuple{R,Complex{T}},
+                                        gs::NTuple{R,T}, et::T, ::Val{REV}, ::Val{ENERGY}) where {R,T,REV,ENERGY}
+    ex = Expr(:block, Expr(:meta, :inline))
+    for r in 0:(R - 1)
+        gidx = REV ? (R - r) : (r + 1)
+        push!(ex.args, :(yr = y[$(r + 1)]), :(Gm = gs[$gidx]))
+        ENERGY && push!(ex.args, :(et = muladd(abs2(yr), Gm, et)))
+        idx = r == 0 ? :out0 : (r == 1 ? :(out0 + ostep) : :(out0 + Int32($r) * ostep))
+        push!(ex.args, :(@inbounds dst[$idx] = yr * Gm))
+    end
+    push!(ex.args, :(return et))
+    return ex
+end
+
+# Flat branchless octant G scale+store for fused Z solve (zero half-warp divergence,
+# full TX * M thread parallelism, and minimum register footprint across radix-7/8/9/10).
+@generated function _solve_store_flat!(dst, out0::Int32, ostep::Int32, y::NTuple{R,Complex{T}},
+                                       m_lx::Int32, g_stride_oct::Int32, j::Int32,
+                                       Gs, ch::Int32, et::T,
+                                       ::Val{N}, ::Val{M}, ::Val{ENERGY}) where {R,T,N,M,ENERGY}
+    ex = Expr(:block, Expr(:meta, :inline))
+    rh = R ÷ 2; nh = N >> 1
+    for r in 0:(R - 1)
+        if r < rh
+            push!(ex.args, :(kz_o = j + Int32($(r * M))))
+        elseif iseven(R) || r > rh
+            push!(ex.args, :(kz_o = Int32($(N - r * M)) - j))
+        else
+            push!(ex.args, :(kz_r = j + Int32($(r * M))), :(kz_o = kz_r > Int32($nh) ? (Int32($N) - kz_r) : kz_r))
+        end
+        push!(ex.args, :(Gm = _ch_g(Gs, ch, m_lx + kz_o * g_stride_oct)), :(yr = y[$(r + 1)]))
+        ENERGY && push!(ex.args, :(et = muladd(abs2(yr), Gm, et)))
+        idx = r == 0 ? :out0 : (r == 1 ? :(out0 + ostep) : :(out0 + Int32($r) * ostep))
+        push!(ex.args, :(@inbounds dst[$idx] = yr * Gm))
+    end
+    push!(ex.args, :(return et))
+    return ex
+end
+
+# Self-conjugate j == 0 (JHALF=false: pairs (r, R-r)) or j == M÷2 (JHALF=true: pairs (r, R-1-r)).
+@generated function _solve_store_selfconj!(dst, out0::Int32, ostep::Int32, y::NTuple{R,Complex{T}},
+                                           m_lx::Int32, g_stride_oct::Int32, Gs, ch::Int32, et::T,
+                                           ::Val{N}, ::Val{M}, ::Val{JHALF}, ::Val{ENERGY}) where {R,T,N,M,JHALF,ENERGY}
+    ex = Expr(:block, Expr(:meta, :inline))
+    if !JHALF
+        push!(ex.args, :(y0 = y[1]), :(G0 = _ch_g(Gs, ch, m_lx)))
+        ENERGY && push!(ex.args, :(et = muladd(abs2(y0), G0, et)))
+        push!(ex.args, :(@inbounds dst[out0] = y0 * G0))
+        for r in 1:((R - 1) ÷ 2)
+            rc = R - r
+            push!(ex.args, :(Gm = _ch_g(Gs, ch, m_lx + Int32($(r * M)) * g_stride_oct)),
+                           :(yp = y[$(r + 1)]), :(yn = y[$(rc + 1)]))
+            ENERGY && push!(ex.args, :(et = muladd(abs2(yp) + abs2(yn), Gm, et)))
+            push!(ex.args, :(@inbounds dst[out0 + Int32($r) * ostep] = yp * Gm),
+                           :(@inbounds dst[out0 + Int32($rc) * ostep] = yn * Gm))
+        end
+        if iseven(R)
+            rh = R ÷ 2
+            push!(ex.args, :(Gh = _ch_g(Gs, ch, m_lx + Int32($(rh * M)) * g_stride_oct)), :(yh = y[$(rh + 1)]))
+            ENERGY && push!(ex.args, :(et = muladd(abs2(yh), Gh, et)))
+            push!(ex.args, :(@inbounds dst[out0 + Int32($rh) * ostep] = yh * Gh))
+        end
+    else
+        mh = M ÷ 2
+        for r in 0:(R ÷ 2 - 1)
+            rc = R - 1 - r
+            push!(ex.args, :(Gm = _ch_g(Gs, ch, m_lx + Int32($(mh + r * M)) * g_stride_oct)),
+                           :(yp = y[$(r + 1)]), :(yn = y[$(rc + 1)]))
+            ENERGY && push!(ex.args, :(et = muladd(abs2(yp) + abs2(yn), Gm, et)))
+            p1 = r == 0 ? :out0 : :(out0 + Int32($r) * ostep)
+            push!(ex.args, :(@inbounds dst[$p1] = yp * Gm),
+                           :(@inbounds dst[out0 + Int32($rc) * ostep] = yn * Gm))
+        end
+        if isodd(R)
+            rh = R ÷ 2
+            push!(ex.args, :(Gh = _ch_g(Gs, ch, m_lx + Int32($(N >> 1)) * g_stride_oct)), :(yh = y[$(rh + 1)]))
+            ENERGY && push!(ex.args, :(et = muladd(abs2(yh), Gh, et)))
+            push!(ex.args, :(@inbounds dst[out0 + Int32($rh) * ostep] = yh * Gh))
+        end
+    end
+    push!(ex.args, :(return et))
+    return ex
+end
+
+function _gen_solve_reg_pair_expr(R::Int, ENERGY::Bool, VIRIAL::Bool, TRICLINIC::Bool)
+    ex = Expr(:block, Expr(:meta, :inline))
+    outs = Vector{Symbol}(undef, R)
+    function emit_single(r::Int)
+        mr_ex = r == 0 ? :m0 : :(m0 + Int32($r) * g_stride_m)
+        sym = Symbol(:ys_, r); outs[r + 1] = sym
+        push!(ex.args, :(mr = $mr_ex), :(yr = y[$(r + 1)]), :(Gm = _ch_g(Gs, ch, mr)), :($sym = yr * Gm))
+        if ENERGY
+            push!(ex.args, :(a = abs2(yr)), :(et = muladd(a, Gm, et)))
+            VIRIAL && _emit_vc_acc!(ex, :a, :a)
+        end
+    end
+    if TRICLINIC
+        for r in 0:(R - 1); emit_single(r); end
+    else
+        emit_single(0)
+        for r in 1:((R - 1) ÷ 2)
+            rc = R - r; sr = Symbol(:ys_, r); src = Symbol(:ys_, rc)
+            outs[r + 1] = sr; outs[rc + 1] = src
+            push!(ex.args, :(mr = m0 + Int32($r) * g_stride_m), :(yp = y[$(r + 1)]), :(yn = y[$(rc + 1)]))
+            push!(ex.args, :(Gm = _ch_g(Gs, ch, mr)), :($sr = yp * Gm), :($src = yn * Gm))
+            if ENERGY
+                push!(ex.args, :(ap = abs2(yp)), :(an = abs2(yn)), :(asum = ap + an), :(et = muladd(asum, Gm, et)))
+                if VIRIAL
+                    push!(ex.args, :(adif = ap - an))
+                    _emit_vc_acc!(ex, :asum, :adif)
+                end
+            end
+        end
+        iseven(R) && emit_single(R ÷ 2)
+    end
+    push!(ex.args, :(return $(Expr(:tuple, outs...)), et, vt1, vt2, vt3, vt4, vt5, vt6))
+    return ex
+end
+
+@generated _solve_tuple_reg(y::NTuple{R,Complex{T}}, m0::Int32, g_stride_m::Int32, Gs, Vcs, ch::Int32,
+                            et::T, vt1::T, vt2::T, vt3::T, vt4::T, vt5::T, vt6::T,
+                            ::Val{ENERGY}, ::Val{VIRIAL}, ::Val{TRICLINIC}) where {R,T,ENERGY,VIRIAL,TRICLINIC} =
+    _gen_solve_reg_pair_expr(R, ENERGY, VIRIAL, TRICLINIC)

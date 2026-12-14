@@ -87,16 +87,16 @@ function _hold_zero_vel_kernel!(v::NTuple{D,<:CuDeviceVector{T}},Ekin,mask) wher
     return nothing
 end
 
-function _spring_kernel!(r::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{T}},energy,mask,
-                         anchors::NTuple{D},k::T,geom) where {D,T}
+function _spring_kernel!(r::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{Tf}},energy,mask,
+                         anchors::NTuple{D},k::T,geom) where {D,T,Tf}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(r[1]) && return nothing
     @inbounds if mask[i]!=0
         box=Definitions.box_lengths(geom,Val(D))
         half=map(L->T(0.5)*L,box)
         d=_mic_tuple(map(-,_get(r,i),_get(anchors,i)),box,half)
-        _put!(f,i,map((a,b)->a-k*b,_get(f,i),d))
-        energy===nothing || (energy[i]+=T(0.5)*k*_dot(d,d))
+        _put!(f,i,map((a,b)->a-Tf(k*b),_get(f,i),d))
+        energy===nothing || (energy[i]+=eltype(energy)(T(0.5)*k*_dot(d,d)))
     end
     return nothing
 end

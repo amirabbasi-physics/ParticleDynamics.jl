@@ -483,16 +483,27 @@ end
         )
             st = builder()
             SC.evaluate_forces_into_f!(st, false); CUDA.synchronize()
-            eng = st.engine.run.cluster.eng; L = eng.list
-            @test CP._use_f32_shift_active(eng)
-            CP._pack!(eng, st.rx, st.ry, st.rz, st.engine.run.cluster.q, st.engine.run.cluster.typ)
+            eng_s = st.engine.run.cluster.eng
+            @test CP._use_f32_shift_active(eng_s)
+            exc8 = eng_s.exo === nothing ? nothing :
+                   (eng_s.exlj === nothing ? (eng_s.exo, eng_s.exj, eng_s.exs) :
+                                             (eng_s.exo, eng_s.exj, eng_s.exs, eng_s.exlj))
+            eng = CP.ClusterPairEngine(Float32, length(st.rx), st.box3;
+                                       rmax=eng_s.rmax, skin=eng_s.skin, prune_buffer=eng_s.prune_buffer,
+                                       exceptions=exc8, lj_excluded=eng_s.lj_excluded, c_size=8)
+            CP.update_list!(eng, st.rx, st.ry, st.rz, st.engine.run.cluster.q, st.engine.run.cluster.typ, st.box3)
             CUDA.synchronize()
+            L = eng.list
+            @test CP._use_f32_shift_active(eng)
             ne_o = Int(Array(L.counts)[CP.CL_NE])
             rp = Float32(eng.rmax + eng.prune_buffer)
             k_ex = CP._split_factor_prune(L.NSmax)
+            off_arg = L.ranged_outer ? L.sc_off : L.scio
+            len_arg = L.ranged_outer ? L.sc_len : L.scio
+            vr = Val(L.ranged_outer); vt = Val(L.triclinic)
             @cuda threads=4*CP.SUPER blocks=L.NSmax * Int(k_ex) CP._prune_only_kernel_fast!(
-                L.m8o, L.xs, L.ys, L.zs, L.qs, L.scio, L.cjf, L.m8f, L.xido, L.masks,
-                L.counts, L.geom, rp^2, k_ex, Val(4), Val(k_ex != Int32(1)))
+                L.m8o, L.xs, L.ys, L.zs, L.qs, off_arg, len_arg, L.cjf, L.m8f, L.xido, L.masks,
+                L.counts, L.geom, rp^2, k_ex, Val(4), Val(k_ex != Int32(1)), vr, vt)
             CUDA.synchronize()
             m8_ref = Array(L.m8o)[1:2*ne_o]
             tot_ref = sum(count_ones, m8_ref)
@@ -502,7 +513,7 @@ end
                 kp_sh = Int32(trailing_zeros(kp))
                 @cuda threads=th blocks=bl CP._update_bbox_f32_kernel!(L.bb_lo, L.bb_hi, L.cntc, L.posq, Int32(CP.CLUSTER * L.NSmax), Int32(L.NSmax))
                 @cuda threads=4*CP.SUPER blocks=(L.NSmax, kp) CP._prune_aabb_f32_kernel!(L.m8o, L.cntc, L.posq, L.bb_lo, L.bb_hi,
-                    L.scio, L.cjf, L.m8f, L.xido, L.masks, L.counts, L.geom, rp, kp_sh)
+                    off_arg, len_arg, L.cjf, L.m8f, L.xido, L.masks, L.counts, L.geom, rp, kp_sh, Val(false), vr, vt)
                 CUDA.synchronize()
                 m8_got = Array(L.m8o)[1:2*ne_o]
                 missed = sum(i -> count_ones(m8_ref[i] & ~m8_got[i]), 1:2*ne_o)
@@ -638,7 +649,7 @@ end
         @test Array(L.counts)[CP.CL_BUILD] == Int32(1)
         @test Array(b.order) == Array(CP.mesh_order(eng))
         @test Array(b.perm)  == Array(CP.mesh_perm(eng))
-        @test only(Array(b.nsup)) == Array(L.counts)[CP.CL_NS]
+        @test only(Array(b.nsup)) == Array(L.counts)[CP.mesh_nsup_src(eng)[2]]
         DE._dispose!(st.engine)
     end
 
@@ -661,10 +672,14 @@ end
         mi = findfirst(f -> f isa DE.MassFeature, rp.features)
         im_arr = rp.features[mi].im; scalar_im = inv(Float32(rp.mass))
 
-        # Prune kernels
+        # Prune kernels (both C_8 & C_4)
         @test _zero_local(CP._update_bbox_f32_kernel!, L.bb_lo, L.bb_hi, L.cntc, L.posq, Int32(CP.CLUSTER * L.NSmax), Int32(L.NSmax))
         @test _zero_local(CP._prune_aabb_f32_kernel!, L.m8o, L.cntc, L.posq, L.bb_lo, L.bb_hi,
-                          L.scio, L.cjf, L.m8f, L.xido, L.masks, L.counts, L.geom, Float32(eng.rmax + eng.prune_buffer), Int32(0))
+                          L.sc_off, L.sc_len, L.cjf, L.m8f, L.xido, L.masks, L.counts, L.geom,
+                          Float32(eng.rmax + eng.prune_buffer), Int32(0), Val(false), Val(true), Val(false))
+        @test _zero_local(CP._prune_aabb_c4_kernel!, L.m8o, L.cntc, L.posq, L.bb_lo, L.bb_hi,
+                          L.sc_off, L.sc_len, L.cjf, L.m8f, L.xido, L.masks16, L.counts, L.geom,
+                          Float32(eng.rmax + eng.prune_buffer), Int32(0), Val(true), Val(false))
 
         # Scatter-fused BAOAB kernels (SCATTER = 0, 1, 2 at peak register pressure PACK_POSQ=true)
         s1,n1 = CC.star_range(s,1); s2,n2 = CC.star_range(s,2); s3,n3 = CC.star_range(s,3); s4,n4 = CC.star_range(s,4)

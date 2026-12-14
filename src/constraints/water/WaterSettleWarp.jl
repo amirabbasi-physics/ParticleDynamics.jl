@@ -1,13 +1,45 @@
 # 3-lane warp-cooperative Dekker-Knuth FloatFloat (`:df64`) and native Float32 (`:f32`)
 # SETTLE + RATTLE primitives on pure scalar components (zero SVector `.local` spills).
 
+# 3-lane-split DF64 cross product across sub ∈ (0, 1, 2): each lane evaluates
+# one component `(x, y, z)` using a single `ff_mul_sub2` instead of three.
+@inline function _warp_ff_cross3_comp(ux::FloatFloat, uy::FloatFloat, uz::FloatFloat,
+                                      vx::FloatFloat, vy::FloatFloat, vz::FloatFloat,
+                                      sub::Int32)
+    a1 = sub == Int32(0) ? uy : (sub == Int32(1) ? uz : ux)
+    b1 = sub == Int32(0) ? vz : (sub == Int32(1) ? vx : vy)
+    a2 = sub == Int32(0) ? uz : (sub == Int32(1) ? ux : uy)
+    b2 = sub == Int32(0) ? vy : (sub == Int32(1) ? vz : vx)
+    return ff_mul_sub2(a1, b1, a2, b2)
+end
+
+@inline function _warp_ff_cross3_unit(ux::FloatFloat, uy::FloatFloat, uz::FloatFloat,
+                                      vx::FloatFloat, vy::FloatFloat, vz::FloatFloat,
+                                      n2_min::Float32, sub::Int32, L0::Int32, L1::Int32, L2::Int32)
+    c_my = _warp_ff_cross3_comp(ux, uy, uz, vx, vy, vz, sub)
+    p_my, e_my = _ff_sqr_raw(c_my)
+    u0 = L0 % UInt32; u1 = L1 % UInt32; u2 = L2 % UInt32
+    p0 = CUDA.shfl_sync(0xffffffff, p_my, u0); e0 = CUDA.shfl_sync(0xffffffff, e_my, u0)
+    p1 = CUDA.shfl_sync(0xffffffff, p_my, u1); e1 = CUDA.shfl_sync(0xffffffff, e_my, u1)
+    p2 = CUDA.shfl_sync(0xffffffff, p_my, u2); e2 = CUDA.shfl_sync(0xffffffff, e_my, u2)
+    s1 = two_sum(p0, p1)
+    s2 = two_sum(s1.hi, p2)
+    n2 = quick_two_sum(s2.hi, ((s1.lo + s2.lo) + (e0 + e1)) + e2)
+    ok = isfinite(n2) & (n2 > n2_min)
+    inv_n = ff_rsqrt(ok ? n2 : FloatFloat(1.0f0, 0.0f0))
+    unit_my = c_my * inv_n
+    return unit_my, shfl_ff(unit_my, L0), shfl_ff(unit_my, L1), shfl_ff(unit_my, L2), ok
+end
+
 # 3-lane warp-cooperative FloatFloat SETTLE on pure scalar components (zero SVector .local spills).
 # Returns `(nx, ny, nz, dxx32, dxy32, dxz32, ok)` where `(nx, ny, nz)` are exact FloatFloat local
 # coordinates and `(dxx32, dxy32, dxz32)` is the Float32 displacement `x_new - trial` in `(ex, ey)`.
-# Recomputes `ey = ez × ex` at the end to keep peak register pressure <= 72.
+# Distributes frame axes `(ex, ey, ez)` across the 3 lanes `(0, 1, 2)` (6 registers live across
+# the trig block) so `ey` is computed once with zero duplicate cross product.
 @inline function settle_water_warp_df64_s(ox::FloatFloat, oy::FloatFloat, oz::FloatFloat,
                                           tx::FloatFloat, ty::FloatFloat, tz::FloatFloat,
-                                          sc_df::SettleDF64, sub::Int32, L0::Int32)
+                                          sc_df::SettleDF64, sub::Int32, L0::Int32,
+                                          ::Val{FF_DX}=Val(false)) where {FF_DX}
     L1 = L0 + Int32(1)
     L2 = L0 + Int32(2)
     ff0 = FloatFloat(0.0f0, 0.0f0)
@@ -28,24 +60,17 @@
     x0py = oy - sc_df.fB * (b0y + c0y)
     x0pz = oz - sc_df.fB * (b0z + c0z)
 
-    # Orthonormal frame (ex, ey, ez); ey is discarded after projections to free 6 registers.
+    # 3-lane-split orthonormal frame (ex, ey, ez); only 1 component per axis stays live across trig.
     zn2_min, xn2_min = _settle_warp_thresholds(sc_df, Val(true))
-    zvx, zvy, zvz = ff_cross3(b0x, b0y, b0z, c0x, c0y, c0z)
-    zn2 = ff_dot3(zvx, zvy, zvz, zvx, zvy, zvz)
-    ok_zn = isfinite(zn2) & (zn2 > zn2_min)
-    izn = rsqrt(ok_zn ? zn2 : ff1)
-    ezx = zvx * izn; ezy = zvy * izn; ezz = zvz * izn
+    ez_my, ezx, ezy, ezz, ok_zn = _warp_ff_cross3_unit(b0x, b0y, b0z, c0x, c0y, c0z, zn2_min, sub, L0, L1, L2)
 
     a1px, a1py, a1pz = shfl_ff3(x1px, x1py, x1pz, L0)
-    xvx, xvy, xvz = ff_cross3(a1px, a1py, a1pz, ezx, ezy, ezz)
-    xn2 = ff_dot3(xvx, xvy, xvz, xvx, xvy, xvz)
-    ok_xn = isfinite(xn2) & (xn2 > xn2_min)
-    ixn = rsqrt(ok_xn ? xn2 : ff1)
-    exx = xvx * ixn; exy = xvy * ixn; exz = xvz * ixn
+    ex_my, exx, exy, exz, ok_xn = _warp_ff_cross3_unit(a1px, a1py, a1pz, ezx, ezy, ezz, xn2_min, sub, L0, L1, L2)
 
-    eyx, eyy, eyz = ff_cross3(ezx, ezy, ezz, exx, exy, exz)
+    ey_my = _warp_ff_cross3_comp(ezx, ezy, ezz, exx, exy, exz, sub)
+    eyx = shfl_ff(ey_my, L0); eyy = shfl_ff(ey_my, L1); eyz = shfl_ff(ey_my, L2)
 
-    # Per-atom projections onto (ex, ey, ez); x0p, x1p, ey die right after this block.
+    # Per-atom projections onto (ex, ey, ez); full axis triples die right after this block.
     X0 = ff_dot3(x0px, x0py, x0pz, exx, exy, exz)
     Y0 = ff_dot3(x0px, x0py, x0pz, eyx, eyy, eyz)
     X1 = sub == Int32(0) ? ff0 : ff_dot3(x1px, x1py, x1pz, exx, exy, exz)
@@ -57,15 +82,15 @@
     ZC1 = shfl_ff(Z1, L2)
 
     sphi = ZA1 * sc_df.inv_ra
-    cphi2 = 1.0f0 - sphi * sphi
+    cphi2 = 1.0f0 - ff_sqr(sphi)
     ok_phi = isfinite(cphi2) & (cphi2 > 1.0f-12)
-    inv_cphi = rsqrt(ok_phi ? cphi2 : ff1)
+    inv_cphi = ff_rsqrt(ok_phi ? cphi2 : ff1)
     cphi = cphi2 * inv_cphi
 
     spsi = (ZB1 - ZC1) * sc_df.inv_2rc * inv_cphi
-    cpsi2 = 1.0f0 - spsi * spsi
+    cpsi2 = 1.0f0 - ff_sqr(spsi)
     ok_psi = isfinite(cpsi2) & (cpsi2 > 1.0f-12)
-    cpsi = sqrt(ok_psi ? cpsi2 : ff1)
+    cpsi = ff_sqrt(ok_psi ? cpsi2 : ff1)
 
     # Per-atom intermediate triangle coordinates (x2, y2).
     x2 = sub == Int32(0) ? ff0 : (sub == Int32(1) ? (-sc_df.rc * cpsi) : (sc_df.rc * cpsi))
@@ -85,11 +110,11 @@
     beta  = ff_sum3(shfl_ff(b_i, L0), shfl_ff(b_i, L1), shfl_ff(b_i, L2))
     gamma = ff_sum3(shfl_ff(g_i, L0), shfl_ff(g_i, L1), shfl_ff(g_i, L2))
 
-    a2 = alpha * alpha
-    D = a2 + beta * beta
+    a2 = ff_sqr(alpha)
+    D = a2 + ff_sqr(beta)
     S2 = a2 + (beta - gamma) * (beta + gamma)
     ok_DS = isfinite(D) & isfinite(S2) & (D > zn2_min) & (S2 >= 0.0f0)
-    S = sqrt(ok_DS ? S2 : ff0)
+    S = ff_sqrt(ok_DS ? S2 : ff0)
     invD = inv(ok_DS ? D : ff1)
     sth = ff_mul_sub2(alpha, gamma, beta, S) * invD
     cth = ff_mul_add2(beta, gamma, alpha, S) * invD
@@ -97,22 +122,27 @@
     X3 = ff_mul_sub2(x2, cth, y2, sth)
     Y3 = ff_mul_add2(x2, sth, y2, cth)
 
-    # Recompute ey = ez × ex to avoid holding 6 registers live across the trig block.
-    eyx2, eyy2, eyz2 = ff_cross3(ezx, ezy, ezz, exx, exy, exz)
-    nx = ff_add_dot3(d0x, X3, Y3, Z1, exx, eyx2, ezx)
-    ny = ff_add_dot3(d0y, X3, Y3, Z1, exy, eyy2, ezy)
-    nz = ff_add_dot3(d0z, X3, Y3, Z1, exz, eyz2, ezz)
+    # Recover (ex, ey, ez) one coordinate at a time from 3-lane storage (zero duplicate ey cross).
+    dX_ff = X3 - X1; dY_ff = Y3 - Y1
+    dX32 = Float32(dX_ff); dY32 = Float32(dY_ff)
+    ex0 = shfl_ff(ex_my, L0); ey0 = shfl_ff(ey_my, L0); ez0 = shfl_ff(ez_my, L0)
+    nx = ff_add_dot3(d0x, X3, Y3, Z1, ex0, ey0, ez0)
+    dxx = FF_DX ? ff_mul_add2(dX_ff, ex0, dY_ff, ey0) : fma(dX32, ex0.hi, dY32 * ey0.hi)
 
-    dX32 = Float32(X3 - X1); dY32 = Float32(Y3 - Y1)
-    dxx = fma(dX32, exx.hi, dY32 * eyx2.hi)
-    dxy = fma(dX32, exy.hi, dY32 * eyy2.hi)
-    dxz = fma(dX32, exz.hi, dY32 * eyz2.hi)
+    ex1 = shfl_ff(ex_my, L1); ey1 = shfl_ff(ey_my, L1); ez1 = shfl_ff(ez_my, L1)
+    ny = ff_add_dot3(d0y, X3, Y3, Z1, ex1, ey1, ez1)
+    dxy = FF_DX ? ff_mul_add2(dX_ff, ex1, dY_ff, ey1) : fma(dX32, ex1.hi, dY32 * ey1.hi)
+
+    ex2 = shfl_ff(ex_my, L2); ey2 = shfl_ff(ey_my, L2); ez2 = shfl_ff(ez_my, L2)
+    nz = ff_add_dot3(d0z, X3, Y3, Z1, ex2, ey2, ez2)
+    dxz = FF_DX ? ff_mul_add2(dX_ff, ex2, dY_ff, ey2) : fma(dX32, ex2.hi, dY32 * ey2.hi)
 
     ok_l = ok_zn & ok_xn & ok_phi & ok_psi & ok_DS &
            isfinite(nx) & isfinite(ny) & isfinite(nz)
     ok = _warp_all3(ok_l, L0, L1, L2)
+    zdx = FF_DX ? ff0 : 0.0f0
     return (ok ? nx : tx), (ok ? ny : ty), (ok ? nz : tz),
-           (ok ? dxx : 0.0f0), (ok ? dxy : 0.0f0), (ok ? dxz : 0.0f0), ok
+           (ok ? dxx : zdx), (ok ? dxy : zdx), (ok ? dxz : zdx), ok
 end
 
 @inline function settle_water_warp_df64(old_my::SVector{3,FloatFloat},
@@ -179,6 +209,50 @@ end
 
 @inline function rattle_water_warp_df64_s(rx::FloatFloat, ry::FloatFloat, rz::FloatFloat,
                                           ux::Float32, uy::Float32, uz::Float32,
+                                          sc_df::SettleDF64, sub::Int32, L0::Int32)
+    dax, day, daz = rattle_water_warp_df64_bonds(rx, ry, rz, sub, L0)
+    return rattle_water_warp_df64_d(dax, day, daz, ux, uy, uz, sc_df, sub, L0)
+end
+
+# Full 48-bit FloatFloat velocity overload of 3-lane warp RATTLE for `:mixed` (`Float64` `r,v`).
+@inline function rattle_water_warp_df64_d(dax::FloatFloat, day::FloatFloat, daz::FloatFloat,
+                                          ux::FloatFloat, uy::FloatFloat, uz::FloatFloat,
+                                          sc_df::SettleDF64, sub::Int32, L0::Int32)
+    L1 = L0 + Int32(1)
+    L2 = L0 + Int32(2)
+    src_a = sub == Int32(2) ? L1 : L0
+    src_b = sub == Int32(0) ? L1 : L2
+    dvx = shfl_ff(ux, src_a) - shfl_ff(ux, src_b)
+    dvy = shfl_ff(uy, src_a) - shfl_ff(uy, src_b)
+    dvz = shfl_ff(uz, src_a) - shfl_ff(uz, src_b)
+    r_my = -ff_dot3(dax, day, daz, dvx, dvy, dvz)
+    r1 = shfl_ff(r_my, L0)
+    r2 = shfl_ff(r_my, L1)
+    r3 = shfl_ff(r_my, L2)
+    a1 = sub == Int32(0) ? sc_df.rm11 : (sub == Int32(1) ? sc_df.rm12 : sc_df.rm13)
+    a2 = sub == Int32(0) ? sc_df.rm12 : (sub == Int32(1) ? sc_df.rm11 : sc_df.rm13)
+    a3 = sub == Int32(2) ? sc_df.rm33 : sc_df.rm13
+    l_my = ff_dot3(a1, a2, a3, r1, r2, r3)
+    px = l_my * dax; py = l_my * day; pz = l_my * daz
+    pax, pay, paz = shfl_ff3(px, py, pz, src_a)
+    pbx, pby, pbz = shfl_ff3(px, py, pz, src_b)
+    pax_s = sub == Int32(0) ? pax : -pax
+    pay_s = sub == Int32(0) ? pay : -pay
+    paz_s = sub == Int32(0) ? paz : -paz
+    pbx_s = sub == Int32(2) ? -pbx : pbx
+    pby_s = sub == Int32(2) ? -pby : pby
+    pbz_s = sub == Int32(2) ? -pbz : pbz
+    w_my = sub == Int32(0) ? sc_df.wO : sc_df.wH
+    unx = ux + w_my * (pax_s + pbx_s)
+    uny = uy + w_my * (pay_s + pby_s)
+    unz = uz + w_my * (paz_s + pbz_s)
+    ok_l = isfinite(l_my) & isfinite(unx) & isfinite(uny) & isfinite(unz)
+    ok = _warp_all3(ok_l, L0, L1, L2)
+    return (ok ? unx : ux), (ok ? uny : uy), (ok ? unz : uz), ok
+end
+
+@inline function rattle_water_warp_df64_s(rx::FloatFloat, ry::FloatFloat, rz::FloatFloat,
+                                          ux::FloatFloat, uy::FloatFloat, uz::FloatFloat,
                                           sc_df::SettleDF64, sub::Int32, L0::Int32)
     dax, day, daz = rattle_water_warp_df64_bonds(rx, ry, rz, sub, L0)
     return rattle_water_warp_df64_d(dax, day, daz, ux, uy, uz, sc_df, sub, L0)

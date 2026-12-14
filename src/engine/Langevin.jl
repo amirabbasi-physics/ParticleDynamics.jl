@@ -32,13 +32,13 @@ struct WaterBaoabConsts
 end
 WaterBaoabConsts() = WaterBaoabConsts(false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
-struct LangevinData{T,V<:CuArray{T,1},I,F,B}
+struct LangevinData{T,V<:CuArray{T,1},Vf<:CuArray,I,F,B}
     scheme::UInt8
     f0::F           # GJF: the state's old-force slots (NTuple); otherwise nothing
     gamma::V        # spec-owned, permuted in place by sorting
     noise::V        # spec-owned noise scale √(2γT dt_spec), permuted in place
-    dq::V
-    dU::V
+    dq::Vf
+    dU::Vf
     Ekin::V
     tags::I         # Int32 particle ids (SimulationState.tag) or `nothing` (slot = id)
     seed::UInt64
@@ -54,9 +54,9 @@ struct LangevinData{T,V<:CuArray{T,1},I,F,B}
     rr0::T                     # uniform scalar rr = √((1-c²)/(2γ dt m)) in T (valid when uniform_cr)
     v1_buf::B                  # scratch NTuple{D,CuVector{T}} for constrained BAOAB/BAOA (or nothing)
 end
-function LangevinData(scheme::UInt8, f0, gamma::V, noise::V, dq::V, dU::V, Ekin::V, tags, seed::UInt64,
+function LangevinData(scheme::UInt8, f0, gamma::V, noise::V, dq::Vf, dU::Vf, Ekin::V, tags, seed::UInt64,
                       c64::CuVector{Float64}, rr64::CuVector{Float64}, cT::V, rrT::V,
-                      wconsts::WaterBaoabConsts, track_thermo::Bool, v1_buf=nothing) where {T,V<:CuArray{T,1}}
+                      wconsts::WaterBaoabConsts, track_thermo::Bool, v1_buf=nothing) where {T,V<:CuArray{T,1},Vf<:CuArray}
     if !isempty(c64) && !isempty(gamma)
         cmin, cmax = extrema(c64)
         rrmin, rrmax = extrema(rr64)
@@ -67,13 +67,13 @@ function LangevinData(scheme::UInt8, f0, gamma::V, noise::V, dq::V, dU::V, Ekin:
         uniform_cr = false
         g0 = zero(T); c0 = zero(T); rr0 = zero(T)
     end
-    return LangevinData{T,V,typeof(tags),typeof(f0),typeof(v1_buf)}(scheme, f0, gamma, noise, dq, dU, Ekin, tags, seed,
+    return LangevinData{T,V,Vf,typeof(tags),typeof(f0),typeof(v1_buf)}(scheme, f0, gamma, noise, dq, dU, Ekin, tags, seed,
                                                      c64, rr64, cT, rrT, wconsts, track_thermo,
                                                      uniform_cr, g0, c0, rr0, v1_buf)
 end
-LangevinData(scheme::UInt8, f0, gamma::V, noise::V, dq::V, dU::V, Ekin::V, tags, seed::UInt64,
+LangevinData(scheme::UInt8, f0, gamma::V, noise::V, dq::Vf, dU::Vf, Ekin::V, tags, seed::UInt64,
              c64::CuVector{Float64}, rr64::CuVector{Float64}, cT::V, rrT::V,
-             wconsts::WaterBaoabConsts) where {T,V<:CuArray{T,1}} =
+             wconsts::WaterBaoabConsts) where {T,V<:CuArray{T,1},Vf<:CuArray} =
     LangevinData(scheme, f0, gamma, noise, dq, dU, Ekin, tags, seed, c64, rr64, cT, rrT, wconsts, true, nothing)
 
 @inline _noise_id(tags::Nothing,i)=i
@@ -121,27 +121,27 @@ end
 end
 
 function _baoa_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVector{T}},
-                       f::NTuple{D,<:CuDeviceVector{T}},gamma,noise,cr,dq,dU,tags,state,
-                       seed::UInt64,dt::T,inv_dt::T,mass::T,box,kick::T,fx,::Val{TRACK}) where {D,T,TRACK}
+                       f::NTuple{D,<:CuDeviceVector{Tf}},gamma,noise,cr,dq,dU,tags,state,
+                       seed::UInt64,dt::T,inv_dt::T,mass::T,box,kick::T,fx,::Val{TRACK}) where {D,T,Tf,TRACK}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(r[1]) && return nothing
     @inbounds begin
         h=kick_coef(fx,(kick/T(2))/mass,kick,mass,i)               # kick = dt (BAOAB) or 2dt (BAOA)
-        fi=_get(f,i)
+        fi=map(T,_get(f,i))
         v1=map((a,b)->muladd(h,b,a),_get(v,i),fi)                  # B1
         if TRACK
-            dU[i]+=_dot(v1,fi)
+            dU[i]+=eltype(dU)(_dot(v1,fi))
         end
         g=_baoab_gamma(gamma,i)
         c,rr=_baoab_cr(cr,g,dt,mass,fx,i)
         s=noise[i]
         step=UInt64(state[NL.DN_STEP]); id=_noise_id(tags,i)
-        xi=philox_normals(T,Val(D),seed,step,id,UInt32(0))         # state precision, as staged randn(T)
+        xi=philox_normals_fast(T,Val(D),seed,step,id,UInt32(0),Tf)         # fast-SFU F32 in :mixed, strict FP64 in :f64
         beta=noise_add(fx,map(z->s*z,xi),T,Val(D),seed,step,id,i,true)
         v2=map((a,b)->muladd(c,a,rr*b),v1,beta)                    # O
         vbar=map((a,b)->T(0.5)*(a+b),v1,v2)
         if TRACK
-            dq[i]+=muladd(-g,_dot(vbar,vbar),_dot(vbar,beta)*inv_dt)
+            dq[i]+=eltype(dq)(muladd(-g,_dot(vbar,vbar),_dot(vbar,beta)*inv_dt))
         end
         _put!(v,i,v2)
         r0=_get(r,i)
@@ -160,15 +160,15 @@ end
 _split_baoa(run,th::LangevinData)=th.scheme!=LANGEVIN_GJF && any_half_drift_sample(run)
 
 function _ba_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVector{T}},
-                     f::NTuple{D,<:CuDeviceVector{T}},dU,dt::T,mass::T,box,kick::T,fx,::Val{TRACK}) where {D,T,TRACK}
+                     f::NTuple{D,<:CuDeviceVector{Tf}},dU,dt::T,mass::T,box,kick::T,fx,::Val{TRACK}) where {D,T,Tf,TRACK}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(r[1]) && return nothing
     @inbounds begin
         h=kick_coef(fx,(kick/T(2))/mass,kick,mass,i)
-        fi=_get(f,i)
+        fi=map(T,_get(f,i))
         v1=map((a,b)->muladd(h,b,a),_get(v,i),fi)                  # B1
         if TRACK
-            dU[i]+=_dot(v1,fi)
+            dU[i]+=eltype(dU)(_dot(v1,fi))
         end
         r0=_get(r,i)
         half_dt=T(0.5)*dt
@@ -190,12 +190,13 @@ function _oa_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVect
         c,rr=_baoab_cr(cr,g,dt,mass,fx,i)
         s=noise[i]
         step=UInt64(state[NL.DN_STEP]); id=_noise_id(tags,i)
-        xi=philox_normals(T,Val(D),seed,step,id,UInt32(0))
+        Tf_n=dq===nothing ? T : eltype(dq)
+        xi=philox_normals_fast(T,Val(D),seed,step,id,UInt32(0),Tf_n)
         beta=noise_add(fx,map(z->s*z,xi),T,Val(D),seed,step,id,i,true)
         v2=map((a,b)->muladd(c,a,rr*b),v1,beta)                    # O
         if TRACK
             vbar=map((a,b)->T(0.5)*(a+b),v1,v2)
-            dq[i]+=muladd(-g,_dot(vbar,vbar),_dot(vbar,beta)*inv_dt)
+            dq[i]+=eltype(dq)(muladd(-g,_dot(vbar,vbar),_dot(vbar,beta)*inv_dt))
         end
         r0=_get(r,i)
         half_dt=T(0.5)*dt
@@ -230,33 +231,33 @@ _constrained_baoa(run,th)=false
 _constrained_baoa(run,th::LangevinData)=
     th.scheme!=LANGEVIN_GJF && th.v1_buf!==nothing && any(constrains_velocities,run.features)
 
-function _baoa_b1_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{T}},
-                          mass::T,kick::T,fx) where {D,T}
+function _baoa_b1_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{Tf}},
+                          mass::T,kick::T,fx) where {D,T,Tf}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(v[1]) && return nothing
     @inbounds begin
         h=kick_coef(fx,(kick/T(2))/mass,kick,mass,i)
-        _put!(v,i,map((a,b)->muladd(h,b,a),_get(v,i),_get(f,i)))
+        _put!(v,i,map((a,b)->muladd(h,T(b),a),_get(v,i),_get(f,i)))
     end
     return nothing
 end
 
 function _baoa_o_kernel!(v::NTuple{D,<:CuDeviceVector{T}},v1_buf::NTuple{D,<:CuDeviceVector{T}},
-                         f::NTuple{D,<:CuDeviceVector{T}},gamma,noise,cr,dU,tags,state,
-                         seed::UInt64,dt::T,mass::T,fx,::Val{TRACK}) where {D,T,TRACK}
+                         f::NTuple{D,<:CuDeviceVector{Tf}},gamma,noise,cr,dU,tags,state,
+                         seed::UInt64,dt::T,mass::T,fx,::Val{TRACK}) where {D,T,Tf,TRACK}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(v[1]) && return nothing
     @inbounds begin
         v1=_get(v,i)
         _put!(v1_buf,i,v1)
         if TRACK
-            dU[i]+=_dot(v1,_get(f,i))
+            dU[i]+=eltype(dU)(_dot(v1,map(T,_get(f,i))))
         end
         g=_baoab_gamma(gamma,i)
         c,rr=_baoab_cr(cr,g,dt,mass,fx,i)
         s=noise[i]
         step=UInt64(state[NL.DN_STEP]); id=_noise_id(tags,i)
-        xi=philox_normals(T,Val(D),seed,step,id,UInt32(0))
+        xi=philox_normals_fast(T,Val(D),seed,step,id,UInt32(0),Tf)
         beta=noise_add(fx,map(z->s*z,xi),T,Val(D),seed,step,id,i,true)
         _put!(v,i,map((a,b)->muladd(c,a,rr*b),v1,beta))
     end
@@ -276,9 +277,10 @@ function _baoa_a12_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDevi
             g=_baoab_gamma(gamma,i)
             s=noise[i]
             step=UInt64(state[NL.DN_STEP]); id=_noise_id(tags,i)
-            xi=philox_normals(T,Val(D),seed,step,id,UInt32(0))
+            Tf_n=dq===nothing ? T : eltype(dq)
+            xi=philox_normals_fast(T,Val(D),seed,step,id,UInt32(0),Tf_n)
             beta=noise_add(fx,map(z->s*z,xi),T,Val(D),seed,step,id,i,false)
-            dq[i]+=muladd(-g,_dot(vbar,vbar),_dot(vbar,beta)*inv_dt)
+            dq[i]+=eltype(dq)(muladd(-g,_dot(vbar,vbar),_dot(vbar,beta)*inv_dt))
         end
         r0=_get(r,i)
         x2=map((a,b)->muladd(dt,b,a),r0,vbar)
@@ -312,25 +314,25 @@ function enqueue_constrained_baoa_drift!(run,th::LangevinData;launch::Bool=true)
     return nothing
 end
 
-function _b2_kick_only_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{T}},
-                                dt::T,mass::T,fx) where {D,T}
+function _b2_kick_only_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{Tf}},
+                                dt::T,mass::T,fx) where {D,T,Tf}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(v[1]) && return nothing
     @inbounds begin
         h=kick_coef(fx,(dt/T(2))/mass,dt,mass,i)
-        _put!(v,i,map((a,b)->muladd(h,b,a),_get(v,i),_get(f,i)))
+        _put!(v,i,map((a,b)->muladd(h,T(b),a),_get(v,i),_get(f,i)))
     end
     return nothing
 end
 
-function _b2_post_rattle_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{T}},
-                                 dU,Ekin,mass::T,fx,::Val{TRACK}) where {D,T,TRACK}
+function _b2_post_rattle_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{Tf}},
+                                 dU,Ekin,mass::T,fx,::Val{TRACK}) where {D,T,Tf,TRACK}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(v[1]) && return nothing
     @inbounds begin
         v1=_get(v,i)
         if TRACK
-            dU[i]+=_dot(v1,_get(f,i))
+            dU[i]+=eltype(dU)(_dot(v1,map(T,_get(f,i))))
         end
         Ekin[i]=T(0.5)*mass_of(fx,mass,i)*_dot(v1,v1)
     end
@@ -353,16 +355,16 @@ function enqueue_constrained_b2_kick!(run,th::LangevinData;launch::Bool=true)
     return nothing
 end
 
-function _b2_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{T}},
-                     dU,Ekin,dt::T,mass::T,fx,::Val{TRACK}) where {D,T,TRACK}
+function _b2_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{Tf}},
+                     dU,Ekin,dt::T,mass::T,fx,::Val{TRACK}) where {D,T,Tf,TRACK}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(v[1]) && return nothing
     @inbounds begin
         h=kick_coef(fx,(dt/T(2))/mass,dt,mass,i)                   # dt = 0: BAOA power + refresh
-        fi=_get(f,i)
+        fi=map(T,_get(f,i))
         v1=map((a,b)->muladd(h,b,a),_get(v,i),fi)
         if TRACK
-            dU[i]+=_dot(v1,fi)
+            dU[i]+=eltype(dU)(_dot(v1,fi))
         end
         _put!(v,i,v1)
         Ekin[i]=T(0.5)*mass_of(fx,mass,i)*_dot(v1,v1)
@@ -372,27 +374,28 @@ end
 
 # GJF positions; saves the current force as the old force for the velocity update.
 function _gjf_pos_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVector{T}},
-                          f::NTuple{D,<:CuDeviceVector{T}},f0::NTuple{D,<:CuDeviceVector{T}},gamma,noise,tags,
-                          state,seed::UInt64,dt::T,mass::T,box,fx) where {D,T}
+                          f::NTuple{D,<:CuDeviceVector{Tf}},f0::NTuple{D,<:CuDeviceVector{Tf}},gamma,noise,tags,
+                          state,seed::UInt64,dt::T,mass::T,box,fx) where {D,T,Tf}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(r[1]) && return nothing
     @inbounds begin
         g=gamma[i]
         b,coef=gjf_pos_coefs(fx,g,dt,mass,i)    # single assignment: no boxed closure captures
         s=noise[i]; step=UInt64(state[NL.DN_STEP]); id=_noise_id(tags,i)
-        β=noise_add(fx,map(z->s*z,philox_normals(T,Val(D),seed,step,id,UInt32(0))),T,Val(D),seed,step,id,i,true)
-        fi=_get(f,i)
+        β=noise_add(fx,map(z->s*z,philox_normals_fast(T,Val(D),seed,step,id,UInt32(0),Tf)),T,Val(D),seed,step,id,i,true)
+        fi_raw=_get(f,i)
+        fi=map(T,fi_raw)
         dp=map((u,c,e)->b*dt*u+coef*(dt*c+e),_get(v,i),fi,β)
         x=map((a,p,L)->_bd_wrap(a+p,L),_get(r,i),dp,Definitions.box_lengths(box,Val(D)))
         displace!(fx,i,dp)
-        _put!(f0,i,fi); _put!(r,i,x)
+        _put!(f0,i,fi_raw); _put!(r,i,x)
     end
     return nothing
 end
 
-function _gjf_vel_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f0::NTuple{D,<:CuDeviceVector{T}},
-                          f::NTuple{D,<:CuDeviceVector{T}},gamma,noise,dq,dU,Ekin,tags,state,
-                          seed::UInt64,dt::T,mass::T,fx) where {D,T}
+function _gjf_vel_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f0::NTuple{D,<:CuDeviceVector{Tf}},
+                          f::NTuple{D,<:CuDeviceVector{Tf}},gamma,noise,dq,dU,Ekin,tags,state,
+                          seed::UInt64,dt::T,mass::T,fx) where {D,T,Tf}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(v[1]) && return nothing
     @inbounds begin
@@ -401,7 +404,7 @@ function _gjf_vel_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f0::NTuple{D,<:CuDevi
         a=(one(T)-q)/(one(T)+q); b=one(T)/(one(T)+q)
         s=noise[i]; step=UInt64(state[NL.DN_STEP]); id=_noise_id(tags,i)
         # same β as the position kernel: white redrawn, OU states already advanced
-        β=map(Float64,noise_add(fx,map(z->s*z,philox_normals(T,Val(D),seed,step,id,UInt32(0))),T,Val(D),seed,step,id,i,false))
+        β=map(Float64,noise_add(fx,map(z->s*z,philox_normals_fast(T,Val(D),seed,step,id,UInt32(0),Tf)),T,Val(D),seed,step,id,i,false))
         aA=Float64(a); bA=Float64(b); dtA=Float64(dt); gA=Float64(g); mA=Float64(mass)
         vp=map(Float64,_get(v,i)); f0i=map(Float64,_get(f0,i)); fi=map(Float64,_get(f,i))
         kf,nf=gjf_vel_coefs(fx,dtA,mA,bA,mass,i)
@@ -409,8 +412,8 @@ function _gjf_vel_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f0::NTuple{D,<:CuDevi
         v2=_dot(vn,vn); vbar=map((x,y)->0.5*(x+y),vp,vn)
         P_diss=-gA*v2; P_sto=_dot(vbar,map(e->e/bA,β))/dtA; P_cons=_dot(vn,fi)
         Ekin[i]=T(0.5)*mass_of(fx,mass,i)*T(v2)
-        dq[i]=dq[i]-T(P_diss+P_sto)
-        dU[i]=dU[i]+T(P_cons)
+        dq[i]=dq[i]-eltype(dq)(P_diss+P_sto)
+        dU[i]=dU[i]+eltype(dU)(P_cons)
         _put!(v,i,map(T,vn))
     end
     return nothing

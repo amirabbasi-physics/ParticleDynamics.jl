@@ -55,12 +55,13 @@ to storage slots through `st.tag`.
 """
 function attach_bonded_terms!(st::SimulationState, terms::BondedForces.BondedTerms)
     terms.dim == (_is_3d(st) ? 3 : 2) || throw(ArgumentError("bonded terms dimension does not match the state"))
-    (st.external_potential === nothing || external_force_mode(st.external_potential) === :additive) ||
+    (st.external_potential === nothing || external_force_mode(st.external_potential) in (:additive, :replace_pairs)) ||
         error("the attached external potential replaces all force terms; detach it first (detach_external_potential!)")
     for fam in terms.families
         last_atom = isempty(fam.table.offsets) ? 0 : length(fam.table.offsets) - 1
         last_atom == length(st.rx) || throw(ArgumentError("bonded table $(fam.name) was built for $(last_atom) particles, state has $(length(st.rx))"))
-        eltype(fam.lfx) == eltype(st.rx) || throw(ArgumentError("bonded table $(fam.name) precision does not match the state"))
+        (eltype(fam.lfx) == eltype(st.fx) || eltype(fam.lfx) == eltype(st.rx)) ||
+            throw(ArgumentError("bonded table $(fam.name) precision does not match the state"))
     end
     # Tables hold build-time particle ids; sorted states map them through `tag`/`slot_of`.
     # Exclude any bond pairs already constrained by attached ConstraintClusters.

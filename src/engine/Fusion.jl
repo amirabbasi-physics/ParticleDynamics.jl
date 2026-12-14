@@ -17,6 +17,9 @@ _thermostat_fusable(th, D::Integer) =
 @inline _fused_dot(a::NTuple{3,T},b::NTuple{3,T}) where {T}=muladd(a[1],b[1],muladd(a[2],b[2],a[3]*b[3]))
 @inline _fused_dot(a::NTuple{2,T},b::NTuple{2,T}) where {T}=muladd(a[1],b[1],a[2]*b[2])
 @inline _fused_load(a::NTuple{D},i) where {D}=ntuple(d->(@inbounds a[d][i]),Val(D))
+@inline _fused_load_T(::Type{T},a::NTuple{D},i) where {D,T}=ntuple(d->T(@inbounds a[d][i]),Val(D))
+@inline _fused_tzero(::Type{T},::Val{D}) where {D,T}=ntuple(_->zero(T),Val(D))
+@inline _fused_tcast(::Type{T},a::NTuple{D,Tf}) where {D,T,Tf}=T===Tf ? a : map(T,a)
 @inline _fused_tmuladd(c::T,a::NTuple{D,T},b::NTuple{D,T}) where {D,T}=ntuple(d->muladd(c,a[d],b[d]),Val(D))
 @inline _fused_tscale(s::T,a::NTuple{D,T}) where {D,T}=ntuple(d->s*a[d],Val(D))
 @inline _fused_tmid(a::NTuple{D,T},b::NTuple{D,T}) where {D,T}=ntuple(d->T(0.5)*(a[d]+b[d]),Val(D))
@@ -121,7 +124,7 @@ function _fused_prefix_kernel!(state,handle::UInt64,r::NTuple{D},v::NTuple{D},f:
                 if baoab!==nothing
                     bg,bnoise,bcr,bdq,bdU,btags,bseed,bmass,binv_dt,btrack=baoab
                     ci=kick_coef(feats,c,dt,bmass,i)
-                    fi=_fused_load(f,i)
+                    fi=_fused_load_T(T,f,i)
                     v1=_fused_tmuladd(ci,fi,_fused_load(v,i))
                     if _val_bool(btrack)
                         bdU[i]+=_fused_dot(v1,fi)
@@ -143,7 +146,7 @@ function _fused_prefix_kernel!(state,handle::UInt64,r::NTuple{D},v::NTuple{D},f:
                     coords=_fused_drift_wrap!(r,i,vb,dt,box)
                 else # identical to SC._nve_kick_drift3_kernel! / _kick_drift2_kernel!
                     ci=kick_coef(feats,c,dt,c,i)   # c, or dt/(2m_i) with per-particle masses (charged runs)
-                    u=_fused_tmuladd(ci,_fused_load(f,i),_fused_load(v,i))
+                    u=_fused_tmuladd(ci,_fused_load_T(T,f,i),_fused_load(v,i))
                     _tstore!(v,i,u)
                     csvr===nothing || (ek=0.5*Float64(mass_of(feats,csvr[13],i))*Float64(_fused_dot(u,u)))
                     coords=_fused_drift_wrap!(r,i,u,dt,box)
@@ -301,10 +304,10 @@ end
 function _pair_cooperative_baoab_kick_kernel!(kick,r::NTuple{D},f::NTuple{D},energy,virial,indices,counts,
                                               slot_groups,box,model,data,fx,
                                               ::Val{G},::Val{L},::Val{E},::Val{TRACK}) where {D,G,L,E,TRACK}
-    T=eltype(r[1]); box=NL._boxlen(box,Val(D))
+    T=eltype(r[1]); Tf=eltype(f[1]); box=NL._boxlen(box,Val(D))
     tid=(blockIdx().x-1)*blockDim().x+threadIdx().x-1
     i=tid÷G+1; lane=tid%G; N=length(r[1])
-    a=ntuple(_->zero(T),Val(D)); e=zero(T); w=_virial_zero(Val(D),T)
+    a=_fused_tzero(Tf,Val(D)); e=zero(Tf); w=_virial_zero(Val(D),Tf)
     if i<=N
         @inbounds begin
             xqp=_find(fx,Val(:xq))
@@ -314,15 +317,15 @@ function _pair_cooperative_baoab_kick_kernel!(kick,r::NTuple{D},f::NTuple{D},ene
             while G<=4 && slot+G<cnt
                 j1=indices[_traversal_neighbor_index(i,slot,N,slot_groups,Val(G),Val(L))]
                 j2=indices[_traversal_neighbor_index(i,slot+G,N,slot_groups,Val(G),Val(L))]
-                p1=_pair_at(xqp,r,ri,j1,box,model,data,ctx)
-                p2=_pair_at(xqp,r,ri,j2,box,model,data,ctx)
+                p1=_pair_at(xqp,r,ri,j1,box,model,data,ctx,Tf)
+                p2=_pair_at(xqp,r,ri,j2,box,model,data,ctx,Tf)
                 a,e,w=_pair_acc(a,e,w,p1,fx,i,j1,Val(E))
                 a,e,w=_pair_acc(a,e,w,p2,fx,i,j2,Val(E))
                 slot+=2G
             end
             while slot<cnt
                 j=indices[_traversal_neighbor_index(i,slot,N,slot_groups,Val(G),Val(L))]
-                a,e,w=_pair_acc(a,e,w,_pair_at(xqp,r,ri,j,box,model,data,ctx),fx,i,j,Val(E))
+                a,e,w=_pair_acc(a,e,w,_pair_at(xqp,r,ri,j,box,model,data,ctx,Tf),fx,i,j,Val(E))
                 slot+=G
             end
         end
@@ -337,12 +340,13 @@ function _pair_cooperative_baoab_kick_kernel!(kick,r::NTuple{D},f::NTuple{D},ene
         @inbounds begin
             _tstore!(f,i,a)
             if E
-                energy[i]=e+pair_self_energy(model,data,i,T)
+                energy[i]=e+pair_self_energy(model,data,i,Tf)
                 _rowstore!(virial,i,w)
             end
-            u=_tbkick!(v,i,c,a)
+            aT=_fused_tcast(T,a)
+            u=_tbkick!(v,i,c,aT)
             if TRACK
-                dU[i]+=_fused_dot(u,a)
+                dU[i]+=eltype(dU)(_fused_dot(u,aT))
             end
             Ekin[i]=T(0.5)*mass*_r2(u)
         end
@@ -497,7 +501,7 @@ function fused_conditional_graph(run;energy::Bool=false,sort::Bool=false)
             free ? NL._merge_nodes(spread,conditional) : spread;streams)
         # high priority: the FFT blocks go ahead of the pair kernel's remaining blocks
         fft=NL._capture_into!(graph,()->ES.mesh_transform!(m.solver,run.r...,m.q,energy,m.order;
-            geom,part=:fft),spread;high=_fft_priority(run),streams)
+            geom,part=:fft,concurrent=true),spread;high=_fft_priority(run),streams)
         forces=NL._merge_nodes(pairs,fft)
         bath=NL._capture_into!(graph,()->enqueue_csvr_half!(run,th),branch;streams)
         NL._capture_into!(graph,()->fused_suffix_tail!(run;energy),NL._merge_nodes(forces,bath);streams)

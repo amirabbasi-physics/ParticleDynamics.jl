@@ -26,7 +26,7 @@ function _cluster_pair_kernel_half4!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abs
     ti = ltid & Int32(7); tj = ltid >> Int32(3); w = ltid >> Int32(5); lane = tid & Int32(31)
     cbase = half * Int32(4)
     S = SPLIT ? (blockIdx().x - Int32(1)) ÷ nsplit : blockIdx().x - Int32(1)
-    @inbounds (S >= counts[CL_NS] || _list_invalid(counts)) && return
+    @inbounds (S >= counts[CL_NS] || _list_invalid_or_promote!(counts)) && return
     sxq = CuStaticSharedArray(NTuple{4,T}, SUPER)
     sab = CuStaticSharedArray(NTuple{2,T}, (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || (DISP && LJK != LJ_UNIFORM)) ? SUPER : 1)
     stb = CuStaticSharedArray(Int32, (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL || LJK == LJ_UNIFORM) ? SUPER : 1)
@@ -40,7 +40,7 @@ function _cluster_pair_kernel_half4!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abs
     @inbounds begin
         if F32S && tid >= Int32(64) && tid < Int32(64 + 27)
             k_sh = tid - Int32(64)
-            ssh[k_sh + 1] = _shift_vec(k_sh, Lx, Ly, Lz)
+            ssh[k_sh + 1] = _shift_vec_box(T, k_sh, box)
         end
         ty_a_lb = Int32(0)
         if half == Int32(0)
@@ -104,10 +104,10 @@ function _cluster_pair_kernel_half4!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abs
         end
         if SPLIT
             part = (blockIdx().x - Int32(1)) % nsplit
-            e0 = sci[S + 1]; ne = sci[S + 2] - e0
+            e0, e1_sc = _sci_range(sci, S + Int32(1)); ne = e1_sc - e0
             ea = e0 + (ne * part) ÷ nsplit; eb = e0 + (ne * (part + Int32(1))) ÷ nsplit
         else
-            ea = sci[S + 1]; eb = sci[S + 2]
+            ea, eb = _sci_range(sci, S + Int32(1))
         end
         for e in (ea + Int32(1)):eb
             imask4 = (UInt32(m8[Int32(2) * e - Int32(1) + w]) >> cbase) & UInt32(0x0f)
@@ -142,11 +142,15 @@ function _cluster_pair_kernel_half4!(fc, Ec, Vc, xs::AbstractVector{CT}, ys::Abs
                     if F32S
                         if use_shift
                             dx = xi - xj; dy = yi - yj; dz = zi - zj
+                        elseif _is_triclinic_box(box)
+                            dx, dy, dz = _mic_vec_box(T, xi - xjr, yi - yjr, zi - zjr, box)
                         else
                             dx = periodic_delta(force_coordinate(xi, Lx), force_coordinate(xjr, Lx), hx, Lx)
                             dy = periodic_delta(force_coordinate(yi, Ly), force_coordinate(yjr, Ly), hy, Ly)
                             dz = periodic_delta(force_coordinate(zi, Lz), force_coordinate(zjr, Lz), hz, Lz)
                         end
+                    elseif _is_triclinic_box(box)
+                        dx, dy, dz = _mic_vec_box(T, xi - xj, yi - yj, zi - zj, box)
                     else
                         dx = xi - xj; dy = yi - yj; dz = zi - zj
                         if vote_any_sync(0xffffffff, (abs(dx) > hx) | (abs(dy) > hy) | (abs(dz) > hz))
@@ -240,7 +244,7 @@ function _cluster_pair_kernel_scalar!(fc, E_scalar, xs::AbstractVector{CT}, ys::
     tid = threadIdx().x - Int32(1)
     ti = tid & Int32(7); tj = tid >> Int32(3); w = tid >> Int32(5); lane = tid & Int32(31)
     S = SPLIT ? (blockIdx().x - Int32(1)) ÷ nsplit : blockIdx().x - Int32(1)
-    @inbounds (S >= counts[CL_NS] || _list_invalid(counts)) && return
+    @inbounds (S >= counts[CL_NS] || _list_invalid_or_promote!(counts)) && return
     sxq = CuStaticSharedArray(NTuple{4,T}, SUPER)
     sab = CuStaticSharedArray(NTuple{2,T}, (LJK == LJ_SEPARABLE || LJK == LJ_MIXED || (DISP && LJK != LJ_UNIFORM)) ? SUPER : 1)
     stb = CuStaticSharedArray(Int32, (LJK == LJ_TABLE_SHARED || LJK == LJ_TABLE_GLOBAL || LJK == LJ_UNIFORM) ? SUPER : 1)
@@ -256,7 +260,7 @@ function _cluster_pair_kernel_scalar!(fc, E_scalar, xs::AbstractVector{CT}, ys::
         if F32S
             pq = xs[a]
             sxq[tid + 1] = (pq[1], pq[2], pq[3], PREFOLD_C ? coul.C * pq[4] : pq[4])
-            tid < Int32(27) && (ssh[tid + 1] = _shift_vec(tid, Lx, Ly, Lz))
+            tid < Int32(27) && (ssh[tid + 1] = _shift_vec_box(T, tid, box))
         else
             q_smem = PREFOLD_C ? (coul.C * qs[a]) : qs[a]
             sxq[tid + 1] = (xs[a], ys[a], zs[a], q_smem)
@@ -299,10 +303,10 @@ function _cluster_pair_kernel_scalar!(fc, E_scalar, xs::AbstractVector{CT}, ys::
         wt = zero(T)
         if SPLIT
             part = (blockIdx().x - Int32(1)) % nsplit
-            e0 = sci[S + 1]; ne = sci[S + 2] - e0
+            e0, e1_sc = _sci_range(sci, S + Int32(1)); ne = e1_sc - e0
             ea = e0 + (ne * part) ÷ nsplit; eb = e0 + (ne * (part + Int32(1))) ÷ nsplit
         else
-            ea = sci[S + 1]; eb = sci[S + 2]
+            ea, eb = _sci_range(sci, S + Int32(1))
         end
         for e in (ea + Int32(1)):eb
             imask = UInt32(m8[Int32(2) * e - Int32(1) + w])
@@ -339,11 +343,15 @@ function _cluster_pair_kernel_scalar!(fc, E_scalar, xs::AbstractVector{CT}, ys::
                     if F32S
                         if use_shift
                             dx = xi - xj; dy = yi - yj; dz = zi - zj
+                        elseif _is_triclinic_box(box)
+                            dx, dy, dz = _mic_vec_box(T, xi - xjr, yi - yjr, zi - zjr, box)
                         else
                             dx = periodic_delta(force_coordinate(xi, Lx), force_coordinate(xjr, Lx), hx, Lx)
                             dy = periodic_delta(force_coordinate(yi, Ly), force_coordinate(yjr, Ly), hy, Ly)
                             dz = periodic_delta(force_coordinate(zi, Lz), force_coordinate(zjr, Lz), hz, Lz)
                         end
+                    elseif _is_triclinic_box(box)
+                        dx, dy, dz = _mic_vec_box(T, xi - xj, yi - yj, zi - zj, box)
                     else
                         dx = xi - xj; dy = yi - yj; dz = zi - zj
                         if vote_any_sync(0xffffffff, (abs(dx) > hx) | (abs(dy) > hy) | (abs(dz) > hz))

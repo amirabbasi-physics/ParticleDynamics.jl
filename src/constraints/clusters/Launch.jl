@@ -437,8 +437,15 @@ function constrain_velocities!(ws::ConstraintClusterWorkspace{T}, rx, ry, rz, vx
     return nothing
 end
 
+function _validate_force_buffers(ws::ConstraintClusterWorkspace{T}, arrays) where {T}
+    all(a -> length(a) == ws.nparticles && (eltype(a) === T || (T === Float64 && eltype(a) === Float32)), arrays) ||
+        throw(ArgumentError("Constraint force buffers must match the workspace particle count and use state or Float32 precision"))
+    return nothing
+end
+
 function constraint_virial!(out, ws::ConstraintClusterWorkspace, r, v, f, box)
-    _validate_buffers(ws, (r..., v..., f...))
+    _validate_buffers(ws, (r..., v...))
+    _validate_force_buffers(ws, f)
     size(out) == (ws.n_clusters, 6) || throw(ArgumentError("Invalid constraint virial buffer"))
     L = _cluster_box(ws, box)
     s = ws.stars
@@ -458,7 +465,8 @@ function constraint_virial!(out, ws::ConstraintClusterWorkspace, r, v, f, box)
 end
 
 function intramolecular_virial_trace(ws::ConstraintClusterWorkspace, r, f, box)
-    _validate_buffers(ws, (r..., f...))
+    _validate_buffers(ws, r)
+    _validate_force_buffers(ws, f)
     L = _cluster_box(ws, box)
     out = CUDA.zeros(Float64, ws.n_clusters)
     s = ws.stars
@@ -492,4 +500,100 @@ function scale_clusters!(ws::ConstraintClusterWorkspace, x, y, z, s_scale, Lold,
             r, gen_topo(g), gen_bufs(g), s64, Lo64, Ln64, Val(wrap))
     end
     return nothing
+end
+
+# Generic `slot_of`-coalesced star-cluster ordering (Component 11.3):
+# sorts each k-degree range `k_offsets[k]:(k_offsets[k+1]-1)` by `slot_of[c_idx[i]]`
+# while preserving `k_offsets` strictly invariant for warp-cooperative `k=1..4` kernels.
+function _slot_order_star_perm(c_idx_h::AbstractVector{Int32},
+                               k_offsets::NTuple{5,Int},
+                               slot_of_h::AbstractVector{Int32})
+    n = length(c_idx_h)
+    perm = Vector{Int32}(undef, n)
+    @inbounds for k in 1:4
+        lo = k_offsets[k]; hi = k_offsets[k + 1] - 1
+        lo <= hi || continue
+        m = hi - lo + 1
+        keys = Vector{Int32}(undef, m)
+        for t in 1:m
+            keys[t] = slot_of_h[Int(c_idx_h[lo + t - 1])]
+        end
+        sp = sortperm(keys)
+        for t in 1:m
+            perm[lo + t - 1] = Int32(lo + sp[t] - 1)
+        end
+    end
+    return perm
+end
+
+function _cc_gather_vec_kernel!(dst, src, perm)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i <= length(perm) && (@inbounds dst[i] = src[perm[i]])
+    return nothing
+end
+
+function _cc_gather_mat5_kernel!(dst, src, perm)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    if i <= length(perm)
+        @inbounds begin
+            p = perm[i]
+            for c in 1:size(dst, 2)
+                dst[i, c] = src[p, c]
+            end
+        end
+    end
+    return nothing
+end
+
+function _cc_apply_perm_vec!(v::CuVector, perm::CuVector{Int32})
+    n = length(perm); n == 0 && return v
+    tmp = similar(v)
+    @cuda threads=256 blocks=cld(n, 256) _cc_gather_vec_kernel!(tmp, v, perm)
+    copyto!(v, tmp)
+    CUDA.unsafe_free!(tmp)
+    return v
+end
+
+function _cc_apply_perm_mat!(m::CuMatrix, perm::CuVector{Int32})
+    n = length(perm); n == 0 && return m
+    tmp = similar(m)
+    @cuda threads=256 blocks=cld(n, 256) _cc_gather_mat5_kernel!(tmp, m, perm)
+    copyto!(m, tmp)
+    CUDA.unsafe_free!(tmp)
+    return m
+end
+
+"""
+    reorder_clusters_by_slot!(ws::ConstraintClusterWorkspace, slot_of) -> ws
+
+Spatially order star clusters within each `k ∈ 1..4` degree slice by
+`slot_of[center]` (preserving `ws.stars.k_offsets`) for coalesced `fc_i64` and
+`posq` memory accesses on cluster rebuilds.
+"""
+function reorder_clusters_by_slot!(ws::ConstraintClusterWorkspace, slot_of)
+    s = ws.stars
+    (slot_of === nothing || s.n <= 1) && return ws
+    perm_h = _slot_order_star_perm(Array(s.c_idx), s.k_offsets, Array(slot_of))
+    is_id = true
+    @inbounds for i in eachindex(perm_h)
+        if perm_h[i] != Int32(i)
+            is_id = false; break
+        end
+    end
+    is_id && return ws
+    perm_d = CuArray(perm_h)
+    for arr in (s.c_idx, s.h1, s.h2, s.h3, s.h4, s.k_bonds,
+                s.d1_sq, s.d2_sq, s.d3_sq, s.d4_sq,
+                s.inv_mc, s.inv_mh1, s.inv_mh2, s.inv_mh3, s.inv_mh4,
+                s.d1_sq32, s.d2_sq32, s.d3_sq32, s.d4_sq32,
+                s.inv_mc32, s.inv_mh1_32, s.inv_mh2_32, s.inv_mh3_32, s.inv_mh4_32,
+                s.d1_sq_ff, s.d2_sq_ff, s.d3_sq_ff, s.d4_sq_ff,
+                s.inv_mc_ff, s.inv_mh1_ff, s.inv_mh2_ff, s.inv_mh3_ff, s.inv_mh4_ff)
+        _cc_apply_perm_vec!(arr, perm_d)
+    end
+    _cc_apply_perm_mat!(s.ref_x, perm_d)
+    _cc_apply_perm_mat!(s.ref_y, perm_d)
+    _cc_apply_perm_mat!(s.ref_z, perm_d)
+    CUDA.unsafe_free!(perm_d)
+    return ws
 end

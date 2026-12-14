@@ -9,8 +9,8 @@ repository-code: "https://github.com/amirabbasi-physics/ParticleDynamics.jl"
 url: "https://github.com/amirabbasi-physics/ParticleDynamics.jl"
 abstract: >
   GPU-accelerated simulation toolkit for particle dynamics in Julia using CUDA.jl.
-version: "1.2.0"
-date-released: "2026-12-04"
+version: "1.3.0"
+date-released: "2026-12-14"
 license: "MIT"
 keywords:
   - Julia

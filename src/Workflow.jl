@@ -35,8 +35,11 @@ include("workflow/Respa.jl")
 
 export PressureObservable, BoxObservable,
        ExternalPotentialForce,
+       AbstractBondedForceSpec, BondedSectionForce,
+       bonded_section, bonded_kind, bonded_coeff_row, bonded_device_coeffs,
        Constraint, RigidWaterConstraint, ConstraintClusterSpec, HBondConstraints, FreezeGroup,
-       verlet_buffer_skin, tune_pme_parameters,
+       verlet_buffer_skin, tune_pme_parameters, compare_electrostatics_methods,
+       USeries, DispersionUSeries,
        RespaStabilityReport, check_respa_stability, respa_engine_config
 
 end # module Workflow

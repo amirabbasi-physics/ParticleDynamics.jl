@@ -29,10 +29,10 @@
         @test state(sim_mol).pressure_control !== nothing
         # Genuinely unsupported combinations remain rejected
         @test_throws ArgumentError prepare!(sim_with(mc(); scheme=EulerMaruyama(), methods=[Brownian(allp; gamma=1.0, kT=1.0)]))
-        @test_throws ArgumentError prepare!(sim_with(MonteCarloBarostat(pressure=1.0, kT=1.0, seed=1, mode=:anisotropic)))
+        @test_throws ArgumentError prepare!(sim_with(MonteCarloBarostat(pressure=1.0, kT=1.0, seed=1, mode=:bogus)))
         @test_throws ArgumentError prepare!(sim_with(mc(); methods=[Langevin(allp; gamma=1.0, kT=2.0)]))
         @test_throws ArgumentError prepare!(sim_with(StochasticCellRescaling(pressure=1.0, kT=1.0, compressibility=0.5,
-                                                                             tau=0.5, seed=1, mode=:semiisotropic)))
+                                                                             tau=0.5, seed=1, mode=:bogus)))
         @test_throws ArgumentError prepare!(sim_with(StochasticCellRescaling(pressure=1.0, kT=1.0, compressibility=-1.0,
                                                                              tau=0.5, seed=1)))
         sys2d = ParticleSystem([(0.0, 0.0), (1.5, 0.0)]; box=PeriodicBox((10.0, 10.0)))

@@ -239,7 +239,7 @@ end
         ky=round((p2-CUDA.Const(bcy_f)[c]*Ly)*iLy)
         kz=round((p3-CUDA.Const(bcz_f)[c]*Lz)*iLz)
         _rw_stg_v4f32!(posq,s,muladd(-kx,Lx,p1),muladd(-ky,Ly,p2),muladd(-kz,Lz,p3),
-                       CHARGED ? CUDA.Const(q_arr)[j] : 0.0f0)
+                       CHARGED ? Float32(CUDA.Const(q_arr)[j]) : 0.0f0)
     end
     return nothing
 end
@@ -359,3 +359,5 @@ end
     nx,ny,nz,dxx,dxy,dxz,ok=RWC.settle_water_warp_f32_s(oldx,oldy,oldz,tx,ty,tz,sc_df,sub,L0)
     return ox+nx,oy+ny,oz+nz,nx-oldx,ny-oldy,nz-oldz,dxx,dxy,dxz,ok
 end
+
+include("MixedDF64Helpers.jl")

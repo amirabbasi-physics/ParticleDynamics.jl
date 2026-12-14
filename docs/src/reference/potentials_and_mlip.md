@@ -20,6 +20,20 @@ ParticleDynamics.enqueue_external_forces!
 ParticleDynamics.needs_neighbor_list
 ParticleDynamics.external_energy
 ParticleDynamics.external_fingerprint
+ParticleDynamics.CompositeExternalPotential
+ParticleDynamics.respa_level
+ParticleDynamics.provides_vtrace
+ParticleDynamics.provides_scalar_energy
+ParticleDynamics.external_energy_is_volume_invariant
+ParticleDynamics.is_translation_invariant
+ParticleDynamics.has_host_step_hooks
+ParticleDynamics.cluster_edge_specs
+ParticleDynamics.has_pre_mesh_hook
+ParticleDynamics.has_post_mesh_hook
+ParticleDynamics.replaces_short_range_coulomb
+ParticleDynamics.enqueue_external_energy!
+ParticleDynamics.enqueue_external_pre_mesh!
+ParticleDynamics.enqueue_external_post_mesh!
 ```
 
 ## Custom short-range GPU pair potentials
@@ -52,6 +66,12 @@ ParticleDynamics.OPLSDihedralForce
 ParticleDynamics.RyckaertBellemansDihedralForce
 ParticleDynamics.HarmonicImproperForce
 ParticleDynamics.PeriodicImproperForce
+ParticleDynamics.AbstractBondedForceSpec
+ParticleDynamics.BondedSectionForce
+ParticleDynamics.bonded_section
+ParticleDynamics.bonded_kind
+ParticleDynamics.bonded_coeff_row
+ParticleDynamics.bonded_device_coeffs
 ```
 
 ## Parameter structs and physical helpers
@@ -91,4 +111,16 @@ ParticleDynamics.BondedForces.fene_forces_soa!
 ParticleDynamics.BondedForces.fene_forces_soa_noE!
 ParticleDynamics.BondedForces.harmonic_forces_soa!
 ParticleDynamics.BondedForces.harmonic_forces_soa_noE!
+ParticleDynamics.AbstractBondedKind
+ParticleDynamics.BondedPotential
+ParticleDynamics.bonded_arity
+ParticleDynamics.eval_bonded_term
+ParticleDynamics.bonded_can_fail
+ParticleDynamics.bonded_fast_coeffs
+ParticleDynamics.BondedOwnerTilePlan
+ParticleDynamics.OwnerStatic14Payload
+ParticleDynamics.owner_tile_fix_limit
+ParticleDynamics.plan_bonded_owner_tiles_host
+ParticleDynamics.build_bonded_owner_tile_plan
+ParticleDynamics.enqueue_bonded_owner_tiles!
 ```

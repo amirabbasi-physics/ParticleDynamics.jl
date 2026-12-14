@@ -45,8 +45,8 @@ nbaths(c::CSVRData)=length(c.target)
 
 # Kick plus K and particle counts per bath (NHC's kick, and CSVR's full-step measurement with
 # a zero kick): a shared-memory reduction per block, one Float64 atomic per bath and block.
-function _csvr_kick_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{T}},Ekin,bath_id,
-                            kacc,nacc,coef::T,mass::T,::Val{B},fx) where {D,T,B}
+function _csvr_kick_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{Tf}},Ekin,bath_id,
+                            kacc,nacc,coef::T,mass::T,::Val{B},fx) where {D,T,Tf,B}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     t=threadIdx().x
     ks=CuStaticSharedArray(Float64,CSVR_MAX_BATHS)
@@ -60,7 +60,7 @@ function _csvr_kick_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDev
             mobile=counted(fx,i)
             if mobile
                 c=thermo_kick_coef(fx,coef,mass,i)                     # dt/(2m) or dt/(2m_i)
-                u=map((a,b)->muladd(c,b,a),_get(v,i),_get(f,i))
+                u=map((a,b)->muladd(c,T(b),a),_get(v,i),_get(f,i))
                 _put!(v,i,u)
                 ek=T(0.5)*mass_of(fx,mass,i)*_dot(u,u)
                 Ekin[i]=ek
@@ -138,9 +138,9 @@ end
 # Scaled kick (optional) and the per-bath K of the result, Ekin per particle: warp shuffles,
 # one shared atomic per warp and bath, one Float64 global atomic per block and bath.
 # KICK=false only measures (velocity-constrained runs: after RATTLE).
-function _csvr_kick_measure_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{T}},Ekin,bath_id,
+function _csvr_kick_measure_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{Tf}},Ekin,bath_id,
                                     scale,kacc,nacc,coef::T,mass::T,::Val{B},fx,::Val{KICK},
-                                    ::Val{REPORT}) where {D,T,B,KICK,REPORT}
+                                    ::Val{REPORT}) where {D,T,Tf,B,KICK,REPORT}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     t=threadIdx().x
     ks=CuStaticSharedArray(Float64,CSVR_MAX_BATHS)
@@ -158,7 +158,7 @@ function _csvr_kick_measure_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D
                 if KICK
                     s=(1<=b<=length(scale)) ? T(scale[b]) : one(T)
                     kc=thermo_kick_coef(fx,coef,mass,i)
-                    u=map((a,g)->muladd(kc,g,s*a),u,_get(f,i))
+                    u=map((a,g)->muladd(kc,T(g),s*a),u,_get(f,i))
                     _put!(v,i,u)
                 end
                 e=T(0.5)*mass_of(fx,mass,i)*_dot(u,u)
@@ -196,15 +196,15 @@ function _csvr_kick_measure_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D
     return nothing
 end
 
-function _csvr_scaled_kick_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{T}},bath_id,scale,
-                                   coef::T,mass::T,fx) where {D,T}
+function _csvr_scaled_kick_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{Tf}},bath_id,scale,
+                                   coef::T,mass::T,fx) where {D,T,Tf}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(v[1]) && return nothing
     @inbounds begin
         b=Int(bath_id[i])
         s=(1<=b<=length(scale)) ? T(scale[b]) : one(T)
         c=thermo_kick_coef(fx,coef,mass,i)                     # dt/(2m) or dt/(2m_i)
-        _put!(v,i,map((a,g)->muladd(c,g,s*a),_get(v,i),_get(f,i)))
+        _put!(v,i,map((a,g)->muladd(c,T(g),s*a),_get(v,i),_get(f,i)))
     end
     return nothing
 end

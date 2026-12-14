@@ -65,7 +65,7 @@ end
         slot = _ell_index(i, t, N)
         j = neighbors_flat[slot]
         cutoff2 = if PAIR
-            rc = cutoff_arg[ti, typeid[j]]
+            rc = T(cutoff_arg[ti, typeid[j]])
             rc * rc
         else
             cutoff_arg
@@ -109,7 +109,7 @@ end
             end
             tj = PAIR ? typeid[j] : Int32(0)
             cutoff2 = if PAIR
-                rc = cutoff_arg[ti, tj]
+                rc = T(cutoff_arg[ti, tj])
                 rc * rc
             else
                 cutoff_arg
@@ -151,8 +151,8 @@ end
 function _init_prev2_pair!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, typeid::CuDeviceVector{Int32},
     neighbors_index::CuDeviceVector{Int32}, neighbors_flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    contact_prev::CuDeviceVector{UInt8}, rcut2_pair::CuDeviceMatrix{T},
-    Lx::T, Ly::T) where {T<:AbstractFloat}
+    contact_prev::CuDeviceVector{UInt8}, rcut2_pair::CuDeviceMatrix{Tf},
+    Lx::T, Ly::T) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _init_prev_body!(rx, ry, nothing, typeid, neighbors_flat, counts, contact_prev, rcut2_pair, Lx, Ly, nothing, Val(2), Val(true))
     return
 end
@@ -169,8 +169,8 @@ end
 function _init_prev3_pair!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T}, typeid::CuDeviceVector{Int32},
     neighbors_index::CuDeviceVector{Int32}, neighbors_flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    contact_prev::CuDeviceVector{UInt8}, rcut2_pair::CuDeviceMatrix{T},
-    Lx::T, Ly::T, Lz::T) where {T<:AbstractFloat}
+    contact_prev::CuDeviceVector{UInt8}, rcut2_pair::CuDeviceMatrix{Tf},
+    Lx::T, Ly::T, Lz::T) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _init_prev_body!(rx, ry, rz, typeid, neighbors_flat, counts, contact_prev, rcut2_pair, Lx, Ly, Lz, Val(3), Val(true))
     return
 end
@@ -205,7 +205,7 @@ function _events2_pair!(
     neighbors_index::CuDeviceVector{Int32}, neighbors_flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
     contact_prev::CuDeviceVector{UInt8},
     bin_lut::CuDeviceMatrix{Int32}, counts_bins::CuDeviceVector{Int64},
-    rcut2_pair::CuDeviceMatrix{T}, Lx::T, Ly::T) where {T<:AbstractFloat}
+    rcut2_pair::CuDeviceMatrix{Tf}, Lx::T, Ly::T) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _events_body!(rx, ry, nothing, typeid, neighbors_flat, counts, contact_prev,
                   nothing, nothing, nothing, bin_lut, counts_bins, rcut2_pair, Lx, Ly, nothing, Val(2), Val(true), Val(false))
     return
@@ -217,7 +217,7 @@ function _events2_pair_excl!(
     contact_prev::CuDeviceVector{UInt8},
     bindex::CuDeviceVector{Int32}, bflat::CuDeviceVector{Int32}, bcounts::CuDeviceVector{Int32},
     bin_lut::CuDeviceMatrix{Int32}, counts_bins::CuDeviceVector{Int64},
-    rcut2_pair::CuDeviceMatrix{T}, Lx::T, Ly::T) where {T<:AbstractFloat}
+    rcut2_pair::CuDeviceMatrix{Tf}, Lx::T, Ly::T) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _events_body!(rx, ry, nothing, typeid, neighbors_flat, counts, contact_prev,
                   bindex, bflat, bcounts, bin_lut, counts_bins, rcut2_pair, Lx, Ly, nothing, Val(2), Val(true), Val(true))
     return
@@ -251,7 +251,7 @@ function _events3_pair!(
     neighbors_index::CuDeviceVector{Int32}, neighbors_flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
     contact_prev::CuDeviceVector{UInt8},
     bin_lut::CuDeviceMatrix{Int32}, counts_bins::CuDeviceVector{Int64},
-    rcut2_pair::CuDeviceMatrix{T}, Lx::T, Ly::T, Lz::T) where {T<:AbstractFloat}
+    rcut2_pair::CuDeviceMatrix{Tf}, Lx::T, Ly::T, Lz::T) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _events_body!(rx, ry, rz, typeid, neighbors_flat, counts, contact_prev,
                   nothing, nothing, nothing, bin_lut, counts_bins, rcut2_pair, Lx, Ly, Lz, Val(3), Val(true), Val(false))
     return
@@ -263,7 +263,7 @@ function _events3_pair_excl!(
     contact_prev::CuDeviceVector{UInt8},
     bindex::CuDeviceVector{Int32}, bflat::CuDeviceVector{Int32}, bcounts::CuDeviceVector{Int32},
     bin_lut::CuDeviceMatrix{Int32}, counts_bins::CuDeviceVector{Int64},
-    rcut2_pair::CuDeviceMatrix{T}, Lx::T, Ly::T, Lz::T) where {T<:AbstractFloat}
+    rcut2_pair::CuDeviceMatrix{Tf}, Lx::T, Ly::T, Lz::T) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _events_body!(rx, ry, rz, typeid, neighbors_flat, counts, contact_prev,
                   bindex, bflat, bcounts, bin_lut, counts_bins, rcut2_pair, Lx, Ly, Lz, Val(3), Val(true), Val(true))
     return

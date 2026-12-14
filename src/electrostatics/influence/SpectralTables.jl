@@ -171,7 +171,14 @@ end
 function _build_influence_entry(s, box_ref::NTuple{3,Float64}, shrink_margin::Float64)
     spec = s.spec; K1, K2, K3 = s.ws.mesh
     T = eltype(s.ws.G)
-    ewald = spec.influence in (:spme, :esp_deconvolution, :c2_esp_deconvolution)
+    if spec.window isa MidtownCubeSWindow
+        mode = spec.influence === :midtown_ik ? :ik : spec.window.mode
+        return build_midtown_influence_cache(spec.split, spec.window, s.ws.mesh, box_ref, T;
+                                             alias_order=spec.alias_order, mode=mode,
+                                             shrink_margin=shrink_margin, on_gpu=true)
+    end
+    ewald = spec.influence in (:spme, :esp_deconvolution, :c2_esp_deconvolution,
+                               :useries_deconvolution, :useries_factored, :useries_separable)
     c2fast = !ewald && _use_c2fast_alias(spec, T)
     nmax = ewald ? 0 : (c2fast ? 2 : spec.alias_order)
     keep = Any[]
@@ -183,6 +190,8 @@ function _build_influence_entry(s, box_ref::NTuple{3,Float64}, shrink_margin::Fl
         else
             GaussianSpectral(spec.split.alpha)
         end
+    elseif spec.split isa USeriesSplit
+        useries_spectral(spec.split, T)
     else
         sp = spec.split::AnyProlateSplit
         lmin = ntuple(d -> min(box_ref[d], max(2.0 * sp.cutoff, shrink_margin * box_ref[d])), 3)

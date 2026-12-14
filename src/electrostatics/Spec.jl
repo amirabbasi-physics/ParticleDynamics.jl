@@ -2,7 +2,15 @@
 #   Low-level electrostatics specification
 # =========================
 
-const INFLUENCE_KINDS = (:spme, :p3m_ad, :p3m_ik, :esp, :esp_deconvolution, :c2_esp, :c2_esp_deconvolution)
+const INFLUENCE_KINDS = (:spme, :p3m_ad, :p3m_ik, :esp, :esp_deconvolution,
+                         :c2_esp, :c2_esp_deconvolution, :bcc,
+                         :useries, :useries_deconvolution, :useries_factored, :useries_separable,
+                         :midtown_ad, :midtown_ik)
+@inline _is_separable_window(w) =
+    w isa BSplineWindow || w isa ProlateWindow || w isa C2ProlateWindow ||
+    w isa B2ProlateWindow || w isa B4ProlateWindow || w isa MidtownQuadSWindow
+@inline _is_standard_split(sp) =
+    sp isa GaussianSplit || sp isa AnyProlateSplit || sp isa USeriesSplit
 
 """
     ElectrostaticsSpec
@@ -42,7 +50,17 @@ struct ElectrostaticsSpec
     boundary::Symbol
     real_space_modifier::Symbol
     net_charge_tolerance::Float64
+    lattice::Symbol
 end
+
+ElectrostaticsSpec(cp::Float64, eps::Float64, rc::Float64, split::AbstractSplit, window::AbstractWindow,
+                   mesh::Union{Nothing,NTuple{3,Int}}, mesh_spacing::Union{Nothing,Float64},
+                   influence::Symbol, alias_order::Int, net_charge::Symbol, boundary::Symbol,
+                   real_space_modifier::Symbol, net_charge_tolerance::Float64) =
+    ElectrostaticsSpec(cp, eps, rc, split, window, mesh, mesh_spacing, influence, alias_order,
+                       net_charge, boundary, real_space_modifier, net_charge_tolerance, :sc)
+
+is_bcc(spec::ElectrostaticsSpec) = spec.lattice === :bcc || spec.split isa BccCoulombSplit || spec.influence === :bcc
 
 function ElectrostaticsSpec(; coulomb_prefactor::Real,
                               relative_permittivity::Real=1.0,
@@ -56,14 +74,52 @@ function ElectrostaticsSpec(; coulomb_prefactor::Real,
                               net_charge::Symbol=:error,
                               boundary::Symbol=:tin_foil,
                               real_space_modifier::Symbol=:none,
-                              net_charge_tolerance::Real=1e-8)
+                              net_charge_tolerance::Real=1e-8,
+                              lattice::Symbol=:sc)
     isfinite(coulomb_prefactor) && coulomb_prefactor > 0 ||
         throw(ArgumentError("coulomb_prefactor must be finite and positive (it carries the caller's E·L/Q² unit)."))
     isfinite(relative_permittivity) && relative_permittivity > 0 ||
         throw(ArgumentError("relative_permittivity must be finite and positive."))
     isfinite(real_cutoff) && real_cutoff > 0 || throw(ArgumentError("real_cutoff must be finite and positive."))
     influence in INFLUENCE_KINDS || throw(ArgumentError("Unknown influence kind $(influence)."))
-    if influence === :esp || influence === :esp_deconvolution
+    lattice in (:sc, :bcc) || throw(ArgumentError("lattice must be :sc or :bcc; got $(lattice)."))
+    lat = (split isa BccCoulombSplit || influence === :bcc) ? :bcc : lattice
+    if split isa BccCoulombSplit || influence === :bcc
+        split isa BccCoulombSplit && (window isa BccSI4Window ||
+            throw(ArgumentError("BccCoulombSplit requires a BccSI4Window.")))
+        split isa BccCoulombSplit && (isapprox(split.cutoff, real_cutoff; rtol=1e-12) ||
+            throw(ArgumentError("The BCC Coulomb split is defined for cutoff $(split.cutoff), not $(real_cutoff).")))
+        influence === :bcc && !(split isa BccCoulombSplit || window isa BccSI4Window) &&
+            throw(ArgumentError("influence=:bcc requires BccCoulombSplit or BccSI4Window (or set lattice=:bcc on an existing spec)."))
+    elseif influence === :midtown_ad || influence === :midtown_ik
+        _is_standard_split(split) ||
+            throw(ArgumentError("Midtown influence requires GaussianSplit, a prolate split, or USeriesSplit; got $(typeof(split))."))
+        (window isa MidtownCubeSWindow || window isa MidtownQuadSWindow) ||
+            throw(ArgumentError("influence=:$(influence) requires MidtownCubeSWindow or MidtownQuadSWindow."))
+        if split isa Union{AnyProlateSplit,USeriesSplit}
+            isapprox(split.cutoff, real_cutoff; rtol=1e-12) ||
+                throw(ArgumentError("Split cutoff $(split.cutoff) does not match real_cutoff $(real_cutoff)."))
+        end
+    elseif influence in (:useries, :useries_deconvolution, :useries_factored, :useries_separable)
+        split isa USeriesSplit ||
+            throw(ArgumentError("influence=:$(influence) requires USeriesSplit; got $(typeof(split))."))
+        isapprox(split.cutoff, real_cutoff; rtol=1e-12) ||
+            throw(ArgumentError("USeriesSplit is defined for cutoff $(split.cutoff), not $(real_cutoff)."))
+        if influence === :useries
+            (_is_separable_window(window) || window isa MidtownCubeSWindow) ||
+                throw(ArgumentError("USeriesSplit requires a separable or MidtownCubeSWindow."))
+        else
+            _is_separable_window(window) ||
+                throw(ArgumentError("influence=:$(influence) requires a separable window."))
+        end
+        if window isa ProlateWindow
+            window.order <= max_prolate_order(window.shape) ||
+                throw(ArgumentError("Prolate window width $(window.order) exceeds bandlimit bound $(max_prolate_order(window.shape))."))
+        elseif window isa C2ProlateWindow
+            window.order <= max_c2_prolate_order(window.shape) ||
+                throw(ArgumentError("C2 prolate window width $(window.order) exceeds bandlimit bound $(max_c2_prolate_order(window.shape))."))
+        end
+    elseif influence === :esp || influence === :esp_deconvolution
         split isa ProlateSplit && window isa ProlateWindow ||
             throw(ArgumentError("ESP requires a prolate split and a prolate window."))
         isapprox(split.cutoff, real_cutoff; rtol=1e-12) ||
@@ -75,8 +131,9 @@ function ElectrostaticsSpec(; coulomb_prefactor::Real,
             throw(ArgumentError("A prolate window of shape $(round(window.shape; digits=3)) supports at most $(max_prolate_order(window.shape)) grid points (P ≤ 2c/π − ½); got $(window.order). Use a larger window shape (tighter tolerance) or a narrower window."))
     elseif influence === :c2_esp || influence === :c2_esp_deconvolution
         (split isa C2ProlateSplit || split isa FewestPSWFC2Split) &&
-            (window isa C2ProlateWindow || window isa B2ProlateWindow) ||
-            throw(ArgumentError("C2 ESP requires a C2 prolate split and a C2 prolate window."))
+            (window isa C2ProlateWindow || window isa B2ProlateWindow || window isa B4ProlateWindow ||
+             window isa MidtownQuadSWindow || window isa BSplineWindow) ||
+            throw(ArgumentError("C2 ESP requires a C2 prolate split and a C2/B2/B4/MidtownQuadS/BSpline window."))
         isapprox(split.cutoff, real_cutoff; rtol=1e-12) ||
             throw(ArgumentError("The C2 prolate split is defined for cutoff $(split.cutoff), not $(real_cutoff)."))
         if window isa C2ProlateWindow
@@ -84,8 +141,8 @@ function ElectrostaticsSpec(; coulomb_prefactor::Real,
                 throw(ArgumentError("A C2 prolate window of shape $(round(window.shape; digits=3)) supports at most $(max_c2_prolate_order(window.shape)) grid points; got $(window.order). Use a larger window shape or a narrower window."))
         end
     else
-        split isa GaussianSplit && window isa BSplineWindow ||
-            throw(ArgumentError("PME/PPPM require a Gaussian split and a B-spline window."))
+        split isa GaussianSplit && (window isa BSplineWindow || window isa MidtownQuadSWindow || window isa B2ProlateWindow) ||
+            throw(ArgumentError("PME/PPPM require a Gaussian split and a B-spline, MidtownQuadS, or B2 prolate window."))
     end
     0 <= alias_order <= 6 || throw(ArgumentError("alias_order must be between 0 and 6."))
     net_charge in (:error, :background) ||
@@ -95,8 +152,12 @@ function ElectrostaticsSpec(; coulomb_prefactor::Real,
     real_space_modifier in (:none, :potential_shift) ||
         throw(ArgumentError("real_space_modifier must be :none or :potential_shift; got $(real_space_modifier)."))
     meshT = if mesh === nothing
-        mesh_spacing === nothing && throw(ArgumentError("Provide either `mesh=(K1,K2,K3)` or `mesh_spacing`."))
-        nothing
+        if split isa BccCoulombSplit && mesh_spacing === nothing
+            split.mesh
+        else
+            mesh_spacing === nothing && throw(ArgumentError("Provide either `mesh=(K1,K2,K3)` or `mesh_spacing`."))
+            nothing
+        end
     else
         length(mesh) == 3 || throw(ArgumentError("mesh must have three dimensions; 2D and slab electrostatics are not implemented."))
         all(k -> k >= window_order(window), mesh) ||
@@ -108,7 +169,7 @@ function ElectrostaticsSpec(; coulomb_prefactor::Real,
         throw(ArgumentError("mesh_spacing must be finite and positive."))
     return ElectrostaticsSpec(Float64(coulomb_prefactor), Float64(relative_permittivity), Float64(real_cutoff),
                               split, window, meshT, spacing, influence, Int(alias_order),
-                              net_charge, boundary, real_space_modifier, Float64(net_charge_tolerance))
+                              net_charge, boundary, real_space_modifier, Float64(net_charge_tolerance), lat)
 end
 
 coulomb_constant(spec::ElectrostaticsSpec) = spec.coulomb_prefactor / spec.relative_permittivity

@@ -70,6 +70,18 @@ end
 @inline _bspline_upto(a::NTuple{N,T}, t::T, v::Val{Q}) where {N,Q,T} =
     _bspline_upto(_bspline_step(a, t), t, v)
 
+@inline _bspline_start(t::T, ::Val{1}) where {T} = (one(T),)
+@inline _bspline_start(t::T, ::Val{Q}) where {Q,T} = _bspline_upto((t, one(T) - t), t, Val(Q))
+
+# Backward difference operator `Δa[j+1] = a[j+1] - a[j]` raising length N -> N+1.
+@inline function _bspline_diff(a::NTuple{N,T}) where {N,T}
+    return ntuple(Val(N + 1)) do jj
+        left = jj <= N ? a[jj] : zero(T)
+        right = jj >= 2 ? a[jj - 1] : zero(T)
+        left - right
+    end
+end
+
 """
     window_stencil(stencil, u) -> (k0, w, dw)
 
@@ -96,6 +108,51 @@ end
 @inline function window_weights(s::BSplineStencil{P}, u::T) where {P,T<:AbstractFloat}
     k0, w, _ = window_stencil(s, u)
     return k0, w
+end
+
+"""
+    window_stencil_d2(stencil, u) -> (k0, w, dw, d2w)
+
+Exact analytic weights, first derivatives `dW/du`, and second derivatives
+`d²W/du²` for a cardinal B-spline of order `P >= 3` (`C^{P-2}`, continuous
+`d2w` for `P >= 4`).
+"""
+@inline function window_stencil_d2(::BSplineStencil{P}, u::T) where {P,T<:AbstractFloat}
+    fl = floor(u)
+    t = u - fl
+    am2 = _bspline_start(t, Val(P - 2))                         # M_{P−2}(t + j)
+    am1 = _bspline_step(am2, t)                                 # M_{P−1}(t + j)
+    full = _bspline_step(am1, t)                                # M_P(t + j)
+    d1r = _bspline_diff(am1)
+    d2r = _bspline_diff(_bspline_diff(am2))
+    w = ntuple(i -> full[P + 1 - i], Val(P))
+    dw = ntuple(i -> d1r[P + 1 - i], Val(P))
+    d2w = ntuple(i -> d2r[P + 1 - i], Val(P))
+    return unsafe_trunc(Int32, fl) - Int32(P - 1), w, dw, d2w
+end
+
+"""
+    window_stencil_d3(stencil, u) -> (k0, w, dw, d2w, d3w)
+
+Exact analytic weights and derivatives up to third order `(w, dw, d2w, d3w)` for
+a cardinal B-spline of order `P >= 5` (`C^{P-2} >= C³`, giving continuous third
+derivatives required for `L = 2` permanent quadrupole forces).
+"""
+@inline function window_stencil_d3(::BSplineStencil{P}, u::T) where {P,T<:AbstractFloat}
+    fl = floor(u)
+    t = u - fl
+    am3 = _bspline_start(t, Val(P - 3))                         # M_{P−3}(t + j)
+    am2 = _bspline_step(am3, t)                                 # M_{P−2}(t + j)
+    am1 = _bspline_step(am2, t)                                 # M_{P−1}(t + j)
+    full = _bspline_step(am1, t)                                # M_P(t + j)
+    d1r = _bspline_diff(am1)
+    d2r = _bspline_diff(_bspline_diff(am2))
+    d3r = _bspline_diff(_bspline_diff(_bspline_diff(am3)))
+    w = ntuple(i -> full[P + 1 - i], Val(P))
+    dw = ntuple(i -> d1r[P + 1 - i], Val(P))
+    d2w = ntuple(i -> d2r[P + 1 - i], Val(P))
+    d3w = ntuple(i -> d3r[P + 1 - i], Val(P))
+    return unsafe_trunc(Int32, fl) - Int32(P - 1), w, dw, d2w, d3w
 end
 
 # -------------------------

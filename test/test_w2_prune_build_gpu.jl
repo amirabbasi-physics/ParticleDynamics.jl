@@ -37,9 +37,11 @@ function _exact_pair_prune_ref(eng::CP.ClusterPairEngine{T}, rp::Real) where {T}
     L = eng.list
     ne_outer = Int(Array(L.counts)[CP.CL_NE])
     k = CP._split_factor_prune(L.NSmax)
+    off_arg = L.ranged_outer ? L.sc_off : L.scio
+    len_arg = L.ranged_outer ? L.sc_len : L.scio
     @cuda threads=4*CP.SUPER blocks=L.NSmax * Int(k) CP._prune_only_kernel_fast!(
-        L.m8o, L.xs, L.ys, L.zs, L.qs, L.scio, L.cjf, L.m8f, L.xido, L.masks,
-        L.counts, L.geom, T(rp)^2, k, Val(4), Val(k != Int32(1)))
+        L.m8o, L.xs, L.ys, L.zs, L.qs, off_arg, len_arg, L.cjf, L.m8f, L.xido, L.masks,
+        L.counts, L.geom, T(rp)^2, k, Val(4), Val(k != Int32(1)), Val(L.ranged_outer), Val(L.triclinic))
     CUDA.synchronize()
     return Array(L.m8o)[1:2*ne_outer]
 end
@@ -53,8 +55,34 @@ function _eval_direct_list(eng::CP.ClusterPairEngine{T}, rx, ry, rz, q; outer::B
         rp2 = nextfloat(max(T(Float64(eng.rmax)^2), eng.lrc2u, eng.coul.rc2, eng.disp.rc2))
         ljk_fb, ljp_fb, n_fb = CP._fallback_lj_args(eng)
         k = CP._split_factor(L.NSmax)
+        scio_arg, cjf_arg, m8f_arg, xido_arg = L.scio, L.cjf, L.m8f, L.xido
+        if L.ranged_outer
+            NS = Int(Array(L.counts)[CP.CL_NS])
+            off_h = Array(L.sc_off)[1:NS]; len_h = Array(L.sc_len)[1:NS]
+            cjf_h = Array(L.cjf); m8f_h = Array(L.m8f); xido_h = Array(L.xido)
+            scio_h = zeros(Int32, L.NSmax + 1)
+            tot = Int32(0)
+            for S in 1:NS; tot += len_h[S]; scio_h[S + 1] = tot; end
+            for S in (NS + 1):L.NSmax; scio_h[S + 1] = tot; end
+            cjf_o = Vector{UInt32}(undef, max(Int(tot), 1))
+            m8f_o = Vector{UInt8}(undef, max(2 * Int(tot), 2))
+            xido_o = Vector{Int32}(undef, max(Int(tot), 1))
+            pos = 0
+            for S in 1:NS
+                e0 = Int(off_h[S]); n = Int(len_h[S])
+                for t in 1:n
+                    pos += 1
+                    cjf_o[pos] = cjf_h[e0 + t]
+                    m8f_o[2pos - 1] = m8f_h[2(e0 + t) - 1]
+                    m8f_o[2pos]     = m8f_h[2(e0 + t)]
+                    xido_o[pos]     = xido_h[e0 + t]
+                end
+            end
+            scio_arg = CuArray(scio_h); cjf_arg = CuArray(cjf_o)
+            m8f_arg = CuArray(m8f_o); xido_arg = CuArray(xido_o)
+        end
         args = (CP._slot_forces(eng), eng.Ec, eng.Vc, L.xs, L.ys, L.zs, L.qs, L.ts, L.s6, L.s12,
-                L.scio, L.cjf, L.m8f, L.xido, L.masks, L.counts, L.geom,
+                scio_arg, cjf_arg, m8f_arg, xido_arg, L.masks, L.counts, L.geom,
                 ljp_fb, eng.lj_uniform, n_fb, eng.lrc2u, eng.irc6, eng.coul, eng.disp, eng.ljsw,
                 k, L.m8o, rp2, Val(k != Int32(1)), Val(ljk_fb), Val(eng.lj_excluded), Val(eng.coulomb),
                 Val(true), Val(eng.irc6 != zero(T)), Val(false), eng.vtrace, Val(false),
@@ -79,10 +107,19 @@ function _cpu_outer_list_oracle(eng::CP.ClusterPairEngine{T}) where {T}
     Lx, Ly, Lz = L.box
     hx, hy, hz = T(0.5) * Lx, T(0.5) * Ly, T(0.5) * Lz
     rl2 = T(L.rlist)^2
-    bcx, bcy, bcz = Array(L.bcx), Array(L.bcy), Array(L.bcz)
-    bhx, bhy, bhz = Array(L.bhx), Array(L.bhy), Array(L.bhz)
-    sbcx, sbcy, sbcz = Array(L.sbcx), Array(L.sbcy), Array(L.sbcz)
-    sbhx, sbhy, sbhz = Array(L.sbhx), Array(L.sbhy), Array(L.sbhz)
+    if T === Float32
+        nc = 8 * NS
+        bblo = Array(L.bb_lo); bbhi = Array(L.bb_hi)
+        bcx = T[bblo[2c - 1][1] for c in 1:nc]; bcy = T[bblo[2c - 1][2] for c in 1:nc]; bcz = T[bblo[2c - 1][3] for c in 1:nc]
+        bhx = T[bblo[2c - 1][4] for c in 1:nc]; bhy = T[bblo[2c][1]     for c in 1:nc]; bhz = T[bblo[2c][2]     for c in 1:nc]
+        sbcx = T[bbhi[2s - 1][1] for s in 1:NS]; sbcy = T[bbhi[2s - 1][2] for s in 1:NS]; sbcz = T[bbhi[2s - 1][3] for s in 1:NS]
+        sbhx = T[bbhi[2s - 1][4] for s in 1:NS]; sbhy = T[bbhi[2s][1]     for s in 1:NS]; sbhz = T[bbhi[2s][2]     for s in 1:NS]
+    else
+        bcx, bcy, bcz = Array(L.bcx), Array(L.bcy), Array(L.bcz)
+        bhx, bhy, bhz = Array(L.bhx), Array(L.bhy), Array(L.bhz)
+        sbcx, sbcy, sbcz = Array(L.sbcx), Array(L.sbcy), Array(L.sbcz)
+        sbhx, sbhy, sbhz = Array(L.sbhx), Array(L.sbhy), Array(L.sbhz)
+    end
     sc_col = Array(L.sc_col); col_sc_off = Array(L.col_sc_off)
     ncx, ncy, mx, my = Int(L.ncx), Int(L.ncy), Int(L.mx), Int(L.my)
     nxr = min(2 * mx + 1, ncx); nyr = min(2 * my + 1, ncy)
@@ -167,14 +204,21 @@ function _working_list_tile_coverage(eng::CP.ClusterPairEngine)
     L = eng.list
     c = Array(L.counts)
     NS = Int(c[CP.CL_NS])
-    sciw = Array(L.sciw)[1:NS+1]
-    nw = sciw[end]
+    if L.ranged_work
+        scw_off = Array(L.scw_off)[1:NS]; scw_len = Array(L.scw_len)[1:NS]
+        nw = Int(c[CP.CL_NW])
+    else
+        sciw = Array(L.sciw)[1:NS+1]
+        scw_off = sciw[1:NS]; scw_len = sciw[2:NS+1] .- sciw[1:NS]
+        nw = sciw[end]
+    end
     cjw = Array(L.cjw)[1:nw]
     m8w = Array(L.m8w)[1:2nw]
     perm = Array(L.perm)
     covered = Set{Tuple{Int32,Int32}}()
     for S in 0:(NS-1)
-        for e in (sciw[S+1]+1):sciw[S+2]
+        e0 = scw_off[S+1]; elen = scw_len[S+1]
+        for e in (e0+1):(e0+elen)
             ent = cjw[e]
             cj = Int(ent >> 6)
             m0 = m8w[2 * e - 1]; m1 = m8w[2 * e]
@@ -223,11 +267,17 @@ end
                                      precision=:f32, spatial_reorder=false, force_accumulation=:fixed64)
             copyto!(st.rx, R[1, :]); copyto!(st.ry, R[2, :]); copyto!(st.rz, R[3, :])
             set_nonbonded_backend!(st, :cluster; skin=skin, prune_buffer=pbuf)
-            SC.evaluate_forces_into_f!(st, false) # lazily constructs st.cluster
-            eng = st.cluster
+            SC.evaluate_forces_into_f!(st, false) # lazily constructs st.cluster (default C_4)
+            tab1 = CP.lj_type_table(fill(0.31, 1, 1), fill(0.65, 1, 1), fill(Float64(rc), 1, 1); T=Float32)
+            eng = CP.ClusterPairEngine(Float32, N, Lb; lj=(table=tab1, ntypes=1), rmax=rc, skin=skin,
+                                       prune_buffer=pbuf, force_accumulation=:fixed64, c_size=8)
+            CP.setup!(eng, Lb)
 
             # Build once, then compare exact pairwise `_prune_only_kernel_fast!` vs AABB `enqueue_prune!` on SAME outer list
             CP.enqueue_build!(eng, st.rx, st.ry, st.rz)
+            while CP.ensure_capacity!(eng.list)
+                CP.enqueue_build!(eng, st.rx, st.ry, st.rz)
+            end
             CP._pack!(eng, st.rx, st.ry, st.rz, st.charge, st.typeid)
             CUDA.synchronize()
             ne_outer = Int(Array(eng.list.counts)[CP.CL_NE])
@@ -325,27 +375,61 @@ end
                 attach_dispersion!(st, dspec)
             end
             SC.evaluate_forces_into_f!(st, false) # lazily constructs st.cluster
-            eng = st.cluster
+            st_eng = st.cluster
+            if T === Float32
+                tab2 = CP.lj_type_table(sig_m, eps_m, rc_m; T=T)
+                exc2 = (st_eng.exo, st_eng.exj, st_eng.exs, st_eng.exlj)
+                eng = CP.ClusterPairEngine(T, N, T.(Lb); lj=(table=tab2, ntypes=3),
+                                           coulomb=st_eng.coul, selfc=st_eng.selfc,
+                                           dispersion=(use_disp ? st_eng.disp : nothing),
+                                           dselfc=st_eng.dselfc, rmax=rc, skin=0.20, prune_buffer=0.09,
+                                           exceptions=exc2, lj_excluded=st_eng.lj_excluded,
+                                           corrections=st_eng.corrections,
+                                           force_accumulation=:fixed64, typ=st.typeid, c_size=8)
+                CP.setup!(eng, T.(Lb))
+            else
+                eng = st_eng
+            end
             L = eng.list
 
             # 1. Exact CPU oracle outer-list & exclusion bit-for-bit verification
             CP.enqueue_build!(eng, st.rx, st.ry, st.rz)
+            while CP.ensure_capacity!(L)
+                CP.enqueue_build!(eng, st.rx, st.ry, st.rz)
+            end
             CP._pack!(eng, st.rx, st.ry, st.rz, st.charge, st.typeid)
             CUDA.synchronize()
             c_new = Array(L.counts)
             ns_new = Int(c_new[CP.CL_NS]); ne_new = Int(c_new[CP.CL_NE])
             ref = _cpu_outer_list_oracle(eng)
             @test ne_new == length(ref.cjo)
-            @test Array(L.scio)[1:ns_new+1] == ref.scio
-            @test Array(L.cjo)[1:ne_new] == ref.cjo
             @test Int(c_new[CP.CL_NP]) == ref.np
             @test Int(c_new[CP.CL_NLJ]) == ref.nlj
-            xido_h = Array(L.xido)[1:ne_new]
-            masks_h = Array(L.masks)
-            for (e, mv_ref) in ref.masks
-                xid = Int(xido_h[e])
-                @test xid > 0
-                @test masks_h[((xid - 1) * 8 + 1):(xid * 8)] == mv_ref
+            cjo_h = Array(L.cjo); xido_h = Array(L.xido); masks_h = Array(L.masks)
+            if L.ranged_outer
+                off_h = Array(L.sc_off)[1:ns_new]; len_h = Array(L.sc_len)[1:ns_new]
+                for S in 1:ns_new
+                    lo_r = Int(ref.scio[S]) + 1; hi_r = Int(ref.scio[S + 1])
+                    @test Int(len_h[S]) == (hi_r - lo_r + 1)
+                    lo_g = Int(off_h[S]) + 1; hi_g = Int(off_h[S]) + Int(len_h[S])
+                    @test cjo_h[lo_g:hi_g] == ref.cjo[lo_r:hi_r]
+                    for k in 0:(hi_r - lo_r)
+                        e_ref = lo_r + k
+                        if haskey(ref.masks, e_ref)
+                            xid = Int(xido_h[lo_g + k])
+                            @test xid > 0
+                            @test masks_h[((xid - 1) * 8 + 1):(xid * 8)] == ref.masks[e_ref]
+                        end
+                    end
+                end
+            else
+                @test Array(L.scio)[1:ns_new+1] == ref.scio
+                @test cjo_h[1:ne_new] == ref.cjo
+                for (e, mv_ref) in ref.masks
+                    xid = Int(xido_h[e])
+                    @test xid > 0
+                    @test masks_h[((xid - 1) * 8 + 1):(xid * 8)] == mv_ref
+                end
             end
 
             # 2. Full end-to-end build+prune+forces parity: pruned working list vs unpruned outer list

@@ -55,6 +55,14 @@ end
     return u >= T(K) ? u - T(K) : u
 end
 
+@inline function _grid_coordinate_mixed(x::Tr, inv_L_r::Tr, K::Int32, ::Type{T}) where {Tr<:AbstractFloat,T<:AbstractFloat}
+    s = x * inv_L_r
+    s -= floor(s)
+    u = T(s * Tr(K))
+    isfinite(u) || return zero(T)
+    return u >= T(K) ? u - T(K) : u
+end
+
 # Fused single-floor grid cell + local offset for P = 4 ProlatePolyStencil (avoids
 # duplicate floor/trunc and eliminates the redundant upper wrap branch since fl <= K - 1).
 @inline function _grid_cell_p4(::ProlatePolyStencil{4,T,D,2}, x::T, inv_L::T, K::Int32) where {T,D}
@@ -430,8 +438,14 @@ end
     end
 end
 
+const _SMEM_I32_DR_CAP = 2048.0f0
+const _DR_MIN_SENTINEL = floatmax(Float32)
+
+@inline _smem_i32_scale_ok(qmax::Float32, qmin::Float32) =
+    (qmax > 1.0f-20) & (qmax < 1.0f20) & (qmax <= qmin * _SMEM_I32_DR_CAP)
+
 @inline function _smem_block_reduce_bbox(mn1::Int32, mx1::Int32, mn2::Int32, mx2::Int32,
-                                         mn3::Int32, mx3::Int32, qm::Float32, dm::Float32,
+                                         mn3::Int32, mx3::Int32, qm::Float32, qmn::Float32,
                                          lane::Int32, warp_id::Int32,
                                          ::Val{NWARPS}, ::Val{0}) where {NWARPS}
     sbb = CuStaticSharedArray(Int32, (6, NWARPS))
@@ -448,48 +462,36 @@ end
 end
 
 @inline function _smem_block_reduce_bbox(mn1::Int32, mx1::Int32, mn2::Int32, mx2::Int32,
-                                         mn3::Int32, mx3::Int32, qm::Float32, dm::Float32,
+                                         mn3::Int32, mx3::Int32, qm::Float32, qmn::Float32,
                                          lane::Int32, warp_id::Int32,
                                          ::Val{NWARPS}, ::Val{1}) where {NWARPS}
     sbb = CuStaticSharedArray(Int32, (6, NWARPS))
-    sqm = CuStaticSharedArray(Float32, NWARPS)
-    if lane == Int32(0)
-        @inbounds begin
-            sbb[1, warp_id + Int32(1)] = mn1; sbb[2, warp_id + Int32(1)] = mx1
-            sbb[3, warp_id + Int32(1)] = mn2; sbb[4, warp_id + Int32(1)] = mx2
-            sbb[5, warp_id + Int32(1)] = mn3; sbb[6, warp_id + Int32(1)] = mx3
-            sqm[warp_id + Int32(1)] = qm
-        end
-    end
-    sync_threads()
-    dmin1, dmax1, dmin2, dmax2, dmin3, dmax3 = _reduce_sbb_warps(sbb, Val(NWARPS))
-    qmax = @inbounds (NWARPS == 2 ? max(sqm[1], sqm[2]) :
-                      max(max(sqm[1], sqm[2]), max(sqm[3], sqm[4])))
-    return dmin1, dmax1, dmin2, dmax2, dmin3, dmax3, qmax, 1.0f0
-end
-
-@inline function _smem_block_reduce_bbox(mn1::Int32, mx1::Int32, mn2::Int32, mx2::Int32,
-                                         mn3::Int32, mx3::Int32, qm::Float32, dm::Float32,
-                                         lane::Int32, warp_id::Int32,
-                                         ::Val{NWARPS}, ::Val{2}) where {NWARPS}
-    sbb = CuStaticSharedArray(Int32, (6, NWARPS))
     sqm = CuStaticSharedArray(Float32, (2, NWARPS))
     if lane == Int32(0)
+        w = warp_id + Int32(1)
         @inbounds begin
-            sbb[1, warp_id + Int32(1)] = mn1; sbb[2, warp_id + Int32(1)] = mx1
-            sbb[3, warp_id + Int32(1)] = mn2; sbb[4, warp_id + Int32(1)] = mx2
-            sbb[5, warp_id + Int32(1)] = mn3; sbb[6, warp_id + Int32(1)] = mx3
-            sqm[1, warp_id + Int32(1)] = qm
-            sqm[2, warp_id + Int32(1)] = dm
+            sbb[1, w] = mn1; sbb[2, w] = mx1
+            sbb[3, w] = mn2; sbb[4, w] = mx2
+            sbb[5, w] = mn3; sbb[6, w] = mx3
+            sqm[1, w] = qm; sqm[2, w] = qmn
         end
     end
     sync_threads()
     dmin1, dmax1, dmin2, dmax2, dmin3, dmax3 = _reduce_sbb_warps(sbb, Val(NWARPS))
-    @inbounds begin
-        qmax = max(max(sqm[1, 1], sqm[1, 2]), max(sqm[1, 3], sqm[1, 4]))
-        dmax = max(max(sqm[2, 1], sqm[2, 2]), max(sqm[2, 3], sqm[2, 4]))
+    if NWARPS == 2
+        @inbounds qmax = max(sqm[1, 1], sqm[1, 2])
+        @inbounds qmin = min(sqm[2, 1], sqm[2, 2])
+    elseif NWARPS == 4
+        @inbounds qmax = max(max(sqm[1, 1], sqm[1, 2]), max(sqm[1, 3], sqm[1, 4]))
+        @inbounds qmin = min(min(sqm[2, 1], sqm[2, 2]), min(sqm[2, 3], sqm[2, 4]))
+    else
+        @inbounds (qmax = sqm[1, 1]; qmin = sqm[2, 1])
+        @inbounds for w in Int32(2):Int32(NWARPS)
+            qmax = max(qmax, sqm[1, w])
+            qmin = min(qmin, sqm[2, w])
+        end
     end
-    return dmin1, dmax1, dmin2, dmax2, dmin3, dmax3, qmax, dmax
+    return dmin1, dmax1, dmin2, dmax2, dmin3, dmax3, qmax, qmin
 end
 
 const _BBOX_INF = Int32(1_000_000)
@@ -518,24 +520,31 @@ end
     return ref1, ref2, ref3
 end
 
-# Periodic-aware tight super-cluster bounding box + optional Float32 max-abs reduction
-# (`NMAX` = 0: bbox only, 1: bbox + qmax, 2: bbox + qmax & dmax).
+# Periodic-aware tight super-cluster bounding box + optional Float32 max/min-abs reduction
+# (`NMAX` = 0: bbox only, 1: bbox + (qmax, qmin), 2: bbox + (qmax, qmin, dmax, dmin)).
 # Inactive threads use sentinel ±_BBOX_INF so the box stays tight around active atoms even with centroid ref.
 @inline function _warp_bbox_step(mn1::Int32, mx1::Int32, mn2::Int32, mx2::Int32,
-                                 mn3::Int32, mx3::Int32, qm::Float32, dm::Float32,
+                                 mn3::Int32, mx3::Int32, qm::Float32, qmn::Float32,
+                                 dm::Float32, dmn::Float32,
                                  off::UInt32, ::Val{NMAX}) where {NMAX}
     mn1 = min(mn1, shfl_down_sync(0xffffffff, mn1, off)); mx1 = max(mx1, shfl_down_sync(0xffffffff, mx1, off))
     mn2 = min(mn2, shfl_down_sync(0xffffffff, mn2, off)); mx2 = max(mx2, shfl_down_sync(0xffffffff, mx2, off))
     mn3 = min(mn3, shfl_down_sync(0xffffffff, mn3, off)); mx3 = max(mx3, shfl_down_sync(0xffffffff, mx3, off))
-    NMAX >= 1 && (qm = max(qm, shfl_down_sync(0xffffffff, qm, off)))
-    NMAX >= 2 && (dm = max(dm, shfl_down_sync(0xffffffff, dm, off)))
-    return mn1, mx1, mn2, mx2, mn3, mx3, qm, dm
+    if NMAX >= 1
+        qm = max(qm, shfl_down_sync(0xffffffff, qm, off))
+        qmn = min(qmn, shfl_down_sync(0xffffffff, qmn, off))
+    end
+    if NMAX >= 2
+        dm = max(dm, shfl_down_sync(0xffffffff, dm, off))
+        dmn = min(dmn, shfl_down_sync(0xffffffff, dmn, off))
+    end
+    return mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn
 end
 
 @inline function _smem_tile_bbox(b1::Int32, b2::Int32, b3::Int32,
                                  ref1::Int32, ref2::Int32, ref3::Int32,
                                  active::Bool, K1::Int32, K2::Int32, K3::Int32, P::Int32,
-                                 lane::Int32, warp_id::Int32, qm::Float32, dm::Float32,
+                                 lane::Int32, warp_id::Int32, qm::Float32, qmn::Float32,
                                  ::Val{NWARPS}, ::Val{TPA}, ::Val{NMAX}) where {NWARPS,TPA,NMAX}
     d1 = active ? _mic_idx(b1, ref1, K1) : Int32(0)
     d2 = active ? _mic_idx(b2, ref2, K2) : Int32(0)
@@ -543,26 +552,27 @@ end
     mn1 = active ? d1 : _BBOX_INF; mx1 = active ? d1 : -_BBOX_INF
     mn2 = active ? d2 : _BBOX_INF; mx2 = active ? d2 : -_BBOX_INF
     mn3 = active ? d3 : _BBOX_INF; mx3 = active ? d3 : -_BBOX_INF
-    mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(16), Val(NMAX))
-    mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(8),  Val(NMAX))
-    mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(4),  Val(NMAX))
+    dm = 0.0f0; dmn = _DR_MIN_SENTINEL
+    mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn, UInt32(16), Val(NMAX))
+    mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn, UInt32(8),  Val(NMAX))
+    mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn, UInt32(4),  Val(NMAX))
     if TPA <= 2
-        mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(2), Val(NMAX))
+        mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn, UInt32(2), Val(NMAX))
     end
     if TPA == 1
-        mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(1), Val(NMAX))
+        mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn, UInt32(1), Val(NMAX))
     end
-    dmin1, dmax1, dmin2, dmax2, dmin3, dmax3, qmax, dmax = _smem_block_reduce_bbox(
-        mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, lane, warp_id, Val(NWARPS), Val(NMAX))
+    dmin1, dmax1, dmin2, dmax2, dmin3, dmax3, qmax, qmin = _smem_block_reduce_bbox(
+        mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, lane, warp_id, Val(NWARPS), Val(NMAX))
     nx = (dmax1 - dmin1) + P
     ny = (dmax2 - dmin2) + P
     nz = (dmax3 - dmin3) + P
     nvox64 = Int64(nx) * Int64(ny) * Int64(nz)
-    return d1, d2, d3, dmin1, dmin2, dmin3, nx, ny, nz, nvox64, qmax, dmax
+    return d1, d2, d3, dmin1, dmin2, dmin3, nx, ny, nz, nvox64, qmax, qmin
 end
 
 @inline function _smem_dual_block_reduce(mn1::Int32, mx1::Int32, mn2::Int32, mx2::Int32, mn3::Int32, mx3::Int32,
-                                         wflags::Int32, qm::Float32, dm::Float32,
+                                         wflags::Int32, qm::Float32, qmn::Float32, dm::Float32, dmn::Float32,
                                          lane::Int32, warp_id::Int32, ::Val{0})
     sbb = CuStaticSharedArray(Int32, (7, 4))
     if lane == Int32(0)
@@ -582,21 +592,21 @@ end
             max(max(sbb[4, 1], sbb[4, 2]), max(sbb[4, 3], sbb[4, 4])),
             min(min(sbb[5, 1], sbb[5, 2]), min(sbb[5, 3], sbb[5, 4])),
             max(max(sbb[6, 1], sbb[6, 2]), max(sbb[6, 3], sbb[6, 4])),
-            (bf & Int32(1)) != Int32(0), (bf & Int32(2)) != Int32(0), 1.0f0, 1.0f0)
+            (bf & Int32(1)) != Int32(0), (bf & Int32(2)) != Int32(0), 1.0f0, 1.0f0, 1.0f0, 1.0f0)
     end
 end
 
 @inline function _smem_dual_block_reduce(mn1::Int32, mx1::Int32, mn2::Int32, mx2::Int32, mn3::Int32, mx3::Int32,
-                                         wflags::Int32, qm::Float32, dm::Float32,
+                                         wflags::Int32, qm::Float32, qmn::Float32, dm::Float32, dmn::Float32,
                                          lane::Int32, warp_id::Int32, ::Val{2})
     sbb = CuStaticSharedArray(Int32, (7, 4))
-    sqm = CuStaticSharedArray(Float32, (2, 4))
+    sqm = CuStaticSharedArray(Float32, (4, 4))
     if lane == Int32(0)
         w = warp_id + Int32(1)
         @inbounds begin
             sbb[1, w] = mn1; sbb[2, w] = mx1; sbb[3, w] = mn2; sbb[4, w] = mx2; sbb[5, w] = mn3; sbb[6, w] = mx3
             sbb[7, w] = wflags
-            sqm[1, w] = qm; sqm[2, w] = dm
+            sqm[1, w] = qm; sqm[2, w] = qmn; sqm[3, w] = dm; sqm[4, w] = dmn
         end
     end
     sync_threads()
@@ -611,18 +621,19 @@ end
             max(max(sbb[6, 1], sbb[6, 2]), max(sbb[6, 3], sbb[6, 4])),
             (bf & Int32(1)) != Int32(0), (bf & Int32(2)) != Int32(0),
             max(max(sqm[1, 1], sqm[1, 2]), max(sqm[1, 3], sqm[1, 4])),
-            max(max(sqm[2, 1], sqm[2, 2]), max(sqm[2, 3], sqm[2, 4])))
+            min(min(sqm[2, 1], sqm[2, 2]), min(sqm[2, 3], sqm[2, 4])),
+            max(max(sqm[3, 1], sqm[3, 2]), max(sqm[3, 3], sqm[3, 4])),
+            min(min(sqm[4, 1], sqm[4, 2]), min(sqm[4, 3], sqm[4, 4])))
     end
 end
 
-# Dual-mesh P=4 (4 warps, TPA=2) single-barrier reduction of the shared active bounding box,
-# `block_has_q`/`block_has_d` activity flags (1 bit each), and optional Float32 `(qmax, dmax)`
-# (`NMAX = 2` for Int32-scaled spread, `0` for gather/Float64). Zero extra register pressure.
-@inline function _smem_dual_tile_bbox(b1::Int32, b2::Int32, b3::Int32,
-                                      ref1::Int32, ref2::Int32, ref3::Int32,
-                                      has_q::Bool, has_d::Bool, K1::Int32, K2::Int32, K3::Int32,
-                                      P::Int32, lane::Int32, warp_id::Int32,
-                                      qm::Float32, dm::Float32, ::Val{NMAX}) where {NMAX}
+# Dual-mesh P=4 (4 warps, TPA=2) single-barrier reduction with Float32 (qmax, qmin, dmax, dmin) DR guard.
+@inline function _smem_dual_tile_bbox_dr(b1::Int32, b2::Int32, b3::Int32,
+                                         ref1::Int32, ref2::Int32, ref3::Int32,
+                                         has_q::Bool, has_d::Bool, K1::Int32, K2::Int32, K3::Int32,
+                                         P::Int32, lane::Int32, warp_id::Int32,
+                                         qm::Float32, qmn::Float32, dm::Float32, dmn::Float32,
+                                         ::Val{NMAX}) where {NMAX}
     active = has_q | has_d
     d1 = active ? _mic_idx(b1, ref1, K1) : Int32(0)
     d2 = active ? _mic_idx(b2, ref2, K2) : Int32(0)
@@ -632,15 +643,27 @@ end
     mn3 = active ? d3 : _BBOX_INF; mx3 = active ? d3 : -_BBOX_INF
     wflags = (vote_any_sync(0xffffffff, has_q) ? Int32(1) : Int32(0)) |
              (vote_any_sync(0xffffffff, has_d) ? Int32(2) : Int32(0))
-    mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(16), Val(NMAX))
-    mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(8),  Val(NMAX))
-    mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(4),  Val(NMAX))
-    mn1, mx1, mn2, mx2, mn3, mx3, qm, dm = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, dm, UInt32(2),  Val(NMAX))
-    dmin1, dmax1, dmin2, dmax2, dmin3, dmax3, block_has_q, block_has_d, qmax, dmax = _smem_dual_block_reduce(
-        mn1, mx1, mn2, mx2, mn3, mx3, wflags, qm, dm, lane, warp_id, Val(NMAX))
+    mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn, UInt32(16), Val(NMAX))
+    mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn, UInt32(8),  Val(NMAX))
+    mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn, UInt32(4),  Val(NMAX))
+    mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn = _warp_bbox_step(mn1, mx1, mn2, mx2, mn3, mx3, qm, qmn, dm, dmn, UInt32(2),  Val(NMAX))
+    dmin1, dmax1, dmin2, dmax2, dmin3, dmax3, block_has_q, block_has_d, qmax, qmin, dmax, dmin = _smem_dual_block_reduce(
+        mn1, mx1, mn2, mx2, mn3, mx3, wflags, qm, qmn, dm, dmn, lane, warp_id, Val(NMAX))
     nx = (dmax1 - dmin1) + P
     ny = (dmax2 - dmin2) + P
     nz = (dmax3 - dmin3) + P
     nvox64 = Int64(nx) * Int64(ny) * Int64(nz)
+    return d1, d2, d3, dmin1, dmin2, dmin3, nx, ny, nz, nvox64, block_has_q, block_has_d, qmax, qmin, dmax, dmin
+end
+
+# Backward-compatible 14-tuple wrapper (used by gather kernels passing Val(0)).
+@inline function _smem_dual_tile_bbox(b1::Int32, b2::Int32, b3::Int32,
+                                      ref1::Int32, ref2::Int32, ref3::Int32,
+                                      has_q::Bool, has_d::Bool, K1::Int32, K2::Int32, K3::Int32,
+                                      P::Int32, lane::Int32, warp_id::Int32,
+                                      qm::Float32, dm::Float32, ::Val{NMAX}) where {NMAX}
+    d1, d2, d3, dmin1, dmin2, dmin3, nx, ny, nz, nvox64, block_has_q, block_has_d, qmax, _, dmax, _ =
+        _smem_dual_tile_bbox_dr(b1, b2, b3, ref1, ref2, ref3, has_q, has_d, K1, K2, K3,
+                                P, lane, warp_id, qm, _DR_MIN_SENTINEL, dm, _DR_MIN_SENTINEL, Val(NMAX))
     return d1, d2, d3, dmin1, dmin2, dmin3, nx, ny, nz, nvox64, block_has_q, block_has_d, qmax, dmax
 end

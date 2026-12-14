@@ -57,6 +57,22 @@ after_rebuild!(run,::EngineFeature;launch::Bool=true)=nothing   # after each nei
 position_sample!(run,::EngineFeature;launch::Bool=true)=nothing # at each physical position sample
 samples_half_drift(::EngineFeature)=false   # BAOAB/BAOA/GSM also sample after A1 (split kernel)
 feature_active(::EngineFeature)=true          # e.g. an expired freeze is attached but inactive
+pre_mesh!(run,::EngineFeature;launch::Bool=true)=nothing        # after coord pack, before pair/mesh fork
+post_mesh!(run,::EngineFeature;launch::Bool=true)=nothing       # after reciprocal gather, before aux_kick!
+aux_drift!(run,::EngineFeature,dt;launch::Bool=true,inline_q::Bool=false)=nothing    # auxiliary DOF drift/thermostat half-step
+aux_kick!(run,::EngineFeature,dt;launch::Bool=true)=nothing     # auxiliary DOF final B2 half-kick
+aux_fused_step!(run,::EngineFeature,dt;launch::Bool=true,inline_q::Bool=false)=nothing # fused inter-step B2+B1+A1+[O]+A2
+aux_drift_reduce!(run,::EngineFeature,dt;launch::Bool=true,inline_q::Bool=false)=nothing
+aux_drift_apply!(run,::EngineFeature,dt;launch::Bool=true,inline_q::Bool=false)=nothing
+aux_fused_step_reduce!(run,::EngineFeature,dt;launch::Bool=true,inline_q::Bool=false)=nothing
+aux_fused_step_apply!(run,::EngineFeature,dt;launch::Bool=true,inline_q::Bool=false)=nothing
+aux_reset_bufs!(::EngineFeature)=nothing
+mc_save!(run,::EngineFeature;launch::Bool=true)=nothing         # save feature state before MC trial
+mc_restore!(run,::EngineFeature;launch::Bool=true)=nothing      # restore feature state on MC reject
+mc_scale!(run,::EngineFeature,scale;launch::Bool=true)=nothing  # scale feature state on MC trial
+has_aux_dof(::EngineFeature)=false
+has_pre_mesh_hook(::EngineFeature)=false
+has_post_mesh_hook(::EngineFeature)=false
 
 """Is an active feature of type `F` attached to `run`?"""
 has_feature(run,::Type{F}) where {F}=any(f->f isa F && feature_active(f),run.features)
@@ -81,6 +97,30 @@ features_constrained_dof(run)=sum(constrained_dof,run.features;init=0)
 features_at_boundary!(run)=foreach(at_boundary!,run.features)
 features_after_rebuild!(run;launch::Bool=true)=foreach(f->after_rebuild!(run,f;launch),run.features)
 features_position_sample!(run;launch::Bool=true)=foreach(f->position_sample!(run,f;launch),run.features)
+features_pre_mesh!(run;launch::Bool=true,skip_aux::Bool=false)=
+    foreach(f->(skip_aux && has_aux_dof(f)) || pre_mesh!(run,f;launch),run.features)
+features_post_mesh!(run;launch::Bool=true)=foreach(f->post_mesh!(run,f;launch),run.features)
+features_aux_drift!(run,dt=run.dt;launch::Bool=true,inline_q::Bool=false)=
+    foreach(f->aux_drift!(run,f,dt;launch,inline_q),run.features)
+features_aux_kick!(run,dt=run.dt;launch::Bool=true)=foreach(f->aux_kick!(run,f,dt;launch),run.features)
+features_aux_fused_step!(run,dt=run.dt;launch::Bool=true,inline_q::Bool=false)=
+    foreach(f->aux_fused_step!(run,f,dt;launch,inline_q),run.features)
+features_aux_drift_reduce!(run,dt=run.dt;launch::Bool=true,inline_q::Bool=false)=
+    foreach(f->aux_drift_reduce!(run,f,dt;launch,inline_q),run.features)
+features_aux_drift_apply!(run,dt=run.dt;launch::Bool=true,inline_q::Bool=false)=
+    foreach(f->aux_drift_apply!(run,f,dt;launch,inline_q),run.features)
+features_aux_fused_step_reduce!(run,dt=run.dt;launch::Bool=true,inline_q::Bool=false)=
+    foreach(f->aux_fused_step_reduce!(run,f,dt;launch,inline_q),run.features)
+features_aux_fused_step_apply!(run,dt=run.dt;launch::Bool=true,inline_q::Bool=false)=
+    foreach(f->aux_fused_step_apply!(run,f,dt;launch,inline_q),run.features)
+features_aux_reset_bufs!(run)=foreach(aux_reset_bufs!,run.features)
+features_mc_save!(run;launch::Bool=true)=foreach(f->mc_save!(run,f;launch),run.features)
+features_mc_restore!(run;launch::Bool=true)=foreach(f->mc_restore!(run,f;launch),run.features)
+features_mc_scale!(run,scale;launch::Bool=true)=foreach(f->mc_scale!(run,f,scale;launch),run.features)
+any_aux_dof(run)=any(has_aux_dof,run.features)
+any_pre_mesh(run)=any(has_pre_mesh_hook,run.features)
+any_nonaux_pre_mesh(run)=any(f->!has_aux_dof(f) && has_pre_mesh_hook(f),run.features)
+any_post_mesh(run)=any(has_post_mesh_hook,run.features)
 any_half_drift_sample(run)=any(samples_half_drift,run.features)
 features_sorted_real(features)=_cat(map(sorted_real,features))
 features_sorted_int(features)=_cat(map(sorted_int,features))

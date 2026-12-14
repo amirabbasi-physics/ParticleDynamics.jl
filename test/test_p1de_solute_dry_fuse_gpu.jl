@@ -55,7 +55,8 @@ end
 
 function _p1_check_posq_exact(eng, r, q)
     L = eng.list
-    n_live = min(length(L.posq), Int(Array(L.counts)[CP.CL_NS]) * CP.SUPER)
+    sup = CP.list_c_size(eng) == 4 ? CP.SUPER_C4 : CP.SUPER
+    n_live = min(length(L.posq), Int(Array(L.counts)[CP.CL_NS]) * sup)
     pq_got = Array(L.posq)
     CP._pack_coords!(eng, r..., q); CUDA.synchronize(); pq_ref = Array(L.posq)
     return all(i -> (isnan(pq_got[i][1]) && isnan(pq_ref[i][1]) && pq_got[i][4] == pq_ref[i][4]) ||
@@ -104,9 +105,13 @@ function _p1_snapshot(st)
     fields = [:rx,:ry,:rz,:vx,:vy,:vz,:fx,:fy,:fz,:Epot,:Ekin,:dU,:dq]
     st.rx_unwrap !== nothing && append!(fields, [:rx_unwrap,:ry_unwrap,:rz_unwrap])
     arrs = Dict{Symbol,Any}(f => Array(getfield(st, f)) for f in fields)
+    cb = run.cluster
     cl_list = Dict{Symbol,Any}(f => Array(getfield(L, f)) for f in fieldnames(typeof(L)) if getfield(L, f) isa CuArray)
     cl_eng  = Dict{Symbol,Any}(f => Array(getfield(eng, f)) for f in fieldnames(typeof(eng)) if getfield(eng, f) isa CuArray)
-    bar_buf = run.cluster.barostat === nothing ? nothing : Array(run.cluster.barostat.buf)
+    cb_order = cb.order === nothing ? nothing : Array(cb.order)
+    cb_perm  = cb.perm  === nothing ? nothing : Array(cb.perm)
+    cb_nsup  = cb.nsup  === nothing ? nothing : Array(cb.nsup)
+    bar_buf = cb.barostat === nothing ? nothing : Array(cb.barostat.buf)
     mc_snap = nothing; cr_snap = nothing
     if st.pressure_control !== nothing
         c = st.pressure_control.control
@@ -122,6 +127,7 @@ function _p1_snapshot(st)
     return (arrs=arrs, step=st.step, box3=st.box3, launched=e.launched, dstep0=e.device_step0,
             fp=e.fingerprint, gbox=e.graph_box, nb_state=Array(run.neighbors.state),
             nb_geom=Array(run.neighbors.geom), cl_list=cl_list, cl_eng=cl_eng,
+            cb_order=cb_order, cb_perm=cb_perm, cb_nsup=cb_nsup,
             bar_buf=bar_buf, mc_snap=mc_snap, cr_snap=cr_snap)
 end
 
@@ -137,7 +143,11 @@ function _p1_restore!(st, snap)
     CP.set_engine_box!(eng, snap.box3)
     for (f, v) in snap.cl_list; copyto!(getfield(L, f), v); end
     for (f, v) in snap.cl_eng;  copyto!(getfield(eng, f), v); end
-    snap.bar_buf === nothing || copyto!(run.cluster.barostat.buf, snap.bar_buf)
+    cb = run.cluster
+    snap.cb_order === nothing || copyto!(cb.order, snap.cb_order)
+    snap.cb_perm  === nothing || copyto!(cb.perm,  snap.cb_perm)
+    snap.cb_nsup  === nothing || copyto!(cb.nsup,  snap.cb_nsup)
+    snap.bar_buf === nothing || copyto!(cb.barostat.buf, snap.bar_buf)
     if snap.mc_snap !== nothing
         c = st.pressure_control.control
         (c.attempts, c.accepts, c.rejected_domain, c.attempts_xy, c.accepts_xy,

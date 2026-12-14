@@ -191,15 +191,71 @@ end
     return xnx, xny, xnz, ok_s
 end
 
+# Mixed-Precision DF64 Newton (`Float32` predictor + 1–2 DF64-residual / Float32-Jacobian polish steps):
+# preserves full 1e-12/1e-14 DF64 constraint accuracy while eliminating DF64 Jacobian assembly & linear solves.
 @inline function _cc_warp_shake2_df64(trx::RWC.FloatFloat, try_::RWC.FloatFloat, trz::RWC.FloatFloat,
                                       bx::RWC.FloatFloat, by::RWC.FloatFloat, bz::RWC.FloatFloat,
                                       wc::RWC.FloatFloat, w_my::RWC.FloatFloat, dsq_my::RWC.FloatFloat,
                                       tol::Float32, maxiter::Int32, valid::Bool, ok_r::Bool,
                                       sub::Int32, L0::Int32, L1::Int32, L2::Int32)
-    xnx = trx; xny = try_; xnz = trz
+    uL0 = L0 % UInt32; uL1 = L1 % UInt32; uL2 = L2 % UInt32
+    bx_f = bx.hi; by_f = by.hi; bz_f = bz.hi; wc_f = wc.hi; w_f = w_my.hi; dsq_f = dsq_my.hi
+    b1x = CUDA.shfl_sync(0xffffffff, bx_f, uL1); b1y = CUDA.shfl_sync(0xffffffff, by_f, uL1); b1z = CUDA.shfl_sync(0xffffffff, bz_f, uL1)
+    b2x = CUDA.shfl_sync(0xffffffff, bx_f, uL2); b2y = CUDA.shfl_sync(0xffffffff, by_f, uL2); b2z = CUDA.shfl_sync(0xffffffff, bz_f, uL2)
+    # Phase 1: Pure Float32 Newton predictor to ~4e-6 (accumulates lam_acc along reference bonds).
+    xf = trx.hi; yf = try_.hi; zf = trz.hi
+    lam_acc = 0.0f0
+    done_p = !(valid & ok_r)
+    tol_p = 4.0f-6 * dsq_f
+    pred_iters = min(maxiter, Int32(6))
+    it_p = Int32(0)
+    while it_p < pred_iters
+        CUDA.vote_any_sync(0xffffffff, !done_p) || break
+        xcf = CUDA.shfl_sync(0xffffffff, xf, uL0); ycf = CUDA.shfl_sync(0xffffffff, yf, uL0); zcf = CUDA.shfl_sync(0xffffffff, zf, uL0)
+        dmx = xcf - xf; dmy = ycf - yf; dmz = zcf - zf
+        r2f = fma(dmx, dmx, fma(dmy, dmy, dmz * dmz))
+        ef = abs(r2f - dsq_f)
+        stm = (Int32(isfinite(ef)) << Int32(1)) | Int32(ef <= tol_p)
+        sta = CUDA.shfl_sync(0xffffffff, stm, uL1) & CUDA.shfl_sync(0xffffffff, stm, uL2)
+        if !done_p && (((sta & Int32(2)) == Int32(0)) | ((sta & Int32(1)) != Int32(0)))
+            done_p = true
+        end
+        CUDA.vote_any_sync(0xffffffff, !done_p) || break
+        rhsf = 0.5f0 * (dsq_f - r2f)
+        rc1 = (sub == Int32(1) ? (wc_f + w_f) : wc_f) * fma(dmx, b1x, fma(dmy, b1y, dmz * b1z))
+        rc2 = (sub == Int32(2) ? (wc_f + w_f) : wc_f) * fma(dmx, b2x, fma(dmy, b2y, dmz * b2z))
+        m11 = CUDA.shfl_sync(0xffffffff, rc1, uL1); m12 = CUDA.shfl_sync(0xffffffff, rc2, uL1)
+        m21 = CUDA.shfl_sync(0xffffffff, rc1, uL2); m22 = CUDA.shfl_sync(0xffffffff, rc2, uL2)
+        rs1 = CUDA.shfl_sync(0xffffffff, rhsf, uL1); rs2 = CUDA.shfl_sync(0xffffffff, rhsf, uL2)
+        l1, l2, ok2 = CC._solve2(m11, m12, m21, m22, rs1, rs2)
+        dl = sub == Int32(1) ? l1 : l2
+        if !done_p
+            if !ok2
+                done_p = true
+            else
+                lam_acc += dl
+                if sub == Int32(0)
+                    xf = fma(wc_f, fma(l2, b2x, l1 * b1x), xf)
+                    yf = fma(wc_f, fma(l2, b2y, l1 * b1y), yf)
+                    zf = fma(wc_f, fma(l2, b2z, l1 * b1z), zf)
+                else
+                    xf = fma(-(w_f * dl), bx_f, xf); yf = fma(-(w_f * dl), by_f, yf); zf = fma(-(w_f * dl), bz_f, zf)
+                end
+            end
+        end
+        it_p += Int32(1)
+    end
+    # Apply predictor multiplier ONCE in exact DF64 on the constraint manifold
+    lbx0 = RWC.FloatFloat(lam_acc) * bx; lby0 = RWC.FloatFloat(lam_acc) * by; lbz0 = RWC.FloatFloat(lam_acc) * bz
+    slx0 = RWC.shfl_ff(lbx0, L1) + RWC.shfl_ff(lbx0, L2)
+    sly0 = RWC.shfl_ff(lby0, L1) + RWC.shfl_ff(lby0, L2)
+    slz0 = RWC.shfl_ff(lbz0, L1) + RWC.shfl_ff(lbz0, L2)
+    xnx = (valid & ok_r) ? (sub == Int32(0) ? (trx + wc * slx0) : (trx - w_my * lbx0)) : trx
+    xny = (valid & ok_r) ? (sub == Int32(0) ? (try_ + wc * sly0) : (try_ - w_my * lby0)) : try_
+    xnz = (valid & ok_r) ? (sub == Int32(0) ? (trz + wc * slz0) : (trz - w_my * lbz0)) : trz
+    # Phase 2: DF64-residual / Float32-Jacobian polish (1-2 steps to 1e-12/1e-14 accuracy).
     done = !(valid & ok_r); ok_s = false
     tol_d = dsq_my * tol
-    uL1 = L1 % UInt32; uL2 = L2 % UInt32
     it = Int32(0)
     while it <= maxiter
         CUDA.vote_any_sync(0xffffffff, !done) || break
@@ -221,16 +277,15 @@ end
             end
         end
         CUDA.vote_any_sync(0xffffffff, !done) || break
-        rhs_m = (dsq_my - r2_m) * 0.5f0
-        b1x, b1y, b1z = RWC.shfl_ff3(bx, by, bz, L1)
-        rc1 = (sub == Int32(1) ? (wc + w_my) : wc) * RWC.ff_dot3(dm_x, dm_y, dm_z, b1x, b1y, b1z)
-        b2x, b2y, b2z = RWC.shfl_ff3(bx, by, bz, L2)
-        rc2 = (sub == Int32(2) ? (wc + w_my) : wc) * RWC.ff_dot3(dm_x, dm_y, dm_z, b2x, b2y, b2z)
-        m11 = RWC.shfl_ff(rc1, L1); m12 = RWC.shfl_ff(rc2, L1)
-        m21 = RWC.shfl_ff(rc1, L2); m22 = RWC.shfl_ff(rc2, L2)
-        rs1 = RWC.shfl_ff(rhs_m, L1); rs2 = RWC.shfl_ff(rhs_m, L2)
-        lam1, lam2, ok2 = _cc_ff_solve2(m11, m12, m21, m22, rs1, rs2)
-        lam_my = sub == Int32(1) ? lam1 : lam2
+        rhs32 = Float32((dsq_my - r2_m) * 0.5f0)
+        dmx = dm_x.hi; dmy = dm_y.hi; dmz = dm_z.hi
+        rc1 = (sub == Int32(1) ? (wc_f + w_f) : wc_f) * fma(dmx, b1x, fma(dmy, b1y, dmz * b1z))
+        rc2 = (sub == Int32(2) ? (wc_f + w_f) : wc_f) * fma(dmx, b2x, fma(dmy, b2y, dmz * b2z))
+        m11 = CUDA.shfl_sync(0xffffffff, rc1, uL1); m12 = CUDA.shfl_sync(0xffffffff, rc2, uL1)
+        m21 = CUDA.shfl_sync(0xffffffff, rc1, uL2); m22 = CUDA.shfl_sync(0xffffffff, rc2, uL2)
+        rs1 = CUDA.shfl_sync(0xffffffff, rhs32, uL1); rs2 = CUDA.shfl_sync(0xffffffff, rhs32, uL2)
+        lam1, lam2, ok2 = CC._solve2(m11, m12, m21, m22, rs1, rs2)
+        lam_my = RWC.FloatFloat(sub == Int32(1) ? lam1 : lam2)
         lbx = lam_my * bx; lby = lam_my * by; lbz = lam_my * bz
         slx = RWC.shfl_ff(lbx, L1) + RWC.shfl_ff(lbx, L2)
         sly = RWC.shfl_ff(lby, L1) + RWC.shfl_ff(lby, L2)
@@ -239,9 +294,7 @@ end
             if !ok2
                 done = true; ok_s = false
             elseif sub == Int32(0)
-                xnx = xnx + wc * slx
-                xny = xny + wc * sly
-                xnz = xnz + wc * slz
+                xnx = xnx + wc * slx; xny = xny + wc * sly; xnz = xnz + wc * slz
             else
                 xnx = xnx - w_my * lbx; xny = xny - w_my * lby; xnz = xnz - w_my * lbz
             end
@@ -256,10 +309,62 @@ end
                                       wc::RWC.FloatFloat, w_my::RWC.FloatFloat, dsq_my::RWC.FloatFloat,
                                       tol::Float32, maxiter::Int32, valid::Bool, ok_r::Bool,
                                       sub::Int32, L0::Int32, L1::Int32, L2::Int32, L3::Int32)
-    xnx = trx; xny = try_; xnz = trz
+    uL0 = L0 % UInt32; uL1 = L1 % UInt32; uL2 = L2 % UInt32; uL3 = L3 % UInt32
+    bx_f = bx.hi; by_f = by.hi; bz_f = bz.hi; wc_f = wc.hi; w_f = w_my.hi; dsq_f = dsq_my.hi
+    b1x = CUDA.shfl_sync(0xffffffff, bx_f, uL1); b1y = CUDA.shfl_sync(0xffffffff, by_f, uL1); b1z = CUDA.shfl_sync(0xffffffff, bz_f, uL1)
+    b2x = CUDA.shfl_sync(0xffffffff, bx_f, uL2); b2y = CUDA.shfl_sync(0xffffffff, by_f, uL2); b2z = CUDA.shfl_sync(0xffffffff, bz_f, uL2)
+    b3x = CUDA.shfl_sync(0xffffffff, bx_f, uL3); b3y = CUDA.shfl_sync(0xffffffff, by_f, uL3); b3z = CUDA.shfl_sync(0xffffffff, bz_f, uL3)
+    # Phase 1: Pure Float32 Newton predictor to ~4e-6.
+    xf = trx.hi; yf = try_.hi; zf = trz.hi
+    lam_acc = 0.0f0
+    done_p = !(valid & ok_r)
+    tol_p = 4.0f-6 * dsq_f
+    pred_iters = min(maxiter, Int32(6))
+    it_p = Int32(0)
+    while it_p < pred_iters
+        CUDA.vote_any_sync(0xffffffff, !done_p) || break
+        xcf = CUDA.shfl_sync(0xffffffff, xf, uL0); ycf = CUDA.shfl_sync(0xffffffff, yf, uL0); zcf = CUDA.shfl_sync(0xffffffff, zf, uL0)
+        dmx = xcf - xf; dmy = ycf - yf; dmz = zcf - zf
+        r2f = fma(dmx, dmx, fma(dmy, dmy, dmz * dmz))
+        ef = abs(r2f - dsq_f)
+        stm = (Int32(isfinite(ef)) << Int32(1)) | Int32(ef <= tol_p)
+        sta = CUDA.shfl_sync(0xffffffff, stm, uL1) & CUDA.shfl_sync(0xffffffff, stm, uL2) & CUDA.shfl_sync(0xffffffff, stm, uL3)
+        if !done_p && (((sta & Int32(2)) == Int32(0)) | ((sta & Int32(1)) != Int32(0)))
+            done_p = true
+        end
+        CUDA.vote_any_sync(0xffffffff, !done_p) || break
+        rhsf = 0.5f0 * (dsq_f - r2f)
+        ms1 = (sub == Int32(1) ? (wc_f + w_f) : wc_f) * fma(dmx, b1x, fma(dmy, b1y, dmz * b1z))
+        ms2 = (sub == Int32(2) ? (wc_f + w_f) : wc_f) * fma(dmx, b2x, fma(dmy, b2y, dmz * b2z))
+        ms3 = (sub == Int32(3) ? (wc_f + w_f) : wc_f) * fma(dmx, b3x, fma(dmy, b3y, dmz * b3z))
+        dl, ok3 = _cc_warp_solve3(ms1, ms2, ms3, rhsf, L1, L2, L3, sub)
+        l1 = CUDA.shfl_sync(0xffffffff, dl, uL1); l2 = CUDA.shfl_sync(0xffffffff, dl, uL2); l3 = CUDA.shfl_sync(0xffffffff, dl, uL3)
+        if !done_p
+            if !ok3
+                done_p = true
+            else
+                lam_acc += dl
+                if sub == Int32(0)
+                    xf = fma(wc_f, fma(l3, b3x, fma(l2, b2x, l1 * b1x)), xf)
+                    yf = fma(wc_f, fma(l3, b3y, fma(l2, b2y, l1 * b1y)), yf)
+                    zf = fma(wc_f, fma(l3, b3z, fma(l2, b2z, l1 * b1z)), zf)
+                else
+                    xf = fma(-(w_f * dl), bx_f, xf); yf = fma(-(w_f * dl), by_f, yf); zf = fma(-(w_f * dl), bz_f, zf)
+                end
+            end
+        end
+        it_p += Int32(1)
+    end
+    lbx0 = RWC.FloatFloat(lam_acc) * bx; lby0 = RWC.FloatFloat(lam_acc) * by; lbz0 = RWC.FloatFloat(lam_acc) * bz
+    slx0 = RWC.ff_sum3(RWC.shfl_ff(lbx0, L1), RWC.shfl_ff(lbx0, L2), RWC.shfl_ff(lbx0, L3))
+    sly0 = RWC.ff_sum3(RWC.shfl_ff(lby0, L1), RWC.shfl_ff(lby0, L2), RWC.shfl_ff(lby0, L3))
+    slz0 = RWC.ff_sum3(RWC.shfl_ff(lbz0, L1), RWC.shfl_ff(lbz0, L2), RWC.shfl_ff(lbz0, L3))
+    xnx = (valid & ok_r) ? (sub == Int32(0) ? (trx + wc * slx0) : (trx - w_my * lbx0)) : trx
+    xny = (valid & ok_r) ? (sub == Int32(0) ? (try_ + wc * sly0) : (try_ - w_my * lby0)) : try_
+    xnz = (valid & ok_r) ? (sub == Int32(0) ? (trz + wc * slz0) : (trz - w_my * lbz0)) : trz
+    # Phase 2: DF64-residual / Float32-Jacobian polish (1-2 steps to 1e-12/1e-14 accuracy).
     done = !(valid & ok_r); ok_s = false
     tol_d = dsq_my * tol
-    uL1 = L1 % UInt32; uL2 = L2 % UInt32; uL3 = L3 % UInt32
     it = Int32(0)
     while it <= maxiter
         CUDA.vote_any_sync(0xffffffff, !done) || break
@@ -268,9 +373,7 @@ end
         r2_m = RWC.ff_dot3(dm_x, dm_y, dm_z, dm_x, dm_y, dm_z)
         e_m = abs(r2_m - dsq_my)
         st_m = (Int32(isfinite(e_m)) << Int32(1)) | Int32(e_m <= tol_d)
-        st_all = CUDA.shfl_sync(0xffffffff, st_m, uL1) &
-                 CUDA.shfl_sync(0xffffffff, st_m, uL2) &
-                 CUDA.shfl_sync(0xffffffff, st_m, uL3)
+        st_all = CUDA.shfl_sync(0xffffffff, st_m, uL1) & CUDA.shfl_sync(0xffffffff, st_m, uL2) & CUDA.shfl_sync(0xffffffff, st_m, uL3)
         fin_all = (st_all & Int32(2)) != Int32(0)
         conv_all = (st_all & Int32(1)) != Int32(0)
         if !done
@@ -283,14 +386,13 @@ end
             end
         end
         CUDA.vote_any_sync(0xffffffff, !done) || break
-        rhs_m = (dsq_my - r2_m) * 0.5f0
-        b1x, b1y, b1z = RWC.shfl_ff3(bx, by, bz, L1)
-        ms1 = (sub == Int32(1) ? (wc + w_my) : wc) * RWC.ff_dot3(dm_x, dm_y, dm_z, b1x, b1y, b1z)
-        b2x, b2y, b2z = RWC.shfl_ff3(bx, by, bz, L2)
-        ms2 = (sub == Int32(2) ? (wc + w_my) : wc) * RWC.ff_dot3(dm_x, dm_y, dm_z, b2x, b2y, b2z)
-        b3x, b3y, b3z = RWC.shfl_ff3(bx, by, bz, L3)
-        ms3 = (sub == Int32(3) ? (wc + w_my) : wc) * RWC.ff_dot3(dm_x, dm_y, dm_z, b3x, b3y, b3z)
-        lam_my, ok3 = _cc_warp_solve3_df64(ms1, ms2, ms3, rhs_m, L1, L2, L3, sub)
+        rhs32 = Float32((dsq_my - r2_m) * 0.5f0)
+        dmx = dm_x.hi; dmy = dm_y.hi; dmz = dm_z.hi
+        ms1 = (sub == Int32(1) ? (wc_f + w_f) : wc_f) * fma(dmx, b1x, fma(dmy, b1y, dmz * b1z))
+        ms2 = (sub == Int32(2) ? (wc_f + w_f) : wc_f) * fma(dmx, b2x, fma(dmy, b2y, dmz * b2z))
+        ms3 = (sub == Int32(3) ? (wc_f + w_f) : wc_f) * fma(dmx, b3x, fma(dmy, b3y, dmz * b3z))
+        dl, ok3 = _cc_warp_solve3(ms1, ms2, ms3, rhs32, L1, L2, L3, sub)
+        lam_my = RWC.FloatFloat(dl)
         lbx = lam_my * bx; lby = lam_my * by; lbz = lam_my * bz
         slx = RWC.ff_sum3(RWC.shfl_ff(lbx, L1), RWC.shfl_ff(lbx, L2), RWC.shfl_ff(lbx, L3))
         sly = RWC.ff_sum3(RWC.shfl_ff(lby, L1), RWC.shfl_ff(lby, L2), RWC.shfl_ff(lby, L3))
@@ -299,9 +401,7 @@ end
             if !ok3
                 done = true; ok_s = false
             elseif sub == Int32(0)
-                xnx = xnx + wc * slx
-                xny = xny + wc * sly
-                xnz = xnz + wc * slz
+                xnx = xnx + wc * slx; xny = xny + wc * sly; xnz = xnz + wc * slz
             else
                 xnx = xnx - w_my * lbx; xny = xny - w_my * lby; xnz = xnz - w_my * lbz
             end
@@ -348,11 +448,11 @@ end
     return rb, rp, bad
 end
 
-# Standalone warp-cooperative FloatFloat (DF64) RATTLE kernel for k ∈ {1, 2, 3} star
-# clusters (`constraint_mode = :df64`). Uses the exact same `_rw_mic_ff` and
-# `_cc_warp_rattle{1,2,3}_df64` arithmetic as `_cc_baoab_warp_body!` so single-step
-# and fused inter-step BAOAB trajectories match bit-for-bit (0 ULP), while avoiding
-# FP64 stall on consumer GPUs across all integrators (BAOAB, CSVR, NVE, NHC).
+# Standalone warp-cooperative RATTLE kernel for k ∈ {1, 2, 3} star clusters
+# (`constraint_mode = :df64`). Uses the exact same `_rw_mic_ff` and
+# `_cc_warp_rattle1_df64` / `_cc_warp_rattle{2,3}_invg` arithmetic as
+# `_cc_baoab_warp_body!` so single-step and fused inter-step BAOAB trajectories
+# match bit-for-bit (0 ULP), while avoiding FP64 stall on consumer GPUs.
 function _cc_rattle_warp_df64_kernel!(topo, invm, refs, status, r, v, geom, lcfg,
                                       counts_w::NTuple{9,Int32},
                                       ::Val{SAVE_REF}, ::Val{LATCH}) where {SAVE_REF,LATCH}
@@ -438,13 +538,22 @@ function _cc_rattle_warp_df64_kernel!(topo, invm, refs, status, r, v, geom, lcfg
                 end
             end
             w_my = RWC.FloatFloat(w_hi, w_lo)
-            uL0 = L0 % UInt32
+            uL0 = L0 % UInt32; uL1 = L1 % UInt32; uL2 = L2 % UInt32
             ocx = CUDA.shfl_sync(0xffffffff, rx_j, uL0); ocy = CUDA.shfl_sync(0xffffffff, ry_j, uL0); ocz = CUDA.shfl_sync(0xffffffff, rz_j, uL0)
             wc = RWC.shfl_ff(w_my, L0)
-            bx = sub == Int32(0) ? z : -_rw_mic_ff(rx_j, ocx, Lx, iLx)
-            by = sub == Int32(0) ? z : -_rw_mic_ff(ry_j, ocy, Ly, iLy)
-            bz = sub == Int32(0) ? z : -_rw_mic_ff(rz_j, ocz, Lz, iLz)
-            ux, uy, uz, ok_r = _cc_warp_rattle2_df64(vx_j, vy_j, vz_j, bx, by, bz, wc, w_my, sub, L0, L1, L2)
+            ohx = sub == Int32(0) ? z : _rw_mic_ff(rx_j, ocx, Lx, iLx)
+            ohy = sub == Int32(0) ? z : _rw_mic_ff(ry_j, ocy, Ly, iLy)
+            ohz = sub == Int32(0) ? z : _rw_mic_ff(rz_j, ocz, Lz, iLz)
+            bx = -ohx; by = -ohy; bz = -ohz
+            bx_f = bx.hi; by_f = by.hi; bz_f = bz.hi; wc_f = wc.hi; w_f = w_my.hi
+            b2_my = fma(bx_f, bx_f, fma(by_f, by_f, bz_f * bz_f))
+            b1x = CUDA.shfl_sync(0xffffffff, bx_f, uL1); b1y = CUDA.shfl_sync(0xffffffff, by_f, uL1); b1z = CUDA.shfl_sync(0xffffffff, bz_f, uL1)
+            b2x = CUDA.shfl_sync(0xffffffff, bx_f, uL2); b2y = CUDA.shfl_sync(0xffffffff, by_f, uL2); b2z = CUDA.shfl_sync(0xffffffff, bz_f, uL2)
+            a11 = (wc_f + CUDA.shfl_sync(0xffffffff, w_f, uL1)) * CUDA.shfl_sync(0xffffffff, b2_my, uL1)
+            a22 = (wc_f + CUDA.shfl_sync(0xffffffff, w_f, uL2)) * CUDA.shfl_sync(0xffffffff, b2_my, uL2)
+            a12 = wc_f * fma(b1x, b2x, fma(b1y, b2y, b1z * b2z))
+            g11, g12, g22, ok_g = _cc_f32_inv_gram2(a11, a12, a22)
+            ux, uy, uz, ok_r = _cc_warp_rattle2_invg(vx_j, vy_j, vz_j, bx_f, by_f, bz_f, b1x, b1y, b1z, b2x, b2y, b2z, wc_f, w_f, g11, g12, g22, ok_g, sub, L0, L1, L2)
             if valid
                 if sub == Int32(0)
                     status[i] = ok_r ? Int32(0) : Int32(2)
@@ -480,13 +589,22 @@ function _cc_rattle_warp_df64_kernel!(topo, invm, refs, status, r, v, geom, lcfg
                 end
             end
             w_my = RWC.FloatFloat(w_hi, w_lo)
-            uL0 = L0 % UInt32
+            uL0 = L0 % UInt32; uL1 = L1 % UInt32; uL2 = L2 % UInt32; uL3 = L3 % UInt32
             ocx = CUDA.shfl_sync(0xffffffff, rx_j, uL0); ocy = CUDA.shfl_sync(0xffffffff, ry_j, uL0); ocz = CUDA.shfl_sync(0xffffffff, rz_j, uL0)
             wc = RWC.shfl_ff(w_my, L0)
-            bx = sub == Int32(0) ? z : -_rw_mic_ff(rx_j, ocx, Lx, iLx)
-            by = sub == Int32(0) ? z : -_rw_mic_ff(ry_j, ocy, Ly, iLy)
-            bz = sub == Int32(0) ? z : -_rw_mic_ff(rz_j, ocz, Lz, iLz)
-            ux, uy, uz, ok_r = _cc_warp_rattle3_df64(vx_j, vy_j, vz_j, bx, by, bz, wc, w_my, sub, L0, L1, L2, L3)
+            ohx = sub == Int32(0) ? z : _rw_mic_ff(rx_j, ocx, Lx, iLx)
+            ohy = sub == Int32(0) ? z : _rw_mic_ff(ry_j, ocy, Ly, iLy)
+            ohz = sub == Int32(0) ? z : _rw_mic_ff(rz_j, ocz, Lz, iLz)
+            bx = -ohx; by = -ohy; bz = -ohz
+            bx_f = bx.hi; by_f = by.hi; bz_f = bz.hi; wc_f = wc.hi; w_f = w_my.hi
+            b1x = CUDA.shfl_sync(0xffffffff, bx_f, uL1); b1y = CUDA.shfl_sync(0xffffffff, by_f, uL1); b1z = CUDA.shfl_sync(0xffffffff, bz_f, uL1)
+            b2x = CUDA.shfl_sync(0xffffffff, bx_f, uL2); b2y = CUDA.shfl_sync(0xffffffff, by_f, uL2); b2z = CUDA.shfl_sync(0xffffffff, bz_f, uL2)
+            b3x = CUDA.shfl_sync(0xffffffff, bx_f, uL3); b3y = CUDA.shfl_sync(0xffffffff, by_f, uL3); b3z = CUDA.shfl_sync(0xffffffff, bz_f, uL3)
+            mr1 = (sub == Int32(1) ? (wc_f + w_f) : wc_f) * fma(bx_f, b1x, fma(by_f, b1y, bz_f * b1z))
+            mr2 = (sub == Int32(2) ? (wc_f + w_f) : wc_f) * fma(bx_f, b2x, fma(by_f, b2y, bz_f * b2z))
+            mr3 = (sub == Int32(3) ? (wc_f + w_f) : wc_f) * fma(bx_f, b3x, fma(by_f, b3y, bz_f * b3z))
+            inv1, inv2, inv3, ok_g = _cc_warp_inv_gram3_f32(mr1, mr2, mr3, L1, L2, L3, sub)
+            ux, uy, uz, ok_r = _cc_warp_rattle3_invg(vx_j, vy_j, vz_j, bx_f, by_f, bz_f, b1x, b1y, b1z, b2x, b2y, b2z, b3x, b3y, b3z, wc_f, w_f, inv1, inv2, inv3, ok_g, sub, L0, L1, L2, L3)
             if valid
                 if sub == Int32(0)
                     status[i] = ok_r ? Int32(0) : Int32(2)

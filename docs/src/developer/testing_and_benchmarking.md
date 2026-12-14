@@ -9,16 +9,10 @@ This guide documents the test suite architecture, first-principles physics verif
 The test entrypoint is `test/runtests.jl`, which sets `CUDA.allowscalar(false)` globally so any accidental scalar GPU indexing fails immediately.
 
 ### Host-Only (CPU) Tests (`.github/workflows/ci-cpu.yml`)
-Without a CUDA device, `test/runtests.jl` validates `54,947` checks across 13 CPU test files covering host mathematics, `B2ProlateWindow` / fewest-PSWF quadrature, configuration/API invariants, public exports, and static source audits:
-- `test/test_neighbor_reference.jl` (against `test/neighbor_reference.jl`)
-- `test/test_rigid_water_math.jl` (SETTLE/RATTLE algebra & double-float math)
-- `test/test_periodic_displacement_math.jl` (minimum-image displacement identities)
-- `test/test_w1_recip_octant_math.jl` (orthorhombic octant `G_oct`/`Vc_oct` & even-preferring smooth mesh snapping)
-- `test/test_w1_runtime_cpu.jl` (graph scheduling, runtime config & Philox MUFU math)
-- `test/test_w2_autotune_dualrc_cpu.jl` (`verlet_buffer_skin`, `tune_pme_parameters`, `P = 5` stencil math & static LOC/hygiene audit)
-- `test/test_w3_respa_cpu.jl` (`check_respa_stability`, `respa_engine_config`, symplectic impulse-RESPA algebra & static audit)
-- `test/test_friction_rate_cpu.jl` (uniform `friction_rate` / `tau` Langevin & barostat API validation)
-- `test/test_public_exports_cpu.jl`, `test/test_static_hygiene_cpu.jl`, `test/test_coverage_gaps_cpu.jl`, `test/test_v105_quadrature_cpu.jl`, `test/test_pme_kernels_cpu.jl`
+Without a CUDA device, `test/runtests.jl` validates `217,977` checks across 30 CPU test files covering host mathematics, `B2ProlateWindow` / `B4ProlateWindow` / Midtown / BCC / u-series quadrature, multipole & triclinic reciprocal algebra, `DF64` `:mixed` / `PIMD` / `AuxiliaryDOF` / `ClusterEdgeList` / `BondedOwnerTiles` invariants, configuration/API contracts, public exports, and static source audits:
+- Core & runtime math: `test/test_neighbor_reference.jl`, `test/test_rigid_water_math.jl`, `test/test_periodic_displacement_math.jl`, `test/test_w1_recip_octant_math.jl`, `test/test_w1_runtime_cpu.jl`, `test/test_w2_autotune_dualrc_cpu.jl`, `test/test_w3_respa_cpu.jl`, `test/test_friction_rate_cpu.jl`, `test/test_public_exports_cpu.jl`, `test/test_static_hygiene_cpu.jl`, `test/test_coverage_gaps_cpu.jl`, `test/test_v105_quadrature_cpu.jl`, `test/test_pme_kernels_cpu.jl`
+- Electrostatics, multipoles, FFT & triclinic math: `test/test_v13_multipole_rank2_cpu.jl`, `test/test_v13_fft_triclinic_cpu.jl`, `test/test_v13_mesh_tpa_cpu.jl`, `test/test_v14_bcc_mesh_cpu.jl`, `test/test_v14_useries_cpu.jl`, `test/test_v14_midtown_cpu.jl`, `test/test_v14_electrostatics_methods_cpu.jl`, `test/test_v15_mesh_multipole_fft_cpu.jl`
+- Cluster pairs, bonded, mixed precision, barostats & PIMD: `test/test_v13_cluster_ext_cpu.jl`, `test/test_v13_bonded_aux_pimd_cpu.jl`, `test/test_v13_engine_ext_cpu.jl`, `test/test_v13_mixed_baro_interstep_cpu.jl`, `test/test_v13_c4_cluster_cpu.jl`, `test/test_v14_pairs_dualrc_tensor_cpu.jl`, `test/test_v14_bonded_mixed_fixes_cpu.jl`, `test/test_v15_pairs_fc32_edgelist_cpu.jl`, `test/test_v15_engine_mixed_bonded_cpu.jl`
 
 When `gpu_required()` is false, the GPU `@testset` skips cleanly so hosted CPU CI validates package loading, host algebra, and documentation builds (`docs/make.jl`).
 
@@ -140,79 +134,78 @@ Use NVTX ranges around the timed window (`CUDA.@profile` or `NVTX.@range "produc
 
 ---
 
-## 4. Verified `v1.2.0` Benchmarks & Numerical Accuracy (`NVIDIA GeForce RTX 3090`)
+## 4. Verified `v1.3.0` Benchmarks & Numerical Accuracy (`NVIDIA GeForce RTX 3090`)
 
-Measured on an isolated NVIDIA GeForce RTX 3090 (`Float32`, `:fixed64` force accumulation, `:df64` rigid-water and solute constraints, Julia 1.13.4, clock-locked warmup, median of 3 replicates, reported in `steps/s`):
+Measured on an isolated NVIDIA GeForce RTX 3090 (`Float32`, `:fixed64` force accumulation, `:df64` rigid-water and solute constraints, Julia 1.13.4, clock-locked warmup, median of 5 replicates, reported in `steps/s`):
 
 | System | Atoms | Configuration | $P$ | Mesh | Throughput (steps/s) |
 |---|---:|---|---:|---|---:|
-| **DHFR** | 23,558 | LJPME `0.70 nm` `5e-4`, BAOAB (4 fs HMR) | 5 | `36³` | **8,886** |
-| **DHFR** | 23,558 | LJPME `0.70 nm` `5e-4`, RESPA `M=2` (4 fs HMR) | 5 | `36³` | **9,640** |
-| **DHFR** | 23,558 | LJPME `0.70 nm` `1e-4`, BAOAB (4 fs HMR) | 6 | `36³` | **8,157** |
-| **DHFR** | 23,558 | ESP `0.90 nm` `5e-4`, CSVR (4 fs HMR) | 5 | `27³` | **9,147** |
-| **BACE** | 69,983 | LJPME `0.70 nm` `5e-4`, NPT-MC `M=1` / `M=2` | 5 | `48³` | **3,536 / 3,872** |
-| **BACE** | 69,983 | LJPME `0.70 nm` `5e-4`, NPT-CR `M=1` / `M=2` | 5 | `48³` | **3,686 / 3,997** |
-| **ApoA1** | 92,224 | LJPME `0.70 nm` `5e-4`, BAOAB / RESPA `M=2` | 5 | `60³` | **2,718 / 3,002** |
-| **ApoA1** | 92,224 | ESP `0.90 nm` `5e-4`, CSVR (4 fs HMR) | 5 | `48³` | **2,842** |
-| **Water 100k** | 100,002 | LJPME `0.70 nm` `5e-4`, BAOAB / NPT-CR (4 fs) | 5 | `54³` | **3,175 / 3,122** |
-| **Water Slab** | 8,100 | LJPME `1.00 nm` `1e-4` (2 fs, `4.5×4.5×16 nm`) | 5 | `24×24×84` | **15,184** |
-| **Water 24k** | 24,000 | LJPME `0.90 nm` `1e-4`, BAOAB / CSVR (2 fs) | 5 | `36³` | **8,706 / 8,612** |
+| **DHFR** | 23,558 | PME `0.90 nm` `5e-4`, BAOAB / RESPA `M=2` (4 fs HMR) | 5 | `27³` | **9,746 / 10,261** |
+| **DHFR** | 23,558 | PME `0.90 nm` `5e-4`, CSVR (4 fs HMR) | 5 | `27³` | **9,502** |
+| **DHFR** | 23,558 | LJPME `0.70 nm` `5e-4`, BAOAB / RESPA `M=2` (4 fs HMR) | 5 | `36³` | **9,980 / 10,681** |
+| **DHFR** | 23,558 | LJPME `0.70 nm` `1e-4`, BAOAB (4 fs HMR) | 5 | `48³` | **9,139** |
+| **TYK2** | 48,940 | LJPME `0.70 nm` `5e-4`, BAOAB / NPT-MC / NPT-CR / `M=2` | 5 | `42³` | **5,529 / 5,173 / 5,466 / 6,163** |
+| **BACE** | 69,983 | LJPME `0.70 nm` `5e-4`, BAOAB / NPT-MC / NPT-CR / `M=2` | 5 | `48³` | **4,038 / 3,756 / 3,952 / 4,474** |
+| **ApoA1** | 92,224 | PME `0.90 nm` `5e-4`, BAOAB / CSVR / `M=2` (4 fs HMR) | 5 | `48³` | **2,971 / 2,963 / 3,131** |
+| **ApoA1** | 92,224 | LJPME `0.70 nm` `5e-4`, BAOAB / NPT-MC / NPT-CR / `M=2` | 5 | `60³` | **2,887 / 2,694 / 2,817 / 3,241** |
+| **Water 100k** | 100,002 | LJPME `0.70 nm` `5e-4`, BAOAB / NPT-MC / NPT-CR / `M=2` | 5 | `54³` | **3,330 / 3,037 / 3,282 / 3,769** |
+| **SPC/E Water** | 30,000 | PME `0.90 nm` `5e-4`, BAOAB / NPT-MC / NPT-CR (2 fs) | 5 | `28³` | **8,777 / 8,094 / 8,775** |
 
-Rank-1 SVD Lorentz–Berthelot dispersion charges cut heterogeneous $C_6$ cross-term reciprocal error **15.6×** (`36.53%` → `2.35%`) and `Float64` unwrapped coordinates hold displacement drift at $10^4\text{ nm}$ to `4.75e-8 nm`.
+Rank-1 SVD Lorentz–Berthelot dispersion charges cut heterogeneous $C_6$ cross-term reciprocal error **15.6×** (`36.53%` → `2.35%`), `DF64` `:mixed` precision preserves full `Float64` NVE conservation on `Float32` ALUs, and `Float64` unwrapped coordinates hold displacement drift at $10^4\text{ nm}$ to `4.75e-8 nm`.
 
 ---
 
-## 5. Cross-Engine Comparison (`v1.2.0` vs. `OPcuPO` & `GROMACS 2026.2`, `NVIDIA GeForce RTX 3090`)
+## 5. Cross-Engine Comparison (`v1.3.0` vs. `OPcuPO` & `GROMACS 2026.2`, `NVIDIA GeForce RTX 3090`)
 
 All throughput results below were measured on an isolated NVIDIA GeForce RTX 3090 (`Float32`, deterministic `:fixed64` force accumulation, default `B2ProlateWindow` `P=5` electrostatics, default `:df64` `SETTLE` and `ConstraintClusters`, median of 5 repeats, `steps/s`, higher is faster) following the public `NVIDIA/cuPotential` (`nv-openmm-plugin 0.3.5`, denoted `OPcuPO`) biomolecular protocol (`4 fs` HMR `1.5 amu`, rigid TIP3P `SETTLE`, `HBonds` `ConstraintClusters`, AMBER 1–4 scaling, barostat `interval = 25`) and the general-purpose `2 fs` SPC/E water and `5 M NaCl` protocol (`298 K`).
 
 ### A. Truncated-LJ `PME 0.90 nm` — Biomolecular & `100k`-Water Suite (`M=1` Zero-MTS & `M=2` RESPA)
 
-| System (Atoms, Mesh) | Mode | `ParticleDynamics v1.2.0` (steps/s) | `OPcuPO` (`M=1`, steps/s) | **Ratio vs `OPcuPO`** |
+| System (Atoms, Mesh) | Mode | `ParticleDynamics v1.3.0` (steps/s) | `OPcuPO` (`M=1`, steps/s) | **Ratio vs `OPcuPO`** |
 |---|---|---:|---:|---:|
-| **`dhfr`** (`23,558`, `27³`) | NVT (`M=1`) / NPT-MC (`M=1`) / NPT-CR (`M=1`) | **`8,733`** / **`7,970`** / **`8,475`** | `9,219` / `8,346` / `8,346` *(MC)* | `0.95×` / `0.95×` / **`1.02×`** |
-| | NVT (`M=2` RESPA) | **`9,123`** | `9,219` | `0.99×` |
-| **`tyk2`** (`48,940`, `36³`) | NVT (`M=1`) / NPT-MC (`M=1`) / NPT-CR (`M=1`) | **`5,016`** / **`4,613`** / **`4,942`** | `5,502` / `4,800` / `4,800` *(MC)* | `0.91×` / `0.96×` / **`1.03×`** |
-| | NVT (`M=2` RESPA) | **`5,247`** | `5,502` | `0.95×` |
-| **`bace`** (`69,983`, `40³`) | NVT (`M=1`) / NPT-MC (`M=1`) / NPT-CR (`M=1`) | **`3,744`** / **`3,479`** / **`3,734`** | `4,143` / `3,677` / `3,677` *(MC)* | `0.90×` / `0.95×` / **`1.02×`** |
-| | NVT (`M=2` RESPA) | **`3,937`** | `4,143` | `0.95×` |
-| **`apoa1`** (`92,224`, `48³`) | NVT (`M=1`) / NPT-MC (`M=1`) / NPT-CR (`M=1`) | **`2,818`** / **`2,632`** / **`2,762`** | `2,878` / `2,607` / `2,607` *(MC)* | `0.98×` / **`1.01×`** / **`1.06×`** |
-| | NVT (`M=2` RESPA) | **`2,990`** | `2,878` | **`1.04×`** |
-| **`water_100k`** (`100,002`, `42³`) | NVT (`M=1`) / NPT-MC (`M=1`) / NPT-CR (`M=1`) | **`3,065`** / **`2,779`** / **`3,042`** | `3,219` / `2,837` / `2,837` *(MC)* | `0.95×` / `0.98×` / **`1.07×`** |
-| | NVT (`M=2` RESPA) | **`3,262`** | `3,219` | **`1.01×`** |
+| **`dhfr`** (`23,558`, `27³`) | NVT (`M=1`) / NPT-MC (`M=1`) / NPT-CR (`M=1`) | **`9,746`** / **`8,774`** / **`9,471`** | `9,219` / `8,346` / `8,346` *(MC)* | **`1.06×`** / **`1.05×`** / **`1.13×`** |
+| | NVT (`M=2` RESPA) | **`10,261`** | `9,219` | **`1.11×`** |
+| **`tyk2`** (`48,940`, `36³`) | NVT (`M=1`) / NPT-MC (`M=1`) / NPT-CR (`M=1`) | **`5,479`** / **`5,017`** / **`5,237`** | `5,502` / `4,800` / `4,800` *(MC)* | `1.00×` / **`1.05×`** / **`1.09×`** |
+| | NVT (`M=2` RESPA) | **`5,689`** | `5,502` | **`1.03×`** |
+| **`bace`** (`69,983`, `40³`) | NVT (`M=1`) / NPT-MC (`M=1`) / NPT-CR (`M=1`) | **`3,950`** / **`3,645`** / **`3,909`** | `4,143` / `3,677` / `3,677` *(MC)* | `0.95×` / `0.99×` / **`1.06×`** |
+| | NVT (`M=2` RESPA) | **`4,141`** | `4,143` | `1.00×` |
+| **`apoa1`** (`92,224`, `48³`) | NVT (`M=1`) / NPT-MC (`M=1`) / NPT-CR (`M=1`) | **`2,971`** / **`2,750`** / **`2,906`** | `2,878` / `2,607` / `2,607` *(MC)* | **`1.03×`** / **`1.05×`** / **`1.11×`** |
+| | NVT (`M=2` RESPA) | **`3,131`** | `2,878` | **`1.09×`** |
+| **`water_100k`** (`100,002`, `42³`) | NVT (`M=1`) / NPT-MC (`M=1`) / NPT-CR (`M=1`) | **`3,155`** / **`2,850`** / **`3,138`** | `3,219` / `2,837` / `2,837` *(MC)* | `0.98×` / **`1.00×`** / **`1.11×`** |
+| | NVT (`M=2` RESPA) | **`3,340`** | `3,219` | **`1.04×`** |
 
 ### B. Full Lattice Dispersion `LJPME 0.70 nm` Suite (15 / 15 Faster than `OPcuPO`)
 
-| System (Atoms, Mesh) | `PD v1.2.0` NVT (`M=1` / `M=2`, steps/s) | `PD v1.2.0` NPT-MC / NPT-CR (steps/s) | `OPcuPO` NVT / NPT-MC (steps/s) | **Speedup vs `OPcuPO` (`M=1` NVT / NPT-MC / NPT-CR)** |
+| System (Atoms, Mesh) | `PD v1.3.0` NVT (`M=1` / `M=2`, steps/s) | `PD v1.3.0` NPT-MC / NPT-CR (steps/s) | `OPcuPO` NVT / NPT-MC (steps/s) | **Speedup vs `OPcuPO` (`M=1` NVT / NPT-MC / NPT-CR)** |
 |---|---:|---:|---:|---:|
-| **`dhfr`** (`23,558`, `36³`) | **`8,847`** / **`9,557`** | **`7,999`** / **`8,395`** | `7,519` / `6,034` | **`1.18×`** / **`1.33×`** / **`1.39×`** (`1.27×` M2) |
-| **`tyk2`** (`48,940`, `42³`) | **`5,028`** / **`5,528`** | **`4,696`** / **`4,869`** | `4,253` / `3,193` | **`1.18×`** / **`1.47×`** / **`1.52×`** (`1.30×` M2) |
-| **`bace`** (`69,983`, `48³`) | **`3,744`** / **`4,121`** | **`3,503`** / **`3,682`** | `3,385` / `2,850` | **`1.11×`** / **`1.23×`** / **`1.29×`** (`1.22×` M2) |
-| **`apoa1`** (`92,224`, `60³`) | **`2,718`** / **`3,017`** | **`2,547`** / **`2,645`** | `2,313` / `1,953` | **`1.18×`** / **`1.30×`** / **`1.35×`** (`1.30×` M2) |
-| **`water_100k`** (`100,002`, `54³`) | **`3,158`** / **`3,596`** | **`2,907`** / **`3,111`** | `2,567` / `2,043` | **`1.23×`** / **`1.42×`** / **`1.52×`** (`1.40×` M2) |
+| **`dhfr`** (`23,558`, `36³`) | **`9,980`** / **`10,681`** | **`8,871`** / **`9,490`** | `7,519` / `6,034` | **`1.33×`** / **`1.47×`** / **`1.57×`** (`1.42×` M2) |
+| **`tyk2`** (`48,940`, `42³`) | **`5,529`** / **`6,163`** | **`5,173`** / **`5,466`** | `4,253` / `3,193` | **`1.30×`** / **`1.62×`** / **`1.71×`** (`1.45×` M2) |
+| **`bace`** (`69,983`, `48³`) | **`4,038`** / **`4,474`** | **`3,756`** / **`3,952`** | `3,385` / `2,850` | **`1.19×`** / **`1.32×`** / **`1.39×`** (`1.32×` M2) |
+| **`apoa1`** (`92,224`, `60³`) | **`2,887`** / **`3,241`** | **`2,694`** / **`2,817`** | `2,313` / `1,953` | **`1.25×`** / **`1.38×`** / **`1.44×`** (`1.40×` M2) |
+| **`water_100k`** (`100,002`, `54³`) | **`3,330`** / **`3,769`** | **`3,037`** / **`3,282`** | `2,567` / `2,043` | **`1.30×`** / **`1.49×`** / **`1.61×`** (`1.47×` M2) |
 
 ### C. General-Purpose Liquids, Electrolytes & Pure LJ Suite (`M=1`, `steps/s`)
 
-| System & Mode | `ParticleDynamics v1.2.0` | `OPcuPO` | `GROMACS 2026.2 GPU` | **Speedup vs `OPcuPO` / `GROMACS`** |
+| System & Mode | `ParticleDynamics v1.3.0` | `OPcuPO` | `GROMACS 2026.2 GPU` | **Speedup vs `OPcuPO` / `GROMACS`** |
 |---|---:|---:|---:|---:|
-| **`spce_water` (`30k`, `0.90 nm`) NVT `BAOAB` / `CSVR`** | **`8,596`** / **`8,615`** | `9,134` / — | — / `5,080` | `0.94×` / **`1.70×`** |
-| **`spce_water` (`30k`, `0.90 nm`) NPT-MC / NPT-CR** | **`7,813`** / **`8,451`** | `7,930` | — / `4,834` | `0.99×` (`1.07×` CR) / **`1.75×`** |
-| **`spce_water` (`30k`, `1.00 nm`) NVT `BAOAB` / `CSVR`** | **`7,523`** / **`7,519`** | `6,549` / — | — / `4,754` | **`1.15×`** / **`1.58×`** |
-| **`spce_water` (`30k`, `1.00 nm`) NPT-MC / NPT-CR** | **`6,826`** / **`7,392`** | `5,907` | — / `4,547` | **`1.16×`** (`1.25×` CR) / **`1.63×`** |
-| **`nacl_5m` (`31.8k`, `0.90 nm`) NVT `BAOAB` / `CSVR`** | **`8,017`** / **`8,023`** | `8,841` / — | — / `4,617` | `0.91×` / **`1.74×`** |
-| **`nacl_5m` (`31.8k`, `0.90 nm`) NPT-MC / NPT-CR** | **`7,298`** / **`7,883`** | `7,785` | — / `4,416` | `0.94×` (`1.01×` CR) / **`1.79×`** |
-| **`nacl_5m` (`31.8k`, `1.00 nm`) NVT `BAOAB` / `CSVR`** | **`6,991`** / **`6,973`** | `6,393` / — | — / `4,353` | **`1.09×`** / **`1.60×`** |
-| **`nacl_5m` (`31.8k`, `1.00 nm`) NPT-MC / NPT-CR** | **`6,337`** / **`6,844`** | `5,848` | — / `4,180` | **`1.08×`** (`1.17×` CR) / **`1.64×`** |
-| **`argon_10k` NVE / NVT `CSVR`** (`:ell`) | **`45,832`** / **`33,851`** | `31,283` / — | `34,387` / `18,885` | **`1.47×`** / **`1.33–1.79×`** |
-| **`argon_100k` NVE / NVT `CSVR`** (`:ell`) | **`8,215`** / **`7,374`** | `5,302` / — | `6,752` / `3,420` | **`1.55×`** / **`1.22–2.16×`** |
+| **`spce_water` (`30k`, `0.90 nm`) NVT `BAOAB` / `CSVR`** | **`8,777`** / **`8,556`** | `9,134` / — | — / `5,080` | `0.96×` / **`1.68×`** |
+| **`spce_water` (`30k`, `0.90 nm`) NPT-MC / NPT-CR** | **`8,094`** / **`8,775`** | `7,930` | — / `4,834` | **`1.02×`** (`1.11×` CR) / **`1.82×`** |
+| **`spce_water` (`30k`, `1.00 nm`) NVT `BAOAB` / `CSVR`** | **`7,801`** / **`7,511`** | `6,549` / — | — / `4,754` | **`1.19×`** / **`1.58×`** |
+| **`spce_water` (`30k`, `1.00 nm`) NPT-MC / NPT-CR** | **`6,875`** / **`7,689`** | `5,907` | — / `4,547` | **`1.16×`** (`1.30×` CR) / **`1.69×`** |
+| **`nacl_5m` (`31.8k`, `0.90 nm`) NVT `BAOAB` / `CSVR`** | **`7,563`** / **`7,417`** | `8,841` / — | — / `4,617` | `0.86×` / **`1.61×`** |
+| **`nacl_5m` (`31.8k`, `0.90 nm`) NPT-MC / NPT-CR** | **`6,942`** / **`7,453`** | `7,785` | — / `4,416` | `0.89×` (`0.96×` CR) / **`1.69×`** |
+| **`nacl_5m` (`31.8k`, `1.00 nm`) NVT `BAOAB` / `CSVR`** | **`6,477`** / **`6,416`** | `6,393` / — | — / `4,353` | **`1.01×`** / **`1.47×`** |
+| **`nacl_5m` (`31.8k`, `1.00 nm`) NPT-MC / NPT-CR** | **`5,915`** / **`6,389`** | `5,848` | — / `4,180` | **`1.01×`** (`1.09×` CR) / **`1.53×`** |
+| **`argon_10k` NVE / NVT `CSVR`** (`:ell`) | **`46,302`** / **`35,012`** | `31,283` / — | `34,387` / `18,885` | **`1.48×`** / **`1.35–1.85×`** |
+| **`argon_100k` NVE / NVT `CSVR`** (`:ell`) | **`8,149`** / **`7,323`** | `5,302` / — | `6,752` / `3,420` | **`1.54×`** / **`1.21–2.14×`** |
 
 ### D. Single-Frame Force Accuracy vs. Exact `128³ Float64` Ewald (`#1` on `6 / 6`)
 
-| System | `ParticleDynamics v1.2.0` `rel_dF` | `rel_dE` | `OPcuPO` `rel_dF` | `GROMACS 2026.2` `rel_dF` | Rank |
+| System | `ParticleDynamics v1.3.0` `rel_dF` | `rel_dE` | `OPcuPO` `rel_dF` | `GROMACS 2026.2` `rel_dF` | Rank |
 |---|---:|---:|---:|---:|---|
-| `argon_10k` | **`5.08e-6`** | `2.25e-8` | `1.22e-5` | `9.84e-6` | **#1** |
-| `argon_100k` | **`1.34e-5`** | `5.77e-8` | `2.61e-5` | `2.31e-5` | **#1** |
-| `spce_090` | **`1.98e-4`** | `1.69e-6` | `3.23e-4` | `6.08e-4` | **#1** |
+| `argon_10k` | **`5.08e-6`** | `2.29e-8` | `1.22e-5` | `9.84e-6` | **#1** |
+| `argon_100k` | **`1.34e-5`** | `5.78e-8` | `2.61e-5` | `2.31e-5` | **#1** |
+| `spce_090` | **`1.99e-4`** | `1.69e-6` | `3.23e-4` | `6.08e-4` | **#1** |
 | `spce_100` | **`1.53e-4`** | `1.87e-6` | `3.52e-4` | `4.17e-4` | **#1** |
 | `nacl_090` | **`2.69e-4`** | `1.75e-6` | `4.38e-4` | `6.74e-4` | **#1** |
-| `nacl_100` | **`2.03e-4`** | `5.15e-8` | `4.18e-4` | `4.91e-4` | **#1** |
+| `nacl_100` | **`2.03e-4`** | `5.36e-8` | `4.18e-4` | `4.91e-4` | **#1** |

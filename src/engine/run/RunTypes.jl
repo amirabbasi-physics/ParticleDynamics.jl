@@ -2,13 +2,13 @@
 # basic NVE/generic drift & kick kernels, force/rebuild/step enqueue helpers,
 # and kernel precompilation (`compile_integration!`).
 
-struct Run{T,G,L,D}
+struct Run{T,G,L,D,Tf}
     r::NTuple{D,CuArray{T,1}}
     v::NTuple{D,CuArray{T,1}}
-    f::NTuple{D,CuArray{T,1}}
-    energy::CuArray{T,1}
-    virial::CuArray{T,2}
-    virial_global::Union{Nothing,CuArray{T,1}}
+    f::NTuple{D,CuArray{Tf,1}}
+    energy::CuArray{Tf,1}
+    virial::CuArray{Tf,2}
+    virial_global::Union{Nothing,CuArray{Tf,1}}
     neighbors::NL.DeviceNeighborWorkspace{T,D}
     dt::T
     mass::T
@@ -32,6 +32,13 @@ struct Run{T,G,L,D}
     csvr_lazy_report::Bool # immutable choice shared by graph capture, recovery and host observations
 end
 
+@inline coord_eltype(::Run{T,G,L,D,Tf}) where {T,G,L,D,Tf} = T
+@inline coord_eltype(::Type{<:Run{T}}) where {T} = T
+@inline force_eltype(::Run{T,G,L,D,Tf}) where {T,G,L,D,Tf} = Tf
+@inline force_eltype(::Type{<:Run{T,G,L,D,Tf}}) where {T,G,L,D,Tf} = Tf
+@inline is_mixed_precision(::Run{T,G,L,D,Tf}) where {T,G,L,D,Tf} = T !== Tf
+@inline is_mixed_precision(::Type{<:Run{T,G,L,D,Tf}}) where {T,G,L,D,Tf} = T !== Tf
+
 """One step of a run whose forces come from the host: graph segments that end
 at the step's force evaluations. `step!` launches them in order and calls the
 host force hook between consecutive segments; only the final evaluation of a
@@ -48,7 +55,8 @@ function Run(r::NTuple{D,CuArray{T,1}},v::NTuple{D,CuArray{T,1}},box::NTuple{D,T
              force_lanes::Integer=1,force_layout::Symbol=:ell,build_lanes::Integer=1,
              rebuild_policy::Symbol=:adaptive,fused::Bool=false,shared=nothing,
              sample_hook=nothing,model=nothing,model_data::Tuple=(),thermostat=nothing,features::Tuple=(),
-             cluster=nothing,allpairs::Bool=false,barostat=nothing,mesh=nothing,cell_sub::Integer=1) where {T,D}
+             cluster=nothing,allpairs::Bool=false,barostat=nothing,mesh=nothing,cell_sub::Integer=1,
+             force_type::Type{<:AbstractFloat}=T) where {T,D}
     validate_traversal(force_lanes,force_layout)
     D in (2,3) || throw(ArgumentError("The device engine supports 2D and 3D"))
     validate_builder(build_lanes)
@@ -79,22 +87,24 @@ function Run(r::NTuple{D,CuArray{T,1}},v::NTuple{D,CuArray{T,1}},box::NTuple{D,T
         margin=barostat===nothing ? 1.0 : CP.GEOMETRY_SHRINK,sub=cell_sub)
     traversal=TraversalWorkspace(N,cap,Val(Int(force_lanes)),Val(force_layout))
     if shared===nothing # standalone run: own copies
-        rr=map(copy,r); vv=map(copy,v); ff=ntuple(_->CUDA.zeros(T,N),D)
-        energy=CUDA.zeros(T,N); virial=CUDA.zeros(T,N,_virial_width(D)); virial_global=nothing
-        ordering=spatial_reorder ? OrderingWorkspace(T,N,reorder_interval;dims=D) : nothing
+        Tf=force_type
+        rr=map(copy,r); vv=map(copy,v); ff=ntuple(_->CUDA.zeros(Tf,N),D)
+        energy=CUDA.zeros(Tf,N); virial=CUDA.zeros(Tf,N,_virial_width(D)); virial_global=nothing
+        ordering=spatial_reorder ? OrderingWorkspace(T,N,reorder_interval;dims=D,force_type=Tf) : nothing
     else # aliases another owner's arrays (SimulationState); sorting permutes them in place
         rr=r; vv=v; ff=shared.f; energy=shared.energy; virial=shared.virial
+        Tf=eltype(ff[1])
         virial_global=get(shared,:virial_global,nothing)
         all(length(x)==N for x in (ff...,energy)) && size(virial)==(N,_virial_width(D)) ||
             throw(DimensionMismatch("Shared force/energy/virial arrays must have N rows"))
         ordering=spatial_reorder ? OrderingWorkspace(T,N,reorder_interval;dims=D,tags=shared.tags,
             extra_real=shared.extra_real,extra_int=shared.extra_int,extra_mat=shared.extra_mat,
-            slot_of=get(shared,:slot_of,nothing)) : nothing
+            slot_of=get(shared,:slot_of,nothing),force_type=Tf) : nothing
     end
-    run=Run{T,Int(force_lanes),force_layout,D}(rr,vv,ff,energy,virial,virial_global,nb,dt,mass,sigma,epsilon,
+    run=Run{T,Int(force_lanes),force_layout,D,Tf}(rr,vv,ff,energy,virial,virial_global,nb,dt,mass,sigma,epsilon,
         ordering,ObservableWorkspace(N),traversal,Int(build_lanes),rebuild_policy,
         fused ? FusionWorkspace(T,N) : nothing,sample_hook,
-        model===nothing ? UniformLJ{T}(epsilon,sigma,T(cutoff)^2) : model,model_data,thermostat,features,
+        model===nothing ? UniformLJ{Tf}(Tf(epsilon),Tf(sigma),Tf(cutoff)^2) : model,model_data,thermostat,features,
         device_bundle(features),cluster,barostat,mesh,_csvr_lazy_report(cluster,thermostat,features))
     if cluster===nothing
         decide_policy!(nb,run.r,Val(rebuild_policy))
@@ -115,14 +125,14 @@ _refs(nb,::Val{3})=(nb.rref_x,nb.rref_y,nb.rref_z)
 _refs(nb,::Val{2})=(nb.rref_x,nb.rref_y)
 
 # SimulationCore has a fused kick-drift kernel for 3D only; 2D uses the same
-# arithmetic without z.
+# arithmetic without z. Mixed-precision runs (`T !== Tf`) cast `Tf` forces to `T`.
 function _kick_drift2_kernel!(rx::CuDeviceVector{T},ry::CuDeviceVector{T},vx::CuDeviceVector{T},
-                              vy::CuDeviceVector{T},fx::CuDeviceVector{T},fy::CuDeviceVector{T},
-                              c::T,dt::T,box) where {T}
+                              vy::CuDeviceVector{T},fx::CuDeviceVector{Tf},fy::CuDeviceVector{Tf},
+                              c::T,dt::T,box) where {T,Tf}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(rx) && return nothing
     @inbounds begin
-        ux=muladd(c,fx[i],vx[i]); uy=muladd(c,fy[i],vy[i])
+        ux=muladd(c,T(fx[i]),vx[i]); uy=muladd(c,T(fy[i]),vy[i])
         vx[i]=ux; vy[i]=uy
         x=muladd(dt,ux,rx[i]); y=muladd(dt,uy,ry[i])
         Lx,Ly=Definitions.box_lengths(box,Val(2))
@@ -132,16 +142,53 @@ function _kick_drift2_kernel!(rx::CuDeviceVector{T},ry::CuDeviceVector{T},vx::Cu
     end
     return nothing
 end
+function _kick_drift3_mixed_kernel!(rx::CuDeviceVector{T},ry::CuDeviceVector{T},rz::CuDeviceVector{T},
+                                    vx::CuDeviceVector{T},vy::CuDeviceVector{T},vz::CuDeviceVector{T},
+                                    fx::CuDeviceVector{Tf},fy::CuDeviceVector{Tf},fz::CuDeviceVector{Tf},
+                                    c::T,dt::T,box) where {T,Tf}
+    i=(blockIdx().x-1)*blockDim().x+threadIdx().x
+    i>length(rx) && return nothing
+    @inbounds begin
+        ux=muladd(c,T(fx[i]),vx[i]); uy=muladd(c,T(fy[i]),vy[i]); uz=muladd(c,T(fz[i]),vz[i])
+        vx[i]=ux; vy[i]=uy; vz[i]=uz
+        x=muladd(dt,ux,rx[i]); y=muladd(dt,uy,ry[i]); z=muladd(dt,uz,rz[i])
+        Lx,Ly,Lz=Definitions.box_lengths(box,Val(3))
+        rx[i]=_wrap(x,Lx); ry[i]=_wrap(y,Ly); rz[i]=_wrap(z,Lz)
+    end
+    return nothing
+end
+function _kick3_mixed_kernel!(vx::CuDeviceVector{T},vy::CuDeviceVector{T},vz::CuDeviceVector{T},
+                              fx::CuDeviceVector{Tf},fy::CuDeviceVector{Tf},fz::CuDeviceVector{Tf},
+                              c::T) where {T,Tf}
+    i=(blockIdx().x-1)*blockDim().x+threadIdx().x
+    i>length(vx) && return nothing
+    @inbounds begin
+        vx[i]=muladd(c,T(fx[i]),vx[i])
+        vy[i]=muladd(c,T(fy[i]),vy[i])
+        vz[i]=muladd(c,T(fz[i]),vz[i])
+    end
+    return nothing
+end
+function _kick2_mixed_kernel!(vx::CuDeviceVector{T},vy::CuDeviceVector{T},
+                              fx::CuDeviceVector{Tf},fy::CuDeviceVector{Tf},c::T) where {T,Tf}
+    i=(blockIdx().x-1)*blockDim().x+threadIdx().x
+    i>length(vx) && return nothing
+    @inbounds begin
+        vx[i]=muladd(c,T(fx[i]),vx[i])
+        vy[i]=muladd(c,T(fy[i]),vy[i])
+    end
+    return nothing
+end
 # Generic kick-drift for features that change the NVE integration (e.g. unwrapped
 # coordinates: unwrap += dt·v; per-particle masses: dt/(2m_i)). The tuned NVE
 # kernels stay in use otherwise.
 function _kick_drift_unwrap_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D,<:CuDeviceVector{T}},
-                                    f::NTuple{D,<:CuDeviceVector{T}},c::T,dt::T,box,fx,mass::T) where {D,T}
+                                    f::NTuple{D,<:CuDeviceVector{Tf}},c::T,dt::T,box,fx,mass::T) where {D,T,Tf}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(r[1]) && return nothing
     @inbounds begin
         ci=kick_coef(fx,c,dt,mass,i)
-        u=map((a,b)->muladd(ci,b,a),_get(v,i),_get(f,i))
+        u=map((a,b)->muladd(ci,T(b),a),_get(v,i),_get(f,i))
         _put!(v,i,u)
         dp=map(a->dt*a,u)
         displace!(fx,i,dp)
@@ -149,13 +196,13 @@ function _kick_drift_unwrap_kernel!(r::NTuple{D,<:CuDeviceVector{T}},v::NTuple{D
     end
     return nothing
 end
-function _kick_generic_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{T}},c::T,dt::T,
-                               fx,mass::T) where {D,T}
+function _kick_generic_kernel!(v::NTuple{D,<:CuDeviceVector{T}},f::NTuple{D,<:CuDeviceVector{Tf}},c::T,dt::T,
+                               fx,mass::T) where {D,T,Tf}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(v[1]) && return nothing
     @inbounds begin
         ci=kick_coef(fx,c,dt,mass,i)
-        _put!(v,i,map((a,b)->muladd(ci,b,a),_get(v,i),_get(f,i)))
+        _put!(v,i,map((a,b)->muladd(ci,T(b),a),_get(v,i),_get(f,i)))
     end
     return nothing
 end
@@ -166,10 +213,16 @@ _host_forces(run)=any(host_forces,run.features)
 _host_feature(run)=run.features[findfirst(host_forces,run.features)]
 # The list feeds the pair forces; with host forces only features that read it keep it.
 _list_needed(run)=!_host_forces(run) || any(needs_neighbors,run.features)
-_kick_drift_kernel(::Val{3})=SC._nve_kick_drift3_kernel!
-_kick_drift_kernel(::Val{2})=_kick_drift2_kernel!
-_kick_kernel(::Val{3})=SC._nve_kick3_kernel!
-_kick_kernel(::Val{2})=SC._nve_kick2_kernel!
+_kick_drift_kernel(::Val{3},::Val{true})=SC._nve_kick_drift3_kernel!
+_kick_drift_kernel(::Val{3},::Val{false})=_kick_drift3_mixed_kernel!
+_kick_drift_kernel(::Val{2},::Val{true})=_kick_drift2_kernel!
+_kick_drift_kernel(::Val{2},::Val{false})=_kick_drift2_kernel!
+_kick_drift_kernel(v::Val)=_kick_drift_kernel(v,Val(true))
+_kick_kernel(::Val{3},::Val{true})=SC._nve_kick3_kernel!
+_kick_kernel(::Val{3},::Val{false})=_kick3_mixed_kernel!
+_kick_kernel(::Val{2},::Val{true})=SC._nve_kick2_kernel!
+_kick_kernel(::Val{2},::Val{false})=_kick2_mixed_kernel!
+_kick_kernel(v::Val)=_kick_kernel(v,Val(true))
 
 # `always`: sort at this rebuild whatever the interval (the host-scheduled sort step)
 function enqueue_rebuild!(run::Run{T,G,L,D};reorder::Bool=true,always::Bool=false) where {T,G,L,D}
@@ -256,16 +309,17 @@ function _enqueue_pair_force!(run::Run{T,G,L,D};energy::Bool=false) where {T,G,L
         return enqueue_cooperative_force!(run,run.traversal,Val(energy))
     end
     ws=run.neighbors; nb=ws.list; box=ws.box; half=map(x->T(0.5)*x,box)
+    Tf=eltype(run.f[1])
     N=length(run.r[1]); threads=N<50000 ? 64 : N<200000 ? 128 : 256
     if energy
         @cuda threads=threads blocks=cld(N,threads) NL._device_if_valid!(ws.state,
             NB._lj3_ell_kernel_virial!,run.r...,run.f...,run.energy,run.virial,
             nb.neighbors_index,nb.neighbors_flat,nb.counts,nb.cap,box...,half...,
-            run.epsilon,run.sigma,run.model.rc2,run.model.eshift)
+            Tf(run.epsilon),Tf(run.sigma),run.model.rc2,run.model.eshift)
     else
         @cuda threads=threads blocks=cld(N,threads) NL._device_if_valid!(ws.state,
             NB._lj3_ell_noE_kernel!,run.r...,run.f...,nb.neighbors_index,
-            nb.neighbors_flat,nb.counts,nb.cap,box...,half...,run.epsilon,run.sigma,run.model.rc2)
+            nb.neighbors_flat,nb.counts,nb.cap,box...,half...,Tf(run.epsilon),Tf(run.sigma),run.model.rc2)
     end
     return nothing
 end
@@ -308,7 +362,7 @@ function enqueue_drift!(run::Run{T,G,L,D};csvr::Bool=true,pack_posq::Bool=false,
             _kick_drift_unwrap_kernel!,run.r,run.v,run.f,c,run.dt,ws.geom,run.fx,run.mass)
     elseif _nve_drift(th)
         @cuda threads=256 blocks=cld(N,256) NL._device_if_valid!(ws.state,
-            _kick_drift_kernel(Val(D)),run.r...,run.v...,run.f...,c,run.dt,ws.geom)
+            _kick_drift_kernel(Val(D),Val(T===force_eltype(run))),run.r...,run.v...,run.f...,c,run.dt,ws.geom)
     elseif _dry_cluster_baoab_ok(run) && _cc_feature(run)!==nothing
         enqueue_cc_baoab_drift!(run,_cc_feature(run);pack_posq)
         return nothing
@@ -342,7 +396,7 @@ function enqueue_kick!(run::Run{T,G,L,D};advance::Bool=false,report::Bool=true,
         @cuda threads=256 blocks=cld(N,256) w(ws.state,_kick_generic_kernel!,run.v,run.f,c,run.dt,run.fx,run.mass)
         return advance
     elseif th===nothing
-        @cuda threads=256 blocks=cld(N,256) w(ws.state,_kick_kernel(Val(D)),run.v...,run.f...,c)
+        @cuda threads=256 blocks=cld(N,256) w(ws.state,_kick_kernel(Val(D),Val(T===force_eltype(run))),run.v...,run.f...,c)
         return advance
     elseif th isa CSVRData
         return _csvr_kick!(run,th;advance,report)
@@ -379,14 +433,14 @@ function compile_integration!(run::Run{T,G,L,D}) where {T,G,L,D}
     end
     if th===nothing
         @cuda launch=false NL._device_if_valid!(ws.state,
-            _kick_drift_kernel(Val(D)),run.r...,run.v...,run.f...,c,run.dt,ws.geom)
-        @cuda launch=false NL._device_if_valid!(ws.state,_kick_kernel(Val(D)),run.v...,run.f...,c)
+            _kick_drift_kernel(Val(D),Val(T===force_eltype(run))),run.r...,run.v...,run.f...,c,run.dt,ws.geom)
+        @cuda launch=false NL._device_if_valid!(ws.state,_kick_kernel(Val(D),Val(T===force_eltype(run))),run.v...,run.f...,c)
     elseif th isa BrownianData
         enqueue_bd_step!(run,th;launch=false)
         th.midpoint && enqueue_bd_midpoint!(run,th;launch=false)
     elseif th isa Union{CSVRData,NHCData}
         @cuda launch=false NL._device_if_valid!(ws.state,
-            _kick_drift_kernel(Val(D)),run.r...,run.v...,run.f...,c,run.dt,ws.geom)
+            _kick_drift_kernel(Val(D),Val(T===force_eltype(run))),run.r...,run.v...,run.f...,c,run.dt,ws.geom)
         th isa CSVRData ? _csvr_kick!(run,th;launch=false) : _nhc_kick!(run,th;launch=false)
         th isa CSVRData && enqueue_csvr_half!(run,th;launch=false)
     else

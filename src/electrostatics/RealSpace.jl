@@ -51,21 +51,23 @@ function _coulomb_real_kernel!(fx, fy, fz, Epot, V, rx, ry, rz, q,
     rx = CUDA.Const(rx); ry = CUDA.Const(ry); rz = CUDA.Const(rz); q = CUDA.Const(q)
     nbr = CUDA.Const(nbr); counts = CUDA.Const(counts)
     exo = CUDA.Const(exo); exj = CUDA.Const(exj); exs = CUDA.Const(exs)
-    qi = active ? (@inbounds q[i]) : zero(T)
+    Tr = eltype(rx)
+    qi = active ? (@inbounds T(q[i])) : zero(T)
     @inbounds if qi != zero(T)
         xi = rx[i]; yi = ry[i]; zi = rz[i]
-        hx = T(0.5) * Lx; hy = T(0.5) * Ly; hz = T(0.5) * Lz
+        Lx_r = Tr(Lx); Ly_r = Tr(Ly); Lz_r = Tr(Lz)
+        hx = Tr(0.5) * Lx_r; hy = Tr(0.5) * Ly_r; hz = Tr(0.5) * Lz_r
         nlist = ALLPAIRS ? N : Int(counts[i])
         t = lane
         while t < nlist
             j = ALLPAIRS ? t + 1 : Int(nbr[NeighborLists._ell_index(i, t, N)])
             t += TPP
             (ALLPAIRS && j == i) && continue
-            qj = q[j]
+            qj = T(q[j])
             qj == zero(T) && continue
-            dx = _mic(xi - rx[j], hx, Lx)
-            dy = _mic(yi - ry[j], hy, Ly)
-            dz = _mic(zi - rz[j], hz, Lz)
+            dx = T(_mic(xi - rx[j], hx, Lx_r))
+            dy = T(_mic(yi - ry[j], hy, Ly_r))
+            dz = T(_mic(zi - rz[j], hz, Lz_r))
             r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
             if (r2 > zero(T)) & (r2 < rc2)
                 invr = CUDA.rsqrt(r2)
@@ -83,10 +85,11 @@ function _coulomb_real_kernel!(fx, fy, fz, Epot, V, rx, ry, rz, q,
         p = exo[i] + Int32(lane)
         while p < exo[i + 1]
             j = exj[p]
-            s = C * qi * q[j] * (exs[p] - one(T))
-            dx = _mic(xi - rx[j], hx, Lx)
-            dy = _mic(yi - ry[j], hy, Ly)
-            dz = _mic(zi - rz[j], hz, Lz)
+            qj = T(q[j])
+            s = C * qi * qj * (exs[p] - one(T))
+            dx = T(_mic(xi - rx[j], hx, Lx_r))
+            dy = T(_mic(yi - ry[j], hy, Ly_r))
+            dz = T(_mic(zi - rz[j], hz, Lz_r))
             r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
             if r2 > zero(T)
                 invr = CUDA.rsqrt(r2)
@@ -94,12 +97,12 @@ function _coulomb_real_kernel!(fx, fy, fz, Epot, V, rx, ry, rz, q,
                 ax += f * dx; ay += f * dy; az += f * dz
                 if ENERGY
                     # excluded/scaled pairs carry no potential shift (GROMACS convention)
-                    e += s * invr + ifelse(r2 < rc2, C * qi * q[j] * eshift, zero(T))
+                    e += s * invr + ifelse(r2 < rc2, C * qi * qj * eshift, zero(T))
                     vxx += f * dx * dx; vyy += f * dy * dy; vzz += f * dz * dz
                     vxy += f * dx * dy; vxz += f * dx * dz; vyz += f * dy * dz
                 end
             elseif ENERGY && (r2 < rc2)
-                e += C * qi * q[j] * eshift
+                e += C * qi * qj * eshift
             end
             p += Int32(TPP)
         end

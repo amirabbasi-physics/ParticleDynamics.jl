@@ -175,17 +175,25 @@ end
 # bonds the path zeroes the bonded virial rows on energy evaluations before the
 # families add to them.
 
-struct BondedTermsFeature{B,V,G,S} <: EngineFeature
+struct BondedTermsFeature{B,V,G,S,P} <: EngineFeature
     terms::B
     zero_virial::Bool   # no legacy bonds
     virial::V           # st.virial_bonded
     tag::G              # slot → id, or nothing (unsorted)
     slot_of::S          # id → slot, or nothing
+    owner_plan::P       # BondedForces.BondedOwnerTilePlan or nothing
 end
+BondedTermsFeature(terms,zero_virial::Bool,virial,tag,slot_of)=
+    BondedTermsFeature(terms,zero_virial,virial,tag,slot_of,nothing)
 function make_feature(::Type{BondedTermsFeature},st,spec)
     st.bonded===nothing && return nothing
     isempty(st.bonded) || fill!(st.bonded.status,typemax(Int32))
-    return BondedTermsFeature(st.bonded,st.bonds===nothing || st.bonding===nothing,st.virial_bonded,_topology_map(st)...)
+    tag,slot_of=_topology_map(st)
+    ot_cfg=engine_config().use_bonded_owner_tiles
+    oplan=(ot_cfg!==false && tag===nothing && st.rz!==nothing && !isempty(st.bonded)) ?
+        BondedForces.build_bonded_owner_tile_v2_plan(st.bonded,length(st.rx);
+            auto_mode=(ot_cfg===:auto),force_eltype=eltype(st.fx)) : nothing
+    return BondedTermsFeature(st.bonded,st.bonds===nothing || st.bonding===nothing,st.virial_bonded,tag,slot_of,oplan)
 end
 feature_signature(::Type{BondedTermsFeature},st,spec)=st.bonded===nothing ? nothing :
     (objectid(st.bonded),_map_signature(st))
@@ -227,8 +235,321 @@ function after_force!(run,f::BondedTermsFeature;energy::Bool,virial::Bool=energy
     do_v && f.zero_virial && _feature_launch!(run,_fill_kernel!,(f.virial,zero(eltype(f.virial))),length(f.virial);launch)
     terms=f.terms
     isempty(terms) && return nothing
+    if !energy && !use_vtr && f.owner_plan!==nothing && f.slot_of===nothing && length(run.r)==3
+        return BondedForces.enqueue_bonded_owner_tiles!(
+            f.owner_plan,terms,run.r[1],run.r[2],run.r[3],run.neighbors.geom,
+            run.f[1],run.f[2],run.f[3];
+            state=run.neighbors.state,err_idx=Int(NL.DN_ERROR),err_code=Int64(NL.DN_FEATURE_ERROR),
+            guard_fn=NL._device_if_valid!,launch)
+    end
     ev=use_vtr ? Val(:vtrace) : (do_v ? Val(true) : (energy ? Val(:energy) : Val(false)))
     return _families_direct_launch!(run,f,terms,ev;launch,vtrace)
 end
 
 at_boundary!(f::BondedTermsFeature)=isempty(f.terms) ? nothing : BondedForces.check_bonded_status(f.terms)
+
+# ---------------------------------------------------------------------------
+# Concurrent Bonded + BondFeature accumulation into ClusterPairs SoA `fc_i64`.
+# Runs concurrently with Direct Pairs & Mesh on non-energy cluster steps,
+# taking bonded evaluation off the critical path.
+
+const _DEAdapt = isdefined(CUDA, :Adapt) ? CUDA.Adapt : CUDA.CUDACore.Adapt
+
+# Zero-copy device adapter mapping 0-based `ClusterPairList.slot_of` (0..nslot-1)
+# to 1-based `fc_i64` row indices (1..nslot) for `BondedForces._bslot`.
+struct _SlotPlusOne{V<:AbstractVector{Int32}} <: AbstractVector{Int32}
+    slot0::V
+end
+_DEAdapt.adapt_structure(to, s::_SlotPlusOne) = _SlotPlusOne(_DEAdapt.adapt(to, s.slot0))
+Base.size(s::_SlotPlusOne) = size(s.slot0)
+Base.IndexStyle(::Type{<:_SlotPlusOne}) = IndexLinear()
+@inline Base.getindex(s::_SlotPlusOne, i::Int) = (@inbounds s.slot0[i]) + Int32(1)
+@inline Base.getindex(s::_SlotPlusOne, i::Int32) = (@inbounds s.slot0[i]) + Int32(1)
+@inline Base.getindex(s::_SlotPlusOne{<:CUDA.CuDeviceVector}, i::Int) =
+    (@inbounds CUDA.Const(s.slot0)[i]) + Int32(1)
+@inline Base.getindex(s::_SlotPlusOne{<:CUDA.CuDeviceVector}, i::Int32) =
+    (@inbounds CUDA.Const(s.slot0)[i]) + Int32(1)
+
+@inline function _add_bond_fc3!(fc_out::AbstractMatrix{Int32}, s::Int, fx::T, fy::T, fz::T) where {T<:AbstractFloat}
+    BondedForces._add_force_fc!(fc_out, s, SVector{3,T}(fx, fy, fz))
+    return nothing
+end
+@inline function _add_bond_fc3!(fc_out::AbstractMatrix{Int64}, s::Int, fx::T, fy::T, fz::T) where {T<:AbstractFloat}
+    @inbounds begin
+        Definitions.@red fc_out[s, 1] += BondedForces._bonded_to_fixed64(fc_out, fx)
+        Definitions.@red fc_out[s, 2] += BondedForces._bonded_to_fixed64(fc_out, fy)
+        Definitions.@red fc_out[s, 3] += BondedForces._bonded_to_fixed64(fc_out, fz)
+    end
+    return nothing
+end
+@inline function _add_bond_fc3!(fc_out::AbstractMatrix{Tf}, s::Int, fx::T, fy::T, fz::T) where {Tf<:AbstractFloat,T<:AbstractFloat}
+    @inbounds begin
+        Definitions.@red fc_out[s, 1] += Tf(fx)
+        Definitions.@red fc_out[s, 2] += Tf(fy)
+        Definitions.@red fc_out[s, 3] += Tf(fz)
+    end
+    return nothing
+end
+
+function _harmonic3_fc_kernel!(rx, ry, rz, fc_out, fc_slot_of, index, flat, counts,
+                               box, k::Tf, r0::Tf, tag, slot_of) where {Tf<:AbstractFloat}
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    N = length(rx)
+    i > N && return nothing
+    Tr = eltype(rx)
+    Lxb, Lyb, Lzb = @inbounds Definitions.box_lengths(box, Val(3))
+    Lx = Tr(Lxb); Ly = Tr(Lyb); Lz = Tr(Lzb)
+    hx = Tr(0.5) * Lx; hy = Tr(0.5) * Ly; hz = Tr(0.5) * Lz
+    kT = Tr(k); r0T = Tr(r0); kr0 = kT * r0T
+    rx_c = CUDA.Const(rx); ry_c = CUDA.Const(ry); rz_c = CUDA.Const(rz)
+    idx_c = CUDA.Const(index); flat_c = CUDA.Const(flat); cnt_c = CUDA.Const(counts)
+    @inbounds begin
+        row = BondedForces._brow(i, tag)
+        nb = cnt_c[row]
+        nb > Int32(0) || return nothing
+        xi = rx_c[i]; yi = ry_c[i]; zi = rz_c[i]
+        accx = zero(Tr); accy = zero(Tr); accz = zero(Tr)
+        base = idx_c[row]
+        for t in 0:Int(nb - 1)
+            j = BondedForces._bslot(flat_c[base + t + 1], slot_of)
+            dx = Definitions.periodic_delta(xi, rx_c[j], hx, Lx)
+            dy = Definitions.periodic_delta(yi, ry_c[j], hy, Ly)
+            dz = Definitions.periodic_delta(zi, rz_c[j], hz, Lz)
+            r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
+            if r2 > zero(Tr)
+                f_over_r = Tr === Float64 ? (-kT * (sqrt(r2) - r0T) / sqrt(r2)) :
+                    muladd(kr0, BondedForces._gpu_rsqrt(r2), -kT)
+                accx += f_over_r * dx
+                accy += f_over_r * dy
+                accz += f_over_r * dz
+            end
+        end
+        _add_bond_fc3!(fc_out, Int(fc_slot_of[i]), accx, accy, accz)
+    end
+    return nothing
+end
+
+function _fene3_fc_checked_kernel!(rx, ry, rz, fc_out, fc_slot_of, index, flat, counts,
+                                   box, k::Tf, R0::Tf, tag, slot_of, invalid, state,
+                                   err_idx::Int, err_code::Int64) where {Tf<:AbstractFloat}
+    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    N = length(rx)
+    i > N && return nothing
+    Tr = eltype(rx)
+    Lxb, Lyb, Lzb = @inbounds Definitions.box_lengths(box, Val(3))
+    Lx = Tr(Lxb); Ly = Tr(Lyb); Lz = Tr(Lzb)
+    hx = Tr(0.5) * Lx; hy = Tr(0.5) * Ly; hz = Tr(0.5) * Lz
+    kT = Tr(k); R0T = Tr(R0)
+    R02 = R0T * R0T; kR02 = -kT * R02
+    rx_c = CUDA.Const(rx); ry_c = CUDA.Const(ry); rz_c = CUDA.Const(rz)
+    idx_c = CUDA.Const(index); flat_c = CUDA.Const(flat); cnt_c = CUDA.Const(counts)
+    @inbounds begin
+        row = BondedForces._brow(i, tag)
+        nb = cnt_c[row]
+        nb > Int32(0) || return nothing
+        xi = rx_c[i]; yi = ry_c[i]; zi = rz_c[i]
+        accx = zero(Tr); accy = zero(Tr); accz = zero(Tr)
+        base = idx_c[row]
+        ok = true
+        for t in 0:Int(nb - 1)
+            j = BondedForces._bslot(flat_c[base + t + 1], slot_of)
+            dx = Definitions.periodic_delta(xi, rx_c[j], hx, Lx)
+            dy = Definitions.periodic_delta(yi, ry_c[j], hy, Ly)
+            dz = Definitions.periodic_delta(zi, rz_c[j], hz, Lz)
+            r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
+            if invalid !== nothing && !(isfinite(r2) && r2 < R02)
+                BondedForces._fene_record_invalid!(invalid, state, err_idx, err_code, Int32(row))
+                ok = false
+                break
+            end
+            if r2 > zero(Tr)
+                f_over_r = kR02 / (R02 - r2)
+                accx += f_over_r * dx
+                accy += f_over_r * dy
+                accz += f_over_r * dz
+            end
+        end
+        ok && _add_bond_fc3!(fc_out, Int(fc_slot_of[i]), accx, accy, accz)
+    end
+    return nothing
+end
+
+function enqueue_bond_fc!(run, f::BondFeature, fc_out, fc_slot_of; launch::Bool=true)
+    N = length(run.r[1]); geom = run.neighbors.geom
+    b = f.bonds; threads = BondedForces._bond_threads(N)
+    if f.fene
+        state = run.neighbors.state
+        err_idx = Int(NL.DN_ERROR); err_code = Int64(NL.DN_FEATURE_ERROR)
+        inv_arg = isempty(b.flat) ? nothing : f.invalid
+        args = (run.r[1], run.r[2], run.r[3], fc_out, fc_slot_of, b.index, b.flat, b.counts,
+                geom, f.k, f.r0, f.tag, f.slot_of, inv_arg, state, err_idx, err_code)
+        _feature_launch!(run, _fene3_fc_checked_kernel!, args, N; launch, threads)
+    else
+        args = (run.r[1], run.r[2], run.r[3], fc_out, fc_slot_of, b.index, b.flat, b.counts,
+                geom, f.k, f.r0, f.tag, f.slot_of)
+        _feature_launch!(run, _harmonic3_fc_kernel!, args, N; launch, threads)
+    end
+    return nothing
+end
+
+struct _OwnerStatic14Bundle{P,S,E}
+    plan::P
+    payload::S
+    empty_ij::E
+    disp::Bool
+    vdwmod::Int
+end
+
+@inline _ljsw_vdwmod(::ClusterPairs.LJClusterSwitch{T,V}) where {T,V} = Int(V)
+
+function _build_s14_owner_payload(eng::ClusterPairs.ClusterPairEngine{T}, s14) where {T}
+    ljk_restore = eng.ljk == ClusterPairs.LJ_LB_SHARED ? ClusterPairs.LJ_TABLE_GLOBAL : eng.ljk
+    disp_rsw = eng.dispersion ? T(eng.disp.rsw) : zero(T)
+    disp_inv_dw = eng.dispersion ? T(eng.disp.inv_dw) : zero(T)
+    disp_dc6 = eng.dispersion && (ljk_restore != ClusterPairs.LJ_SEPARABLE && ljk_restore != ClusterPairs.LJ_UNIFORM)
+    sw = eng.ljsw
+    vmod = _ljsw_vdwmod(sw)
+    payload = BondedForces.OwnerStatic14Payload(
+        s14.ij, s14.c0, s14.ce, s14.static_ok,
+        disp_rsw, disp_inv_dw, disp_dc6,
+        T(sw.rsw), T(sw.inv_d), T(sw.A6), T(sw.B6), T(sw.A12), T(sw.B12))
+    return payload, eng.dispersion, vmod
+end
+
+function _build_owner_s14_bundle(eng::ClusterPairs.ClusterPairEngine{T}, bonded::BondedForces.BondedTerms,
+                                 s14, N::Int,
+                                 force_eltype::Type{<:AbstractFloat}; auto_mode::Bool=true) where {T}
+    plan = BondedForces.build_bonded_owner_tile_v2_plan(bonded, N; static14_ij=s14.ij, auto_mode, force_eltype)
+    plan === nothing && return nothing
+    payload, disp, vmod = _build_s14_owner_payload(eng, s14)
+    empty_ij = CuVector{NTuple{2,VecElement{Int32}}}(undef, 0)
+    return _OwnerStatic14Bundle(plan, payload, empty_ij, disp, vmod)
+end
+
+function _enqueue_static14_dyn_guard_fc!(eng::ClusterPairs.ClusterPairEngine{T}, rx, ry, rz, q, typ,
+                                         s14, empty_ij;
+                                         geom=eng.list.geom, launch::Bool=true) where {T}
+    L = eng.list; c = eng.corrections
+    charged = eng.coulomb && q !== nothing
+    n_dyn = max(s14.check_coul ? Int(s14.n_coul_exp) : 0, s14.check_lj ? Int(s14.n_lj_exp) : 0, 256)
+    bl = min(cld(n_dyn, 256), 16)
+    typ_arr = c !== nothing ? c.typ : L.ones
+    q_arg = charged ? q : L.qs
+    ljk_restore = eng.ljk == ClusterPairs.LJ_LB_SHARED ? ClusterPairs.LJ_TABLE_GLOBAL : eng.ljk
+    dyn = (L.pi, L.pj, L.pc, q_arg, eng.coul.C, L.lji, L.ljj, L.ljs, L.ljin, typ_arr, eng.s6t, eng.ljp, eng.ntypes)
+    fc_out = ClusterPairs._slot_forces(eng)
+    k = @cuda launch=false _fused_static_14_kernel!(
+        fc_out, L.slot_of, nothing, nothing, nothing, empty_ij, s14.c0, s14.ce, s14.static_ok, dyn,
+        rx, ry, rz, geom, L.counts, eng.disp, eng.ljsw,
+        Val(ljk_restore), Val(false), Val(eng.dispersion),
+        Val(s14.check_coul), Val(s14.check_lj), nothing)
+    launch && k(fc_out, L.slot_of, nothing, nothing, nothing, empty_ij, s14.c0, s14.ce, s14.static_ok, dyn,
+                rx, ry, rz, geom, L.counts, eng.disp, eng.ljsw,
+                Val(ljk_restore), Val(false), Val(eng.dispersion),
+                Val(s14.check_coul), Val(s14.check_lj), nothing; threads=256, blocks=bl)
+    return nothing
+end
+
+function enqueue_bonded_terms_fc!(run, f::BondedTermsFeature, fc_out, fc_slot_of; launch::Bool=true)
+    terms = f.terms
+    isempty(terms) && return nothing
+    geom = run.neighbors.geom; state = run.neighbors.state
+    err_idx = Int(NL.DN_ERROR); err_code = Int64(NL.DN_FEATURE_ERROR)
+    if f.owner_plan !== nothing && f.slot_of === nothing
+        return BondedForces.enqueue_bonded_owner_tiles!(
+            f.owner_plan, terms, run.r[1], run.r[2], run.r[3], geom,
+            run.f[1], run.f[2], run.f[3];
+            fc_out, fc_slot_of, state, err_idx, err_code,
+            guard_fn=NL._device_if_valid!, launch)
+    end
+    threads = BondedForces._BONDED_DIRECT_THREADS
+    for chunk in BondedForces._bonded_direct_chunks(terms.families, threads, false)
+        if chunk[1]
+            fams_t, ends_t, total_blocks = chunk[2], chunk[3], chunk[4]
+            args = (fams_t, ends_t, run.r[1], run.r[2], run.r[3], geom,
+                    run.f[1], run.f[2], run.f[3], nothing, nothing,
+                    terms.status, state, err_idx, err_code, f.slot_of,
+                    Val(3), Val(:fc_i64), fc_out, fc_slot_of)
+            _feature_launch!(run, BondedForces._grouped_bonded_kernel!, args, total_blocks * threads; launch, threads)
+        else
+            payload, n = chunk[2], chunk[3]
+            kind, coeffs, atoms, ptype, lE, fam_idx = payload
+            args = (kind, coeffs, atoms, ptype, lE, run.r[1], run.r[2], run.r[3], geom,
+                    run.f[1], run.f[2], run.f[3], nothing, nothing,
+                    terms.status, state, err_idx, err_code, fam_idx, f.slot_of,
+                    Val(3), Val(:fc_i64), fc_out, fc_slot_of)
+            _feature_launch!(run, BondedForces._bonded_direct_kernel!, args, n; launch, threads)
+        end
+    end
+    return nothing
+end
+
+function _enqueue_bonded_grouped_s14_fc!(run, b, f::BondedTermsFeature, fc_out, fc_slot_of; launch::Bool=true)
+    terms = f.terms
+    (isempty(terms) || b.static14 === nothing) && return false
+    threads = BondedForces._BONDED_DIRECT_THREADS
+    chunks = BondedForces._bonded_direct_chunks(terms.families, threads, false)
+    (length(chunks) == 1 && chunks[1][1]) || return false
+    fams_t, ends_t, b_blocks = chunks[1][2], chunks[1][3], chunks[1][4]
+    s14_blocks = cld(length(b.static14.ij), threads)
+    s14_blocks > 0 || return false
+    payload, disp, vmod = _build_s14_owner_payload(b.eng, b.static14)
+    geom = run.neighbors.geom; state = run.neighbors.state
+    err_idx = Int(NL.DN_ERROR); err_code = Int64(NL.DN_FEATURE_ERROR); s14_err_code = Int64(NL.DN_CAPACITY_ERROR)
+    vd = disp ? Val(true) : Val(false)
+    vm = vmod == 1 ? Val(1) : (vmod == 2 ? Val(2) : Val(0))
+    args = (fams_t, ends_t, run.r[1], run.r[2], run.r[3], geom,
+            run.f[1], run.f[2], run.f[3],
+            terms.status, state, err_idx, err_code, s14_err_code,
+            f.slot_of, fc_out, fc_slot_of, payload, vd, vm)
+    _feature_launch!(run, BondedForces._grouped_bonded_s14_kernel!, args, (b_blocks + s14_blocks) * threads; launch, threads)
+    return true
+end
+
+function enqueue_bonded_fc_all!(run, b; launch::Bool=true, include_static14::Bool=false)
+    eng = b.eng
+    fc_out = ClusterPairs._slot_forces(eng)
+    fc_slot_of = _SlotPlusOne(eng.list.slot_of)
+    s14_done = false
+    bundle = include_static14 ? b.owner_s14_plan : nothing
+    for f in run.features
+        if f isa BondFeature
+            enqueue_bond_fc!(run, f, fc_out, fc_slot_of; launch)
+        elseif f isa BondedTermsFeature
+            if bundle !== nothing && f.slot_of === nothing && !isempty(f.terms)
+                geom = run.neighbors.geom; state = run.neighbors.state
+                BondedForces.enqueue_bonded_owner_tiles!(
+                    bundle.plan, f.terms, run.r[1], run.r[2], run.r[3], geom,
+                    run.f[1], run.f[2], run.f[3];
+                    fc_out, fc_slot_of, state,
+                    err_idx=Int(NL.DN_ERROR), err_code=Int64(NL.DN_FEATURE_ERROR),
+                    s14_err_code=Int64(NL.DN_CAPACITY_ERROR),
+                    s14=bundle.payload, disp=bundle.disp, vdwmod=bundle.vdwmod,
+                    guard_fn=NL._device_if_valid!, launch)
+                s14_done = true
+            elseif include_static14 && !s14_done && b.static14 !== nothing && f.owner_plan === nothing &&
+                   _enqueue_bonded_grouped_s14_fc!(run, b, f, fc_out, fc_slot_of; launch)
+                s14_done = true
+            else
+                enqueue_bonded_terms_fc!(run, f, fc_out, fc_slot_of; launch)
+            end
+        end
+    end
+    return s14_done
+end
+
+function _features_after_force_nonbonded!(run; energy::Bool, virial::Bool=energy,
+                                          vtrace=nothing, skip_ext::Bool=false, launch::Bool=true)
+    for f in run.features
+        (f isa BondFeature || f isa BondedTermsFeature) && continue
+        (skip_ext && f isa ExternalPotentialFeature) && continue
+        after_force!(run, f; energy, virial, vtrace, launch)
+    end
+    return nothing
+end
+
+@inline _has_freeze_spring_af(run) =
+    any(f -> f isa FreezeFeature && f.active && f.mode == FREEZE_SPRING_ENGINE, run.features)
+@inline _has_nonbonded_after_force(run) =
+    any(f -> f isa ExternalPotentialFeature || (f isa FreezeFeature && f.active && f.mode == FREEZE_SPRING_ENGINE),
+        run.features)

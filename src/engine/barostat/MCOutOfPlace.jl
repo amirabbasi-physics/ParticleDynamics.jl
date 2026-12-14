@@ -83,7 +83,7 @@ function _mc_self_energy_const(eng::CP.ClusterPairEngine{T}, q) where {T}
         L = eng.list
         perm_h = Array(L.perm)
         s6_h = Array(L.s6)
-        ns_live = min(length(perm_h), Int(Array(L.counts)[CP.CL_NS]) * CP.SUPER)
+        ns_live = min(length(perm_h), Int(Array(L.counts)[CP.CL_NS]) * (CP.list_c_size(eng) == 4 ? CP.SUPER_C4 : CP.SUPER))
         s = 0.0
         @inbounds for k in 1:ns_live
             if perm_h[k] != Int32(0)
@@ -96,12 +96,27 @@ function _mc_self_energy_const(eng::CP.ClusterPairEngine{T}, q) where {T}
     return e_self
 end
 
+@inline _mc_oop_G_live(s) = s === nothing ? nothing : (_solver_is_bcc(s) ? s.ws.green_packed : s.ws.G)
+@inline _mc_oop_G_save(s, gs) = (s === nothing || gs === nothing) ? nothing : (_solver_is_bcc(s) && gs isa Tuple ? gs[4] : gs)
+
 function _mc_oop_eonly_eligible(run, cb::ClusterBackend, bar::DeviceMonteCarloBarostat)
     eng = cb.eng
+    (bar.mode == _MC_MODE_ANISO || bar.mode == _MC_MODE_TRICLINIC) && return false
+    (cb.replace_pairs || cb.tri !== nothing || cb.dw2 !== nothing || eng.list.triclinic) && return false
+    _aux_any_scales_in_mc(run) && return false
+    eltype(run.r[1]) === eltype(eng.list.geom) || return false
     _mc_use_scalar_energy(eng) || return false
     CP._can_f32shift_mc_fast(eng) || return false
+    # External potentials are eligible when volume-invariant OR capturable scalar-energy providers.
+    for f in run.features
+        if f isa ExternalPotentialFeature && !_mc_ext_oop_ok(f)
+            return false
+        end
+    end
+    ext_scalar = _mc_ext_needs_scalar_trial(run)
     invar_bonded, invar_14 = _mc_invariance_flags(run, cb, bar)
-    bonded_ok = !_mc_has_bonded_energy(run) || invar_bonded
+    has_nonext_bonded = any(_mc_is_bonded_feature, run.features)
+    bonded_ok = ext_scalar !== nothing ? (!has_nonext_bonded || invar_bonded) : (!_mc_has_bonded_energy(run) || invar_bonded)
     c = eng.corrections
     in_rlist = _exclusions_within_rlist(run, cb)
     need_c, need_l = _has_active_exceptions(eng, cb.q, in_rlist)
@@ -122,37 +137,63 @@ function _compile_mc_oop!(run, bar::DeviceMonteCarloBarostat)
     cb = run.cluster; eng = cb.eng; L = eng.list
     max_ds = _mc_max_dscale(eng)
     ccf = _cc_feature(run); has_cc = ccf !== nothing
-    wsave = _mc_ensure_wlist_save!(bar, L)
+    if _CP_HAS_ALT_WLIST
+        CP.ensure_mc_alt_buffers!(L)
+        CP.enqueue_commit_alt_wlist!(L; flag=bar.mc_flags, flag_idx=Int32(6), launch=false)
+    end
+    wsave = _CP_HAS_ALT_WLIST ? nothing : _mc_ensure_wlist_save!(bar, L)
     wlive = (L.sciw, L.cjw, L.m8w, L.xidw)
+    G_live = _mc_oop_G_live(cb.solver); G_save_arg = _mc_oop_G_save(cb.solver, bar.G_save)
+    dG_live = _mc_oop_G_live(cb.dsolver); dG_save_arg = _mc_oop_G_save(cb.dsolver, bar.dG_save)
 
     _mc_reduce_total_energy!(bar.buf, _MC_UNEW, bar.reduce_scratch, run, cb, gt;
                              launch=false, skip_bonded_epot=true)
     @cuda launch=false _mc_copy3_kernel!(bar.r_save..., run.r...)
     @cuda launch=false _mc_commit_geom_kernel!(geom, gt)
-    (cb.solver !== nothing && bar.G_save !== nothing) && (@cuda launch=false _mc_copy_vec_kernel!(cb.solver.ws.G, bar.G_save))
-    (cb.dsolver !== nothing && bar.dG_save !== nothing) && (@cuda launch=false _mc_copy_vec_kernel!(cb.dsolver.ws.G, bar.dG_save))
-    _mc_copy_wlist!(wlive, wsave, L.counts; launch=false)
-    CP.rebuild_split_from_wlist!(L; launch=false)
-    @cuda launch=false _mc_propose_oop_kernel!(ws.state, bar.buf, bar.mc_flags, geom, gt, bar.seed, bar.mode,
-                                               bar.min_box_cutoff, CP.GEOMETRY_SHRINK, bar.check_grid, max_ds)
-    @cuda launch=false _mc_decide_fast_kernel!(bar.buf, bar.mc_flags, bar.pressure_xy, bar.pressure_z,
-                                               bar.kT, bar.n_mol, bar.V0, bar.tune)
-    cb.solver === nothing || ES.device_influence!(cb.solver, gt; launch=false, virial_mode=:none, G_out=bar.G_save)
-    cb.dsolver === nothing || ES.device_dispersion_influence!(cb.dsolver, gt; launch=false, virial_mode=:none, G_out=bar.dG_save)
+    @cuda launch=false _mc_mark_prune_box_kernel!(bar.buf, geom)
+    @cuda launch=false _mc_disp_pass1_kernel!(bar.reduce_scratch, bar.mc_flags, bar.r_save..., L.px0, L.py0, L.pz0, bar.buf, gt)
+    @cuda launch=false _mc_check_prune_margin_kernel!(bar.buf, bar.mc_flags, bar.reduce_scratch, Int32(1), gt, Float64(eng.rmax), Float64(eng.prune_buffer))
+    if _CP_HAS_ALT_WLIST
+        @cuda launch=false _mc_oop_commit_alt_kernel!(
+            ws.state, bar.buf, bar.mc_flags, geom, gt, run.r..., bar.r_save...,
+            L.counts, G_live, G_save_arg, dG_live, dG_save_arg, run.f..., Val(false))
+        @cuda launch=false _mc_oop_commit_alt_kernel!(
+            ws.state, bar.buf, bar.mc_flags, geom, gt, run.r..., bar.r_save...,
+            L.counts, G_live, G_save_arg, dG_live, dG_save_arg, run.f..., Val(true))
+    else
+        @cuda launch=false _mc_oop_commit_fused_kernel!(
+            ws.state, geom, gt, run.r..., bar.r_save..., wlive..., wsave...,
+            L.counts, G_live, G_save_arg, dG_live, dG_save_arg, run.f..., Val(false))
+        @cuda launch=false _mc_oop_commit_fused_kernel!(
+            ws.state, geom, gt, run.r..., bar.r_save..., wlive..., wsave...,
+            L.counts, G_live, G_save_arg, dG_live, dG_save_arg, run.f..., Val(true))
+        _mc_copy_wlist!(wlive, wsave, L.counts; launch=false)
+        CP.rebuild_split_from_wlist!(L; launch=false)
+    end
+    @cuda launch=false _mc_zero_ext_scalar_kernel!(bar.E_ext_scalar)
+    @cuda launch=false _mc_add_ext_scalar_kernel!(bar.buf, _MC_UNEW, bar.E_ext_scalar)
+    (G_live !== nothing && G_save_arg !== nothing) && (@cuda launch=false _mc_copy_vec_kernel!(G_live, G_save_arg))
+    (dG_live !== nothing && dG_save_arg !== nothing) && (@cuda launch=false _mc_copy_vec_kernel!(dG_live, dG_save_arg))
+    @cuda launch=false _mc_propose_oop_v2_kernel!(ws.state, bar.buf, bar.mc_flags, geom, gt, bar.seed, bar.mode,
+                                                  bar.min_box_cutoff, CP.GEOMETRY_SHRINK, bar.check_grid, max_ds)
+    @cuda launch=false _mc_decide_oop_pred_kernel!(bar.buf, bar.mc_flags, bar.pressure_xy, bar.pressure_z,
+                                                   bar.kT, bar.n_mol, bar.V0, bar.tune)
+    cb.solver === nothing || _enqueue_solver_influence!(cb.solver, gt; launch=false, virial_mode=:none, G_out=G_save_arg)
+    cb.dsolver === nothing || _enqueue_disp_influence!(cb.dsolver, gt; launch=false, virial_mode=:none, G_out=dG_save_arg)
     posq_cfg, charged = _rw_posq_cfg(run, true)
-    length(bar.free_idx) > 0 && (@cuda launch=false _mc_scale_free_oop_pack_kernel!(
-        bar.r_save..., run.r..., bar.free_idx, bar.buf, gt, posq_cfg, Val(true), Val(true), Val(charged)))
+    length(bar.free_idx) > 0 && (@cuda launch=false _mc_scale_free_oop_pred_kernel!(
+        bar.mc_flags, bar.r_save..., run.r..., bar.free_idx, bar.buf, gt, posq_cfg, Val(true), Val(true), Val(charged)))
     if bar.waters !== nothing && length(bar.waters[1]) > 0
-        @cuda launch=false _mc_scale_water_oop_pack_kernel!(
-            bar.r_save..., run.r..., bar.waters[1], bar.water_f23, bar.buf, gt,
+        @cuda launch=false _mc_scale_water_oop_pred_kernel!(
+            bar.mc_flags, bar.r_save..., run.r..., bar.waters[1], bar.water_f23, bar.buf, gt,
             posq_cfg, Val(true), Val(true), Val(charged))
     end
-    length(bar.mol_off) > 1 && (@cuda launch=false _mc_scale_bonded_mol_oop_pack_kernel!(
-        bar.r_save..., run.r..., bar.mol_off, bar.mol_atoms, bar.mol_parent, bar.mol_mass_T,
+    length(bar.mol_off) > 1 && (@cuda launch=false _mc_scale_bonded_mol_oop_pred_kernel!(
+        bar.mc_flags, bar.r_save..., run.r..., bar.mol_off, bar.mol_atoms, bar.mol_parent, bar.mol_mass_T,
         bar.whole_x, bar.whole_y, bar.whole_z, bar.buf, gt, posq_cfg, Val(true), Val(true), Val(charged)))
     if length(bar.lmol_atom_off) > 1
         _launch_mc_scale_large_oop!(bar.r_save, run.r, bar, gt, Val(true); launch=false)
-        @cuda launch=false _mc_pack_lmol_posq_kernel!(posq_cfg, bar.r_save..., bar.lmol_atoms, gt, Val(charged))
+        @cuda launch=false _mc_pack_lmol_posq_pred_kernel!(bar.mc_flags, posq_cfg, bar.r_save..., bar.lmol_atoms, gt, Val(charged))
     end
     if bar.unwrap !== nothing
         coords = bar.unwrap; wrap = Val(false); gbox = gt
@@ -182,6 +223,7 @@ function _compile_mc_oop!(run, bar::DeviceMonteCarloBarostat)
         cws.stars.n > 0 && (@cuda launch=false CC._save_star_kernel!(CC.star_refs(cws.stars), CC.star_topo(cws.stars), bar.r_save))
         cws.general.n > 0 && (@cuda launch=false CC._save_general_kernel!(CC.gen_refs(cws.general), cws.general.atoms, bar.r_save))
     end
+    _aux_mc_scale!(run, bar, gt; launch=false)
     return nothing
 end
 
@@ -256,8 +298,48 @@ function _append_mc_scale_coords!(g::CUDA.CuGraph, deps, coords, bar::DeviceMont
     return isempty(scale_deps) ? deps : scale_deps
 end
 
+function _append_mc_scale_oop_pack_pred!(g::CUDA.CuGraph, deps, dst, src, run, bar::DeviceMonteCarloBarostat, gbox, st)
+    CCm = NL.ConditionalCUDA
+    scale_deps = CCm.CUgraphNode[]
+    posq_cfg, charged = _rw_posq_cfg(run, true)
+    nfree = length(bar.free_idx); nbmol = length(bar.mol_off) - 1; nlarge = length(bar.lmol_atom_off) - 1
+    nw_atoms = bar.waters === nothing ? 0 : length(bar.waters[1])
+    if nfree > 0
+        scale_deps = NL._merge_nodes(scale_deps, NL._capture_into!(g, deps; streams=st) do
+            @cuda threads=256 blocks=cld(nfree, 256) _mc_scale_free_oop_pred_kernel!(
+                bar.mc_flags, dst..., src..., bar.free_idx, bar.buf, gbox, posq_cfg, Val(true), Val(true), Val(charged))
+        end)
+    end
+    if nw_atoms > 0
+        scale_deps = NL._merge_nodes(scale_deps, NL._capture_into!(g, deps; streams=st) do
+            @cuda threads=128 blocks=cld(nw_atoms, 128) _mc_scale_water_oop_pred_kernel!(
+                bar.mc_flags, dst..., src..., bar.waters[1], bar.water_f23, bar.buf, gbox,
+                posq_cfg, Val(true), Val(true), Val(charged))
+        end)
+    end
+    if nbmol > 0
+        scale_deps = NL._merge_nodes(scale_deps, NL._capture_into!(g, deps; streams=st) do
+            @cuda threads=128 blocks=cld(nbmol, 128) _mc_scale_bonded_mol_oop_pred_kernel!(
+                bar.mc_flags, dst..., src..., bar.mol_off, bar.mol_atoms, bar.mol_parent, bar.mol_mass_T,
+                bar.whole_x, bar.whole_y, bar.whole_z, bar.buf, gbox,
+                posq_cfg, Val(true), Val(true), Val(charged))
+        end)
+    end
+    if nlarge > 0
+        nlatoms = length(bar.lmol_atoms)
+        scale_deps = NL._merge_nodes(scale_deps, NL._capture_into!(g, deps; streams=st) do
+            _launch_mc_scale_large_oop!(dst, src, bar, gbox, Val(true); launch=true)
+            nlatoms > 0 && @cuda threads=256 blocks=cld(nlatoms, 256) _mc_pack_lmol_posq_pred_kernel!(
+                bar.mc_flags, posq_cfg, dst..., bar.lmol_atoms, gbox, Val(charged))
+            nothing
+        end)
+    end
+    return isempty(scale_deps) ? deps : scale_deps
+end
+
 function _append_mc_oop_body!(graph::CUDA.CuGraph, deps, run, bar::DeviceMonteCarloBarostat;
-                              high::Bool=engine_config().mesh_priority, streams=nothing)
+                              high::Bool=engine_config().mesh_priority, streams=nothing,
+                              defer_scatter::Bool=false)
     CCm = NL.ConditionalCUDA
     st = streams === nothing ? NL._GraphCaptureStreams() : streams
     ws = run.neighbors; geom = ws.geom; gt = bar.geom_trial
@@ -269,87 +351,115 @@ function _append_mc_oop_body!(graph::CUDA.CuGraph, deps, run, bar::DeviceMonteCa
     early = _has_mesh(cb) && _gather_sets(cb) && !is_respa
     early_slow = is_respa && _has_mesh(cb) && _gather_sets(cb)
     ccf = _cc_feature(run); has_cc = ccf !== nothing
-    wsave = _mc_ensure_wlist_save!(bar, L)
+    ext_scalar = _mc_ext_needs_scalar_trial(run)
+    do_defer_scatter = defer_scatter && _mc_oop_can_defer_scatter(run, cb)
+    G_live = _mc_oop_G_live(cb.solver); G_save_arg = _mc_oop_G_save(cb.solver, bar.G_save)
+    dG_live = _mc_oop_G_live(cb.dsolver); dG_save_arg = _mc_oop_G_save(cb.dsolver, bar.dG_save)
+    n_commit_elems = max(N, _CP_HAS_ALT_WLIST ? 0 : max(length(L.cjw), length(L.sciw)),
+                         G_live === nothing ? 0 : length(G_live),
+                         dG_live === nothing ? 0 : length(dG_live), 1)
+    nblk_commit = min(cld(n_commit_elems, 256), 512)
+    use_alt = _CP_HAS_ALT_WLIST
+    use_elision = use_alt && _CP_PRUNE_HAS_COND && _CP_EONLY_HAS_COND
+    use_alt && CP.ensure_mc_alt_buffers!(L)
+    wsave = use_alt ? nothing : _mc_ensure_wlist_save!(bar, L)
     wlive = (L.sciw, L.cjw, L.m8w, L.xidw)
     e_self = _mc_self_energy_const(eng, cb.q)
     in_rlist = _exclusions_within_rlist(run, cb)
-    overlap_bonded_mc = early && engine_config().mesh_parallel
+    mp = engine_config().mesh_parallel
+    overlap_bonded_mc = early && mp
     overlap_14_mc = overlap_bonded_mc && cb.static14 !== nothing
     m_posq = L.posq
     m_s6 = eng.dispersion ? L.s6 : nothing
 
-    h_trial = Ref{CCm.CUgraphConditionalHandle}()
+    # Single conditional handle for ACCEPT (~50% rate); TRIAL is 100% flat predicated
+    # directly inside `graph` (eliminating `cond_trial` child-graph stall completely!).
     h_accept = Ref{CCm.CUgraphConditionalHandle}()
-    CCm.cuGraphConditionalHandleCreate(h_trial, graph, graph.ctx, UInt32(0), CCm.CU_GRAPH_COND_ASSIGN_DEFAULT)
     CCm.cuGraphConditionalHandleCreate(h_accept, graph, graph.ctx, UInt32(0), CCm.CU_GRAPH_COND_ASSIGN_DEFAULT)
-    @cuda launch=false NL._device_set_flag_condition_kernel!(h_trial[], bar.mc_flags, Int32(1))
     @cuda launch=false NL._device_set_flag_condition_kernel!(h_accept[], bar.mc_flags, Int32(3))
     CUDA.synchronize()
 
-    # Node 1: propose into `geom_trial` (leaves live `geom` untouched!)
+    # Node 1: propose into `geom_trial` (leaves live `geom` untouched; sets mc_flags[1] & clears [2..6])
     n_prep = NL._capture_into!(graph, CCm.CUgraphNode[deps...]; streams=st) do
-        @cuda threads=1 blocks=1 _mc_propose_oop_kernel!(
+        @cuda threads=1 blocks=1 _mc_propose_oop_v2_kernel!(
             ws.state, bar.buf, bar.mc_flags, geom, gt, bar.seed, bar.mode,
             bar.min_box_cutoff, CP.GEOMETRY_SHRINK, bar.check_grid, max_ds)
-        @cuda threads=1 blocks=1 NL._device_set_flag_condition_kernel!(h_trial[], bar.mc_flags, Int32(1))
     end
 
-    # Conditional Node 1: Out-of-place ENERGY-ONLY trial (zero forces, zero live-state mutation!)
-    # Fuses `run.r -> r_trial` scaling directly with `L.posq` packing (eliminates `_mc_copy3_kernel!` + `_pack_coords!`).
-    cond_trial, body_trial = NL._add_conditional_graph_deps!(graph, h_trial[], n_prep)
-    trial_graph = CUDA.CuGraph()
-    scale_deps = _append_mc_scale_oop_pack!(trial_graph, CCm.CUgraphNode[], r_trial, run.r, run, bar, gt, st)
+    # Flat predicated out-of-place ENERGY-ONLY trial (zero conditional child-graph stall!)
+    scale_deps = _append_mc_scale_oop_pack_pred!(graph, n_prep, r_trial, run.r, run, bar, gt, st)
 
     # Submit Mesh Energy-Only (LDG.128 `L.posq`) BEFORE Pairs Energy-Only
     mesh_deps = CCm.CUgraphNode[]
     if _has_mesh(cb)
         infl_deps = CCm.CUgraphNode[]
         if cb.solver !== nothing
-            infl_deps = NL._merge_nodes(infl_deps, NL._capture_into!(trial_graph, CCm.CUgraphNode[]; streams=st) do
-                ES.device_influence!(cb.solver, gt; virial_mode=:none, G_out=bar.G_save)
+            infl_deps = NL._merge_nodes(infl_deps, NL._capture_into!(graph, n_prep; streams=st) do
+                _enqueue_solver_influence!(cb.solver, gt; virial_mode=:none, G_out=G_save_arg)
             end)
         end
         if cb.dsolver !== nothing
-            infl_deps = NL._merge_nodes(infl_deps, NL._capture_into!(trial_graph, CCm.CUgraphNode[]; streams=st) do
-                ES.device_dispersion_influence!(cb.dsolver, gt; virial_mode=:none, G_out=bar.dG_save)
+            infl_deps = NL._merge_nodes(infl_deps, NL._capture_into!(graph, n_prep; streams=st) do
+                _enqueue_disp_influence!(cb.dsolver, gt; virial_mode=:none, G_out=dG_save_arg)
             end)
         end
-        sp_nodes = NL._capture_into!(trial_graph, scale_deps; high, streams=st) do
+        sp_nodes = NL._capture_into!(graph, scale_deps; high, streams=st) do
             _mesh_transform!(cb, r_trial, true, cb.spread_order; geom=gt, virial=false, part=:pre_solve,
-                             posq=m_posq, s6_slot=m_s6, bc=nothing)
+                             posq=m_posq, s6_slot=m_s6, bc=nothing, concurrent=true)
         end
-        mesh_deps = NL._capture_into!(trial_graph, NL._merge_nodes(sp_nodes, infl_deps); high, streams=st) do
-            _mesh_z_fwd_energy!(cb; Gq=bar.G_save, Gd=bar.dG_save)
+        mesh_deps = NL._capture_into!(graph, NL._merge_nodes(sp_nodes, infl_deps); high, streams=st) do
+            _mesh_z_fwd_energy!(cb; Gq=G_save_arg, Gd=dG_save_arg)
         end
     end
 
-    n_pairs = NL._capture_into!(trial_graph, scale_deps; streams=st) do
-        CP.enqueue_prune!(eng, r_trial...; mark=false, geom=gt, dst_wlist=wsave)
-        CP.enqueue_pairs_energy_only!(eng, e_self; lst=wsave, geom=gt)
+    n_pairs = NL._capture_into!(graph, scale_deps; streams=st) do
+        if use_elision
+            @cuda threads=256 blocks=nblk _mc_disp_pass1_kernel!(
+                bar.reduce_scratch, bar.mc_flags, r_trial..., L.px0, L.py0, L.pz0, bar.buf, gt)
+            @cuda threads=256 blocks=1 _mc_check_prune_margin_kernel!(
+                bar.buf, bar.mc_flags, bar.reduce_scratch, Int32(nblk), gt,
+                Float64(eng.rmax), Float64(eng.prune_buffer))
+            CP.enqueue_prune!(eng, r_trial...; mark=false, geom=gt, dst_wlist=:alt,
+                              cond_flag=bar.mc_flags, cond_idx=Int32(4))
+            CP.enqueue_pairs_energy_only!(eng, e_self; lst=:alt, geom=gt,
+                                          cond_flag=bar.mc_flags, cond_idx=Int32(4))
+            CP.enqueue_pairs_energy_only!(eng, e_self; lst=:live, geom=gt,
+                                          cond_flag=bar.mc_flags, cond_idx=Int32(5))
+        elseif use_alt
+            CP.enqueue_prune!(eng, r_trial...; mark=false, geom=gt, dst_wlist=:alt)
+            CP.enqueue_pairs_energy_only!(eng, e_self; lst=:alt, geom=gt)
+        else
+            CP.enqueue_prune!(eng, r_trial...; mark=false, geom=gt, dst_wlist=wsave)
+            CP.enqueue_pairs_energy_only!(eng, e_self; lst=wsave, geom=gt)
+        end
     end
 
-    tdeps = NL._merge_nodes(n_pairs, mesh_deps)
-    NL._capture_into!(trial_graph, tdeps; streams=st) do
+    ext_deps = CCm.CUgraphNode[]
+    if ext_scalar !== nothing
+        ext_deps = NL._capture_into!(graph, scale_deps; streams=st) do
+            @cuda threads=1 blocks=1 _mc_zero_ext_scalar_kernel!(bar.E_ext_scalar)
+            _enqueue_ext_scalar_energy!(ext_scalar, run, r_trial, gt, bar.E_ext_scalar)
+        end
+    end
+
+    tdeps = NL._merge_nodes(n_pairs, mesh_deps, ext_deps)
+    n_decide = NL._capture_into!(graph, tdeps; streams=st) do
         _mc_reduce_total_energy!(bar.buf, _MC_UNEW, bar.reduce_scratch, run, cb, gt;
                                  skip_bonded_epot=true)
-        @cuda threads=1 blocks=1 _mc_decide_fast_kernel!(
+        ext_scalar !== nothing && (@cuda threads=1 blocks=1 _mc_add_ext_scalar_kernel!(bar.buf, _MC_UNEW, bar.E_ext_scalar))
+        @cuda threads=1 blocks=1 _mc_decide_oop_pred_kernel!(
             bar.buf, bar.mc_flags, bar.pressure_xy, bar.pressure_z, bar.kT, bar.n_mol, bar.V0, bar.tune)
-    end
-    NL._add_child_graph!(body_trial, trial_graph, CCm.CUgraphNode[])
-
-    # Node 2: set h_accept ONLY (ZERO conditional reject node — 0 us on 50% rejects!)
-    n_setacc = NL._capture_into!(graph, CCm.CUgraphNode[cond_trial]; streams=st) do
         @cuda threads=1 blocks=1 NL._device_set_flag_condition_kernel!(h_accept[], bar.mc_flags, Int32(3))
     end
 
-    # Conditional Node 2: ACCEPT commit + fast force completion reusing `L.posq`, `wsave`, and `ws.spec`!
-    # Overlap Mesh Backward Reuse + Gather (+ unwrap scaling) directly with `n_commit` from node 0!
-    cond_acc, body_acc = NL._add_conditional_graph_deps!(graph, h_accept[], n_setacc)
+    # Single Conditional Node: ACCEPT commit + fast force completion reusing `L.posq` & `ws.spec`!
+    # On REJECT (~50%): 0 kernels, 0 restore. On ACCEPT with prune elision: 0 wlist copy, 0 split rebuild!
+    cond_acc, body_acc = NL._add_conditional_graph_deps!(graph, h_accept[], n_decide)
     acc_graph = CUDA.CuGraph()
     acc_bwd_deps = CCm.CUgraphNode[]
     if _has_mesh(cb)
         acc_bwd_deps = NL._capture_into!(acc_graph, CCm.CUgraphNode[]; high, streams=st) do
-            _mesh_bwd_from_spec!(cb; Gq=bar.G_save, Gd=bar.dG_save)
+            _mesh_bwd_from_spec!(cb; Gq=G_save_arg, Gd=dG_save_arg)
             if early
                 _mesh_gather!(cb, r_trial, run.f, run.energy, false, cb.order;
                               geom=gt, set=true, posq=m_posq, s6_slot=m_s6, bc=nothing)
@@ -361,14 +471,21 @@ function _append_mc_oop_body!(graph::CUDA.CuGraph, deps, run, bar::DeviceMonteCa
         end
     end
     n_commit = NL._capture_into!(acc_graph, CCm.CUgraphNode[]; streams=st) do
-        @cuda threads=1 blocks=1 _mc_commit_geom_kernel!(geom, gt)
-        @cuda threads=256 blocks=nblk _mc_copy3_kernel!(run.r..., r_trial...)
-        _mc_copy_wlist!(wlive, wsave, L.counts)
-        CP.rebuild_split_from_wlist!(L)
-        @cuda threads=1 blocks=1 _cluster_error_kernel!(run.neighbors.state, L.counts, Int64(1))
-        cb.solver !== nothing && _mc_copy_vec!(cb.solver.ws.G, bar.G_save)
-        cb.dsolver !== nothing && _mc_copy_vec!(cb.dsolver.ws.G, bar.dG_save)
-        has_cc && CC.save_reference!(ccf.ws, r_trial...)
+        if use_alt
+            @cuda threads=256 blocks=nblk_commit _mc_oop_commit_alt_kernel!(
+                ws.state, bar.buf, bar.mc_flags, geom, gt, run.r..., r_trial...,
+                L.counts, G_live, G_save_arg, dG_live, dG_save_arg, run.f..., Val(!early && do_defer_scatter))
+            CP.enqueue_commit_alt_wlist!(L; flag=bar.mc_flags, flag_idx=(use_elision ? Int32(6) : Int32(3)))
+        else
+            @cuda threads=256 blocks=nblk_commit _mc_oop_commit_fused_kernel!(
+                ws.state, geom, gt, run.r..., r_trial..., wlive..., wsave...,
+                L.counts, G_live, G_save_arg, dG_live, dG_save_arg, run.f..., Val(!early && do_defer_scatter))
+            CP.rebuild_split_from_wlist!(L)
+        end
+        _aux_mc_scale!(run, bar, gt)
+    end
+    cc_ref_deps = !has_cc ? CCm.CUgraphNode[] : NL._capture_into!(acc_graph, CCm.CUgraphNode[]; streams=st) do
+        CC.save_reference!(ccf.ws, r_trial...)
     end
     unwrap_deps = bar.unwrap === nothing ? CCm.CUgraphNode[] :
         _append_mc_scale_coords!(acc_graph, CCm.CUgraphNode[], bar.unwrap, bar, gt, Val(false), st)
@@ -388,16 +505,16 @@ function _append_mc_oop_body!(graph::CUDA.CuGraph, deps, run, bar::DeviceMonteCa
     acc_pair_deps = NL._capture_into!(acc_graph, n_commit; streams=st) do
         CP.enqueue_pairs!(eng, false, Val(false))
         if !early
-            _enqueue_scatter_only!(eng, run.r..., cb.q, run.f..., run.energy, run.virial, false; add=false)
+            do_defer_scatter || _enqueue_scatter_only!(eng, run.r..., cb.q, run.f..., run.energy, run.virial, false; add=false)
             _enqueue_exceptions!(eng, run.r..., cb.q, cb.typ, run.f..., run.energy, run.virial, false;
                                  trace=false, in_rlist, static14=cb.static14)
         end
     end
 
-    acc_join_deps = NL._merge_nodes(acc_pair_deps, acc_mesh_deps, unwrap_deps)
+    acc_join_deps = NL._merge_nodes(acc_pair_deps, acc_mesh_deps, unwrap_deps, cc_ref_deps)
     NL._capture_into!(acc_graph, acc_join_deps; streams=st) do
         if early
-            _enqueue_scatter_only!(eng, run.r..., cb.q, run.f..., run.energy, run.virial, false; add=true)
+            do_defer_scatter || _enqueue_scatter_only!(eng, run.r..., cb.q, run.f..., run.energy, run.virial, false; add=true)
             if !overlap_14_mc
                 _enqueue_exceptions!(eng, run.r..., cb.q, cb.typ, run.f..., run.energy, run.virial, false;
                                      trace=false, in_rlist, static14=cb.static14)
@@ -413,10 +530,17 @@ function _append_mc_oop_body!(graph::CUDA.CuGraph, deps, run, bar::DeviceMonteCa
             end
         end
         overlap_bonded_mc || features_after_force!(run; energy=false, virial=false)
-        (is_respa && _has_mesh(cb)) && _enqueue_respa_axpy3!(ws, run.f, cb.f_slow, one(eltype(run.f[1])); guarded=false)
+        if is_respa && cb.has_outer_ext
+            _has_mesh(cb) || _enqueue_respa_zero3!(ws, cb.f_slow; guarded=false)
+            ext = _ext_feature(run)
+            ext !== nothing && enqueue_ext_outer!(_run_with_f(run, cb.f_slow), ext; energy=false, virial=false, accum_mode=:add)
+        end
+        (is_respa && (_has_mesh(cb) || cb.has_outer_ext)) && _enqueue_respa_axpy3!(ws, run.f, cb.f_slow, one(eltype(run.f[1])); guarded=false)
         nothing
     end
     NL._add_child_graph!(body_acc, acc_graph, CCm.CUgraphNode[])
 
     return CCm.CUgraphNode[cond_acc]
 end
+
+include("AnisotropicBarostat.jl")

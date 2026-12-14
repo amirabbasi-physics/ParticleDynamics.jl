@@ -16,13 +16,14 @@ function _scratch_forces!(buf, solver, st)
     return vcat(Float64.(Array(fx))', Float64.(Array(fy))', Float64.(Array(fz))')
 end
 
-function _solver_for(st::SimulationState{T}, spec) where {T}
+function _solver_for(st::SimulationState{T,Tf}, spec) where {T,Tf}
     q = Array(st.charge)
-    return Electrostatics.ElectrostaticsSolver(spec, T, st.box3, q, Tuple{Int32,Int32,Float64}[], collect(1:length(q)))
+    return Electrostatics.ElectrostaticsSolver(spec, Tf, st.box3, q, Tuple{Int32,Int32,Float64}[], collect(1:length(q)))
 end
 
 _with_mesh(f::PME, mesh) = PME(; (k => getfield(f, k) for k in fieldnames(PME))..., mesh=mesh, mesh_spacing=nothing)
 _with_mesh(f::PPPM, mesh) = PPPM(; (k => getfield(f, k) for k in fieldnames(PPPM))..., mesh=mesh, mesh_spacing=nothing)
+_with_mesh(f::USeries, mesh) = USeries(; (k => getfield(f, k) for k in fieldnames(USeries))..., mesh=mesh, mesh_spacing=nothing)
 
 """
     tune_electrostatics(st, force; target, reference_tolerance=target/1000,
@@ -63,10 +64,10 @@ error against the reference, `time_ms` the median force-call time and
 halved. Electrostatic exceptions are not included in the comparison (they are
 identical for every candidate).
 """
-function tune_electrostatics(st::SimulationState{T}, force::ElectrostaticsForce; target::Real,
+function tune_electrostatics(st::SimulationState{T,Tf}, force::ElectrostaticsForce; target::Real,
                              reference_tolerance::Real=target / 1000, max_mesh::Integer=512,
                              spacings=nothing, objective::Symbol=:mesh, orders=nothing,
-                             real_space_tolerances=nothing) where {T}
+                             real_space_tolerances=nothing) where {T,Tf}
     st.charge === nothing && throw(ArgumentError("tune_electrostatics needs a charged state."))
     st.rz === nothing && throw(ArgumentError("tune_electrostatics needs a 3D state."))
     objective in (:mesh, :time) || throw(ArgumentError("objective must be :mesh or :time."))
@@ -75,20 +76,20 @@ function tune_electrostatics(st::SimulationState{T}, force::ElectrostaticsForce;
                                                  max_mesh=Int(max_mesh), orders=orders,
                                                  tails=real_space_tolerances)
     N = length(st.rx)
-    buf = (CUDA.zeros(T, N), CUDA.zeros(T, N), CUDA.zeros(T, N), CUDA.zeros(T, N),
-           CUDA.zeros(T, N, 6), CUDA.zeros(T, 6))
+    buf = (CUDA.zeros(Tf, N), CUDA.zeros(Tf, N), CUDA.zeros(Tf, N), CUDA.zeros(Tf, N),
+           CUDA.zeros(Tf, N, 6), CUDA.zeros(Tf, 6))
     rc = Float64(force.real_cutoff)
     pref = Float64(force.coulomb_prefactor)
     box = Float64.(st.box3)
     refspec(eps) = electrostatics_spec(ESP(coulomb_prefactor=pref, relative_permittivity=force.relative_permittivity,
-                                           real_cutoff=rc, tolerance=eps, continuity=:c2, net_charge=:background), T)
+                                           real_cutoff=rc, tolerance=eps, continuity=:c2, net_charge=:background), Tf)
     Fref = _scratch_forces!(buf, _solver_for(st, refspec(reference_tolerance)), st)
     Fref2 = _scratch_forces!(buf, _solver_for(st, refspec(reference_tolerance / 2)), st)
     GC.gc()
     rel(F) = sqrt(Base.sum(abs2, F .- Fref) / Base.sum(abs2, Fref))
     ref_bound = rel(Fref2)
     function trial(f)
-        spec = electrostatics_spec(f, T)
+        spec = electrostatics_spec(f, Tf; box=box, n_atoms=N)
         maximum(Electrostatics.resolve_mesh(spec, box)) > max_mesh && return nothing
         solver = _solver_for(st, spec)
         err = rel(_scratch_forces!(buf, solver, st))
@@ -102,7 +103,7 @@ function tune_electrostatics(st::SimulationState{T}, force::ElectrostaticsForce;
             r = trial(f)
             r === nothing && break
             if r.err <= target
-                spec = electrostatics_spec(f, T)
+                spec = electrostatics_spec(f, Tf)
                 chosen = (force=ESP(; (k => getfield(f, k) for k in fieldnames(ESP))..., tolerance=nothing,
                                     split_shape=spec.split.shape, window_shape=spec.window.shape,
                                     order=spec.window.order, mesh=r.mesh, mesh_spacing=nothing),
@@ -157,8 +158,8 @@ function _rebuild_force(f::ElectrostaticsForce; kw...)
     return F(; (k => getfield(f, k) for k in fieldnames(F))..., kw...)
 end
 
-function _tune_for_time(st::SimulationState{T}, force::ElectrostaticsForce; target::Float64,
-                        reference_tolerance::Float64, max_mesh::Int, orders, tails) where {T}
+function _tune_for_time(st::SimulationState{T,Tf}, force::ElectrostaticsForce; target::Float64,
+                        reference_tolerance::Float64, max_mesh::Int, orders, tails) where {T,Tf}
     s0 = st.electrostatics
     exc = s0 === nothing ? Tuple{Int32,Int32,Float64}[] : copy(s0.exceptions)
     spec0 = s0 === nothing ? nothing : s0.spec
@@ -171,18 +172,18 @@ function _tune_for_time(st::SimulationState{T}, force::ElectrostaticsForce; targ
         # Reference: tight ESP in Float64. Float32 forces reach ~2e-6 at best
         # whatever the tolerance, so there the reference is an order-6 PME on a
         # fine grid (~5e-6 in Float32).
-        refforce = T === Float64 ?
+        refforce = Tf === Float64 ?
             ESP(coulomb_prefactor=force.coulomb_prefactor, relative_permittivity=force.relative_permittivity,
                 real_cutoff=rc, tolerance=reference_tolerance, continuity=:c2, net_charge=:background) :
             PME(coulomb_prefactor=force.coulomb_prefactor, relative_permittivity=force.relative_permittivity,
                 real_cutoff=rc, real_space_tolerance=1e-7, order=6, mesh_spacing=rc / 14, net_charge=:background)
-        attach(electrostatics_spec(refforce, T))
+        attach(electrostatics_spec(refforce, Tf))
         Fref = _state_forces(st) .- Fnb
         den = sqrt(Base.sum(abs2, Fref))
         err_of(F) = sqrt(Base.sum(abs2, F .- Fnb .- Fref)) / den
         candidates = NamedTuple[]
         function trial(f)
-            spec = electrostatics_spec(f, T)
+            spec = electrostatics_spec(f, Tf; box=box, n_atoms=length(st.rx))
             maximum(Electrostatics.resolve_mesh(spec, box)) > max_mesh && return nothing
             attach(spec)
             err = err_of(_state_forces(st))

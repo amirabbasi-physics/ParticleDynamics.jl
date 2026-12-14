@@ -34,12 +34,15 @@ _spec_signature(spec)=(:unsupported,objectid(spec))
     s===nothing && return nothing
     cf=hasfield(typeof(s),:compact_fft) ? getfield(s,:compact_fft) : true
     sm=hasfield(typeof(s),:smem_mesh) ? getfield(s,:smem_mesh) : true
-    return (cf,sm)
+    dw=hasfield(typeof(s),:dynamic_weights) ? getfield(s,:dynamic_weights) : false
+    lr=(hasfield(typeof(s),:spec) && hasfield(typeof(s.spec),:lb_rank)) ? getfield(s.spec,:lb_rank) : 1
+    lat=_solver_lattice(s)
+    return (cf,sm,dw,lr,lat)
 end
 _fingerprint(st,dt,spec)=(_spec_signature(spec),feature_signatures(st,spec),_fingerprint(st,dt))
 _fingerprint(st,dt)=(map(a->a===nothing ? nothing : pointer(a),_particle_arrays(st)),
     map(a->a===nothing ? nothing : pointer(a),(st.sigma_particle,st.sigma_pair,st.epsilon_pair,st.rcut_pair)),
-    (length(st.rx),_box(st),st.pair_lj,st.nb_kind,st.softrep,st.rcut_factor,st.vdw_modifier,st.vdw_switch_distance,
+    (length(st.rx),_box(st),st.triclinic_box,st.pair_lj,st.nb_kind,st.softrep,st.rcut_factor,st.vdw_modifier,st.vdw_switch_distance,
      st.force_accumulation,st.mass,dt,st.reorder_interval,DEFAULT_ENGINE_CONFIG[],
      _es_solver_sig(st.electrostatics),_es_solver_sig(st.dispersion),
      st.rigid_water===nothing ? nothing : _rw_settle_mode(eltype(st.rx),st.rigid_water.workspace),
@@ -50,6 +53,11 @@ _fingerprint(st,dt)=(map(a->a===nothing ? nothing : pointer(a),_particle_arrays(
 function _pair_potential_sig(st)
     p = st.pair_potential
     p === nothing && return nothing
+    if p isa ClusterPairs.AbstractClusterPairFunctor
+        return (ClusterPairs.cluster_pair_fingerprint(p, st),
+                Float64(ClusterPairs.cluster_pair_cutoff(p, st)),
+                typeof(p))
+    end
     data = SC.pair_data(p, st)
     sarr = SC.sorted_particle_arrays(p, st)
     return (SC.pair_fingerprint(p), Float64(SC.pair_cutoff(p)),
@@ -58,6 +66,8 @@ end
 
 # Everything `engine_supported` inspects besides coefficients: attaching any of
 # these changes the fingerprint and forces a fresh support check.
+_aux_dofs_sig(st) = (au = SC.auxiliary_dofs(st); isempty(au) ? nothing : Tuple(objectid(a) for a in au))
+
 _feature_signature(st)=((st.rz===nothing,st.nonbonded_backend,typeof(st.nbh),st.mass_particle===nothing,
     st.bonds===nothing,st.bonding===nothing,st.bonded===nothing,st.charge===nothing,st.electrostatics===nothing,
     st.dispersion===nothing,st.external_potential===nothing,st.pair_potential===nothing,st.freeze_mask===nothing),
@@ -67,6 +77,7 @@ _feature_signature(st)=((st.rz===nothing,st.nonbonded_backend,typeof(st.nbh),st.
      st.dispersion===nothing ? nothing : objectid(st.dispersion),
      st.pressure_control===nothing ? nothing : objectid(st.pressure_control),
      _pair_potential_sig(st),
+     _aux_dofs_sig(st),
      objectid(st.lj_exceptions),length(st.lj_exceptions),
      hasproperty(st.nbh,:skin) ? st.nbh.skin : nothing))
 

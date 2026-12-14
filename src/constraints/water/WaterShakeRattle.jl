@@ -157,10 +157,11 @@ double count constraints.
 """
 @inline function constraint_force_water(x::NTuple{3,SVector{3,T}},
                                         v::NTuple{3,SVector{3,T}},
-                                        force::NTuple{3,SVector{3,T}},
-                                        w::NTuple{3,T}) where {T}
+                                        force::NTuple{3,SVector{3,Tf}},
+                                        w::NTuple{3,T}) where {T,Tf}
     d, dv = _edges(x), _edges(v)
-    da = _edges((w[1]*force[1], w[2]*force[2], w[3]*force[3]))
+    fT = (SVector{3,T}(force[1]), SVector{3,T}(force[2]), SVector{3,T}(force[3]))
+    da = _edges((w[1]*fT[1], w[2]*fT[2], w[3]*fT[3]))
     rhs = SVector{3,T}(-_dot3(d[1], da[1]) - _dot3(dv[1], dv[1]),
                        -_dot3(d[2], da[2]) - _dot3(dv[2], dv[2]),
                        -_dot3(d[3], da[3]) - _dot3(dv[3], dv[3]))

@@ -31,178 +31,9 @@ mutable struct StateEngine
     batches::Dict{Any,Any} # lazy K-step batched CUDA graph cache (cleared on recapture/dispose)
     build_pending::Bool    # pending cluster request_build! must not be skipped by :fast/:prune
     respa_singles::Any     # lazy Dict for mts_mesh_interval > 1 single-step graphs, or nothing
-end
-
-"""Choice of mesh priority (`high=false` vs `high=true`):
-- In `step_many!` (production path), tunes directly on the actual K-step batched CUDA graph
-  by alternating `high=true` and `high=false` on matched-workload batches (after 1 warm batch),
-  timed with `CuEvent`s, picking the lower median in ~5–7 batches (<15 ms on typical systems).
-- In single-step `step!`, alternates `e.fast` and `t.alt` after `MESH_TUNE_WARM` launches.
-The physics is identical either way."""
-mutable struct MeshTune
-    alt::Any                    # high-priority single-step fast graph (lazy; until decided)
-    n::Int                      # single-step fast launches seen
-    samples::Vector{Any}        # (start event, stop event, high) for single-step tuning
-    decided::Bool
-    high::Bool                  # the choice once decided
-    bn::Int                     # batch launches seen during batch tuning
-    bsig::Any                   # matched batch workload signature (K, nbuilds, nprunes)
-    bsamples::Vector{Any}       # (start event, stop event, high) for batch tuning
-    bcache::Dict{Any,Any}       # (key, high) => CuGraphExec during batch tuning
-    brepeat::Bool               # true when batch key repeats every launch
-end
-MeshTune(alt=nothing)=MeshTune(alt,0,Any[],false,false,0,nothing,Any[],Dict{Any,Any}(),false)
-const MESH_TUNE_WARM=40
-const MESH_TUNE_BLOCK=8
-const MESH_TUNE_ROUNDS=4
-
-_fast_high(e)=e.tune===nothing ? engine_config().mesh_priority : e.tune.decided && e.tune.high
-
-function _clear_batch_tune!(t::MeshTune)
-    t.bn=0; t.bsig=nothing; empty!(t.bsamples); empty!(t.bcache); t.brepeat=false
-    return nothing
-end
-
-function _apply_mesh_tune_winner!(e,t::MeshTune;from_batch::Bool=false)
-    if t.high
-        if !from_batch
-            r_ev=_respa_default_role(e.run,:event); r_vi=_respa_default_role(e.run,:virial); r_f=_respa_default_role(e.run,:fast)
-            e.fast=t.alt!==nothing ? t.alt : capture_fast_graph(e.run;high=true,respa_role=r_f)
-            e.prune===nothing || (e.prune=capture_known_graph(e.run,:prune;high=true,respa_role=r_f))
-            e.build===nothing || (e.build=capture_known_graph(e.run,:build;high=true,respa_role=r_f))
-            e.event===nothing || (e.event=capture_event_graph(e.run;high=true,respa_role=r_ev))
-            e.virial===nothing || (e.virial=virial_trace_ok(e.run) ? capture_virial_graph(e.run;high=true,respa_role=r_vi) : capture_crescale_virial_graph(e.run;high=true,warm=false,respa_role=r_vi))
-            e.mc_step===nothing || (e.mc_step=capture_mc_step_graph(e.run;high=true,warm=false,respa_role=r_ev))
-        end
-        e.respa_singles===nothing || empty!(e.respa_singles)
-        if _has_barostat(e.run)
-            bar=_baro_ctx(e.run).barostat
-            bar isa DeviceMonteCarloBarostat && (bar.mc_fast_graph[]=nothing)
-        end
-    end
-    t.alt=nothing; empty!(t.samples); _clear_batch_tune!(t); t.decided=true
-    return nothing
-end
-
-@inline function _respa_default_role(run,kind::Symbol)
-    (run.cluster===nothing || !_respa_active(run.cluster)) && return :none
-    kind===:event && return :last
-    kind===:virial && return run.cluster.mts_interval==2 ? :first : :mid
-    return :first
-end
-
-function _batch_tune_sig(kinds::AbstractVector{Symbol})
-    nb=0; np=0
-    @inbounds for k in kinds
-        if k===:build || k===:mc_build || k===:virial_build || k===:event_build
-            nb+=1
-        elseif k===:prune || k===:mc_prune || k===:virial_prune || k===:event_prune
-            np+=1
-        end
-    end
-    return (length(kinds),nb,np)
-end
-
-@inline function _batch_key_repeating(key)
-    key isa Tuple || return false
-    tag=key[1]
-    (tag===:list_cycle || tag===:plain_batch) && return true
-    if (tag===:npt_mc_cycle || tag===:npt_cr_cycle) && length(key)>=5
-        return key[2]%key[5]==0
-    end
-    return false
-end
-
-@inline function _batch_tune_eligible(key)
-    key isa Tuple || return false
-    tag=key[1]
-    return tag===:list_cycle || tag===:npt_mc_cycle || tag===:npt_cr_cycle ||
-           tag===:npt_mc_plain || tag===:npt_cr_plain || tag===:plain_batch
-end
-
-function _tuned_batch_launch!(t::MeshTune,e,key,kinds::AbstractVector{Symbol};warm::Bool=true)
-    if t.bn==0
-        g=get!(t.bcache,(key,false)) do
-            capture_batch_steps(e.run,kinds;high=false,warm)
-        end
-        CUDA.launch(g)
-        t.bn+=1
-        return nothing
-    end
-    if !_batch_tune_eligible(key)
-        g=get!(t.bcache,(key,false)) do
-            capture_batch_steps(e.run,kinds;high=false,warm)
-        end
-        CUDA.launch(g)
-        t.bn+=1
-        return nothing
-    end
-    sig=_batch_tune_sig(kinds)
-    if t.bsig===nothing
-        t.bsig=sig
-        t.brepeat=_batch_key_repeating(key)
-    end
-    if sig!=t.bsig
-        g=get!(t.bcache,(key,false)) do
-            capture_batch_steps(e.run,kinds;high=false,warm)
-        end
-        CUDA.launch(g)
-        t.bn+=1
-        return nothing
-    end
-    if t.brepeat
-        # Ensure both `(key, false)` and `(key, true)` execute at least once untimed on the matched
-        # workload before recording timed samples (eliminates first-launch graph cold bias).
-        if !haskey(t.bcache,(key,false))
-            g=capture_batch_steps(e.run,kinds;high=false,warm)
-            t.bcache[(key,false)]=g
-            CUDA.launch(g)
-            t.bn+=1
-            return nothing
-        elseif !haskey(t.bcache,(key,true))
-            g=capture_batch_steps(e.run,kinds;high=true,warm)
-            t.bcache[(key,true)]=g
-            CUDA.launch(g)
-            t.bn+=1
-            return nothing
-        end
-    end
-    sidx=length(t.bsamples)+1
-    h=iseven(sidx)
-    g=get!(()->capture_batch_steps(e.run,kinds;high=h,warm),t.bcache,(key,h))
-    a=CUDA.CuEvent(); b=CUDA.CuEvent()
-    CUDA.record(a); CUDA.launch(g); CUDA.record(b)
-    push!(t.bsamples,(a,b,h))
-    t.bn+=1
-    target_pairs=3
-    length(t.bsamples)<2*target_pairs && return nothing
-    CUDA.device_synchronize()
-    med_hi(hi)=(xs=sort!([CUDA.elapsed(s[1],s[2]) for s in t.bsamples if s[3]==hi]); xs[cld(length(xs),2)])
-    t.high=med_hi(true)<0.996*med_hi(false)
-    maxc=engine_config().max_cached_batches
-    empty!(e.batches)
-    for ((bk,bh),bg) in t.bcache
-        bh==t.high && length(e.batches)<maxc && (e.batches[bk]=bg)
-    end
-    _apply_mesh_tune_winner!(e,t;from_batch=true)
-    return nothing
-end
-
-function _tuned_launch!(t::MeshTune,e)
-    t.n+=1
-    k=t.n-MESH_TUNE_WARM
-    k<=0 && (CUDA.launch(e.fast); return nothing)
-    t.alt===nothing && (t.alt=capture_fast_graph(e.run;high=true))
-    high=isodd(cld(k,MESH_TUNE_BLOCK))
-    a=CUDA.CuEvent(); b=CUDA.CuEvent()
-    CUDA.record(a); CUDA.launch(high ? t.alt : e.fast); CUDA.record(b)
-    push!(t.samples,(a,b,high))
-    k<2*MESH_TUNE_BLOCK*MESH_TUNE_ROUNDS && return nothing
-    CUDA.device_synchronize()
-    med(h)=(x=sort([CUDA.elapsed(s[1],s[2]) for s in t.samples if s[3]==h]); x[cld(length(x),2)])
-    t.high=med(true)<med(false)
-    _apply_mesh_tune_winner!(e,t)
-    return nothing
+    kick_pending::Bool     # cross-batch deferred final half-kick (flushed at any boundary/host op)
+    kick_pending_scatter::Int # scatter mode (0/1/2) of pending deferred force buffers
+    flush_graphs::Dict{Int,Any} # cached flush graphs keyed by scatter mode (cleared on recapture/dispose)
 end
 
 # Periodic image inside the engine's centered box [-L/2, L/2] for coordinates outside it
@@ -286,7 +117,7 @@ end
 forces outside `step!`: no graphs, no fusion and no spatial sorting (callers such as
 the minimizer keep slot-indexed data), NVE features, and a fingerprint that never
 matches a stepping spec, so the first `step!` captures a stepping engine."""
-function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluation::Bool=false) where {T}
+function _capture_engine(st::SC.SimulationState{T,Tf},dt::T,spec=SC.nve(st);evaluation::Bool=false) where {T,Tf}
     st.nonbonded_backend===:cluster && return _capture_cluster_engine(st,dt,spec;evaluation)
     !evaluation && engine_config().mts_mesh_interval>1 && st.electrostatics!==nothing &&
         throw(ArgumentError("mts_mesh_interval > 1 requires the :cluster nonbonded backend (set_nonbonded_backend!(st, :cluster))"))
@@ -301,8 +132,8 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
     thermostat=_thermostat(st,spec,dt)
     features=make_features(st,spec)  # Features.jl registry (unwrap, masses, freeze, OU, …)
     host=any(host_forces,features)   # forces from the host between graph segments
-    # fusable thermostats (NVE, single-bath CSVR, and single-bath BAOAB)
-    (_thermostat_fusable(thermostat,D) &&
+    # fusable thermostats (NVE, single-bath CSVR, and single-bath BAOAB; disabled in :mixed ELL)
+    (T===Tf && _thermostat_fusable(thermostat,D) &&
         all(f->fusable(f) || (model isa ChargedPairs && f isa MassFeature),features) && !(model isa NoPairs)) ||
         (s=merge(s,(;fused=false))) # other thermostats, most features and pair-free states run unfused
     # the fused gather-kick differentiates the potential grid (analytic-differentiation gather):
@@ -349,11 +180,11 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
     end
     mesh=(st.electrostatics===nothing || st.nonbonded_backend===:cluster) ? nothing :
         (solver=st.electrostatics,q=st.charge,Vglobal=st.virial_global,order=CuArray(Int32.(1:N)),
-         sorder=CuArray(_spread_order(N,prod(st.electrostatics.ws.mesh)*sizeof(T))),   # spread visit order
-         xq=CuArray{NTuple{4,VecElement{T}}}(undef,N))   # packed (x, y, z, q), written by the spread
+         sorder=CuArray(_spread_order(N,_solver_grid_bytes(st.electrostatics))),   # spread visit order
+         xq=CuArray{NTuple{4,VecElement{Tf}}}(undef,N))   # packed (x, y, z, q), written by the spread
     _wrap_into_box!(st)   # guard initial ELL binning against 1-ulp out-of-box coordinates (e.g. InitGenerators)
     make(cap)=Run(_coords(st),_velocities(st),box;cutoff=T(list_cutoff),skin,cap,dt,mass=st.mass,barostat=baro,mesh,
-        sigma=lj.σ,epsilon=lj.ϵ,step=st.step,spatial_reorder=!evaluation && st.tag!==nothing && !allpairs,allpairs,
+        sigma=T(lj.σ),epsilon=T(lj.ϵ),step=st.step,spatial_reorder=!evaluation && st.tag!==nothing && !allpairs,allpairs,
         reorder_interval=st.reorder_interval,force_lanes=s.force_lanes,build_lanes=s.build_lanes,
         rebuild_policy=:displacement,fused=s.fused,shared,sample_hook=host ? nothing : combine,model,model_data,
         thermostat,features,cell_sub=s.cell_sub,diagnostics=cfg.diagnostics)
@@ -398,7 +229,7 @@ function _capture_engine(st::SC.SimulationState{T},dt::T,spec=SC.nve(st);evaluat
     due=sortg===nothing ? 0 : status.step+run.ordering.interval
     flags=Int8[]; sizehint!(flags,BOUNDARY_LAUNCHES)
     return StateEngine(run,plain,sampled,fp,evaluation ? nothing : spec,s,0,status.step,false,flags,0,box,false,false,false,event,nothing,nothing,
-        sortg,due,nothing,nothing,nothing,nothing,Dict{Any,Any}(),false,nothing)
+        sortg,due,nothing,nothing,nothing,nothing,Dict{Any,Any}(),false,nothing,false,0,Dict{Int,Any}())
 end
 
 """Cluster-pair runs: the cluster backend supplies pair (and mesh) forces; the ELL
@@ -406,8 +237,9 @@ workspace is the control block. Its list is built only when a feature reads cont
 rows (collision counting, the vdW cutoff plus the cluster skin)."""
 function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation::Bool=false) where {T}
     N=length(st.rx); box=st.box3
-    eng=_with_additive_hidden(() -> SC._cluster_engine!(st), st)
-    CP.setup!(eng,box;rz=st.rz)
+    eng=SC._cluster_engine!(st)
+    box_setup=st.triclinic_box!==nothing ? st.triclinic_box : box
+    CP.setup!(eng,box_setup;rz=st.rz)
     pc=st.pressure_control
     baro=if evaluation || pc===nothing
         nothing
@@ -419,16 +251,28 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
     else
         DeviceCRescale(st,pc.control,pc.interval,dt)
     end
+    pot=st.external_potential
+    replace_pairs=pot!==nothing && SC.external_force_mode(pot)===:replace_pairs
+    replaces_sr_coul=replace_pairs && SC.replaces_short_range_coulomb(pot)
+    has_outer_ext=pot!==nothing && any(p -> SC.respa_level(p) in (:outer,:both), SC._each_external_potential(pot))
     meshed=st.electrostatics!==nothing || st.dispersion!==nothing
-    mts=(!evaluation && meshed) ? engine_config().mts_mesh_interval : 1
+    mts=(!evaluation && (meshed || has_outer_ext)) ? engine_config().mts_mesh_interval : 1
     if mts>1
         spec isa Union{SC.NVESpec,SC.BAOABSpec,SC.GSMSpec,SC.CSVRSpec,SC.NHCSpec} ||
             throw(ArgumentError("mts_mesh_interval > 1 supports NVE, BAOAB, GSM, CSVR, and NHC integrators; got $(nameof(typeof(spec)))"))
         pc!==nothing && (pc.interval%mts==0 ||
             throw(ArgumentError("Barostat interval $(pc.interval) must be a multiple of mts_mesh_interval $(mts)")))
     end
+    dw=st.dispersion===nothing ? nothing : SC.dispersion_weights(st)
+    dw2=st.dispersion===nothing ? nothing : SC.dispersion_weights_rank2(st)
     backend=ClusterBackend(eng,st.electrostatics,st.charge,st.typeid,meshed ? st.virial_global : nothing;
-        barostat=baro,dsolver=st.dispersion,dw=st.dispersion===nothing ? nothing : SC.dispersion_weights(st),mts_interval=mts)
+        barostat=baro,dsolver=st.dispersion,dw,mts_interval=mts,dw2,replace_pairs,replaces_sr_coul,has_outer_ext)
+    ot_cfg=engine_config().use_bonded_owner_tiles
+    if ot_cfg!==false && st.bonded!==nothing && !isempty(st.bonded) &&
+       backend.static14!==nothing && !replace_pairs && st.tag===nothing
+        backend.owner_s14_plan=_build_owner_s14_bundle(eng,st.bonded,backend.static14,N,eltype(st.fx);
+                                                       auto_mode=(ot_cfg===:auto))
+    end
     thermostat=_thermostat(st,spec,dt)
     features=make_features(st,spec)
     host=any(host_forces,features)
@@ -453,7 +297,7 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
         lcut,lskin,lcap,lap=T(minimum(Float64.(box))/4),zero(T),1,false   # control block only: any valid cell grid
     end
     run=Run(_coords(st),_velocities(st),box;cutoff=lcut,skin=lskin,cap=lcap,dt,mass=st.mass,
-        sigma=lj===nothing ? one(T) : lj.σ,epsilon=lj===nothing ? one(T) : lj.ϵ,step=st.step,
+        sigma=lj===nothing ? one(T) : T(lj.σ),epsilon=lj===nothing ? one(T) : T(lj.ϵ),step=st.step,
         spatial_reorder=false,rebuild_policy=:displacement,fused=false,shared,sample_hook=host ? nothing : combine,
         thermostat,features,cluster=backend,allpairs=lap)
     ext=_ext_feature(run)
@@ -483,13 +327,22 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
         end
     else
         enqueue_force!(run;energy=false)   # first list (sized here) and forces
+        if isdefined(CP,:Fixed32ForceMatrix) && CP._slot_forces(eng) isa CP.Fixed32ForceMatrix &&
+           (Array(eng.list.counts)[CP.CL_ERR] in (Int32(8),Int32(9)))
+            CP.promote_fixed64!(eng)
+            CUDA.@allowscalar eng.list.counts[CP.CL_ERR]=Int32(0)
+            _zero_slot_forces!(eng)
+            enqueue_force!(run;energy=false)
+        end
         combine()
     end
     CUDA.synchronize()
     r_ev=_respa_default_role(run,:event); r_vi=_respa_default_role(run,:virial); r_f=_respa_default_role(run,:fast)
     plain,sampled=evaluation ? (nothing,nothing) : capture_graphs(run)
     event=(!evaluation && !host && baro isa DeviceCRescale) ? capture_event_graph(run;respa_role=r_ev) : nothing
-    virial=(!evaluation && !host && baro isa DeviceCRescale && st.external_potential===nothing) ?
+    ext_vtr_ok=st.external_potential===nothing ||
+        (SC.is_device_capturable(st.external_potential) && SC.provides_vtrace(st.external_potential))
+    virial=(!evaluation && !host && baro isa DeviceCRescale && ext_vtr_ok) ?
         (virial_trace_ok(run) ? capture_virial_graph(run;respa_role=r_vi) :
          (_crescale_fast_virial_ok(run,st) ? capture_crescale_virial_graph(run;respa_role=r_vi) : nothing)) : nothing
     mc_step=(!evaluation && !host && baro isa DeviceMonteCarloBarostat && _mc_fast_graph_eligible(run,st)) ?
@@ -497,14 +350,38 @@ function _capture_cluster_engine(st::SC.SimulationState{T},dt::T,spec;evaluation
     status=NL.device_neighbor_status(run.neighbors)
     fp=evaluation ? _evaluation_fingerprint(st,dt) : _fingerprint(st,dt,spec)
     fast=(evaluation || host || !host_scheduled(run)) ? nothing : capture_fast_graph(run;respa_role=r_f)
-    tune=(fast===nothing || engine_config().mesh_priority || !_has_mesh(run.cluster)) ? nothing : MeshTune(nothing)
+    tune=(evaluation || host || engine_config().mesh_priority || !_has_mesh(run.cluster)) ? nothing : MeshTune(nothing)
     pruneg=fast!==nothing ? capture_known_graph(run,:prune;respa_role=r_f) : nothing
     buildg=fast!==nothing ? capture_known_graph(run,:build;respa_role=r_f) : nothing
     s=(;build_lanes=1,force_lanes=1,skin=Float64(eng.skin),fused=false,cell_sub=1)
     flags=Int8[]; sizehint!(flags,BOUNDARY_LAUNCHES)
     rs=_respa_active(backend) ? Dict{Any,Any}() : nothing
-    return StateEngine(run,plain,sampled,fp,evaluation ? nothing : spec,s,0,status.step,false,flags,0,box,false,false,false,event,virial,fast,
-        nothing,0,tune,pruneg,buildg,mc_step,Dict{Any,Any}(),false,rs)
+    e=StateEngine(run,plain,sampled,fp,evaluation ? nothing : spec,s,0,status.step,false,flags,0,box,false,false,false,event,virial,fast,
+        nothing,0,tune,pruneg,buildg,mc_step,Dict{Any,Any}(),false,rs,false,0,Dict{Int,Any}())
+    _precapture_canonical_batch!(e,baro,evaluation,host)
+    return e
+end
+
+function _precapture_canonical_batch!(e::StateEngine,baro,evaluation::Bool,host::Bool)
+    (evaluation || host || baro!==nothing || !engine_config().batch_graph ||
+     e.fast===nothing || e.tune!==nothing || e.run.cluster===nothing) && return nothing
+    b=e.run.cluster
+    M=_engine_respa_interval(e)
+    nl=Int(CP.engine_nstlist(b.eng)); np=Int(CP.engine_nstprune(b.eng))
+    maxb=max(2,engine_config().max_batch_steps)
+    step_u=lcm(nl,M)
+    (nl>0 && np>0 && step_u<=maxb) || return nothing
+    ncyc=maxb÷step_u; K=ncyc*step_u
+    pl=e.device_step0%nl; known=e.prune!==nothing
+    kinds=_plain_schedule_kinds(pl,K,nl,np,known)
+    hi=_fast_high(e)
+    key=M==1 ? (:list_cycle,pl,K,nl,np,known) : (:list_cycle,pl,K,nl,np,known,M)
+    e.batches[key]=capture_batch_steps(e.run,kinds;high=hi,warm=true)
+    if M==1 && (_baoab_interstep_fusable(e.run) || _vv_interstep_fusable(e.run))
+        g_de,sc_ex=_capture_batch_steps_kp(e.run,kinds;high=hi,warm=false,fuse_entry=false,defer_exit=true)
+        e.batches[(key,false,0,true)]=(g_de,sc_ex)
+    end
+    return nothing
 end
 
 """Drop an engine whose device state latched an error (or that cannot follow a new
@@ -555,6 +432,8 @@ function _recapture!(e;warm::Bool=true)
     e.build===nothing || (e.build=capture_known_graph(e.run,:build;high=hi,respa_role=r_f))
     e.mc_step===nothing || (e.mc_step=capture_mc_step_graph(e.run;high=hi,warm,respa_role=r_ev))
     empty!(e.batches)
+    empty!(e.flush_graphs)
+    e.kick_pending=false; e.kick_pending_scatter=0
     e.respa_singles===nothing || empty!(e.respa_singles)
     if _has_barostat(e.run)
         bar=_baro_ctx(e.run).barostat
@@ -603,8 +482,15 @@ function _dispose_feature!(f::ConstraintClustersFeature)
     end
     return nothing
 end
+_dispose_owner_plan!(::Nothing)=nothing
+function _dispose_owner_plan!(p::Union{BondedForces.BondedOwnerTilePlan,BondedForces.BondedOwnerTileV2Plan})
+    _safe_free!(p.tile_base); _safe_free!(p.tile_start)
+    _safe_free!(p.tile_ends); _safe_free!(p.term_ids)
+    return nothing
+end
 _dispose_feature!(f::OUFeature)=(_safe_free!(f.col); nothing)
 _dispose_feature!(f::BondFeature)=(_safe_free!(f.invalid); nothing)
+_dispose_feature!(f::BondedTermsFeature)=(_dispose_owner_plan!(f.owner_plan); nothing)
 _dispose_feature!(f::ExternalPotentialFeature)=(f.run_ref[]=nothing; nothing)
 
 _dispose_thermostat!(::Any)=nothing
@@ -665,6 +551,12 @@ function _dispose!(e::StateEngine)
         _safe_free!(run.cluster.nsup)
         run.cluster.spread_order=nothing; run.cluster.order=nothing
         run.cluster.perm=nothing; run.cluster.nsup=nothing
+        if run.cluster.owner_s14_plan!==nothing
+            b_own=run.cluster.owner_s14_plan
+            _dispose_owner_plan!(b_own.plan)
+            _safe_free!(b_own.empty_ij)
+            run.cluster.owner_s14_plan=nothing
+        end
         if run.cluster.static14!==nothing
             s14=run.cluster.static14
             _safe_free!(s14.ij); _safe_free!(s14.c0)
@@ -677,6 +569,8 @@ function _dispose!(e::StateEngine)
         end
     end
     empty!(e.batches)
+    empty!(e.flush_graphs)
+    e.kick_pending=false; e.kick_pending_scatter=0
     e.respa_singles===nothing || empty!(e.respa_singles)
     e.tune===nothing || (e.tune.alt=nothing; empty!(e.tune.samples); _clear_batch_tune!(e.tune))
     e.plain=nothing; e.sampled=nothing; e.event=nothing; e.virial=nothing; e.fast=nothing; e.sort=nothing; e.tune=nothing

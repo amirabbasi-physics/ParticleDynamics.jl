@@ -128,7 +128,7 @@ function _kernel_neighbors2!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
                             if found < cap
                                 neighbors_flat[_ell_index(i1, found, N)] = j
                             end
-                            found += 1
+                            found += Int32(1)
                         end
                     end
                 end
@@ -163,19 +163,20 @@ function _kernel_neighbors_allpairs!(r::NTuple{D}, neighbors_flat, counts, L::NT
     i1 = (blockIdx().x-1)*blockDim().x + threadIdx().x
     N = length(r[1]); if i1 > N; return; end
     @inbounds begin
-        xi = ntuple(d -> r[d][i1], Val(D))
+        xi = ntuple(d -> @inbounds(r[d][i1]), Val(D))
         found = Int32(0)
         N32 = unsafe_trunc(Int32, N)
         for j in Int32(1):N32
             j == i1 && continue
+            Tr = eltype(r[1])
             r2 = zero(T)
             for d in 1:D
-                dd = mic_fast(r[d][j] - xi[d], h[d], L[d])
+                dd = T(mic_fast(r[d][j] - xi[d], Tr(h[d]), Tr(L[d])))
                 r2 = muladd(dd, dd, r2)
             end
             if r2 <= rl2
                 found < cap && (neighbors_flat[_ell_index(i1, found, N)] = j)
-                found += 1
+                found += Int32(1)
             end
         end
         counts[i1] = found
@@ -237,7 +238,7 @@ function _kernel_neighbors3!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::C
                                 if found < cap
                                     neighbors_flat[_ell_index(i1, found, N)] = j
                                 end
-                                found += 1
+                                found += Int32(1)
                             end
                         end
                     end

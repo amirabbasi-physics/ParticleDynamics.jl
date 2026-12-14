@@ -57,6 +57,7 @@ include("engine/ExternalPotential.jl")
 include("engine/RigidWater.jl")
 include("engine/ConstraintClustersFeature.jl")
 include("engine/COMRemover.jl")
+include("engine/AuxiliaryDOF.jl")
 include("engine/Langevin.jl")
 include("engine/CSVR.jl")
 include("engine/NHC.jl")
@@ -66,7 +67,7 @@ include("engine/Brownian.jl")
 # launches follow the staged force order (bonds, typed bonded terms, freeze spring).
 const ENGINE_FEATURES=(UnwrapFeature,MassFeature,BondExclusionFeature,BondFeature,BondedTermsFeature,
     FreezeFeature,OUFeature,CollisionFeature,ExternalPotentialFeature,RigidWaterFeature,ConstraintClustersFeature,
-    COMRemoverFeature)
+    COMRemoverFeature,AuxiliaryDOFFeature)
 
 # ------------------------------------------------------------------------------
 # Layer 3: Water & Decoupled Solute/Constraint Fast Paths

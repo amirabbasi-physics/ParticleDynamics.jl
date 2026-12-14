@@ -668,7 +668,7 @@ function compile_integrator(system::ParticleSystem, integrator::Integrator; prec
     methods = _method_list(integrator.methods)
     isempty(methods) && throw(ArgumentError("Integrator requires at least one workflow method."))
     scheme = _normalize_scheme(integrator.scheme, methods)
-    dtT = _precision_type(precision)(integrator.dt)
+    dtT = _workflow_coord_type(precision)(integrator.dt)
 
     builder = if all(method -> method isa ConstantVolume, methods)
         scheme isa VelocityVerlet ||

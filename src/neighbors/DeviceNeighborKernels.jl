@@ -42,13 +42,14 @@ function _device_displacement_kernel!(scratch::CuDeviceVector{T}, state, coords:
         @inbounds begin
             valid = state[DN_VALID] != 0
             # Match the existing nested muladd order, including threshold ties.
+            Tr = eltype(coords[1])
             for d in D:-1:1
                 x = coords[d][i]
-                h = T(0.5)*box[d]
+                Ld = Tr(box[d]); h = Tr(0.5)*Ld
                 if !(isfinite(x) && -h <= x <= h)
                     value = T(Inf)
                 elseif valid
-                    dx = mic_fast(x - refs[d][i], h, box[d])
+                    dx = T(mic_fast(x - Tr(refs[d][i]), h, Ld))
                     value = muladd(dx,dx,value)
                 end
             end
@@ -521,7 +522,7 @@ end
 # Capacity recovery (device engine): sections mark themselves before rebuilding;
 # after a capacity overflow the error is cleared and the failed rebuild requested again.
 function _mark_section_kernel!(state, k::Int64)
-    threadIdx().x==1 && blockIdx().x==1 && (@inbounds state[DN_SECTION]=k)
+    threadIdx().x==1 && blockIdx().x==1 && (@inbounds state[DN_VALID]!=Int64(0) && (state[DN_SECTION]=k))
     return nothing
 end
 mark_section!(ws::DeviceNeighborWorkspace, k::Integer) = (CUDA.@cuda threads=1 blocks=1 _mark_section_kernel!(ws.state, Int64(k)); nothing)

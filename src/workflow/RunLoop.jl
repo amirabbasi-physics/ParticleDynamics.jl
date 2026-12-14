@@ -26,17 +26,11 @@ function _workflow_backend(device)
 end
 
 function _workflow_precision_symbol(precision)
-    if precision === :f32 || precision === Float32
-        return :f32
-    elseif precision === :f64 || precision === Float64
-        return :f64
-    else
-        throw(ArgumentError("Unsupported workflow precision $(precision). Use :f32, :f64, Float32, or Float64."))
-    end
+    return _normalize_workflow_precision(precision)
 end
 
 function _workflow_state_dtype(sim)
-    return _precision_type(sim.precision)
+    return _workflow_coord_type(sim.precision)
 end
 
 function _workflow_build_dt(sim, ::Type{T}) where {T<:AbstractFloat}
@@ -247,6 +241,8 @@ function _build_workflow_state!(sim, compiled_forces::Union{Nothing,CompiledForc
     reord_iv === nothing || (kwargs[:reorder_interval] = reord_iv)
 
     st = SimulationCore.build_simulation(; kwargs...)
+    tb = triclinic_box(sim.system)
+    tb === nothing || SimulationCore.set_triclinic_box!(st, tb)
     _copy_system_into_state!(st, sim.system)
     compiled_forces === nothing || post_build!(compiled_forces, st)
     if st.rx_unwrap !== nothing

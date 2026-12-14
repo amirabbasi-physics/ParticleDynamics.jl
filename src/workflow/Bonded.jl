@@ -15,7 +15,7 @@ using ..BondedForces
 equilibrium) is handled exactly at collinear geometry; any other `θ0` reports
 collinear geometry as a domain error.
 """
-@kwdef struct HarmonicAngleForce <: Force
+@kwdef struct HarmonicAngleForce <: AbstractBondedForceSpec
     k
     theta0
     type = :default
@@ -26,7 +26,7 @@ end
 
 `U = k(cosθ - cosθ0)²/2` on `topology.angles`.
 """
-@kwdef struct CosineSquaredAngleForce <: Force
+@kwdef struct CosineSquaredAngleForce <: AbstractBondedForceSpec
     k
     theta0
     type = :default
@@ -38,7 +38,7 @@ end
 `U = kθ(θ-θ0)²/2 + k_r(r13 - r13⁰)²/2` on `topology.angles`; the 1–3 distance
 term is part of this force and is not also counted as a bond.
 """
-@kwdef struct UreyBradleyAngleForce <: Force
+@kwdef struct UreyBradleyAngleForce <: AbstractBondedForceSpec
     k_theta
     theta0
     k_r
@@ -53,7 +53,7 @@ end
 signed dihedral `φ` of the ordered quartet. `k`, `n`, `phase` are scalars or
 equal-length vectors (one Fourier term each); `n_m` are positive integers.
 """
-@kwdef struct PeriodicDihedralForce <: Force
+@kwdef struct PeriodicDihedralForce <: AbstractBondedForceSpec
     k
     n
     phase
@@ -66,7 +66,7 @@ end
 `U = ½[K1(1+cosφ) + K2(1-cos2φ) + K3(1+cos3φ) + K4(1-cos4φ)]` (LAMMPS `opls`
 convention), compiled into the Fourier evaluator.
 """
-@kwdef struct OPLSDihedralForce <: Force
+@kwdef struct OPLSDihedralForce <: AbstractBondedForceSpec
     K1
     K2
     K3
@@ -80,7 +80,7 @@ end
 `U = Σ_{n=0}^{5} C_n cos(ψ)^n` with `ψ = φ - π` (polymer convention: trans
 is `ψ = 0`). `C` holds six coefficients `C0..C5`.
 """
-@kwdef struct RyckaertBellemansDihedralForce <: Force
+@kwdef struct RyckaertBellemansDihedralForce <: AbstractBondedForceSpec
     C
     type = :default
 end
@@ -92,7 +92,7 @@ end
 of the ordered improper quartet (torsion-style improper). Import adapters
 must map their central-atom convention onto this order.
 """
-@kwdef struct HarmonicImproperForce <: Force
+@kwdef struct HarmonicImproperForce <: AbstractBondedForceSpec
     k
     chi0
     type = :default
@@ -103,7 +103,7 @@ end
 
 Fourier form of [`PeriodicDihedralForce`](@ref) applied to `topology.impropers`.
 """
-@kwdef struct PeriodicImproperForce <: Force
+@kwdef struct PeriodicImproperForce <: AbstractBondedForceSpec
     k
     n
     phase
@@ -114,22 +114,56 @@ const BondSectionForce = Union{HarmonicBondForce,FENEBondForce}
 const AngleSectionForce = Union{HarmonicAngleForce,CosineSquaredAngleForce,UreyBradleyAngleForce}
 const DihedralSectionForce = Union{PeriodicDihedralForce,OPLSDihedralForce,RyckaertBellemansDihedralForce}
 const ImproperSectionForce = Union{HarmonicImproperForce,PeriodicImproperForce}
-const BondedSectionForce = Union{BondSectionForce,AngleSectionForce,DihedralSectionForce,ImproperSectionForce}
+const BondedSectionForce = AbstractBondedForceSpec
 
-_section_of(::BondSectionForce) = :bonds
-_section_of(::AngleSectionForce) = :angles
-_section_of(::DihedralSectionForce) = :dihedrals
-_section_of(::ImproperSectionForce) = :impropers
+@doc """
+    AbstractBondedForceSpec <: Force
 
-# Concrete device kind of each descriptor (Fourier forms share one kind).
-_bonded_kind(::HarmonicBondForce) = BondedForces.HarmonicBondKind()
-_bonded_kind(::FENEBondForce) = BondedForces.FENEBondKind()
-_bonded_kind(::HarmonicAngleForce) = BondedForces.HarmonicAngleKind()
-_bonded_kind(::CosineSquaredAngleForce) = BondedForces.CosineSquaredAngleKind()
-_bonded_kind(::UreyBradleyAngleForce) = BondedForces.UreyBradleyKind()
-_bonded_kind(::Union{PeriodicDihedralForce,OPLSDihedralForce,PeriodicImproperForce}) = BondedForces.FourierTorsionKind()
-_bonded_kind(::RyckaertBellemansDihedralForce) = BondedForces.RyckaertBellemansKind()
-_bonded_kind(::HarmonicImproperForce) = BondedForces.HarmonicImproperKind()
+Open abstract supertype for workflow bonded force descriptors (`BondedSectionForce`
+is a backward-compatible alias). Specialize [`bonded_section`](@ref),
+[`bonded_kind`](@ref), [`bonded_coeff_row`](@ref), and optionally
+[`bonded_device_coeffs`](@ref) to register custom bonded force terms in `ForceField`.
+""" AbstractBondedForceSpec
+
+"""
+    bonded_section(force::AbstractBondedForceSpec) -> Symbol
+
+Topology section symbol (`:bonds`, `:angles`, `:dihedrals`, `:impropers`, or a
+custom section key stored in `topology.metadata`) targeted by `force`.
+"""
+function bonded_section end
+
+bonded_section(::HarmonicBondForce) = :bonds
+bonded_section(::FENEBondForce) = :bonds
+bonded_section(::HarmonicAngleForce) = :angles
+bonded_section(::CosineSquaredAngleForce) = :angles
+bonded_section(::UreyBradleyAngleForce) = :angles
+bonded_section(::PeriodicDihedralForce) = :dihedrals
+bonded_section(::OPLSDihedralForce) = :dihedrals
+bonded_section(::RyckaertBellemansDihedralForce) = :dihedrals
+bonded_section(::HarmonicImproperForce) = :impropers
+bonded_section(::PeriodicImproperForce) = :impropers
+
+"""
+    bonded_kind(force::AbstractBondedForceSpec) -> BondedForces.AbstractBondedKind
+
+Concrete `BondedForces.AbstractBondedKind` evaluated for `force`.
+"""
+function bonded_kind end
+
+bonded_kind(::HarmonicBondForce) = BondedForces.HarmonicBondKind()
+bonded_kind(::FENEBondForce) = BondedForces.FENEBondKind()
+bonded_kind(::HarmonicAngleForce) = BondedForces.HarmonicAngleKind()
+bonded_kind(::CosineSquaredAngleForce) = BondedForces.CosineSquaredAngleKind()
+bonded_kind(::UreyBradleyAngleForce) = BondedForces.UreyBradleyKind()
+bonded_kind(::PeriodicDihedralForce) = BondedForces.FourierTorsionKind()
+bonded_kind(::OPLSDihedralForce) = BondedForces.FourierTorsionKind()
+bonded_kind(::PeriodicImproperForce) = BondedForces.FourierTorsionKind()
+bonded_kind(::RyckaertBellemansDihedralForce) = BondedForces.RyckaertBellemansKind()
+bonded_kind(::HarmonicImproperForce) = BondedForces.HarmonicImproperKind()
+
+_section_of(f::AbstractBondedForceSpec) = bonded_section(f)
+_bonded_kind(f::AbstractBondedForceSpec) = bonded_kind(f)
 
 function _finite_coeff(x, label)
     v = Float64(x)
@@ -145,18 +179,30 @@ end
 # Exact linear equilibrium keeps the finite collinear limit (see BondedGeometry).
 _angle_eq(x) = (v = _finite_coeff(x, "theta0"); abs(v - π) <= 1e-12 ? π : v)
 
-# Host coefficient rows: one tuple of Float64 per descriptor.
-_coeff_row(f::HarmonicBondForce) = (_finite_coeff(f.k, "HarmonicBondForce k"), _finite_coeff(f.r0, "HarmonicBondForce r0"))
-_coeff_row(f::FENEBondForce) = (_finite_coeff(f.k, "FENEBondForce k"), _positive_coeff(f.R0, "FENEBondForce R0"))
-_coeff_row(f::HarmonicAngleForce) = (_finite_coeff(f.k, "HarmonicAngleForce k"), _angle_eq(f.theta0))
-_coeff_row(f::CosineSquaredAngleForce) = (_finite_coeff(f.k, "CosineSquaredAngleForce k"), cos(_finite_coeff(f.theta0, "theta0")))
-_coeff_row(f::UreyBradleyAngleForce) = (_finite_coeff(f.k_theta, "k_theta"), _angle_eq(f.theta0),
-                                        _finite_coeff(f.k_r, "k_r"), _finite_coeff(f.r13, "r13"))
-_coeff_row(f::HarmonicImproperForce) = (_finite_coeff(f.k, "HarmonicImproperForce k"), _finite_coeff(f.chi0, "chi0"))
-function _coeff_row(f::RyckaertBellemansDihedralForce)
+"""
+    bonded_coeff_row(force::AbstractBondedForceSpec)
+
+Host parameter representation (typically a tuple of `Float64` coefficients) for
+one descriptor of `force`.
+"""
+function bonded_coeff_row end
+
+bonded_coeff_row(f::HarmonicBondForce) = (_finite_coeff(f.k, "HarmonicBondForce k"), _finite_coeff(f.r0, "HarmonicBondForce r0"))
+bonded_coeff_row(f::FENEBondForce) = (_finite_coeff(f.k, "FENEBondForce k"), _positive_coeff(f.R0, "FENEBondForce R0"))
+bonded_coeff_row(f::HarmonicAngleForce) = (_finite_coeff(f.k, "HarmonicAngleForce k"), _angle_eq(f.theta0))
+bonded_coeff_row(f::CosineSquaredAngleForce) = (_finite_coeff(f.k, "CosineSquaredAngleForce k"), cos(_finite_coeff(f.theta0, "theta0")))
+bonded_coeff_row(f::UreyBradleyAngleForce) = (_finite_coeff(f.k_theta, "k_theta"), _angle_eq(f.theta0),
+                                              _finite_coeff(f.k_r, "k_r"), _finite_coeff(f.r13, "r13"))
+bonded_coeff_row(f::HarmonicImproperForce) = (_finite_coeff(f.k, "HarmonicImproperForce k"), _finite_coeff(f.chi0, "chi0"))
+function bonded_coeff_row(f::RyckaertBellemansDihedralForce)
     length(f.C) == 6 || throw(ArgumentError("RyckaertBellemansDihedralForce needs six coefficients C0..C5."))
     return ntuple(i -> _finite_coeff(f.C[i], "C$(i - 1)"), 6)
 end
+bonded_coeff_row(f::PeriodicDihedralForce) = _fourier_terms(f)
+bonded_coeff_row(f::PeriodicImproperForce) = _fourier_terms(f)
+bonded_coeff_row(f::OPLSDihedralForce) = _fourier_terms(f)
+
+_coeff_row(f::AbstractBondedForceSpec) = bonded_coeff_row(f)
 
 # Fourier term lists: vectors (k_m, n_m, δ_m).
 function _fourier_terms(f::Union{PeriodicDihedralForce,PeriodicImproperForce})
@@ -181,7 +227,10 @@ function _section_tuples(topology, section::Symbol)
     section === :bonds && return topology.bonds, topology.bond_types
     section === :angles && return topology.angles, topology.angle_types
     section === :dihedrals && return topology.dihedrals, topology.dihedral_types
-    return topology.impropers, topology.improper_types
+    section === :impropers && return topology.impropers, topology.improper_types
+    tuples = get(topology.metadata, section, Any[])
+    types = get(topology.metadata, Symbol(section, :_types), Symbol[])
+    return tuples, Symbol.(collect(types))
 end
 
 """
@@ -213,32 +262,41 @@ function _compile_section(topology, section::Symbol, forces::Vector)
 
     specs = BondedFamilySpec[]
     # One family per concrete device kind; parameter ids index its descriptors.
-    kinds = unique(typeof(_bonded_kind(f)) for f in forces)
+    kinds = unique(typeof(bonded_kind(f)) for f in forces)
     for K in kinds
-        fam_forces = [f for f in forces if _bonded_kind(f) isa K]
+        fam_forces = [f for f in forces if bonded_kind(f) isa K]
+        kind_inst = bonded_kind(first(fam_forces))
         pid = Dict(Symbol(f.type) => Int32(i) for (i, f) in enumerate(fam_forces))
         sel = [t for t in eachindex(tuples) if haskey(pid, labels[t])]
         isempty(sel) && continue
-        rows = K <: BondedForces.FourierTorsionKind ? [_fourier_terms(f) for f in fam_forces] :
-                                                     [_coeff_row(f) for f in fam_forces]
-        push!(specs, BondedFamilySpec(Symbol(section, :_, nameof(K)), K(), tuples[sel],
+        rows = [bonded_coeff_row(f) for f in fam_forces]
+        push!(specs, BondedFamilySpec(Symbol(section, :_, nameof(K)), kind_inst, tuples[sel],
                                       Int32[pid[labels[t]] for t in sel], sel, rows))
     end
     return specs
 end
 
-function _device_coeffs(spec::BondedFamilySpec, ::Type{T}) where {T<:AbstractFloat}
-    if spec.kind isa BondedForces.FourierTorsionKind
-        counts = Int32[length(r[1]) for r in spec.rows]
-        offsets = Int32[0; cumsum(counts)[1:end-1]]
-        return (CuArray(offsets), CuArray(counts),
-                CuArray(T.(reduce(vcat, (r[1] for r in spec.rows)))),
-                CuArray(T.(reduce(vcat, (r[2] for r in spec.rows)))),
-                CuArray(T.(reduce(vcat, (r[3] for r in spec.rows)))))
-    end
-    ncoef = length(first(spec.rows))
-    return ntuple(c -> CuArray(T[row[c] for row in spec.rows]), ncoef)
+"""
+    bonded_device_coeffs(kind::BondedForces.AbstractBondedKind, rows, ::Type{T}) -> Tuple
+
+Upload host parameter `rows` (from [`bonded_coeff_row`](@ref)) into device
+coefficient buffers for `kind` at precision `T`.
+"""
+function bonded_device_coeffs(::BondedForces.AbstractBondedKind, rows::AbstractVector, ::Type{T}) where {T<:AbstractFloat}
+    ncoef = length(first(rows))
+    return ntuple(c -> CuArray(T[row[c] for row in rows]), ncoef)
 end
+function bonded_device_coeffs(::BondedForces.FourierTorsionKind, rows::AbstractVector, ::Type{T}) where {T<:AbstractFloat}
+    counts = Int32[length(r[1]) for r in rows]
+    offsets = Int32[0; cumsum(counts)[1:end-1]]
+    return (CuArray(offsets), CuArray(counts),
+            CuArray(T.(reduce(vcat, (r[1] for r in rows)))),
+            CuArray(T.(reduce(vcat, (r[2] for r in rows)))),
+            CuArray(T.(reduce(vcat, (r[3] for r in rows)))))
+end
+
+_device_coeffs(spec::BondedFamilySpec, ::Type{T}) where {T<:AbstractFloat} =
+    bonded_device_coeffs(spec.kind, spec.rows, T)
 
 """
     build_bonded_terms(specs, N, D, T) -> BondedForces.BondedTerms
@@ -266,12 +324,13 @@ function _compile_bonded_forces(system, forces::Vector, ::Type{T}) where {T<:Abs
     topology = system.topology
     by_section = Dict{Symbol,Vector{Any}}()
     for f in forces
-        push!(get!(by_section, _section_of(f), Any[]), f)
+        push!(get!(by_section, bonded_section(f), Any[]), f)
     end
 
     specs = BondedFamilySpec[]
     bond_forces = get(by_section, :bonds, Any[])
-    if length(bond_forces) == 1 && Symbol(only(bond_forces).type) === :default &&
+    if length(bond_forces) == 1 && only(bond_forces) isa BondSectionForce &&
+       Symbol(only(bond_forces).type) === :default &&
        length(unique(topology.bond_types)) <= 1
         bkw, bmeta = _compile_bonded(system, only(bond_forces), T)
         merge!(kwargs, bkw); merge!(meta, bmeta)
@@ -280,18 +339,25 @@ function _compile_bonded_forces(system, forces::Vector, ::Type{T}) where {T<:Abs
         kwargs[:bonds] = topology.bonds      # exclusions and unwrapping
         meta[:bond_style] = :typed
     end
-    for section in (:angles, :dihedrals, :impropers)
+    std_sections = (:angles, :dihedrals, :impropers)
+    for section in std_sections
         fs = get(by_section, section, Any[])
         isempty(fs) || append!(specs, _compile_section(topology, section, fs))
     end
-    for section in (:angles, :dihedrals, :impropers)
+    # Compile any user-defined custom topology sections (e.g. 5-body CMAP or multi-body cross terms).
+    for section in sort!(collect(keys(by_section)))
+        (section === :bonds || section in std_sections) && continue
+        fs = by_section[section]
+        isempty(fs) || append!(specs, _compile_section(topology, section, fs))
+    end
+    for section in std_sections
         tuples, _ = _section_tuples(topology, section)
         if !isempty(tuples) && !haskey(by_section, section)
             @warn "Topology has $(length(tuples)) $(section) but no $(section) force; they are not evaluated." maxlog=1
         end
     end
-    any(s -> length(first(s.tuples)) == 4, specs) && length(system.box) != 3 &&
-        throw(ArgumentError("Dihedral and improper forces require a 3D ParticleSystem."))
+    any(s -> length(first(s.tuples)) >= 4, specs) && length(system.box) != 3 &&
+        throw(ArgumentError("Four-body and higher-arity bonded forces require a 3D ParticleSystem."))
     meta[:bonded_families] = specs
 
     post = nothing

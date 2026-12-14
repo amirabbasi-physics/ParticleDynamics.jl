@@ -140,15 +140,39 @@ end
             disp_on && SC.attach_dispersion!(st, disp_spec)
             SC.set_nonbonded_backend!(st, :cluster; skin=0.20, prune_buffer=0.05, list_intervals=(20, 4))
 
-            # Build cluster engine via one tiny NVE step
+            # Build cluster engine via one tiny NVE step (default C_4 at rc=0.90)
             SC.step!(st, SC.nve(st), 1f-5; compute_energy=false)
             CUDA.synchronize()
-            eng = st.engine.run.cluster.eng
+            eng_c4 = st.engine.run.cluster.eng
+            L4 = eng_c4.list
+            @test CP._can_f32shift_mc_fast(eng_c4)
+            # Verify C_4 OOP energy_only! parity vs scalar pairs
+            fill!(eng_c4.fc, 0.0f0); eng_c4.use_fixed64 && fill!(eng_c4.fc_i64, Int64(0))
+            fill!(eng_c4.E_scalar, 0.0)
+            CP.enqueue_pairs!(eng_c4, Val(:scalar), Val(false))
+            CUDA.synchronize()
+            e_c4_ref = Array(eng_c4.E_scalar)[1]
+            CP.enqueue_pairs_energy_only!(eng_c4, 0.0; lst=(CP._wlist_sci(L4), L4.cjw, L4.m8w, L4.xidw), geom=L4.geom)
+            CUDA.synchronize()
+            @test abs(Array(eng_c4.E_scalar)[1] - e_c4_ref) / max(abs(e_c4_ref), 1.0) < 2e-6
+
+            # Explicit C_8 engine for C_8-internal f32shift_energy_only! & f32shift_fast_scalar! parity & 0 B spill checks
+            lj_c8 = ntypes == 1 ?
+                (table=CP.lj_type_table(fill(0.31, 1, 1), fill(0.5, 1, 1), fill(rc, 1, 1); T=Float32, shift=shift_on), ntypes=1) :
+                (table=CP.lj_type_table(sm, em, rcm; T=Float32, shift=shift_on), ntypes=ntypes)
+            eng = CP.ClusterPairEngine(Float32, N, Lbox; lj=lj_c8, coulomb=eng_c4.coul, selfc=eng_c4.selfc,
+                                       dispersion=(disp_on ? eng_c4.disp : nothing), dselfc=eng_c4.dselfc,
+                                       rmax=rc, skin=0.20, prune_buffer=0.05,
+                                       force_accumulation=st.force_accumulation, typ=st.typeid, c_size=8)
+            CP.update_list!(eng, st.rx, st.ry, st.rz, st.charge, st.typeid, Lbox)
+            CP.enqueue_prune!(eng, st.rx, st.ry, st.rz; mark=false)
+            eng.list.prune_pending = false
+            CUDA.synchronize()
             L = eng.list
             @test CP._can_f32shift_mc_fast(eng)
 
             # Reference via f32shift_v3! (Val(:scalar_sljp2) or Val(:scalar))
-            lst = (L.sciw, L.cjw, L.m8w, L.xidw)
+            lst = (CP._wlist_sci(L), L.cjw, L.m8w, L.xidw)
             rp2 = Float32((eng.rmax + eng.prune_buffer)^2)
             mr = CP._f32shift_maxregs()
             ks = Int(CP._split_factor_128(L.NSmax)); ks_sh = Int32(trailing_zeros(ks))

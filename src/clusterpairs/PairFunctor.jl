@@ -47,12 +47,12 @@ than the splitting error and pair forces within ~1–2e-6), while the energy
 polynomial uses `1e-8`; Float64 uses `1e-13` (Gaussian) and `1e-11` (prolate).
 """
 function coulomb_polynomial(split::ES.AbstractSplit, C::Real; T::Type=Float32, cutoff=nothing,
-                            eshift::Real=0.0, tol=nothing, energy_tol=nothing)
+                            eshift::Real=0.0, tol=nothing, energy_tol=nothing, sq_near=nothing)
     # Float64: 1e-13 for the Gaussian split; the prolate correction is
     # evaluated by quadrature to ~1e-12, so its fit stops at 1e-11
     is_prolate = split isa ES.AnyProlateSplit
     f64tol = is_prolate ? 1e-11 : 1e-13
-    rc = cutoff === nothing ? (is_prolate ? split.cutoff : throw(ArgumentError("cutoff required"))) :
+    rc = cutoff === nothing ? ((is_prolate || split isa ES.USeriesSplit) ? split.cutoff : throw(ArgumentError("cutoff required"))) :
          Float64(cutoff)
     rc2 = rc^2
     s_of(x) = (x + 1.0) * rc2 / 2
@@ -90,6 +90,17 @@ function coulomb_polynomial(split::ES.AbstractSplit, C::Real; T::Type=Float32, c
         tbl = fit_piecewise_cubic_f32(s -> ES.long_range_correction(src, s)[2], rc2, min(ftol, 2e-7);
                                       pe_rc2=pe_rc2, energy_sign=1.0)
         tbl !== nothing && _register_cubic_cache!(_COUL_CUBIC_CACHE, cp, tbl)
+    end
+    if T === Float32
+        sq_desc = if sq_near isa _FastCoulSqCubic
+            sq_near
+        elseif sq_near !== nothing
+            coeffs_s, c0_s, rc2_s = sq_near
+            _FastCoulSqCubic(C, rc2_s, c0_s, coeffs_s; has_mesh=true)
+        else
+            fast_coul_sq_cubic(split, C; has_mesh=true)
+        end
+        sq_desc !== nothing && register_coul_sqcubic!(cp, sq_desc)
     end
     return cp
 end
@@ -186,7 +197,7 @@ forces and `1e-8` for energies in Float32, `1e-11` in Float64). Non-geometric
 """
 function dispersion_polynomial(split::ES.AbstractDispersionSplit; T::Type=Float32, cutoff=nothing,
                                lb_switch_fraction::Real=0.85, tol=nothing, energy_tol=nothing)
-    rc = cutoff === nothing ? (split isa ES.AnyProlateDispersionSplit ? split.cutoff :
+    rc = cutoff === nothing ? ((split isa ES.AnyProlateDispersionSplit || split isa ES.USeriesDispersionSplit) ? split.cutoff :
                                throw(ArgumentError("cutoff required for a Gaussian dispersion split"))) : Float64(cutoff)
     ftol = tol === nothing ? (T === Float64 ? 1e-11 : _float32_poly_tol(_dispersion_split_tolerance(split, rc))) :
            Float64(tol)
@@ -388,12 +399,20 @@ end
             t = clamp((r2 * rinv - ljsw.rsw) * ljsw.inv_d, zero(T), one(T))
             t2 = t * t
             sw = one(T) + (t2 * t) * muladd(t, muladd(T(-6), t, T(15)), T(-10))
-            om = one(T) - t
-            dsw = T(-30) * t2 * om * om * ljsw.inv_d
-            f0 = (T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2
-            u0 = (c12 * ir6 - c6) * ir6
-            f += ifelse(use, sw * f0 - (dsw * rinv) * u0, zero(T))
-            E && (e += ifelse(use, sw * u0, zero(T)))
+            if PREFOLD_LJ6 && PREFOLD_LJ12
+                neg_dsw12 = (t2 * muladd(t, muladd(T(2.5), t, T(-5)), T(2.5))) * ljsw.inv_d
+                f0 = muladd(c12, ir6, -c6) * ir6 * rinv2
+                u12 = muladd(c12, ir6, -(c6 + c6)) * ir6
+                f += ifelse(use, muladd(sw, f0, (neg_dsw12 * rinv) * u12), zero(T))
+                E && (e += ifelse(use, sw * (u12 * (one(T) / T(12))), zero(T)))
+            else
+                om = one(T) - t
+                dsw = T(-30) * t2 * om * om * ljsw.inv_d
+                f0 = (T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2
+                u0 = (c12 * ir6 - c6) * ir6
+                f += ifelse(use, sw * f0 - (dsw * rinv) * u0, zero(T))
+                E && (e += ifelse(use, sw * u0, zero(T)))
+            end
         else
             flj = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
                   (muladd(c12, ir6, -c6) * ir6 * rinv2) :
@@ -498,12 +517,20 @@ end
             t = clamp((r2 * rinv - ljsw.rsw) * ljsw.inv_d, zero(T), one(T))
             t2 = t * t
             sw = one(T) + (t2 * t) * muladd(t, muladd(T(-6), t, T(15)), T(-10))
-            om = one(T) - t
-            dsw = T(-30) * t2 * om * om * ljsw.inv_d
-            f0 = (T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2
-            u0 = (c12 * ir6 - c6) * ir6
-            f = sw * f0 - (dsw * rinv) * u0
-            E && (en = sw * u0)
+            if PREFOLD_LJ6 && PREFOLD_LJ12
+                neg_dsw12 = (t2 * muladd(t, muladd(T(2.5), t, T(-5)), T(2.5))) * ljsw.inv_d
+                f0 = muladd(c12, ir6, -c6) * ir6 * rinv2
+                u12 = muladd(c12, ir6, -(c6 + c6)) * ir6
+                f = muladd(sw, f0, (neg_dsw12 * rinv) * u12)
+                E && (en = sw * (u12 * (one(T) / T(12))))
+            else
+                om = one(T) - t
+                dsw = T(-30) * t2 * om * om * ljsw.inv_d
+                f0 = (T(12) * c12 * ir6 - T(6) * c6) * ir6 * rinv2
+                u0 = (c12 * ir6 - c6) * ir6
+                f = sw * f0 - (dsw * rinv) * u0
+                E && (en = sw * u0)
+            end
         else
             f = (PREFOLD_LJ6 && PREFOLD_LJ12) ?
                 (muladd(c12, ir6, -c6) * ir6 * rinv2) :

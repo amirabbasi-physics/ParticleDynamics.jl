@@ -3,14 +3,21 @@
 # mesh order/perm snapshot kernels, and cluster-to-control error latching.
 
 function _enqueue_scatter_only!(eng::CP.ClusterPairEngine{T},rx,ry,rz,q,fx,fy,fz,Epot,V,
-                                compute_energy::Bool;add::Bool=false) where {T}
+                                compute_energy::Bool;add::Bool=false,err_state=nothing,err_sec::Int64=Int64(0)) where {T}
     L=eng.list
     th,bl=CP._launch1(L.nslot)
     charged=eng.coulomb && q!==nothing
-    @cuda threads=th blocks=bl CP._scatter_kernel!(fx,fy,fz,Epot,V,CP._slot_forces(eng),eng.Ec,eng.Vc,L.perm,
-                                                   charged ? q : L.qs,T(0.5)*eng.coul.C*eng.selfc,
-                                                   Val(compute_energy),Val(charged),Val(add),
-                                                   L.s6,T(0.5)*eng.dselfc,Val(eng.dispersion))
+    if err_state===nothing
+        @cuda threads=th blocks=bl CP._scatter_kernel!(fx,fy,fz,Epot,V,CP._slot_forces(eng),eng.Ec,eng.Vc,L.perm,
+                                                       charged ? q : L.qs,T(0.5)*eng.coul.C*eng.selfc,
+                                                       Val(compute_energy),Val(charged),Val(add),
+                                                       L.s6,T(0.5)*eng.dselfc,Val(eng.dispersion))
+    else
+        @cuda threads=th blocks=bl CP._scatter_kernel!(fx,fy,fz,Epot,V,CP._slot_forces(eng),eng.Ec,eng.Vc,L.perm,
+                                                       charged ? q : L.qs,T(0.5)*eng.coul.C*eng.selfc,
+                                                       Val(compute_energy),Val(charged),Val(add),
+                                                       L.s6,T(0.5)*eng.dselfc,Val(eng.dispersion),L.counts,err_state,err_sec)
+    end
     return nothing
 end
 
@@ -119,16 +126,58 @@ end
     return nothing
 end
 
+# Slot-ordered `fc_i64` accumulation overload for concurrent non-energy Static14.
+@inline function _emit_14_pair!(fc_out::AbstractMatrix,slot_of,::Nothing,Epot,V,vtr,i::Int32,j::Int32,
+                                dx::T,dy::T,dz::T,r2::T,f::T,u::T,::Val{false}) where {T}
+    @inbounds if f!=zero(T)
+        fxij=f*dx; fyij=f*dy; fzij=f*dz
+        slot_c=CUDA.Const(slot_of)
+        si=Int(slot_c[i])+1
+        sj=Int(slot_c[j])+1
+        _add_bond_fc3!(fc_out,si,fxij,fyij,fzij)
+        _add_bond_fc3!(fc_out,sj,-fxij,-fyij,-fzij)
+    end
+    return nothing
+end
+
+@inline function _s14_mic_delta(::Type{T}, rx_i::Tr, ry_i::Tr, rz_i::Tr,
+                                rx_j::Tr, ry_j::Tr, rz_j::Tr, box,
+                                hx_r::Tr, hy_r::Tr, hz_r::Tr, Lx_r::Tr, Ly_r::Tr, Lz_r::Tr,
+                                is_tri::Bool) where {T,Tr}
+    if T === Float32 && Tr === Float64
+        if is_tri
+            dx, dy, dz = Definitions.triclinic_delta(
+                Definitions.triclinic_box_from_geom(box, Float32),
+                Float32(rx_i - rx_j), Float32(ry_i - ry_j), Float32(rz_i - rz_j))
+            return dx, dy, dz
+        end
+        return BondedForces._mic_f32_from_f64(rx_i, rx_j, Float32(hx_r), Lx_r),
+               BondedForces._mic_f32_from_f64(ry_i, ry_j, Float32(hy_r), Ly_r),
+               BondedForces._mic_f32_from_f64(rz_i, rz_j, Float32(hz_r), Lz_r)
+    end
+    if is_tri
+        dx_r, dy_r, dz_r = Definitions.triclinic_delta(
+            Definitions.triclinic_box_from_geom(box, Tr), rx_i - rx_j, ry_i - ry_j, rz_i - rz_j)
+        return T(dx_r), T(dy_r), T(dz_r)
+    end
+    return T(Definitions.periodic_delta(rx_i, rx_j, hx_r, Lx_r)),
+           T(Definitions.periodic_delta(ry_i, ry_j, hy_r, Ly_r)),
+           T(Definitions.periodic_delta(rz_i, rz_j, hz_r, Lz_r))
+end
+
 function _fused_static_14_kernel!(fx,fy,fz,Epot,V,ij,c0,ce,static_ok,dyn,
-                                  rx,ry,rz,box::Union{NTuple{3,T},AbstractVector{T}},counts,
+                                  rx,ry,rz,box::Union{NTuple{3,Tb},AbstractVector{Tb}},counts,
                                   disp::DPL,ljsw::CP.LJClusterSwitch{T,VDWMOD},
-                                  ::Val{LJK},::Val{EM},::Val{DISP},::Val{CHECK_COUL},::Val{CHECK_LJ},vtr) where {T,DPL,VDWMOD,LJK,EM,DISP,CHECK_COUL,CHECK_LJ}
+                                  ::Val{LJK},::Val{EM},::Val{DISP},::Val{CHECK_COUL},::Val{CHECK_LJ},vtr) where {T,Tb,DPL,VDWMOD,LJK,EM,DISP,CHECK_COUL,CHECK_LJ}
     E_FULL=(EM===true) || (EM===:full)
     E_SC=(EM===:scalar)
     E=E_FULL || E_SC
     @inbounds counts[CP.CL_ERR]!=Int32(0) && return nothing
-    Lx,Ly,Lz=Definitions.box_lengths(box,Val(3))
-    hx=T(0.5)*Lx; hy=T(0.5)*Ly; hz=T(0.5)*Lz
+    Tr=eltype(rx)
+    Lxb,Lyb,Lzb=Definitions.box_lengths(box,Val(3))
+    Lx_r=Tr(Lxb); Ly_r=Tr(Lyb); Lz_r=Tr(Lzb)
+    hx_r=Tr(0.5)*Lx_r; hy_r=Tr(0.5)*Ly_r; hz_r=Tr(0.5)*Lz_r
+    is_tri=(box isa AbstractVector) && (length(box)>=12)
     rx_c=CUDA.Const(rx); ry_c=CUDA.Const(ry); rz_c=CUDA.Const(rz)
     tid0=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
     lane=(threadIdx().x-Int32(1)) & Int32(31)
@@ -145,9 +194,8 @@ function _fused_static_14_kernel!(fx,fy,fz,Epot,V,ij,c0,ce,static_ok,dyn,
                 i=pij[1].value; j=pij[2].value
                 v4=c0_c[tid0]
                 qq=v4[1].value; c6_6=v4[2].value; c12_12=v4[3].value; lrc2=v4[4].value
-                dx=Definitions.periodic_delta(rx_c[i],rx_c[j],hx,Lx)
-                dy=Definitions.periodic_delta(ry_c[i],ry_c[j],hy,Ly)
-                dz=Definitions.periodic_delta(rz_c[i],rz_c[j],hz,Lz)
+                dx,dy,dz=_s14_mic_delta(T,rx_c[i],ry_c[i],rz_c[i],rx_c[j],ry_c[j],rz_c[j],
+                                        box,hx_r,hy_r,hz_r,Lx_r,Ly_r,Lz_r,is_tri)
                 r2=fma(dx,dx,fma(dy,dy,dz*dz))
                 rinv=_cb_rsqrt(r2)
                 rinv2=rinv*rinv
@@ -239,9 +287,8 @@ function _fused_static_14_kernel!(fx,fy,fz,Epot,V,ij,c0,ce,static_ok,dyn,
         while k<=n_sp
             @inbounds begin
                 i=pi_a[k]; j=pj_a[k]
-                dx=Definitions.periodic_delta(rx_c[i],rx_c[j],hx,Lx)
-                dy=Definitions.periodic_delta(ry_c[i],ry_c[j],hy,Ly)
-                dz=Definitions.periodic_delta(rz_c[i],rz_c[j],hz,Lz)
+                dx,dy,dz=_s14_mic_delta(T,rx_c[i],ry_c[i],rz_c[i],rx_c[j],ry_c[j],rz_c[j],
+                                        box,hx_r,hy_r,hz_r,Lx_r,Ly_r,Lz_r,is_tri)
                 r2=fma(dx,dx,fma(dy,dy,dz*dz))
                 rinv=_cb_rsqrt(r2)
                 s=pc_a[k]*C_coul*q_a[i]*q_a[j]
@@ -259,9 +306,8 @@ function _fused_static_14_kernel!(fx,fy,fz,Epot,V,ij,c0,ce,static_ok,dyn,
         while k<=n_lj
             @inbounds begin
                 i=li_a[k]; j=lj_a[k]; sc=ls_a[k]; inl=lin_a[k]!=UInt8(0)
-                dx=Definitions.periodic_delta(rx_c[i],rx_c[j],hx,Lx)
-                dy=Definitions.periodic_delta(ry_c[i],ry_c[j],hy,Ly)
-                dz=Definitions.periodic_delta(rz_c[i],rz_c[j],hz,Lz)
+                dx,dy,dz=_s14_mic_delta(T,rx_c[i],ry_c[i],rz_c[i],rx_c[j],ry_c[j],rz_c[j],
+                                        box,hx_r,hy_r,hz_r,Lx_r,Ly_r,Lz_r,is_tri)
                 r2=fma(dx,dx,fma(dy,dy,dz*dz))
                 if LJK==CP.LJ_MIXED
                     m4e,_,mf2,esh=ljp_a[1]
@@ -352,12 +398,12 @@ function _fused_static_14_kernel!(fx,fy,fz,Epot,V,ij,c0,ce,static_ok,dyn,
 end
 
 function _enqueue_exceptions!(eng::CP.ClusterPairEngine{T},rx,ry,rz,q,typ,fx,fy,fz,Epot,V,
-                              compute_energy::Bool;trace::Bool=false,in_rlist::Bool=false,static14=nothing) where {T}
+                              compute_energy::Bool;trace::Bool=false,in_rlist::Bool=false,static14=nothing,step_data=nothing,geom=eng.list.geom) where {T}
     L=eng.list
     charged=eng.coulomb && q!==nothing
     need_coul,need_lj=_has_active_exceptions(eng,q,in_rlist)
     c=eng.corrections
-    if static14!==nothing && (need_coul || need_lj)
+    if static14!==nothing && (need_coul || need_lj) && !CP._is_custom_pair(eng)
         s14=static14::Static14Table{T}
         M=length(s14.ij)
         th,bl=CP._launch1(max(M,256))
@@ -367,7 +413,7 @@ function _enqueue_exceptions!(eng::CP.ClusterPairEngine{T},rx,ry,rz,q,typ,fx,fy,
         dyn=(L.pi,L.pj,L.pc,q_arg,eng.coul.C,L.lji,L.ljj,L.ljs,L.ljin,typ_arr,eng.s6t,eng.ljp,eng.ntypes)
         @cuda threads=th blocks=bl _fused_static_14_kernel!(
             fx,fy,fz,Epot,V,s14.ij,s14.c0,s14.ce,s14.static_ok,dyn,
-            rx,ry,rz,L.geom,L.counts,eng.disp,eng.ljsw,
+            rx,ry,rz,geom,L.counts,eng.disp,eng.ljsw,
             Val(ljk_restore),Val(compute_energy),Val(eng.dispersion),
             Val(s14.check_coul),Val(s14.check_lj),trace ? eng.vtrace : nothing)
     else
@@ -377,7 +423,10 @@ function _enqueue_exceptions!(eng::CP.ClusterPairEngine{T},rx,ry,rz,q,typ,fx,fy,
                                                                 eng.coul.C,L.geom,L.counts,Val(compute_energy),
                                                                 trace ? eng.vtrace : nothing)
         end
-        if need_lj
+        if CP._is_custom_pair(eng)
+            need_lj && CP._enqueue_custom_restore!(eng,rx,ry,rz,fx,fy,fz,Epot,V,
+                                                   compute_energy ? Val(:full) : Val(:none);trace,step_data)
+        elseif need_lj
             th,bl=CP._launch1(min(L.npmax,max(Int(eng.n_lj_nz),256)))
             typ_arr=c!==nothing ? c.typ : L.ones
             ljk_restore=eng.ljk==CP.LJ_LB_SHARED ? CP.LJ_TABLE_GLOBAL : eng.ljk
@@ -397,15 +446,15 @@ function _enqueue_exceptions!(eng::CP.ClusterPairEngine{T},rx,ry,rz,q,typ,fx,fy,
 end
 
 function _enqueue_exceptions!(eng::CP.ClusterPairEngine{T},rx,ry,rz,q,typ,fx,fy,fz,Epot,V,
-                              ::Val{EM};trace::Bool=false,in_rlist::Bool=false,static14=nothing) where {T,EM}
-    EM===:none && return _enqueue_exceptions!(eng,rx,ry,rz,q,typ,fx,fy,fz,Epot,V,false;trace,in_rlist,static14)
-    EM===:full && return _enqueue_exceptions!(eng,rx,ry,rz,q,typ,fx,fy,fz,Epot,V,true;trace,in_rlist,static14)
+                              ::Val{EM};trace::Bool=false,in_rlist::Bool=false,static14=nothing,step_data=nothing,geom=eng.list.geom) where {T,EM}
+    EM===:none && return _enqueue_exceptions!(eng,rx,ry,rz,q,typ,fx,fy,fz,Epot,V,false;trace,in_rlist,static14,step_data,geom)
+    EM===:full && return _enqueue_exceptions!(eng,rx,ry,rz,q,typ,fx,fy,fz,Epot,V,true;trace,in_rlist,static14,step_data,geom)
     EM===:scalar || throw(ArgumentError("Exception energy mode must be :none, :scalar or :full (got :$EM)."))
     L=eng.list
     charged=eng.coulomb && q!==nothing
     need_coul,need_lj=_has_active_exceptions(eng,q,in_rlist)
     c=eng.corrections
-    if static14!==nothing && (need_coul || need_lj)
+    if static14!==nothing && (need_coul || need_lj) && !CP._is_custom_pair(eng)
         s14=static14::Static14Table{T}
         M=length(s14.ij)
         th,bl=CP._launch1(max(M,256))
@@ -415,7 +464,7 @@ function _enqueue_exceptions!(eng::CP.ClusterPairEngine{T},rx,ry,rz,q,typ,fx,fy,
         dyn=(L.pi,L.pj,L.pc,q_arg,eng.coul.C,L.lji,L.ljj,L.ljs,L.ljin,typ_arr,eng.s6t,eng.ljp,eng.ntypes)
         @cuda threads=th blocks=bl _fused_static_14_kernel!(
             fx,fy,fz,eng.E_scalar,V,s14.ij,s14.c0,s14.ce,s14.static_ok,dyn,
-            rx,ry,rz,L.geom,L.counts,eng.disp,eng.ljsw,
+            rx,ry,rz,geom,L.counts,eng.disp,eng.ljsw,
             Val(ljk_restore),Val(:scalar),Val(eng.dispersion),
             Val(s14.check_coul),Val(s14.check_lj),trace ? eng.vtrace : nothing)
     else
@@ -425,7 +474,9 @@ function _enqueue_exceptions!(eng::CP.ClusterPairEngine{T},rx,ry,rz,q,typ,fx,fy,
                                                                        eng.coul.C,L.geom,L.counts,
                                                                        trace ? eng.vtrace : nothing)
         end
-        if need_lj
+        if CP._is_custom_pair(eng)
+            need_lj && CP._enqueue_custom_restore!(eng,rx,ry,rz,fx,fy,fz,Epot,V,Val(:scalar);trace,step_data)
+        elseif need_lj
             th,bl=CP._launch1(min(L.npmax,max(Int(eng.n_lj_nz),256)))
             typ_arr=c!==nothing ? c.typ : L.ones
             ljk_restore=eng.ljk==CP.LJ_LB_SHARED ? CP.LJ_TABLE_GLOBAL : eng.ljk
@@ -441,6 +492,29 @@ function _enqueue_exceptions!(eng::CP.ClusterPairEngine{T},rx,ry,rz,q,typ,fx,fy,
         @cuda threads=th blocks=bl CP._coulomb_shift_scalar_kernel!(eng.E_scalar,c.coul_shift...,rx,ry,rz,q,eng.coul.C,
                                                                     eng.coul.rc2,eng.coul.eshift,L.geom,L.counts)
     end
+    return nothing
+end
+
+function _enqueue_static14_fc!(eng::CP.ClusterPairEngine{T},rx,ry,rz,q,typ,static14::Static14Table{T};
+                               launch::Bool=true,geom=eng.list.geom) where {T}
+    L=eng.list; c=eng.corrections
+    charged=eng.coulomb && q!==nothing
+    M=length(static14.ij)
+    th,bl=CP._launch1(max(M,256))
+    typ_arr=c!==nothing ? c.typ : L.ones
+    q_arg=charged ? q : L.qs
+    ljk_restore=eng.ljk==CP.LJ_LB_SHARED ? CP.LJ_TABLE_GLOBAL : eng.ljk
+    dyn=(L.pi,L.pj,L.pc,q_arg,eng.coul.C,L.lji,L.ljj,L.ljs,L.ljin,typ_arr,eng.s6t,eng.ljp,eng.ntypes)
+    fc_out=CP._slot_forces(eng)
+    k=@cuda launch=false _fused_static_14_kernel!(
+        fc_out,L.slot_of,nothing,nothing,nothing,static14.ij,static14.c0,static14.ce,static14.static_ok,dyn,
+        rx,ry,rz,geom,L.counts,eng.disp,eng.ljsw,
+        Val(ljk_restore),Val(false),Val(eng.dispersion),
+        Val(static14.check_coul),Val(static14.check_lj),nothing)
+    launch && k(fc_out,L.slot_of,nothing,nothing,nothing,static14.ij,static14.c0,static14.ce,static14.static_ok,dyn,
+                rx,ry,rz,geom,L.counts,eng.disp,eng.ljsw,
+                Val(ljk_restore),Val(false),Val(eng.dispersion),
+                Val(static14.check_coul),Val(static14.check_lj),nothing;threads=th,blocks=bl)
     return nothing
 end
 
@@ -513,12 +587,14 @@ function _cluster_error_kernel!(state,counts,sec::Int64=Int64(0))
     @inbounds begin
         state[NL.DN_ERROR]!=Int64(0) && return nothing
         err=counts[CP.CL_ERR]
-        if err==CP.CL_ERR_CAPACITY || err==CP.CL_ERR_SLOW_CAPACITY
+        if err==CP.CL_ERR_CAPACITY || err==CP.CL_ERR_SLOW_CAPACITY || err==CP.CL_ERR_EDGE_CAPACITY ||
+           err==Int32(8) || err==Int32(9)
             state[NL.DN_ERROR]=NL.DN_CAPACITY_ERROR
             state[NL.DN_VALID]=0
-            req=err==CP.CL_ERR_SLOW_CAPACITY ? max(counts[CP.CL_REQ],counts[CP.CL_NSLOW]) : counts[CP.CL_REQ]
+            req=err==CP.CL_ERR_SLOW_CAPACITY ? max(counts[CP.CL_REQ],counts[CP.CL_NSLOW]) :
+                (err==CP.CL_ERR_EDGE_CAPACITY ? max(counts[CP.CL_REQ],counts[CP.CL_NEDGE]) : counts[CP.CL_REQ])
             state[NL.DN_REQUIRED]=Int64(req)
-            sec>Int64(0) && (state[NL.DN_SECTION]=sec)
+            (sec>Int64(0) && err!=Int32(9)) && (state[NL.DN_SECTION]=sec)
         elseif err!=Int32(0) && err!=CP.CL_ERR_FIXED64_OVERFLOW
             state[NL.DN_ERROR]=NL.DN_COORDINATE_ERROR
             state[NL.DN_VALID]=0
@@ -532,3 +608,92 @@ function _control_valid_kernel!(state)
 end
 """Mark the control block valid (construction, recovery): cluster runs build no ELL list."""
 control_valid!(ws)=(@cuda threads=1 blocks=1 _control_valid_kernel!(ws.state); nothing)
+
+function _respa_zero3_kernel!(ax,ay,az)
+    i=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    if i<=length(ax)
+        z=zero(eltype(ax))
+        @inbounds (ax[i]=z; ay[i]=z; az[i]=z)
+    end
+    return nothing
+end
+
+function _respa_axpy3_kernel!(fx,fy,fz,sx,sy,sz,alpha::T) where {T}
+    i=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    if i<=length(fx)
+        @inbounds (fx[i]=muladd(alpha,sx[i],fx[i]); fy[i]=muladd(alpha,sy[i],fy[i]); fz[i]=muladd(alpha,sz[i],fz[i]))
+    end
+    return nothing
+end
+
+function _enqueue_respa_zero3!(ws,fs::NTuple{3,CuVector{T}};launch::Bool=true,guarded::Bool=true) where {T}
+    N=length(fs[1]); N==0 && return nothing; bl=cld(N,256)
+    if guarded
+        k=@cuda launch=false NL._device_if_valid!(ws.state,_respa_zero3_kernel!,fs...)
+        launch && k(ws.state,_respa_zero3_kernel!,fs...;threads=256,blocks=bl)
+    else
+        k=@cuda launch=false _respa_zero3_kernel!(fs...)
+        launch && k(fs...;threads=256,blocks=bl)
+    end
+    return nothing
+end
+
+function _enqueue_respa_axpy3!(ws,f::NTuple{3,CuVector{T}},fs::NTuple{3,CuVector{T}},alpha::T;
+                               launch::Bool=true,guarded::Bool=true) where {T}
+    N=length(f[1]); N==0 && return nothing; bl=cld(N,256)
+    if guarded
+        k=@cuda launch=false NL._device_if_valid!(ws.state,_respa_axpy3_kernel!,f...,fs...,alpha)
+        launch && k(ws.state,_respa_axpy3_kernel!,f...,fs...,alpha;threads=256,blocks=bl)
+    else
+        k=@cuda launch=false _respa_axpy3_kernel!(f...,fs...,alpha)
+        launch && k(f...,fs...,alpha;threads=256,blocks=bl)
+    end
+    return nothing
+end
+
+function _zero_ev_kernel!(Epot,V)
+    i=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    if i<=length(Epot)
+        z=zero(eltype(Epot))
+        @inbounds (Epot[i]=z; for c in 1:size(V,2); V[i,c]=z; end)
+    end
+    return nothing
+end
+
+function _enqueue_zero_f_ev!(ws,f,Epot,V,energy::Bool;launch::Bool=true,guarded::Bool=true)
+    _enqueue_respa_zero3!(ws,f;launch,guarded)
+    if energy && length(Epot)>0
+        bl=cld(length(Epot),256)
+        if guarded
+            k=@cuda launch=false NL._device_if_valid!(ws.state,_zero_ev_kernel!,Epot,V)
+            launch && k(ws.state,_zero_ev_kernel!,Epot,V;threads=256,blocks=bl)
+        else
+            k=@cuda launch=false _zero_ev_kernel!(Epot,V)
+            launch && k(Epot,V;threads=256,blocks=bl)
+        end
+    end
+    return nothing
+end
+
+function _scale_arr_kernel!(a,s)
+    i=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    i<=length(a) && (@inbounds a[i]*=s)
+    return nothing
+end
+
+function _fix_rank2_pass2_kernel!(Epot,s6_2,geom,delta_bg::Float64)
+    i=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    i<=length(Epot) || return nothing
+    L1,L2,L3=map(Float64,Definitions.box_lengths(geom,Val(3)))
+    @inbounds Epot[i]+=eltype(Epot)((delta_bg/(L1*L2*L3))*Float64(s6_2[i]))
+    return nothing
+end
+
+function _fix_rank2_virial_kernel!(Vg,geom,zsum::Float64)
+    i=threadIdx().x
+    if i<=3
+        L1,L2,L3=map(Float64,Definitions.box_lengths(geom,Val(3)))
+        @inbounds Vg[i]+=eltype(Vg)(zsum/(L1*L2*L3))
+    end
+    return nothing
+end

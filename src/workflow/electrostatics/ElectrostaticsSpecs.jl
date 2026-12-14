@@ -51,6 +51,7 @@ Hamiltonian; the default `:none` is the unshifted Ewald sum.
     mesh = nothing
     mesh_spacing = nothing
     order::Int = 4
+    window::Symbol = :default
     relative_permittivity = 1.0
     net_charge::Symbol = :error
     boundary::Symbol = :tin_foil
@@ -86,6 +87,7 @@ energy and virial are those of the discrete influence function.
     mesh = nothing
     mesh_spacing = nothing
     order::Int = 5
+    window::Symbol = :default
     differentiation::Symbol = :ad
     alias_order::Int = 2
     relative_permittivity = 1.0
@@ -142,6 +144,8 @@ window. `influence=:deconvolution` uses the plain window deconvolution
     order = nothing
     continuity::Symbol = :c0
     kernel::Symbol = :b2
+    window::Symbol = :default
+    lattice::Symbol = :sc
     influence::Symbol = :optimal
     alias_order::Int = 2
     mesh = nothing
@@ -155,6 +159,113 @@ window. `influence=:deconvolution` uses the plain window deconvolution
     scaled_pairs = ()
     pairs::Symbol = :neighborlist
     neighborlist = nothing
+end
+
+"""
+    USeries(; coulomb_prefactor, real_cutoff, tolerance=1e-4, base=nothing,
+              continuity=:c1, table=nothing, order=4, window=:bspline,
+              influence=:optimal, convolution=:fft, alias_order=2,
+              mesh=nothing, mesh_spacing=nothing, kwargs...)
+
+Predescu–Shaw u-series long-range electrostatics descriptor (Predescu et al.,
+*J. Chem. Phys.* 152, 084113 (2020)): represents `1/r` as a geometric sum of
+Gaussians with exact `C⁰`/`C¹`/`C²` compact real-space truncation at `real_cutoff`,
+paired with B-spline, `B₂*g`, or Midtown spreading/interpolation windows and
+standard FFT (`:fft`), 1D-factored k-space (`:factored`), or direct real-space
+separable (`:separable`) convolution.
+"""
+@kwdef struct USeries <: ElectrostaticsForce
+    coulomb_prefactor = nothing
+    real_cutoff = nothing
+    tolerance = 1e-4
+    base = nothing
+    continuity::Symbol = :c1
+    table = nothing
+    order::Int = 4
+    window::Symbol = :bspline
+    influence::Symbol = :optimal
+    convolution::Symbol = :fft
+    alias_order::Int = 2
+    mesh = nothing
+    mesh_spacing = nothing
+    relative_permittivity = 1.0
+    net_charge::Symbol = :error
+    boundary::Symbol = :tin_foil
+    real_space_modifier::Symbol = :none
+    exclusions = :topology
+    exclude_bonded::Bool = false
+    scaled_pairs = ()
+    pairs::Symbol = :neighborlist
+    neighborlist = nothing
+end
+
+const _WORKFLOW_WINDOWS = (
+    :default, :bspline, :b2,
+    :midtown_32, :midtown_56, :midtown_88, :midtown_quad4, :midtown_quad6,
+)
+@inline _is_midtown_cubes(w::Symbol) = w in (:midtown_32, :midtown_56, :midtown_88)
+@inline _is_midtown_window(w::Symbol) = w in (:midtown_32, :midtown_56, :midtown_88, :midtown_quad4, :midtown_quad6)
+@inline _midtown_window_order(w::Symbol) = w in (:midtown_88, :midtown_quad6) ? 6 : 4
+@inline function _midtown_node_count(w::Symbol)
+    w === :midtown_32 && return 32
+    w === :midtown_56 && return 56
+    w === :midtown_88 && return 88
+    w === :midtown_quad4 && return 64
+    w === :midtown_quad6 && return 216
+    throw(ArgumentError("Not a Midtown window symbol: :$(w)."))
+end
+
+function _resolve_workflow_window(win_sym::Symbol, order::Int, tol::Float64, ::Type{T};
+                                  differentiation::Symbol=:ad) where {T<:AbstractFloat}
+    win_sym in _WORKFLOW_WINDOWS ||
+        throw(ArgumentError("Unsupported window :$(win_sym); expected one of $(_WORKFLOW_WINDOWS)."))
+    (win_sym === :default || win_sym === :bspline) && return Electrostatics.BSplineWindow(order)
+    win_sym === :b2 && return Electrostatics.b2_window_for_precision(clamp(order, 4, 10), tol, T)
+    if win_sym === :midtown_quad4 || win_sym === :midtown_quad6
+        isdefined(Electrostatics, :MidtownQuadSWindow) ||
+            throw(ArgumentError("window=:$(win_sym) requires Electrostatics.MidtownQuadSWindow to be loaded."))
+        return Electrostatics.MidtownQuadSWindow(win_sym === :midtown_quad4 ? 4 : 6)
+    end
+    isdefined(Electrostatics, :MidtownCubeSWindow) ||
+        throw(ArgumentError("window=:$(win_sym) requires Electrostatics.MidtownCubeSWindow to be loaded."))
+    nodes = win_sym === :midtown_32 ? 32 : (win_sym === :midtown_56 ? 56 : 88)
+    return Electrostatics.MidtownCubeSWindow(nodes; mode=differentiation)
+end
+
+function _bcc_default_window(::Type{T}, order, eps) where {T<:AbstractFloat}
+    P = order === nothing ? 4 : Int(order)
+    P == 4 && return Electrostatics.BccSI4Window{T}()
+    return 4 <= P <= 10 ? Electrostatics.b2_window_for_precision(P, eps, T) :
+           Electrostatics.C2ProlateWindow(P, _slepian_c2_window_shape(eps, P, T))
+end
+
+function _bcc_esp_spec(f::ESP, ::Type{T}, pref::Float64, rc::Float64, eps;
+                       box=nothing, n_atoms::Int=0) where {T<:AbstractFloat}
+    mesh = f.mesh
+    rc_eff = rc
+    spacing = f.mesh_spacing
+    if box !== nothing && mesh === nothing && spacing === nothing
+        tol_eff = eps === nothing ? 1e-4 : Float64(eps)
+        sel = Electrostatics.select_bcc_grid(Tuple(Float64.(box)), max(n_atoms, 1), tol_eff; rc_max=rc)
+        mesh = sel.mesh
+        rc_eff = min(rc, Float64(sel.rc_coul))
+    end
+    win = _bcc_default_window(T, f.order, eps === nothing ? 1e-4 : eps)
+    split = if box !== nothing && mesh !== nothing
+        Electrostatics.make_bcc_coulomb_split(Tuple(Float64.(box)), rc_eff, mesh; window=win, alias_order=f.alias_order)
+    else
+        c = f.split_shape === nothing ? Electrostatics.fewest_pswf_c2_coulomb_shape(eps === nothing ? 1e-4 : eps) : Float64(f.split_shape)
+        Electrostatics.FewestPSWFC2Split(rc_eff, c)
+    end
+    if mesh === nothing && spacing === nothing
+        c_sp = f.split_shape === nothing ? Electrostatics.fewest_pswf_c2_coulomb_shape(eps === nothing ? 1e-4 : eps) : Float64(f.split_shape)
+        spacing = pi * rc_eff / c_sp
+    end
+    return Electrostatics.ElectrostaticsSpec(; coulomb_prefactor=pref,
+        relative_permittivity=f.relative_permittivity, real_cutoff=rc_eff,
+        split=split, window=win, mesh=mesh, mesh_spacing=spacing,
+        influence=:bcc, alias_order=f.alias_order, net_charge=f.net_charge,
+        boundary=f.boundary, real_space_modifier=f.real_space_modifier, lattice=:bcc)
 end
 
 function _require_common(f::ElectrostaticsForce)
@@ -229,30 +340,74 @@ it enters only the default window shape of [`ESP`](@ref).
 
 Validated low-level specification of a workflow electrostatics descriptor.
 """
-function electrostatics_spec(f::PME)
+function electrostatics_spec(f::PME, ::Type{T}=Float64; box=nothing, n_atoms::Int=0) where {T<:AbstractFloat}
     pref, rc = _require_common(f)
+    win = f.window === :default ? Electrostatics.BSplineWindow(f.order) :
+          _resolve_workflow_window(f.window, f.order, 1e-4, T)
+    infl = _is_midtown_cubes(f.window) ? :midtown_ad : :spme
     return Electrostatics.ElectrostaticsSpec(; coulomb_prefactor=pref,
         relative_permittivity=f.relative_permittivity, real_cutoff=rc,
         split=Electrostatics.GaussianSplit(_gaussian_alpha(f, rc)),
-        window=Electrostatics.BSplineWindow(f.order),
-        mesh=f.mesh, mesh_spacing=f.mesh_spacing, influence=:spme,
+        window=win, mesh=f.mesh, mesh_spacing=f.mesh_spacing, influence=infl,
         net_charge=f.net_charge, boundary=f.boundary, real_space_modifier=f.real_space_modifier)
 end
 
-function electrostatics_spec(f::PPPM)
+function electrostatics_spec(f::PPPM, ::Type{T}=Float64; box=nothing, n_atoms::Int=0) where {T<:AbstractFloat}
     pref, rc = _require_common(f)
     f.differentiation in (:ad, :ik) ||
         throw(ArgumentError("PPPM differentiation must be :ad or :ik; got $(f.differentiation)."))
+    win = f.window === :default ? Electrostatics.BSplineWindow(f.order) :
+          _resolve_workflow_window(f.window, f.order, 1e-4, T; differentiation=f.differentiation)
+    infl = if _is_midtown_cubes(f.window)
+        f.differentiation === :ad ? :midtown_ad : :midtown_ik
+    else
+        f.differentiation === :ad ? :p3m_ad : :p3m_ik
+    end
     return Electrostatics.ElectrostaticsSpec(; coulomb_prefactor=pref,
         relative_permittivity=f.relative_permittivity, real_cutoff=rc,
         split=Electrostatics.GaussianSplit(_gaussian_alpha(f, rc)),
-        window=Electrostatics.BSplineWindow(f.order),
-        mesh=f.mesh, mesh_spacing=f.mesh_spacing,
-        influence=f.differentiation === :ad ? :p3m_ad : :p3m_ik, alias_order=f.alias_order,
+        window=win, mesh=f.mesh, mesh_spacing=f.mesh_spacing,
+        influence=infl, alias_order=f.alias_order,
         net_charge=f.net_charge, boundary=f.boundary, real_space_modifier=f.real_space_modifier)
 end
 
-electrostatics_spec(f::ElectrostaticsForce, ::Type{<:AbstractFloat}) = electrostatics_spec(f)
+function electrostatics_spec(f::USeries, ::Type{T}=Float64; box=nothing, n_atoms::Int=0) where {T<:AbstractFloat}
+    pref, rc = _require_common(f)
+    f.continuity in (:c0, :c1, :c2) ||
+        throw(ArgumentError("USeries continuity must be :c0, :c1, or :c2; got :$(f.continuity)."))
+    f.influence in (:optimal, :deconvolution) ||
+        throw(ArgumentError("USeries influence must be :optimal or :deconvolution; got :$(f.influence)."))
+    f.convolution in (:fft, :factored, :separable) ||
+        throw(ArgumentError("USeries convolution must be :fft, :factored, or :separable; got :$(f.convolution)."))
+    isdefined(Electrostatics, :USeriesSplit) ||
+        throw(ArgumentError("USeries requires Electrostatics.USeriesSplit to be loaded."))
+    tol = f.tolerance === nothing ? 1e-4 : Float64(f.tolerance)
+    split = if f.table !== nothing
+        Electrostatics.USeriesSplit(rc; table=Int(f.table), continuity=f.continuity)
+    elseif f.base !== nothing
+        Electrostatics.USeriesSplit(rc; base=Float64(f.base), continuity=f.continuity)
+    else
+        Electrostatics.useries_for_tolerance(rc, tol; continuity=f.continuity)
+    end
+    win_sym = f.window === :default ? :bspline : f.window
+    P_eff = _is_midtown_window(win_sym) ? _midtown_window_order(win_sym) : Int(f.order)
+    win = _resolve_workflow_window(win_sym, P_eff, tol, T)
+    spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? (1.25 * split.sigma) : f.mesh_spacing
+    infl = if _is_midtown_cubes(win_sym)
+        :midtown_ad
+    elseif f.convolution === :factored
+        :useries_factored
+    elseif f.convolution === :separable
+        :useries_separable
+    else
+        f.influence === :optimal ? :useries : :useries_deconvolution
+    end
+    return Electrostatics.ElectrostaticsSpec(; coulomb_prefactor=pref,
+        relative_permittivity=f.relative_permittivity, real_cutoff=rc,
+        split=split, window=win, mesh=f.mesh, mesh_spacing=spacing,
+        influence=infl, alias_order=f.alias_order,
+        net_charge=f.net_charge, boundary=f.boundary, real_space_modifier=f.real_space_modifier)
+end
 
 function _slepian_c2_order_for_tolerance(eps::Real)
     d = -log10(Float64(eps))
@@ -302,12 +457,20 @@ function c2_esp_window_shape(eps::Real, P::Integer, ::Type{T}) where {T<:Abstrac
     return _slepian_c2_window_shape(eps, P, T)
 end
 
-function electrostatics_spec(f::ESP, ::Type{T}=Float64) where {T<:AbstractFloat}
+function electrostatics_spec(f::ESP, ::Type{T}=Float64; box=nothing, n_atoms::Int=0) where {T<:AbstractFloat}
     pref, rc = _require_common(f)
+    f.lattice in (:sc, :bcc) ||
+        throw(ArgumentError("ESP lattice must be :sc or :bcc; got :$(f.lattice)."))
     f.continuity in (:c0, :c2) ||
         throw(ArgumentError("ESP continuity must be :c0 or :c2; got :$(f.continuity)."))
     f.kernel in (:b2, :slepian) ||
         throw(ArgumentError("ESP kernel must be :b2 or :slepian; got :$(f.kernel)."))
+    if f.lattice === :bcc
+        eps = f.tolerance === nothing ? nothing : Float64(f.tolerance)
+        f.influence in (:optimal, :deconvolution) ||
+            throw(ArgumentError("ESP influence must be :optimal or :deconvolution; got $(f.influence)."))
+        return _bcc_esp_spec(f, T, pref, rc, eps; box, n_atoms)
+    end
     if f.split_shape === nothing || f.window_shape === nothing || f.order === nothing
         f.tolerance === nothing &&
             throw(ArgumentError("ESP needs `tolerance`, or explicit `split_shape`, `window_shape` and `order`."))
@@ -328,9 +491,22 @@ function electrostatics_spec(f::ESP, ::Type{T}=Float64) where {T<:AbstractFloat}
             influence=f.influence === :optimal ? :esp : :esp_deconvolution, alias_order=f.alias_order,
             net_charge=f.net_charge, boundary=f.boundary, real_space_modifier=f.real_space_modifier)
     elseif f.kernel === :b2
-        P = f.order === nothing ? c2_esp_order_for_tolerance(eps) : Int(f.order)
+        P = f.order === nothing ? (_is_midtown_window(f.window) ? _midtown_window_order(f.window) : c2_esp_order_for_tolerance(eps)) : Int(f.order)
+        if f.window === :default && f.mesh !== nothing && box !== nothing &&
+           f.split_shape === nothing && f.window_shape === nothing && eps !== nothing && 4 <= P <= 10
+            inv = Electrostatics.solve_c2_b2_for_grid(f.mesh, box, rc, P, eps, T)
+            return Electrostatics.ElectrostaticsSpec(; coulomb_prefactor=pref,
+                relative_permittivity=f.relative_permittivity, real_cutoff=rc,
+                split=inv.split, window=inv.window, mesh=f.mesh, mesh_spacing=nothing,
+                influence=f.influence === :optimal ? :c2_esp : :c2_esp_deconvolution, alias_order=f.alias_order,
+                net_charge=f.net_charge, boundary=f.boundary, real_space_modifier=f.real_space_modifier)
+        end
         c = f.split_shape === nothing ? Electrostatics.fewest_pswf_c2_coulomb_shape(eps) : Float64(f.split_shape)
-        if 4 <= P <= 10
+        if f.window !== :default
+            win = _resolve_workflow_window(f.window, P, eps === nothing ? 1e-4 : eps, T)
+            s_star = eps === nothing ? 1.25 : Electrostatics._si_s_star(clamp(P, 4, 10), eps)
+            spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? pi * rc / (c * s_star) : f.mesh_spacing
+        elseif 4 <= P <= 10
             win = f.window_shape === nothing ?
                   Electrostatics.b2_window_for_precision(P, eps, T) :
                   Electrostatics.b2_window_for_precision(P, Float64(f.window_shape), T)
@@ -341,12 +517,14 @@ function electrostatics_spec(f::ESP, ::Type{T}=Float64) where {T<:AbstractFloat}
             win = Electrostatics.C2ProlateWindow(P, c1)
             spacing = (f.mesh === nothing && f.mesh_spacing === nothing) ? pi * rc / c : f.mesh_spacing
         end
+        infl = _is_midtown_cubes(f.window) ? :midtown_ad :
+               (f.influence === :optimal ? :c2_esp : :c2_esp_deconvolution)
         return Electrostatics.ElectrostaticsSpec(; coulomb_prefactor=pref,
             relative_permittivity=f.relative_permittivity, real_cutoff=rc,
             split=Electrostatics.FewestPSWFC2Split(rc, c),
             window=win,
             mesh=f.mesh, mesh_spacing=spacing,
-            influence=f.influence === :optimal ? :c2_esp : :c2_esp_deconvolution, alias_order=f.alias_order,
+            influence=infl, alias_order=f.alias_order,
             net_charge=f.net_charge, boundary=f.boundary, real_space_modifier=f.real_space_modifier)
     else
         P = f.order === nothing ? _slepian_c2_order_for_tolerance(eps) : Int(f.order)
@@ -424,5 +602,7 @@ end
 Low-level convenience: attach the solver described by a workflow descriptor
 to an existing state.
 """
-SimulationCore.attach_electrostatics!(st::SimulationState{T}, f::ElectrostaticsForce; kwargs...) where {T} =
-    SimulationCore.attach_electrostatics!(st, electrostatics_spec(f, T); kwargs...)
+function SimulationCore.attach_electrostatics!(st::SimulationState{T,Tf}, f::ElectrostaticsForce; kwargs...) where {T,Tf}
+    spec = electrostatics_spec(f, Tf; box=st.box3, n_atoms=length(st.rx))
+    return SimulationCore.attach_electrostatics!(st, spec; kwargs...)
+end

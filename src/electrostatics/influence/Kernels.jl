@@ -14,13 +14,18 @@
 @inline _octant_modes(K1::Integer, K2::Integer, K3::Integer) =
     (Int(K1) ÷ 2 + 1) * (Int(K2) ÷ 2 + 1) * (Int(K3) ÷ 2 + 1)
 
+@inline _full_r2c_modes(K1::Integer, K2::Integer, K3::Integer) =
+    (Int(K1) ÷ 2 + 1) * Int(K2) * Int(K3)
+
 @inline function _octant_mode_indices(idx::Int32, K1h::Int32, K2h::Int32)
-    z = idx - Int32(1)
-    m1 = z % K1h
-    rest = z ÷ K1h
-    m2 = rest % K2h
-    m3 = rest ÷ K2h
-    return m1, m2, m3
+    z = reinterpret(UInt32, idx - Int32(1))
+    u1 = reinterpret(UInt32, K1h)
+    u2 = reinterpret(UInt32, K2h)
+    rest = Base.udiv_int(z, u1)
+    m1 = reinterpret(Int32, z - rest * u1)
+    m3u = Base.udiv_int(rest, u2)
+    m2 = reinterpret(Int32, rest - m3u * u2)
+    return m1, m2, reinterpret(Int32, m3u)
 end
 
 @inline _is_nyquist(m::Int32, K::Int32) = iseven(K) && m == (K >> Int32(1))

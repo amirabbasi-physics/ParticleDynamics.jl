@@ -185,21 +185,28 @@ function _add_child_graph!(parent,child,dependencies)
     return node[]
 end
 
-function _add_conditional_graph_deps!(parent::CUDA.CuGraph,handle,deps::AbstractVector{ConditionalCUDA.CUgraphNode})
+function _add_conditional_node_raw!(parent_handle::ConditionalCUDA.CUgraph, ctx,
+                                    handle, deps::AbstractVector{ConditionalCUDA.CUgraphNode})
     CC=ConditionalCUDA
     deps_u=_dedup_nodes(deps)
     params=Ref(CC.CUgraphNodeParams(ntuple(_->UInt8(0),256)))
     node=Ref{CC.CUgraphNode}()
-    GC.@preserve params parent deps_u begin
+    GC.@preserve params deps_u begin
         p=Base.unsafe_convert(Ptr{CC.CUgraphNodeParams},params)
         p.type=CC.CU_GRAPH_NODE_TYPE_CONDITIONAL
         p.conditional=CC.CUDA_CONDITIONAL_NODE_PARAMS(handle,CC.CU_GRAPH_COND_TYPE_IF,
-            UInt32(1),C_NULL,Base.unsafe_convert(CC.CUcontext,parent.ctx))
-        CC.cuGraphAddNode_v2(node,parent,deps_u,C_NULL,length(deps_u),params)
+            UInt32(1),C_NULL,Base.unsafe_convert(CC.CUcontext,ctx))
+        CC.cuGraphAddNode_v2(node,parent_handle,deps_u,C_NULL,length(deps_u),params)
         # The DRIVER supplies this array. It is not caller-allocated storage,
         # and neither it nor the body graph must be independently destroyed.
         body=unsafe_load(params[].conditional.phGraph_out)
         return node[],body
+    end
+end
+
+function _add_conditional_graph_deps!(parent::CUDA.CuGraph,handle,deps::AbstractVector{ConditionalCUDA.CUgraphNode})
+    GC.@preserve parent begin
+        return _add_conditional_node_raw!(Base.unsafe_convert(ConditionalCUDA.CUgraph,parent),parent.ctx,handle,deps)
     end
 end
 
@@ -246,51 +253,339 @@ function _device_set_flag_condition_kernel!(handle::UInt64,flags,idx::Int32)
     return
 end
 
-"""
-    flag_conditional_graph(sections, suffix; parallel=nothing, join=nothing) -> CuGraph
+# Fused 1-launch dual conditional setter for nested maintenance graphs (`h_maint = b | p`, `h_build = b`).
+function _device_set_nested_maint_condition_kernel!(h_maint::UInt64,h_build::UInt64,
+                                                    bflags,bidx::Int32,pflags,pidx::Int32)
+    @inbounds begin
+        bv=UInt32(bflags[bidx]!=zero(eltype(bflags)))
+        pv=UInt32(pflags[pidx]!=zero(eltype(pflags)))
+    end
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h_maint,bv|pv)
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h_build,bv)
+    return
+end
 
-Chain of `(prefix, flags, idx, body)` sections: each `prefix` runs, then `body`
+# Fused 1-launch triple setter (`h_maint = b | p`, `h_build = b`, `h_prune = p`) for general
+# nested conditionals when `build` does not imply `prune`.
+function _device_set_nested_both_conditions_kernel!(h_maint::UInt64,h_build::UInt64,h_prune::UInt64,
+                                                    bflags,bidx::Int32,pflags,pidx::Int32)
+    @inbounds begin
+        bv=UInt32(bflags[bidx]!=zero(eltype(bflags)))
+        pv=UInt32(pflags[pidx]!=zero(eltype(pflags)))
+    end
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h_maint,bv|pv)
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h_build,bv)
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h_prune,pv)
+    return
+end
+
+# Fused 1-launch setter for nested maintenance + mirrored build handle (`h_extra = b`, e.g. k-space copy).
+function _device_set_nested_maint_extra_kernel!(h_maint::UInt64,h_build::UInt64,h_extra::UInt64,
+                                                bflags,bidx::Int32,pflags,pidx::Int32)
+    @inbounds begin
+        bv=UInt32(bflags[bidx]!=zero(eltype(bflags)))
+        pv=UInt32(pflags[pidx]!=zero(eltype(pflags)))
+    end
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h_maint,bv|pv)
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h_build,bv)
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h_extra,bv)
+    return
+end
+
+# Fused 1-launch setter for two flat conditional handles (fallback when nested conditionals are disabled).
+function _device_set_two_flag_conditions_kernel!(h1::UInt64,f1,idx1::Int32,h2::UInt64,f2,idx2::Int32)
+    @inbounds begin
+        v1=UInt32(f1[idx1]!=zero(eltype(f1)))
+        v2=UInt32(f2[idx2]!=zero(eltype(f2)))
+    end
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h1,v1)
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h2,v2)
+    return
+end
+
+# Fused 1-launch setter for two flat conditional handles + optional mirrored handle `h_extra = v1`.
+function _device_set_two_flag_extra_kernel!(h1::UInt64,h_extra::UInt64,f1,idx1::Int32,h2::UInt64,f2,idx2::Int32)
+    @inbounds begin
+        v1=UInt32(f1[idx1]!=zero(eltype(f1)))
+        v2=UInt32(f2[idx2]!=zero(eltype(f2)))
+    end
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h1,v1)
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h_extra,v1)
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h2,v2)
+    return
+end
+
+# Fused 1-launch 4-handle setter (`h_maint = b | p`, `h_build = b`, `h_prune = p`, `h_extra = b`).
+function _device_set_nested_both_extra_kernel!(h_maint::UInt64,h_build::UInt64,h_prune::UInt64,h_extra::UInt64,
+                                               bflags,bidx::Int32,pflags,pidx::Int32)
+    @inbounds begin
+        bv=UInt32(bflags[bidx]!=zero(eltype(bflags)))
+        pv=UInt32(pflags[pidx]!=zero(eltype(pflags)))
+    end
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h_maint,bv|pv)
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h_build,bv)
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h_prune,pv)
+    ccall("extern cudaGraphSetConditional",llvmcall,Cvoid,(UInt64,UInt32),h_extra,bv)
+    return
+end
+
+_nested_conditionals_supported()::Bool=CUDA.functional() && CUDA.driver_version()>=v"12.4"
+
+# Append a single outer `h_maint = build | prune` conditional node with inner nested `cond_build`
+# (and inner `cond_prune` when `!build_implies_prune`), driven by 1 fused setter launch.
+# Falls back cleanly to 2 flat conditional nodes (still driven by 1 fused setter launch) when
+# `!allow_nested` or on CUDA drivers older than 12.4.
+function _add_nested_maint_node!(graph::CUDA.CuGraph,deps::AbstractVector{ConditionalCUDA.CUgraphNode},
+                                 streams::_GraphCaptureStreams,prefix,
+                                 bflags,bidx::Integer,build_body,
+                                 pflags,pidx::Integer,prune_body;
+                                 mid=nothing,build_implies_prune::Bool=true,
+                                 extra_handle::Union{Nothing,UInt64}=nothing,
+                                 allow_nested::Bool=true)
+    CC=ConditionalCUDA
+    bi=Int32(bidx); pi=Int32(pidx)
+    if allow_nested && _nested_conditionals_supported()
+        h_maint=Ref{CC.CUgraphConditionalHandle}()
+        h_build=Ref{CC.CUgraphConditionalHandle}()
+        CC.cuGraphConditionalHandleCreate(h_maint,graph,graph.ctx,UInt32(0),CC.CU_GRAPH_COND_ASSIGN_DEFAULT)
+        CC.cuGraphConditionalHandleCreate(h_build,graph,graph.ctx,UInt32(0),CC.CU_GRAPH_COND_ASSIGN_DEFAULT)
+        if build_implies_prune
+            if extra_handle!==nothing
+                CUDA.@cuda launch=false _device_set_nested_maint_extra_kernel!(h_maint[],h_build[],extra_handle,bflags,bi,pflags,pi)
+                CUDA.synchronize()
+                first=_capture_into!(graph,deps;streams) do
+                    prefix===nothing || prefix()
+                    CUDA.@cuda threads=1 blocks=1 _device_set_nested_maint_extra_kernel!(h_maint[],h_build[],extra_handle,bflags,bi,pflags,pi)
+                end
+            else
+                CUDA.@cuda launch=false _device_set_nested_maint_condition_kernel!(h_maint[],h_build[],bflags,bi,pflags,pi)
+                CUDA.synchronize()
+                first=_capture_into!(graph,deps;streams) do
+                    prefix===nothing || prefix()
+                    CUDA.@cuda threads=1 blocks=1 _device_set_nested_maint_condition_kernel!(h_maint[],h_build[],bflags,bi,pflags,pi)
+                end
+            end
+            cond_maint,maint_body=_add_conditional_graph_deps!(graph,h_maint[],first)
+            cond_build,build_sub=_add_conditional_node_raw!(maint_body,graph.ctx,h_build[],CC.CUgraphNode[])
+            _add_child_graph!(build_sub,capture_graph(build_body),CC.CUgraphNode[])
+            pdeps=CC.CUgraphNode[cond_build]
+            if mid!==nothing
+                pdeps=CC.CUgraphNode[_add_child_graph!(maint_body,capture_graph(mid),pdeps)]
+            end
+            _add_child_graph!(maint_body,capture_graph(prune_body),pdeps)
+            return first,CC.CUgraphNode[cond_maint]
+        else
+            h_prune=Ref{CC.CUgraphConditionalHandle}()
+            CC.cuGraphConditionalHandleCreate(h_prune,graph,graph.ctx,UInt32(0),CC.CU_GRAPH_COND_ASSIGN_DEFAULT)
+            if extra_handle!==nothing
+                CUDA.@cuda launch=false _device_set_nested_both_extra_kernel!(h_maint[],h_build[],h_prune[],extra_handle,bflags,bi,pflags,pi)
+                CUDA.synchronize()
+                first=_capture_into!(graph,deps;streams) do
+                    prefix===nothing || prefix()
+                    CUDA.@cuda threads=1 blocks=1 _device_set_nested_both_extra_kernel!(h_maint[],h_build[],h_prune[],extra_handle,bflags,bi,pflags,pi)
+                end
+            else
+                CUDA.@cuda launch=false _device_set_nested_both_conditions_kernel!(h_maint[],h_build[],h_prune[],bflags,bi,pflags,pi)
+                CUDA.synchronize()
+                first=_capture_into!(graph,deps;streams) do
+                    prefix===nothing || prefix()
+                    CUDA.@cuda threads=1 blocks=1 _device_set_nested_both_conditions_kernel!(h_maint[],h_build[],h_prune[],bflags,bi,pflags,pi)
+                end
+            end
+            cond_maint,maint_body=_add_conditional_graph_deps!(graph,h_maint[],first)
+            cond_build,build_sub=_add_conditional_node_raw!(maint_body,graph.ctx,h_build[],CC.CUgraphNode[])
+            _add_child_graph!(build_sub,capture_graph(build_body),CC.CUgraphNode[])
+            pdeps=CC.CUgraphNode[cond_build]
+            if mid!==nothing
+                pdeps=CC.CUgraphNode[_add_child_graph!(maint_body,capture_graph(mid),pdeps)]
+            end
+            cond_prune,prune_sub=_add_conditional_node_raw!(maint_body,graph.ctx,h_prune[],pdeps)
+            _add_child_graph!(prune_sub,capture_graph(prune_body),CC.CUgraphNode[])
+            return first,CC.CUgraphNode[cond_maint]
+        end
+    end
+    # Flat fallback (still fused into 1 setter launch, exact parity for build_implies_prune & mid)
+    h_build=Ref{CC.CUgraphConditionalHandle}()
+    h_maint=Ref{CC.CUgraphConditionalHandle}()
+    CC.cuGraphConditionalHandleCreate(h_build,graph,graph.ctx,UInt32(0),CC.CU_GRAPH_COND_ASSIGN_DEFAULT)
+    CC.cuGraphConditionalHandleCreate(h_maint,graph,graph.ctx,UInt32(0),CC.CU_GRAPH_COND_ASSIGN_DEFAULT)
+    if build_implies_prune
+        if extra_handle!==nothing
+            CUDA.@cuda launch=false _device_set_nested_maint_extra_kernel!(h_maint[],h_build[],extra_handle,bflags,bi,pflags,pi)
+            CUDA.synchronize()
+            first=_capture_into!(graph,deps;streams) do
+                prefix===nothing || prefix()
+                CUDA.@cuda threads=1 blocks=1 _device_set_nested_maint_extra_kernel!(h_maint[],h_build[],extra_handle,bflags,bi,pflags,pi)
+            end
+        else
+            CUDA.@cuda launch=false _device_set_nested_maint_condition_kernel!(h_maint[],h_build[],bflags,bi,pflags,pi)
+            CUDA.synchronize()
+            first=_capture_into!(graph,deps;streams) do
+                prefix===nothing || prefix()
+                CUDA.@cuda threads=1 blocks=1 _device_set_nested_maint_condition_kernel!(h_maint[],h_build[],bflags,bi,pflags,pi)
+            end
+        end
+        cond_b,b_sub=_add_conditional_graph_deps!(graph,h_build[],first)
+        _add_child_graph!(b_sub,capture_graph(build_body),CC.CUgraphNode[])
+        cond_p,p_sub=_add_conditional_graph_deps!(graph,h_maint[],CC.CUgraphNode[cond_b])
+        p_in=CC.CUgraphNode[]
+        if mid!==nothing
+            p_in=CC.CUgraphNode[_add_child_graph!(p_sub,capture_graph(mid),p_in)]
+        end
+        _add_child_graph!(p_sub,capture_graph(prune_body),p_in)
+        return first,CC.CUgraphNode[cond_p]
+    end
+    h_prune=Ref{CC.CUgraphConditionalHandle}()
+    CC.cuGraphConditionalHandleCreate(h_prune,graph,graph.ctx,UInt32(0),CC.CU_GRAPH_COND_ASSIGN_DEFAULT)
+    if mid!==nothing
+        if extra_handle!==nothing
+            CUDA.@cuda launch=false _device_set_nested_both_extra_kernel!(h_maint[],h_build[],h_prune[],extra_handle,bflags,bi,pflags,pi)
+            CUDA.synchronize()
+            first=_capture_into!(graph,deps;streams) do
+                prefix===nothing || prefix()
+                CUDA.@cuda threads=1 blocks=1 _device_set_nested_both_extra_kernel!(h_maint[],h_build[],h_prune[],extra_handle,bflags,bi,pflags,pi)
+            end
+        else
+            CUDA.@cuda launch=false _device_set_nested_both_conditions_kernel!(h_maint[],h_build[],h_prune[],bflags,bi,pflags,pi)
+            CUDA.synchronize()
+            first=_capture_into!(graph,deps;streams) do
+                prefix===nothing || prefix()
+                CUDA.@cuda threads=1 blocks=1 _device_set_nested_both_conditions_kernel!(h_maint[],h_build[],h_prune[],bflags,bi,pflags,pi)
+            end
+        end
+        cond_b,b_sub=_add_conditional_graph_deps!(graph,h_build[],first)
+        _add_child_graph!(b_sub,capture_graph(build_body),CC.CUgraphNode[])
+        cond_m,m_sub=_add_conditional_graph_deps!(graph,h_maint[],CC.CUgraphNode[cond_b])
+        _add_child_graph!(m_sub,capture_graph(mid),CC.CUgraphNode[])
+        cond_p,p_sub=_add_conditional_graph_deps!(graph,h_prune[],CC.CUgraphNode[cond_m])
+        _add_child_graph!(p_sub,capture_graph(prune_body),CC.CUgraphNode[])
+        return first,CC.CUgraphNode[cond_p]
+    end
+    if extra_handle!==nothing
+        CUDA.@cuda launch=false _device_set_two_flag_extra_kernel!(h_build[],extra_handle,bflags,bi,h_prune[],pflags,pi)
+        CUDA.synchronize()
+        first=_capture_into!(graph,deps;streams) do
+            prefix===nothing || prefix()
+            CUDA.@cuda threads=1 blocks=1 _device_set_two_flag_extra_kernel!(h_build[],extra_handle,bflags,bi,h_prune[],pflags,pi)
+        end
+    else
+        CUDA.@cuda launch=false _device_set_two_flag_conditions_kernel!(h_build[],bflags,bi,h_prune[],pflags,pi)
+        CUDA.synchronize()
+        first=_capture_into!(graph,deps;streams) do
+            prefix===nothing || prefix()
+            CUDA.@cuda threads=1 blocks=1 _device_set_two_flag_conditions_kernel!(h_build[],bflags,bi,h_prune[],pflags,pi)
+        end
+    end
+    cond_b,b_sub=_add_conditional_graph_deps!(graph,h_build[],first)
+    _add_child_graph!(b_sub,capture_graph(build_body),CC.CUgraphNode[])
+    cond_p,p_sub=_add_conditional_graph_deps!(graph,h_prune[],CC.CUgraphNode[cond_b])
+    _add_child_graph!(p_sub,capture_graph(prune_body),CC.CUgraphNode[])
+    return first,CC.CUgraphNode[cond_p]
+end
+
+"""
+    nested_flag_conditional_graph(prefix, build_flags, build_idx, build_body,
+                                  prune_flags, prune_idx, prune_body, suffix;
+                                  mid=nothing, build_implies_prune=true,
+                                  parallel=nothing, parallel_after_prefix=true,
+                                  parallel_high=false, side=nothing, join=nothing,
+                                  allow_nested=true) -> CuGraph
+
+Build a displacement-triggered maintenance CUDA graph nesting `cond_build` inside a single
+outer `h_maint = build | prune` conditional handle, driven by one fused 1-launch setter.
+On plain steps (`build == 0 && prune == 0`), the GPU evaluates a single conditional handle and
+skips the entire maintenance branch; on prune/build steps, `build_body` runs iff `build != 0`,
+followed by optional `mid` and `prune_body` (unconditionally inside `maint` when
+`build_implies_prune=true`, or gated by a nested `h_prune` when `false`). Falls back cleanly
+to a 1-setter flat 2-conditional graph when `!allow_nested` or on CUDA drivers `< 12.4`.
+"""
+function nested_flag_conditional_graph(prefix,bflags,bidx::Integer,build_body,
+                                       pflags,pidx::Integer,prune_body,suffix;
+                                       mid=nothing,build_implies_prune::Bool=true,
+                                       parallel=nothing,parallel_after_prefix::Bool=true,
+                                       parallel_high::Bool=false,side=nothing,join=nothing,
+                                       allow_nested::Bool=true)
+    CC=ConditionalCUDA
+    graph=CUDA.CuGraph(); streams=_GraphCaptureStreams()
+    first,maint_deps=_add_nested_maint_node!(graph,CC.CUgraphNode[],streams,prefix,
+                                             bflags,bidx,build_body,pflags,pidx,prune_body;
+                                             mid,build_implies_prune,allow_nested)
+    pnodes=CC.CUgraphNode[]
+    if parallel!==nothing
+        pdeps=parallel_after_prefix ? first : CC.CUgraphNode[]
+        pnodes=_capture_into!(graph,parallel,pdeps;high=parallel_high,streams)
+    end
+    snodes=suffix===nothing ? maint_deps : _capture_into!(graph,suffix,maint_deps;streams)
+    deps=_merge_nodes(snodes,pnodes)
+    if side!==nothing
+        sdeps=parallel_after_prefix ? first : CC.CUgraphNode[]
+        deps=_merge_nodes(deps,_capture_into!(graph,side,sdeps;streams))
+    end
+    join===nothing || _capture_into!(graph,join,deps;streams)
+    return graph
+end
+
+"""
+    flag_conditional_graph(sections, suffix; parallel=nothing, join=nothing,
+                           parallel_after=0, side=nothing, parallel_high=false,
+                           nested=true, build_implies_prune=false) -> CuGraph
+
+Chain of `(prefix, flags, idx, body)` sections: each `prefix` (may be `nothing`) runs, then `body`
 runs if and only if `flags[idx] != 0` on the device at that point (`flags = nothing`:
-always, as its own node after the prefix); `suffix` (or `nothing`) follows the last section. Used by the cluster-pair backend,
-whose step has two device decisions (rebuild, prune). `parallel` (a callable)
-is captured as a separate root node that runs concurrently with the whole
-chain, and `join` runs after both (the mesh transform overlaps the list
-maintenance and pair pass; the gather joins). With `parallel_after = k` the
-parallel node waits for the prefix of section `k` (engine steps: the drift). Every part is captured on its own
-fresh stream, so no array changes stream ownership inside a capture.
-`parallel_high`: the parallel node on the highest-priority stream (honored by graphs instantiated with
-node priorities).
+always, as its own node after the prefix — zero conditional overhead on host-scheduled `nstlist > 0`
+steps); `suffix` (or `nothing`) follows the last section. When two adjacent conditional sections have
+`prefix === nothing` on the second section and `nested=true`, they are automatically collapsed into
+a single outer `h_maint = f1 | f2` nested conditional node with one fused setter launch.
+`parallel` (a callable) is captured as a separate root node that runs concurrently with the whole
+chain, and `join` runs after both. With `parallel_after = k` the parallel node waits for the prefix
+of section `k`. `parallel_high`: the parallel node on the highest-priority stream.
 Callables must be capture-safe and warmed; this captures but executes no GPU work.
 """
 function flag_conditional_graph(sections,suffix;parallel=nothing,join=nothing,parallel_after::Integer=0,side=nothing,
-                                parallel_high::Bool=false)
+                                parallel_high::Bool=false,nested::Bool=true,build_implies_prune::Bool=false)
     CC=ConditionalCUDA
     graph=CUDA.CuGraph(); streams=_GraphCaptureStreams()
     deps=CC.CUgraphNode[]; firsts=Vector{Vector{CC.CUgraphNode}}()
-    for (prefix,flags,idx,body) in sections
+    ns=length(sections); si=1
+    while si<=ns
+        prefix,flags,idx,body=sections[si]
         if body===nothing   # a section without a decision: its prefix only
-            first=_capture_into!(graph,prefix,deps;streams)
+            first=prefix===nothing ? deps : _capture_into!(graph,prefix,deps;streams)
             push!(firsts,first); deps=first
-            continue
+            si+=1; continue
         end
-        if flags===nothing  # a decision the host knows (host-scheduled steps): the body follows unconditionally
-            first=_capture_into!(graph,prefix,deps;streams)
+        if flags===nothing  # host-known decision (`nstlist > 0`): unconditional, zero conditional overhead
+            first=prefix===nothing ? deps : _capture_into!(graph,prefix,deps;streams)
             push!(firsts,first)
             deps=_capture_into!(graph,body,first;streams)
-            continue
+            si+=1; continue
+        end
+        # Automatically fuse adjacent conditional pair when second section has no unconditional prefix.
+        if nested && si<ns
+            p2,f2,i2,b2=sections[si+1]
+            if p2===nothing && f2!==nothing && b2!==nothing
+                first,mdeps=_add_nested_maint_node!(graph,deps,streams,prefix,
+                                                    flags,idx,body,f2,i2,b2;
+                                                    build_implies_prune,allow_nested=true)
+                push!(firsts,first)
+                push!(firsts,mdeps)
+                deps=mdeps
+                si+=2; continue
+            end
         end
         handle=Ref{CC.CUgraphConditionalHandle}()
         CC.cuGraphConditionalHandleCreate(handle,graph,graph.ctx,UInt32(0),CC.CU_GRAPH_COND_ASSIGN_DEFAULT)
         CUDA.@cuda launch=false _device_set_flag_condition_kernel!(handle[],flags,Int32(idx))
         CUDA.synchronize()
         first=_capture_into!(graph,deps;streams) do
-            prefix()
+            prefix===nothing || prefix()
             CUDA.@cuda threads=1 blocks=1 _device_set_flag_condition_kernel!(handle[],flags,Int32(idx))
         end
         push!(firsts,first)
         conditional,b=_add_conditional_graph_deps!(graph,handle[],first)
         _add_child_graph!(b,capture_graph(body),CC.CUgraphNode[])
         deps=CC.CUgraphNode[conditional]
+        si+=1
     end
     pairs_deps=deps
     pnodes=CC.CUgraphNode[]

@@ -52,10 +52,11 @@ function _check_barostat_state(st::SimulationState, name; molecular::Bool=false)
     # Rigid water: Monte Carlo moves and C-rescale scale molecules.
     molecular || (st.rigid_water === nothing && st.constraint_clusters === nothing) ||
         throw(ArgumentError("$(name) does not support holonomic constraints (molecular pressure); use MonteCarloVolumeMove"))
-    _is_3d(st) || throw(ArgumentError("$(name) is implemented for isotropic 3D cells only."))
+    _is_3d(st) || throw(ArgumentError("$(name) is implemented for 3D cells only."))
     if st.external_potential !== nothing && name == "StochasticCellRescaling"
-        provides_virial(st.external_potential) ||
-            throw(ArgumentError("$(name) with an external potential requires provides_virial(pot) == true."))
+        vtr_ok = isdefined(@__MODULE__, :provides_vtrace) ? provides_vtrace(st.external_potential) : false
+        (provides_virial(st.external_potential) || vtr_ok) ||
+            throw(ArgumentError("$(name) with an external potential requires provides_virial(pot) or provides_vtrace(pot)."))
     end
     st.freeze_mode == FREEZE_NONE || throw(ArgumentError("$(name) requires all particles mobile (no freeze controls)."))
     # electrostatics: validated with cell changes on the device engine
@@ -73,13 +74,13 @@ coordinates scaled by `e^(η/3)`, accepted with
 water the move is molecular ([`set_cell_and_molecules!`](@ref)) and `N` counts
 each water once.
 """
-mutable struct MonteCarloVolumeMove{T} <: PressureControl
+mutable struct MonteCarloVolumeMove{T<:AbstractFloat,Tf<:AbstractFloat} <: PressureControl
     pressure::Float64
     kT::Float64
     log_volume_step::Float64
     seed::UInt64
     rng::Xoshiro
-    trial::TrialWorkspace{T}
+    trial::TrialWorkspace{T,Tf}
     attempts::Int
     accepts::Int
     rejected_domain::Int
@@ -93,15 +94,15 @@ mutable struct MonteCarloVolumeMove{T} <: PressureControl
     pv_work::Float64
 end
 
-function MonteCarloVolumeMove(st::SimulationState{T}; pressure::Real, kT::Real, log_volume_step::Real=0.01,
-                              seed::Integer, tune_batches::Integer=0) where {T}
+function MonteCarloVolumeMove(st::SimulationState{T,Tf}; pressure::Real, kT::Real, log_volume_step::Real=0.01,
+                              seed::Integer, tune_batches::Integer=0) where {T,Tf}
     _check_barostat_state(st, "MonteCarloBarostat"; molecular=true)
     isfinite(pressure) || throw(ArgumentError("pressure must be finite"))
     kT > 0 && isfinite(kT) || throw(ArgumentError("kT must be positive"))
     0 < log_volume_step < 1 || throw(ArgumentError("log_volume_step must lie in (0, 1)"))
-    return MonteCarloVolumeMove{T}(Float64(pressure), Float64(kT), Float64(log_volume_step), UInt64(seed),
-                                   Xoshiro(UInt64(seed)), TrialWorkspace(st), 0, 0, 0,
-                                   Int(tune_batches), 0, 0, 0.0, 0.0, 0.0)
+    return MonteCarloVolumeMove{T,Tf}(Float64(pressure), Float64(kT), Float64(log_volume_step), UInt64(seed),
+                                      Xoshiro(UInt64(seed)), TrialWorkspace(st), 0, 0, 0,
+                                      Int(tune_batches), 0, 0, 0.0, 0.0, 0.0)
 end
 
 """
@@ -121,8 +122,12 @@ function monte_carlo_volume_move!(st::SimulationState{T}, mc::MonteCarloVolumeMo
     mc.attempts += 1
     Vt = V * exp(η)
     s = exp(η / 3)
-    box = _current_box(st)
-    newbox = ntuple(d -> box[d] * T(s), 3)
+    newbox = if st.triclinic_box !== nothing
+        tb = st.triclinic_box; sT = T(s)
+        Definitions.TriclinicBox3{T}(tb.ax * sT, tb.by * sT, tb.cz * sT, tb.bx * sT, tb.cx * sT, tb.cy * sT)
+    else
+        box = _current_box(st); ntuple(d -> box[d] * T(s), 3)
+    end
     accepted = false
     if cell_supported(st, newbox) === nothing
         save_trial_state!(mc.trial, st)
@@ -191,6 +196,147 @@ Coordinates follow the cell; velocities are not scaled. With rigid water, N coun
 molecules, `W` is the molecular virial ([`molecular_virial_trace`](@ref)) and each
 molecule is translated with its centre of mass ([`set_cell_and_molecules!`](@ref)).
 """
+const CRESCALE_MODES = (:isotropic, :semiisotropic, :anisotropic, :triclinic)
+
+function _parse_barostat_tensor(val, mode::Symbol, label::AbstractString; is_compressibility::Bool=false)
+    check_pos(x) = is_compressibility ? (isfinite(x) && x >= 0.0) : isfinite(x)
+    if val isa Real
+        v = Float64(val)
+        (isfinite(v) && (!is_compressibility || v > 0.0)) ||
+            throw(ArgumentError("$(label) must be $(is_compressibility ? "positive and finite" : "finite")"))
+        off = (is_compressibility && mode === :triclinic) ? v : 0.0
+        return (v, v, v, off, off, off)
+    elseif (val isa Tuple || val isa AbstractVector) && length(val) == 2
+        vxy, vz = Float64(val[1]), Float64(val[2])
+        (check_pos(vxy) && check_pos(vz)) || throw(ArgumentError("$(label) components invalid"))
+        return (vxy, vxy, vz, 0.0, 0.0, 0.0)
+    elseif (val isa Tuple || val isa AbstractVector) && length(val) == 3
+        vx, vy, vz = Float64(val[1]), Float64(val[2]), Float64(val[3])
+        (check_pos(vx) && check_pos(vy) && check_pos(vz)) || throw(ArgumentError("$(label) components invalid"))
+        return (vx, vy, vz, 0.0, 0.0, 0.0)
+    elseif (val isa Tuple || val isa AbstractVector) && length(val) == 6
+        t = ntuple(i -> Float64(val[i]), 6)
+        all(check_pos, t) || throw(ArgumentError("$(label) 6-tensor components invalid"))
+        return t
+    else
+        throw(ArgumentError("$(label) must be a Real or 2/3/6-element tensor; got $(typeof(val))"))
+    end
+end
+
+# Exact closed-form 3×3 upper-triangular matrix exponential `exp([a d f; 0 b e; 0 0 c])`.
+@inline function _expm_div1(a::Float64, b::Float64)
+    ea = exp(a); d = b - a
+    if abs(d) < 1e-6
+        return ea * (1.0 + d * (0.5 + d * (1.0 / 6.0 + d * (1.0 / 24.0))))
+    end
+    return (exp(b) - ea) / d
+end
+
+@inline function _expm_div2(a::Float64, b::Float64, c::Float64)
+    dab = abs(a - b); dbc = abs(b - c); dac = abs(a - c)
+    if dab < 1e-5 && dbc < 1e-5
+        m = (a + b + c) / 3.0
+        da = a - m; db = b - m; dc = c - m
+        # exp(m) * (1/2 + (da+db+dc)/6 + (da^2+db^2+dc^2+da*db+db*dc+da*dc)/24)
+        s2 = da * da + db * db + dc * dc + da * db + db * dc + da * dc
+        return exp(m) * (0.5 + s2 / 24.0)
+    elseif dab < 1e-5
+        # Limit b -> a: (exp(c) - exp(a)*(1 + (c - a))) / (c - a)^2
+        d = c - a
+        return (exp(c) - exp(a) * (1.0 + d)) / (d * d)
+    elseif dbc < 1e-5
+        d = a - c
+        return (exp(a) - exp(c) * (1.0 + d)) / (d * d)
+    elseif dac < 1e-5
+        d = b - a
+        return (exp(b) - exp(a) * (1.0 + d)) / (d * d)
+    end
+    return (_expm_div1(b, c) - _expm_div1(a, b)) / (c - a)
+end
+
+@inline function _upper_tri_expm6(e11::Float64, e12::Float64, e13::Float64,
+                                  e22::Float64, e23::Float64, e33::Float64)
+    m11 = exp(e11); m22 = exp(e22); m33 = exp(e33)
+    m12 = e12 * _expm_div1(e11, e22)
+    m23 = e23 * _expm_div1(e22, e33)
+    m13 = e13 * _expm_div1(e11, e33) + e12 * e23 * _expm_div2(e11, e22, e33)
+    return (m11, m12, m13, m22, m23, m33)
+end
+
+@inline function _apply_upper_tri_to_box(b::Definitions.TriclinicBox3{T}, M::NTuple{6,Float64}) where {T}
+    m11, m12, m13, m22, m23, m33 = M
+    ax = m11 * Float64(b.ax)
+    bx = m11 * Float64(b.bx) + m12 * Float64(b.by)
+    by = m22 * Float64(b.by)
+    cx = m11 * Float64(b.cx) + m12 * Float64(b.cy) + m13 * Float64(b.cz)
+    cy = m22 * Float64(b.cy) + m23 * Float64(b.cz)
+    cz = m33 * Float64(b.cz)
+    return Definitions.TriclinicBox3{T}(ax, by, cz, bx, cx, cy)
+end
+
+"""
+    anisotropic_crescale_step(box, W6, N_units, kT, P0, kappa, tau, h, R6, mode) -> (new_box, M, P_inst)
+
+Exact Bernetti–Bussi / Del Tatto (2022) upper-triangular log-strain C-rescale update
+for `:isotropic`, `:semiisotropic`, `:anisotropic`, and `:triclinic` pressure control.
+Returns the Minkowski-reduced `TriclinicBox3`, upper-triangular strain exponential
+`M = exp(Δε)`, and instantaneous molecular pressure tensor `P_inst` in Voigt order
+`(Pxx, Pyy, Pzz, Pxy, Pxz, Pyz)`.
+"""
+function anisotropic_crescale_step(box::Definitions.TriclinicBox3{T}, W6::NTuple{6,Float64},
+                                   N_units::Float64, kT::Float64,
+                                   P0::NTuple{6,Float64}, kappa::NTuple{6,Float64},
+                                   tau::Float64, h::Float64, R6::NTuple{6,Float64},
+                                   mode::Symbol) where {T<:AbstractFloat}
+    V = Float64(Definitions.triclinic_volume(box))
+    invV = 1.0 / V
+    P_inst = (
+        (N_units * kT + W6[1]) * invV,
+        (N_units * kT + W6[2]) * invV,
+        (N_units * kT + W6[3]) * invV,
+        W6[4] * invV, W6[5] * invV, W6[6] * invV,
+    )
+    e11 = 0.0; e22 = 0.0; e33 = 0.0; e12 = 0.0; e13 = 0.0; e23 = 0.0
+    if mode === :isotropic
+        Piso = (P_inst[1] + P_inst[2] + P_inst[3]) / 3.0
+        P0iso = (P0[1] + P0[2] + P0[3]) / 3.0
+        k = (kappa[1] + kappa[2] + kappa[3]) / 3.0
+        de = (k / (3.0 * tau)) * (Piso - P0iso) * h + sqrt(2.0 * k * kT * h / (9.0 * V * tau)) * R6[1]
+        e11 = de; e22 = de; e33 = de
+    elseif mode === :semiisotropic
+        Pxy = 0.5 * (P_inst[1] + P_inst[2]); P0xy = 0.5 * (P0[1] + P0[2]); kxy = 0.5 * (kappa[1] + kappa[2])
+        dxy = kxy > 0.0 ? ((kxy / (3.0 * tau)) * (Pxy - P0xy) * h + sqrt(kxy * kT * h / (3.0 * V * tau)) * R6[1]) : 0.0
+        dz  = kappa[3] > 0.0 ? ((kappa[3] / (3.0 * tau)) * (P_inst[3] - P0[3]) * h + sqrt(2.0 * kappa[3] * kT * h / (3.0 * V * tau)) * R6[3]) : 0.0
+        e11 = dxy; e22 = dxy; e33 = dz
+    else
+        # :anisotropic and :triclinic diagonal strains
+        c_fac = h / (3.0 * tau); n_fac = 2.0 * kT * h / (3.0 * V * tau)
+        e11 = kappa[1] > 0.0 ? (kappa[1] * c_fac * (P_inst[1] - P0[1]) + sqrt(kappa[1] * n_fac) * R6[1]) : 0.0
+        e22 = kappa[2] > 0.0 ? (kappa[2] * c_fac * (P_inst[2] - P0[2]) + sqrt(kappa[2] * n_fac) * R6[2]) : 0.0
+        e33 = kappa[3] > 0.0 ? (kappa[3] * c_fac * (P_inst[3] - P0[3]) + sqrt(kappa[3] * n_fac) * R6[3]) : 0.0
+        if mode === :triclinic
+            e12 = kappa[4] > 0.0 ? (kappa[4] * c_fac * (P_inst[4] - P0[4]) + sqrt(kappa[4] * n_fac) * R6[4]) : 0.0
+            e13 = kappa[5] > 0.0 ? (kappa[5] * c_fac * (P_inst[5] - P0[5]) + sqrt(kappa[5] * n_fac) * R6[5]) : 0.0
+            e23 = kappa[6] > 0.0 ? (kappa[6] * c_fac * (P_inst[6] - P0[6]) + sqrt(kappa[6] * n_fac) * R6[6]) : 0.0
+        end
+    end
+    M = _upper_tri_expm6(e11, e12, e13, e22, e23, e33)
+    raw_box = _apply_upper_tri_to_box(box, M)
+    new_box = mode === :triclinic ? Definitions.minkowski_reduce(raw_box) : raw_box
+    return new_box, M, P_inst
+end
+
+"""
+    StochasticCellRescalingState
+
+State for isotropic, semi-isotropic, anisotropic, or triclinic stochastic cell
+rescaling (Bernetti & Bussi 2020): scalar `λ = √V` formulation for `:isotropic`,
+or exact upper-triangular `exp(Δε)` matrix formulation for `:semiisotropic`,
+`:anisotropic`, and Minkowski-reduced `:triclinic` modes. Coordinates follow the
+cell; velocities are not scaled. With rigid water or constraint clusters,
+molecules/clusters are translated rigidly by centre of mass
+([`set_cell_and_molecules!`](@ref)).
+"""
 mutable struct StochasticCellRescalingState <: PressureControl
     pressure::Float64
     kT::Float64
@@ -201,35 +347,67 @@ mutable struct StochasticCellRescalingState <: PressureControl
     events::Int
     volume_change::Float64
     last_pressure::Float64
+    mode::Symbol
+    pressure_tensor::NTuple{6,Float64}
+    compressibility_tensor::NTuple{6,Float64}
 end
 
-function StochasticCellRescalingState(st::SimulationState; pressure::Real, kT::Real, compressibility::Real,
-                                      tau::Real, seed::Integer)
+function StochasticCellRescalingState(st::SimulationState; pressure, kT::Real, compressibility,
+                                      tau::Real, seed::Integer, mode::Symbol=:isotropic)
     _check_barostat_state(st, "StochasticCellRescaling"; molecular=true)
-    isfinite(pressure) || throw(ArgumentError("pressure must be finite"))
+    mode in CRESCALE_MODES ||
+        throw(ArgumentError("StochasticCellRescaling mode must be one of $(CRESCALE_MODES); got :$(mode)"))
     kT > 0 && isfinite(kT) || throw(ArgumentError("kT must be positive"))
-    compressibility > 0 && isfinite(compressibility) || throw(ArgumentError("compressibility must be positive"))
     tau > 0 && isfinite(tau) || throw(ArgumentError("tau must be positive"))
-    return StochasticCellRescalingState(Float64(pressure), Float64(kT), Float64(compressibility), Float64(tau),
-                                        UInt64(seed), Xoshiro(UInt64(seed)), 0, 0.0, NaN)
+    pt = _parse_barostat_tensor(pressure, mode, "pressure")
+    kt = _parse_barostat_tensor(compressibility, mode, "compressibility"; is_compressibility=true)
+    any(>(0.0), kt) || throw(ArgumentError("compressibility must have at least one positive component"))
+    p_iso = (pt[1] + pt[2] + pt[3]) / 3.0
+    k_iso = (kt[1] + kt[2] + kt[3]) / 3.0
+    return StochasticCellRescalingState(p_iso, Float64(kT), k_iso, Float64(tau),
+                                        UInt64(seed), Xoshiro(UInt64(seed)), 0, 0.0, NaN,
+                                        mode, pt, kt)
 end
 
 """
     stochastic_cell_rescale!(st, cr, h; compute_energy=true)
 
-One C-rescale event over elapsed MD time `h`. Uses a fresh virial at the
-current coordinates, scales the cell and coordinates, and re-evaluates
-forces (and energies when requested) at the new cell. A nonpositive or
-unsupported trial cell is an integration failure: the state is left
-unchanged and a `DomainError` is thrown.
+One C-rescale event over elapsed MD time `h`. Uses a fresh virial (scalar trace
+for `:isotropic` or full 6-component tensor for `:semiisotropic`/`:anisotropic`/
+`:triclinic`) at the current coordinates, scales the cell and coordinates, and
+re-evaluates forces (and energies when requested) at the new cell. A nonpositive
+or unsupported trial cell leaves the state unchanged and throws `DomainError`.
 """
 function stochastic_cell_rescale!(st::SimulationState{T}, cr::StochasticCellRescalingState, h::Real;
                                   compute_energy::Bool=true) where {T}
     h > 0 && isfinite(h) || throw(ArgumentError("elapsed time must be positive"))
     V = cell_volume(st)
-    # Rigid water: molecules are the scaled units, with the molecular
-    # virial; otherwise particles and the configurational virial.
     N = scaled_units(st)
+    if cr.mode !== :isotropic
+        W6 = _molecular_virial_tensor(st)
+        _reseed!(cr.rng, cr.seed, cr.events)
+        R6 = ntuple(_ -> randn(cr.rng), 6)
+        cr.events += 1
+        cur_tb = _current_triclinic(st)
+        new_tb, _, P_inst = anisotropic_crescale_step(
+            cur_tb, W6, Float64(N), cr.kT, cr.pressure_tensor, cr.compressibility_tensor,
+            cr.tau, Float64(h), R6, cr.mode)
+        cr.last_pressure = (P_inst[1] + P_inst[2] + P_inst[3]) / 3.0
+        if cr.mode === :triclinic || st.triclinic_box !== nothing
+            reason = cell_supported(st, new_tb)
+            reason === nothing || throw(DomainError(new_tb, "C-rescale trial cell unsupported: $(reason)"))
+            _set_cell_scaled!(st, new_tb)
+        else
+            newbox = (new_tb.ax, new_tb.by, new_tb.cz)
+            reason = cell_supported(st, newbox)
+            reason === nothing || throw(DomainError(newbox, "C-rescale trial cell unsupported: $(reason)"))
+            _set_cell_scaled!(st, newbox)
+        end
+        cr.volume_change += cell_volume(st) - V
+        evaluate_current_configuration!(st, compute_energy; freeze_spring=st.force_freeze_spring, moved=true)
+        return st
+    end
+    # Isotropic path (Bernetti & Bussi 2020 in λ = √V)
     W = molecular_virial_trace(st)
     Θ = cr.kT; κ = cr.compressibility; τ = cr.tau
     Pbaro = N * Θ / V + W / (3V)
@@ -243,8 +421,12 @@ function stochastic_cell_rescale!(st::SimulationState{T}, cr::StochasticCellResc
     λt = λ + h * drift + sqrt(h) * amp * R
     (isfinite(λt) && λt > 0) || throw(DomainError(λt, "C-rescale produced a nonpositive volume; reduce tau/compressibility ratio or the event interval"))
     s = cbrt(λt^2 / V)
-    box = _current_box(st)
-    newbox = ntuple(d -> box[d] * T(s), 3)
+    newbox = if st.triclinic_box !== nothing
+        tb = st.triclinic_box; sT = T(s)
+        Definitions.TriclinicBox3{T}(tb.ax * sT, tb.by * sT, tb.cz * sT, tb.bx * sT, tb.cx * sT, tb.cy * sT)
+    else
+        box = _current_box(st); ntuple(d -> box[d] * T(s), 3)
+    end
     reason = cell_supported(st, newbox)
     reason === nothing || throw(DomainError(newbox, "C-rescale trial cell unsupported: $(reason)"))
     _set_cell_scaled!(st, newbox)
@@ -304,12 +486,14 @@ mutable struct MonteCarloBarostatSpec <: PressureControl
     pv_work::Float64
     last_dH::Float64
     last_accepted::Bool
+    pressure_tensor::NTuple{6,Float64}
+    max_shear_frac::Float64
 end
 
 function _normalize_mc_mode(mode::Symbol)
     mode === :z_only && return :z
-    mode in (:isotropic, :semiisotropic, :z) ||
-        throw(ArgumentError("MonteCarloBarostatSpec mode must be :isotropic, :semiisotropic, or :z (:z_only); got :$(mode)"))
+    mode in (:isotropic, :semiisotropic, :z, :anisotropic, :triclinic) ||
+        throw(ArgumentError("MonteCarloBarostatSpec mode must be :isotropic, :semiisotropic, :z (:z_only), :anisotropic, or :triclinic; got :$(mode)"))
     return mode
 end
 
@@ -317,13 +501,21 @@ function _parse_mc_pressure(pressure)
     if pressure isa Real
         p = Float64(pressure)
         isfinite(p) || throw(ArgumentError("pressure must be finite"))
-        return (p, p)
+        return (p, p, (p, p, p, 0.0, 0.0, 0.0))
     elseif (pressure isa Tuple || pressure isa AbstractVector) && length(pressure) == 2
         pxy = Float64(pressure[1]); pz = Float64(pressure[2])
         (isfinite(pxy) && isfinite(pz)) || throw(ArgumentError("pressure components must be finite"))
-        return (pxy, pz)
+        return (pxy, pz, (pxy, pxy, pz, 0.0, 0.0, 0.0))
+    elseif (pressure isa Tuple || pressure isa AbstractVector) && length(pressure) == 3
+        px, py, pz = Float64(pressure[1]), Float64(pressure[2]), Float64(pressure[3])
+        (isfinite(px) && isfinite(py) && isfinite(pz)) || throw(ArgumentError("pressure components must be finite"))
+        return (0.5 * (px + py), pz, (px, py, pz, 0.0, 0.0, 0.0))
+    elseif (pressure isa Tuple || pressure isa AbstractVector) && length(pressure) == 6
+        pt = ntuple(i -> Float64(pressure[i]), 6)
+        all(isfinite, pt) || throw(ArgumentError("pressure tensor components must be finite"))
+        return (0.5 * (pt[1] + pt[2]), pt[3], pt)
     else
-        throw(ArgumentError("pressure must be a finite Real or 2-element (P_xy, P_z); got $(typeof(pressure))"))
+        throw(ArgumentError("pressure must be a finite Real or 2/3/6-element tensor; got $(typeof(pressure))"))
     end
 end
 
@@ -332,8 +524,8 @@ function MonteCarloBarostatSpec(; pressure, temperature=nothing, kT=nothing,
                                 interval::Union{Nothing,Integer}=nothing,
                                 mode::Symbol=:isotropic, scale::Symbol=:molecules,
                                 seed::Integer=0x4d434231, max_dV_frac::Real=0.01,
-                                tune::Bool=true)
-    pxy, pz = _parse_mc_pressure(pressure)
+                                max_shear_frac::Real=0.01, tune::Bool=true)
+    pxy, pz, pt = _parse_mc_pressure(pressure)
     temp = if kT !== nothing && temperature !== nothing
         isapprox(Float64(kT), Float64(temperature); rtol=1e-6) ||
             throw(ArgumentError("kT=$(kT) and temperature=$(temperature) disagree"))
@@ -360,8 +552,10 @@ function MonteCarloBarostatSpec(; pressure, temperature=nothing, kT=nothing,
     m = _normalize_mc_mode(mode)
     scale in (:molecules, :atoms) || throw(ArgumentError("scale must be :molecules or :atoms; got :$(scale)"))
     0 < Float64(max_dV_frac) < 0.5 || throw(ArgumentError("max_dV_frac must lie in (0, 0.5)"))
+    0 < Float64(max_shear_frac) < 0.5 || throw(ArgumentError("max_shear_frac must lie in (0, 0.5)"))
     return MonteCarloBarostatSpec(pxy, pz, temp, freq, m, scale, UInt64(seed), Float64(max_dV_frac), Bool(tune),
-                                  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, NaN, false)
+                                  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, NaN, false,
+                                  pt, Float64(max_shear_frac))
 end
 
 function _check_mc_barostat_state(st::SimulationState, mc::MonteCarloBarostatSpec)

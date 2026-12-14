@@ -509,7 +509,7 @@ function _mc_pack_lmol_posq_kernel!(posq_cfg, rx, ry, rz, lmol_atoms, geom, ::Va
     t > length(lmol_atoms) && return nothing
     @inbounds begin
         j = lmol_atoms[t]
-        _rw_pack_posq!(posq_cfg, j, rx[j], ry[j], rz[j],
+        _rw_pack_posq!(posq_cfg, j, Float32(rx[j]), Float32(ry[j]), Float32(rz[j]),
                        sbox[1], sbox[2], sbox[3], sbox[4], sbox[5], sbox[6], Val(true), Val(CHARGED))
     end
     return nothing

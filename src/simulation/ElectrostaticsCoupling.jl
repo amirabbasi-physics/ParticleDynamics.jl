@@ -16,10 +16,10 @@ function _slot_of_ids(st::SimulationState)
 end
 
 # Host charges in build-time order → storage order.
-function _charges_to_storage(st::SimulationState{T}, q::AbstractVector{<:Real}) where {T}
+function _charges_to_storage(st::SimulationState{T,Tf}, q::AbstractVector{<:Real}) where {T,Tf}
     N = length(st.rx)
     length(q) == N || throw(ArgumentError("charges must have length $(N)."))
-    host = T.(collect(q))
+    host = Tf.(collect(q))
     all(isfinite, host) || throw(ArgumentError("charges must be finite."))
     st.tag === nothing && return host
     tag = Array(st.tag)
@@ -42,11 +42,13 @@ orthorhombic 3D), plans cuFFT transforms and computes the influence function.
 The state moves to the cluster-pair backend (charged systems), which keeps its
 storage order unsorted.
 """
-function attach_electrostatics!(st::SimulationState{T}, spec::Electrostatics.ElectrostaticsSpec;
-                                charges=nothing, exceptions=()) where {T<:AbstractFloat}
+function attach_electrostatics!(st::SimulationState{T,Tf}, spec::Electrostatics.ElectrostaticsSpec;
+                                charges=nothing, exceptions=(),
+                                dynamic_weights::Bool=false) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _is_3d(st) || throw(ArgumentError("Long-range electrostatics supports 3D periodic boxes only; 2D and slab geometries are not implemented."))
-    st.external_potential === nothing ||
-        throw(ArgumentError("External potentials replace all internal forces and cannot be combined with long-range electrostatics."))
+    if st.external_potential !== nothing && external_force_mode(st.external_potential) === :replace
+        throw(ArgumentError("External potentials with external_force_mode=:replace cannot be combined with long-range electrostatics."))
+    end
     N = length(st.rx)
     if charges !== nothing
         host = _charges_to_storage(st, charges)
@@ -57,12 +59,20 @@ function attach_electrostatics!(st::SimulationState{T}, spec::Electrostatics.Ele
         end
     end
     st.charge === nothing && throw(ArgumentError("attach_electrostatics! requires per-particle charges."))
-    qstore = Array(st.charge::CuArray{T,1})
+    qstore = Array(st.charge::CuArray{Tf,1})
     exc, lj_exc = Electrostatics.normalize_pair_exceptions(exceptions, N)
-    solver = Electrostatics.ElectrostaticsSolver(spec, T, st.box3::Definitions.Box3{T}, qstore, exc,
-                                                 _slot_of_ids(st); lj_exceptions=lj_exc)
+    box_es = if st.triclinic_box !== nothing && !Definitions.is_orthorhombic(st.triclinic_box)
+        applicable(Electrostatics.ElectrostaticsSolver, spec, Tf, st.triclinic_box, qstore, exc, _slot_of_ids(st)) ||
+            throw(ArgumentError("Long-range electrostatics solver does not support sheared triclinic boxes yet; use an orthorhombic box."))
+        st.triclinic_box
+    else
+        st.box3::Definitions.Box3{T}
+    end
+    solver = Electrostatics.ElectrostaticsSolver(spec, Tf, box_es, qstore, exc,
+                                                 _slot_of_ids(st); lj_exceptions=lj_exc,
+                                                 dynamic_weights=dynamic_weights)
     st.electrostatics = solver
-    fill!(st.virial_global, zero(T))
+    fill!(st.virial_global, zero(Tf))
     _charged_backend!(st)
     invalidate_forces!(st)
     return st
@@ -85,17 +95,27 @@ function _charged_backend!(st::SimulationState)
     return st
 end
 
+function _coulomb_poly_for_solver(s, ::Type{Tf}) where {Tf<:AbstractFloat}
+    rc = Float64(s.spec.real_cutoff)
+    C = Float64(s.C)
+    esh = Float64(s.eshift)
+    sq = Electrostatics.bcc_squared_near_params(s.spec.split)
+    if sq !== nothing
+        return ClusterPairs.coulomb_polynomial(s.spec.split, C; T=Tf, cutoff=rc, eshift=esh, sq_near=sq)
+    end
+    return ClusterPairs.coulomb_polynomial(s.spec.split, C; T=Tf, cutoff=rc, eshift=esh)
+end
+
 # Real-space Coulomb (pairs, exception corrections, self energy) of `solver` into scratch
 # buffers, for diagnostics and accuracy targeting: a Coulomb-only cluster list with the
 # solver's own split (exact list, no buffer), whatever the state's backend. The buffers
 # are overwritten.
-function _scratch_real_space!(st::SimulationState{T}, solver, fx, fy, fz, E, V, compute_energy::Bool) where {T}
-    q = st.charge::CuArray{T,1}
+function _scratch_real_space!(st::SimulationState{T,Tf}, solver, fx, fy, fz, E, V, compute_energy::Bool) where {T,Tf}
+    q = st.charge::CuArray{Tf,1}
     rc = Float64(solver.spec.real_cutoff)
-    coulomb = ClusterPairs.coulomb_polynomial(solver.spec.split, Float64(solver.C); T=T, cutoff=rc,
-                                              eshift=Float64(solver.eshift))
+    coulomb = _coulomb_poly_for_solver(solver, Tf)
     exceptions = length(solver.exj) > 0 ? (solver.exo, solver.exj, solver.exs) : nothing
-    eng = ClusterPairs.ClusterPairEngine(T, length(st.rx), st.box3; coulomb, selfc=Float64(solver.selfc),
+    eng = ClusterPairs.ClusterPairEngine(Tf, length(st.rx), st.box3; coulomb, selfc=Float64(solver.selfc),
                                          rmax=rc, skin=0.0, prune_buffer=0.0, exceptions)
     ClusterPairs.compute!(eng, st.rx, st.ry, st.rz, q, st.typeid, fx, fy, fz, E, V, st.box3, compute_energy)
     return nothing
@@ -107,12 +127,17 @@ end
 Remove the long-range solver (charges stay stored) and clear the global
 virial contribution.
 """
-function detach_electrostatics!(st::SimulationState{T}) where {T}
+function detach_electrostatics!(st::SimulationState{T,Tf}) where {T,Tf}
     st.electrostatics = nothing
     cfg = st.cluster_config
     # an uncharged state returns to ELL when the cluster backend came from attaching charges
-    (cfg !== nothing && get(cfg, :auto, false) && st.dispersion === nothing && isempty(st.lj_exceptions)) && set_nonbonded_backend!(st, :ell)
-    st.dispersion === nothing && (fill!(st.virial_global, zero(T)); fill!(st.virial_global_accum, 0.0))
+    keep_cluster = (st.dispersion !== nothing) || !isempty(st.lj_exceptions) ||
+                   (st.pair_potential isa ClusterPairs.AbstractClusterPairFunctor) ||
+                   (st.external_potential !== nothing &&
+                    (external_force_mode(st.external_potential) === :replace_pairs ||
+                     !isempty(cluster_edge_specs(st.external_potential))))
+    (cfg !== nothing && get(cfg, :auto, false) && !keep_cluster) && set_nonbonded_backend!(st, :ell)
+    st.dispersion === nothing && (fill!(st.virial_global, zero(Tf)); fill!(st.virial_global_accum, 0.0))
     st.cluster = nothing
     invalidate_forces!(st)
     return st
@@ -166,17 +191,17 @@ Diagnostic breakdown of the electrostatic energy at the current coordinates:
 `reciprocal_virial` `(xx, yy, zz, xy, xz, yz)`. Uses scratch buffers; the
 state's force and energy buffers are untouched. Not for the hot path.
 """
-function electrostatic_energy(st::SimulationState{T}) where {T<:AbstractFloat}
+function electrostatic_energy(st::SimulationState{T,Tf}) where {T<:AbstractFloat,Tf<:AbstractFloat}
     solver = st.electrostatics
     solver === nothing && throw(ArgumentError("No electrostatics solver is attached."))
     N = length(st.rx)
-    fx = CUDA.zeros(T, N); fy = CUDA.zeros(T, N); fz = CUDA.zeros(T, N)
-    E = CUDA.zeros(T, N); V = CUDA.zeros(T, N, 6); Vg = CUDA.zeros(T, 6)
-    q = st.charge::CuArray{T,1}
+    fx = CUDA.zeros(Tf, N); fy = CUDA.zeros(Tf, N); fz = CUDA.zeros(Tf, N)
+    E = CUDA.zeros(Tf, N); V = CUDA.zeros(Tf, N, 6); Vg = CUDA.zeros(Tf, 6)
+    q = st.charge::CuArray{Tf,1}
     _scratch_real_space!(st, solver, fx, fy, fz, E, V, true)
     Ereal_self = Float64(sum(Float64, Array(E)))
     Eself = Electrostatics.self_energy(solver)
-    fill!(E, zero(T))
+    fill!(E, zero(Tf))
     Electrostatics.compute_mesh!(solver, st.rx, st.ry, st.rz, q, fx, fy, fz, E, Vg, true, st.nbh)
     Emesh = Electrostatics.mesh_energy(solver)
     Ebg = Electrostatics.background_energy(solver)
@@ -211,11 +236,32 @@ function set_box!(st::SimulationState{T}, box) where {T<:AbstractFloat}
     elseif nbh isa NeighborLists.NeighborMatrix
         _refresh_neighbor_grid!(nbh, newbox)
     end
+    if D == 3 && st.triclinic_box !== nothing
+        tb = st.triclinic_box
+        if (tb.ax, tb.by, tb.cz) != newbox
+            st.triclinic_box = Definitions.TriclinicBox3{T}(
+                newbox[1], newbox[2], newbox[3],
+                tb.bx * (newbox[1] / tb.ax), tb.cx * (newbox[1] / tb.ax), tb.cy * (newbox[2] / tb.by))
+        end
+    end
+    sheared_tb = (D == 3 && st.triclinic_box !== nothing && !Definitions.is_orthorhombic(st.triclinic_box)) ? st.triclinic_box : nothing
     if st.electrostatics !== nothing
-        Electrostatics.refresh_geometry!(st.electrostatics, Float64.(newbox))
+        if sheared_tb !== nothing && applicable(Electrostatics.refresh_geometry!, st.electrostatics, sheared_tb)
+            Electrostatics.refresh_geometry!(st.electrostatics, sheared_tb)
+        elseif sheared_tb !== nothing
+            throw(ArgumentError("Long-range electrostatics solver does not support sheared triclinic boxes yet."))
+        else
+            Electrostatics.refresh_geometry!(st.electrostatics, Float64.(newbox))
+        end
     end
     if st.dispersion !== nothing
-        Electrostatics.refresh_geometry!(st.dispersion, Float64.(newbox))
+        if sheared_tb !== nothing && applicable(Electrostatics.refresh_geometry!, st.dispersion, sheared_tb)
+            Electrostatics.refresh_geometry!(st.dispersion, sheared_tb)
+        elseif sheared_tb !== nothing
+            throw(ArgumentError("Long-range dispersion solver does not support sheared triclinic boxes yet."))
+        else
+            Electrostatics.refresh_geometry!(st.dispersion, Float64.(newbox))
+        end
     end
     if D == 3
         st.box3 = newbox
@@ -223,6 +269,7 @@ function set_box!(st::SimulationState{T}, box) where {T<:AbstractFloat}
         st.box2 = newbox
     end
     invalidate_forces!(st)
-    _engine_set_box!(st.engine, st, newbox)   # device engine geometry; forces invalid only by the move
+    box_eng = (D == 3 && st.triclinic_box !== nothing) ? st.triclinic_box : newbox
+    _engine_set_box!(st.engine, st, box_eng)   # device engine geometry; forces invalid only by the move
     return st
 end

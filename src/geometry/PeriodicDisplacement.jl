@@ -1,13 +1,19 @@
+# Error-free TwoDiff: returns `(d, residual)` with `d + residual == a - b` exactly
+# (no fastmath reassociation). Preserves low bits in Float32 before box-shift subtraction.
+@inline function _two_diff(a::T, b::T) where {T<:AbstractFloat}
+    d = a - b
+    bv = a - d
+    res = (a - (d + bv)) + (bv - b)
+    return d, res
+end
+
 # Force geometry must retain the low bits of a coordinate difference before
 # subtracting a box length. In Float32, rounding (xi - xj) near L can otherwise
 # lose many significant bits of the short periodic separation.
 @inline function periodic_delta(xi::T, xj::T, halfL::T, L::T) where {T<:AbstractFloat}
     d = xi - xj
     if abs(d) > halfL
-        # Error-free TwoDiff, followed by an exact (Sterbenz) subtraction of L
-        # for coordinates in a single image. Do not reassociate with fastmath.
-        bvirtual = xi - d
-        residual = (xi - (d + bvirtual)) + (bvirtual - xj)
+        d, residual = _two_diff(xi, xj)
         return (d - copysign(L, d)) + residual
     end
     return d

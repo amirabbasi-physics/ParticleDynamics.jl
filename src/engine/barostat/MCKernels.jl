@@ -6,11 +6,13 @@
 @inline _mc_use_scalar_energy(eng) = hasproperty(eng, :E_scalar)
 @inline _mc_is_bonded_feature(f) = f isa Union{BondFeature,BondedTermsFeature}
 @inline _mc_is_other_energy_feature(f) = !(f isa Union{
-    UnwrapFeature,MassFeature,BondExclusionFeature,CollisionFeature,
-    RigidWaterFeature,ConstraintClustersFeature,OUFeature,BondFeature,BondedTermsFeature})
+    UnwrapFeature,MassFeature,BondExclusionFeature,CollisionFeature,COMRemoverFeature,
+    RigidWaterFeature,ConstraintClustersFeature,OUFeature,BondFeature,BondedTermsFeature} ||
+    _is_aux_dof_feature(f) || (f isa ExternalPotentialFeature && f.capturable && _ext_volume_invariant(f.pot)))
 @inline _mc_has_bonded_energy(run) = any(
-    f -> !(f isa Union{UnwrapFeature,MassFeature,BondExclusionFeature,CollisionFeature,
-                       RigidWaterFeature,ConstraintClustersFeature,OUFeature}),
+    f -> !(f isa Union{UnwrapFeature,MassFeature,BondExclusionFeature,CollisionFeature,COMRemoverFeature,
+                       RigidWaterFeature,ConstraintClustersFeature,OUFeature} ||
+           _is_aux_dof_feature(f) || (f isa ExternalPotentialFeature && f.capturable && _ext_volume_invariant(f.pot))),
     run.features)
 
 # Host-side capture-time molecule id map built from `bar`'s rigid scaling groups.
@@ -178,11 +180,10 @@ end
 
 function _mc_mesh_energy_terms(cb)
     ubg_q = cb.solver === nothing ? 0.0 : ES._ubg_v(cb.solver)
-    ubg_d = cb.dsolver === nothing ? 0.0 : -cb.dsolver.zcoef * (cb.dsolver.s6total^2)
+    ubg_d = cb.dsolver === nothing ? 0.0 : -cb.dsolver.zcoef * (cb.dsolver.s6total^2 + cb.dsolver.sign2 * (cb.dsolver.s6_2total^2))
     ubg_v = ubg_q + ubg_d
-    if cb.dual !== nothing
-        return cb.dual.acc, nothing, ubg_v
-    end
+    cb.tri !== nothing && return cb.tri.acc, nothing, ubg_v
+    cb.dual !== nothing && return cb.dual.acc, nothing, ubg_v
     acc_q = cb.solver === nothing ? nothing : cb.solver.ws.acc
     acc_d = cb.dsolver === nothing ? nothing : cb.dsolver.ws.acc
     return acc_q, acc_d, ubg_v
@@ -316,14 +317,15 @@ function _mc_copy_wlist_kernel!(dst_sci, dst_cj, dst_m8, dst_xid,
             i += stride
         end
         nw = ns_p1 > Int32(0) ? min(src_sci[ns_p1], Int32(length(src_cj))) : Int32(0)
+        two_m8 = length(src_m8) == 2 * length(src_cj)
         j = tid
         while j <= nw
             cj_j = src_cj[j]
             dst_cj[j] = cj_j
             (cj_j & UInt32(1)) != UInt32(0) && (dst_xid[j] = src_xid[j])
-            j2 = j + j
-            dst_m8[j2 - Int32(1)] = src_m8[j2 - Int32(1)]
-            dst_m8[j2] = src_m8[j2]
+            if two_m8
+                j2 = j + j; dst_m8[j2 - Int32(1)] = src_m8[j2 - Int32(1)]; dst_m8[j2] = src_m8[j2]
+            else; dst_m8[j] = src_m8[j]; end
             j += stride
         end
     end
@@ -678,7 +680,7 @@ function _mc_decide_fast_kernel!(buf, mc_flags, P_xy::Float64, P_z::Float64, kT:
     return nothing
 end
 
-_mc_fast_graph_eligible(run, st) = run.cluster !== nothing && !_host_forces(run) &&
+_mc_fast_graph_eligible(run, st) = _mc_fast_baro_ok(run) && !_host_forces(run) &&
     (run.cluster.eng.list.nstlist > 0) &&
     (st.rigid_water === nothing || rw_fast_path(run)) &&
     !any(needs_neighbors, run.features) &&

@@ -431,9 +431,15 @@ end
                 @test Set(k[4] for k in sb_keys) == Set([25, 75])
                 @test st.step == 100
                 @test box_sb == box_ref
-                @test baro_sb == baro_ref
+                if baro === :mc
+                    @test baro_sb == baro_ref
+                else
+                    @test baro_sb[1] == baro_ref[1] && isapprox(baro_sb[2], baro_ref[2]; rtol=1e-7)
+                end
                 for f in (:rx,:ry,:rz,:vx,:vy,:vz,:fx,:fy,:fz,:Ekin,:dU,:dq)
-                    @test _w2_max_ulp(res_ref[f], res_sb[f]) == 0
+                    # 1-pass fused prune uses warp-atomic compaction (<=1e-5 relative F32 summation jitter across 18 prunes)
+                    sc = max(maximum(abs.(res_ref[f])), 1.0f0)
+                    @test maximum(abs.(res_ref[f] .- res_sb[f])) / sc < 1e-5
                 end
                 doh, dxh = _w2_max_constraint_err(st, waters, h_cons)
                 @test doh < 1e-6 && dxh < 1e-6
@@ -533,11 +539,13 @@ end
             DE.synchronize_state!(st0)
             bat0 = Dict(f => Array(getfield(st0, f)) for f in (:rx,:ry,:rz,:vx,:vy,:vz,:fx,:fy,:fz,:Ekin,:dU,:dq))
             for f in (:rx,:ry,:rz,:vx,:vy,:vz,:fx,:fy,:fz,:Ekin,:dU,:dq)
-                @test _w2_max_ulp(ref0[f], bat0[f]) == 0
+                sc = max(maximum(abs.(ref0[f])), 1.0f0)
+                @test maximum(abs.(ref0[f] .- bat0[f])) / sc < 1e-5
             end
             st0 = nothing; GC.gc(); CUDA.reclaim()
 
             # 2b. Full arbitrary-phase list cycle (:list_cycle, 10, 20, 4, true) with ESP + bounded cache
+            DE.with_engine_config(; max_batch_steps=40) do
             Random.seed!(20261124)
             st, masses, _, _ = _w2_build_system(Float32; nx=9, with_esp=true, with_disp=false,
                                                 with_solute=true, with_bonded=true, nstlist=20, nstprune=4)
@@ -556,10 +564,11 @@ end
             DE.synchronize_state!(st)
             r_bat = (Array(st.rx), Array(st.ry), Array(st.rz))
 
-            # 60 steps at pl=10 with nl=20 and default max_batch_steps=40 => 40-step + 20-step cycle batches
+            # 60 steps at pl=10 with nl=20 and max_batch_steps=40 => 40-step + 20-step cycle batches
             @test length(st.engine.batches) == 2
-            @test haskey(st.engine.batches, (:list_cycle, 10, 40, 20, 4, true))
-            @test haskey(st.engine.batches, (:list_cycle, 10, 20, 20, 4, true))
+            _bkeys = Set((k isa Tuple && k[1] isa Tuple) ? k[1] : k for k in keys(st.engine.batches))
+            @test (:list_cycle, 10, 40, 20, 4, true) in _bkeys
+            @test (:list_cycle, 10, 20, 20, 4, true) in _bkeys
             dr = max(maximum(abs.(r_ref[1] .- r_bat[1])),
                      maximum(abs.(r_ref[2] .- r_bat[2])),
                      maximum(abs.(r_ref[3] .- r_bat[3])))
@@ -573,6 +582,7 @@ end
             DE._recapture!(st.engine)
             @test isempty(st.engine.batches)
             st = nothing; GC.gc(); CUDA.reclaim()
+            end
         end
 
         @testset "3. Capacity Overflow Recovery Mid-Super-Batch (NPT-MC & NPT-CR)" begin

@@ -2,14 +2,14 @@
 # the intermediate state. Keep the arithmetic identical to the staged kernels.
 function _nve_kick_drift3_kernel!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
                                   vx::CuDeviceVector{T}, vy::CuDeviceVector{T}, vz::CuDeviceVector{T},
-                                  fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T},
-                                  c::T, dt::T, box) where {T}
+                                  fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf}, fz::CuDeviceVector{Tf},
+                                  c::T, dt::T, box) where {T,Tf}
     i = (blockIdx().x - 1)*blockDim().x + threadIdx().x
     i > length(rx) && return
     @inbounds begin
-        ux = muladd(c, fx[i], vx[i])
-        uy = muladd(c, fy[i], vy[i])
-        uz = muladd(c, fz[i], vz[i])
+        ux = muladd(c, T(fx[i]), vx[i])
+        uy = muladd(c, T(fy[i]), vy[i])
+        uz = muladd(c, T(fz[i]), vz[i])
         vx[i] = ux; vy[i] = uy; vz[i] = uz
         x = muladd(dt, ux, rx[i])
         y = muladd(dt, uy, ry[i])

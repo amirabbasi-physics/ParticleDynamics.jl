@@ -206,56 +206,51 @@ function build_simulation(;N::Int,
     D = length(box)
     D in (2, 3) || throw(ArgumentError("box must have length 2 or 3; got length $(D)."))
 
-    if precision == :f32
-        T = Float32
-    elseif precision == :f64
-        T = Float64
-    else
-        error("Unknown precision=$(precision). Use :f32 or :f64")
-    end
+    T, Tf = resolve_precision(precision)
 
     if pair_potential !== nothing
-        pair_potential isa AbstractPairPotential ||
-            throw(ArgumentError("pair_potential must subtype AbstractPairPotential; got $(typeof(pair_potential))."))
-        nonbonded_backend === :ell ||
-            throw(ArgumentError("Custom pair_potential requires nonbonded_backend=:ell; got :$(nonbonded_backend)."))
+        (pair_potential isa AbstractPairPotential || pair_potential isa ClusterPairs.AbstractClusterPairFunctor) ||
+            throw(ArgumentError("pair_potential must subtype AbstractPairPotential or ClusterPairs.AbstractClusterPairFunctor; got $(typeof(pair_potential))."))
+        if pair_potential isa ClusterPairs.AbstractClusterPairFunctor && nonbonded_backend !== :cluster
+            throw(ArgumentError("AbstractClusterPairFunctor requires nonbonded_backend=:cluster; got :$(nonbonded_backend)."))
+        end
         vdw_modifier === :none ||
             throw(ArgumentError("vdw_modifier=:$(vdw_modifier) applies to Lennard-Jones only, not custom pair_potential."))
-        pot_rc = Float64(pair_cutoff(pair_potential))
+        pot_rc = _custom_pair_cutoff(pair_potential, nothing)
         (isfinite(pot_rc) && pot_rc > 0.0) ||
             throw(ArgumentError("pair_cutoff(pair_potential) must be finite and positive; got $(pot_rc)."))
     end
 
-    epsilonT = T(epsilon)
-    sigmaT   = T(sigma)
-    requested_cutoff = T(cutoff)
+    epsilonF = Tf(epsilon)
+    sigmaF   = Tf(sigma)
+    requested_cutoff = Tf(cutoff)
     nb_cutoff = if pair_potential !== nothing
-        T(pair_cutoff(pair_potential))
+        Tf(_custom_pair_cutoff(pair_potential, nothing))
     elseif nonbonded === :wca
-        sigmaT * T(WCA_RC_FACTOR)
+        sigmaF * Tf(WCA_RC_FACTOR)
     else
         requested_cutoff
     end
-    rcut_factor = sigmaT == zero(T) ? T(1) : nb_cutoff / sigmaT
-    list_cutoff = neighbor_cutoff === nothing ? nb_cutoff : max(nb_cutoff, T(neighbor_cutoff))
+    rcut_factor = sigmaF == zero(Tf) ? Tf(1) : nb_cutoff / sigmaF
+    list_cutoff = neighbor_cutoff === nothing ? T(nb_cutoff) : max(T(nb_cutoff), T(neighbor_cutoff))
 
     rx = Backends.allocate_vector(backend_impl, T, N); ry = Backends.allocate_vector(backend_impl, T, N)
     vx = Backends.allocate_vector(backend_impl, T, N); vy = Backends.allocate_vector(backend_impl, T, N)
-    fx = Backends.allocate_vector(backend_impl, T, N); fy = Backends.allocate_vector(backend_impl, T, N)
+    fx = Backends.allocate_vector(backend_impl, Tf, N); fy = Backends.allocate_vector(backend_impl, Tf, N)
     rz = nothing; vz = nothing; fz = nothing
     rx_unwrap = unwrapped_positions ? Backends.allocate_vector(backend_impl, Float64, N) : nothing
     ry_unwrap = unwrapped_positions ? Backends.allocate_vector(backend_impl, Float64, N) : nothing
     rz_unwrap = nothing
 
-    f0x = Backends.allocate_vector(backend_impl, T, N)
-    f0y = Backends.allocate_vector(backend_impl, T, N)
+    f0x = Backends.allocate_vector(backend_impl, Tf, N)
+    f0y = Backends.allocate_vector(backend_impl, Tf, N)
     f0z = nothing
 
     if D == 3
         rz  = Backends.allocate_vector(backend_impl, T, N)
         vz  = Backends.allocate_vector(backend_impl, T, N)
-        fz  = Backends.allocate_vector(backend_impl, T, N)
-        f0z = Backends.allocate_vector(backend_impl, T, N)
+        fz  = Backends.allocate_vector(backend_impl, Tf, N)
+        f0z = Backends.allocate_vector(backend_impl, Tf, N)
         if unwrapped_positions
             rz_unwrap = Backends.allocate_vector(backend_impl, Float64, N)
         end
@@ -267,8 +262,8 @@ function build_simulation(;N::Int,
     ry_unwrap === nothing || fill!(ry_unwrap, 0.0)
     rz_unwrap === nothing || fill!(rz_unwrap, 0.0)
 
-    fill!(fx, zero(T)); fill!(fy, zero(T)); fz === nothing || fill!(fz, zero(T))
-    fill!(f0x, zero(T)); fill!(f0y, zero(T)); f0z === nothing || fill!(f0z, zero(T))
+    fill!(fx, zero(Tf)); fill!(fy, zero(Tf)); fz === nothing || fill!(fz, zero(Tf))
+    fill!(f0x, zero(Tf)); fill!(f0y, zero(Tf)); f0z === nothing || fill!(f0z, zero(Tf))
 
     mass_scalar, mass_particle, inv_mass_particle =
         _normalize_build_masses(backend_impl, T, N, mass)
@@ -316,19 +311,19 @@ function build_simulation(;N::Int,
         end
     end
 
-    lj = Definitions.LJParams{T}(epsilonT, sigmaT, nb_cutoff)
+    lj = Definitions.LJParams{Tf}(epsilonF, sigmaF, nb_cutoff)
     noise_corr_time === nothing ||
         throw(ArgumentError("build_simulation no longer accepts `noise_corr_time`; pass it to an explicit integrator constructor such as velocityverlet(st; gamma=..., temperature=..., noise_corr_time=..., dt=...)."))
 
-    Epot = Backends.allocate_vector(backend_impl, T, N); fill!(Epot, zero(T))
-    dq   = Backends.allocate_vector(backend_impl, T, N); fill!(dq, zero(T))
-    dU   = Backends.allocate_vector(backend_impl, T, N); fill!(dU, zero(T))
+    Epot = Backends.allocate_vector(backend_impl, Tf, N); fill!(Epot, zero(Tf))
+    dq   = Backends.allocate_vector(backend_impl, Tf, N); fill!(dq, zero(Tf))
+    dU   = Backends.allocate_vector(backend_impl, Tf, N); fill!(dU, zero(Tf))
     Ekin = Backends.allocate_vector(backend_impl, T, N); fill!(Ekin, zero(T))
-    virial = Backends.allocate_vector(backend_impl, T, N); fill!(virial, zero(T))
+    virial = Backends.allocate_vector(backend_impl, Tf, N); fill!(virial, zero(Tf))
     nvirial = D == 2 ? 3 : 6
-    virial_nonbonded = Backends.allocate_matrix(backend_impl, T, N, nvirial); fill!(virial_nonbonded, zero(T))
-    virial_bonded = Backends.allocate_matrix(backend_impl, T, N, nvirial); fill!(virial_bonded, zero(T))
-    virial_tensor = Backends.allocate_matrix(backend_impl, T, N, nvirial); fill!(virial_tensor, zero(T))
+    virial_nonbonded = Backends.allocate_matrix(backend_impl, Tf, N, nvirial); fill!(virial_nonbonded, zero(Tf))
+    virial_bonded = Backends.allocate_matrix(backend_impl, Tf, N, nvirial); fill!(virial_bonded, zero(Tf))
+    virial_tensor = Backends.allocate_matrix(backend_impl, Tf, N, nvirial); fill!(virial_tensor, zero(Tf))
     Epot_accum = Backends.allocate_vector(backend_impl, Float64, N); fill!(Epot_accum, 0.0)
     Ekin_accum = Backends.allocate_vector(backend_impl, Float64, N); fill!(Ekin_accum, 0.0)
     virial_accum = Backends.allocate_vector(backend_impl, Float64, N); fill!(virial_accum, 0.0)
@@ -342,7 +337,7 @@ function build_simulation(;N::Int,
     end
 
     local nb_tag::UInt8
-    local srp::Union{Nothing,Definitions.SoftRepulsiveParams{T}}
+    local srp::Union{Nothing,Definitions.SoftRepulsiveParams{Tf}}
     if pair_potential !== nothing
         nb_tag = NB_KIND_CUSTOM
         srp = nothing
@@ -355,8 +350,8 @@ function build_simulation(;N::Int,
     elseif nonbonded === :soft_repulsive || nonbonded === :softrep || nonbonded === :soft
         nb_tag = NB_KIND_SOFTREP
         srp = softrep_params === nothing ?
-            Definitions.SoftRepulsiveParams{T}(epsilonT, sigmaT) :
-            Definitions.SoftRepulsiveParams{T}(T(softrep_params.ϵ), T(softrep_params.σ))
+            Definitions.SoftRepulsiveParams{Tf}(epsilonF, sigmaF) :
+            Definitions.SoftRepulsiveParams{Tf}(Tf(softrep_params.ϵ), Tf(softrep_params.σ))
     elseif nonbonded === :none
         nb_tag = NB_KIND_NONE
         srp = nothing
@@ -367,21 +362,21 @@ function build_simulation(;N::Int,
     charge = nothing
     if charges !== nothing
         length(charges) == N || throw(ArgumentError("charges must have length $(N)."))
-        host_q = T.(collect(charges))
+        host_q = Tf.(collect(charges))
         all(isfinite, host_q) || throw(ArgumentError("charges must be finite."))
         charge = Backends.from_host(backend_impl, host_q)
     end
-    virial_global = Backends.allocate_vector(backend_impl, T, nvirial); fill!(virial_global, zero(T))
+    virial_global = Backends.allocate_vector(backend_impl, Tf, nvirial); fill!(virial_global, zero(Tf))
     virial_global_accum = Backends.allocate_vector(backend_impl, Float64, nvirial); fill!(virial_global_accum, 0.0)
 
     local bond_spec
     if bonding !== nothing
         if bonding isa Definitions.HarmonicBond
             p = (bonding::Definitions.HarmonicBond).params
-            bond_spec = Definitions.HarmonicBond{T}(Definitions.HarmonicBondParams{T}(T(p.k), T(p.r0)))
+            bond_spec = Definitions.HarmonicBond{Tf}(Definitions.HarmonicBondParams{Tf}(Tf(p.k), Tf(p.r0)))
         elseif bonding isa Definitions.FENEBond
             p = (bonding::Definitions.FENEBond).params
-            bond_spec = Definitions.FENEBond{T}(Definitions.FENEParams{T}(T(p.k), T(p.R0)))
+            bond_spec = Definitions.FENEBond{Tf}(Definitions.FENEParams{Tf}(Tf(p.k), Tf(p.R0)))
         else
             throw(ArgumentError("Unsupported BondPotential subtype $(typeof(bonding)); expected HarmonicBond or FENEBond."))
         end
@@ -426,12 +421,74 @@ function build_simulation(;N::Int,
         st.box2 = nothing
         st.box3 = (T(box[1]), T(box[2]), T(box[3]))
     end
-    pair_potential === nothing || _validate_custom_pair_arrays(pair_potential, st)
-    force_accumulation in (:float32, :fixed64, :auto) ||
-        throw(ArgumentError("force_accumulation must be :float32, :fixed64 or :auto."))
+    pair_potential isa AbstractPairPotential && _validate_custom_pair_arrays(pair_potential, st)
+    force_accumulation in (:float32, :fixed32, :fixed64, :auto) ||
+        throw(ArgumentError("force_accumulation must be :float32, :fixed32, :fixed64 or :auto."))
     st.force_accumulation = force_accumulation
     nonbonded_backend === :ell || set_nonbonded_backend!(st, nonbonded_backend; prune_buffer=prune_buffer)
     vdw_modifier === :none || set_vdw_modifier!(st, vdw_modifier; switch_distance=vdw_switch_distance)
 
+    return st
+end
+
+# ------------------------------------------------------------------
+# Auxiliary DOF state attachment (uses `st.aux_dofs` when present on
+# SimulationState, or a WeakKeyDict fallback prior to struct merge)
+# ------------------------------------------------------------------
+const _AUX_DOF_STORE = WeakKeyDict{Any,Vector{Any}}()
+
+function _aux_dof_list(st::SimulationState)
+    hasfield(typeof(st), :aux_dofs) && return getfield(st, :aux_dofs)::Vector{Any}
+    return get!(_AUX_DOF_STORE, st) do
+        Any[]
+    end
+end
+
+"""Return the vector of [`AuxiliaryDOFSpec`](@ref)s currently attached to `st`."""
+function auxiliary_dofs(st::SimulationState)
+    hasfield(typeof(st), :aux_dofs) && return getfield(st, :aux_dofs)::Vector{Any}
+    return get(_AUX_DOF_STORE, st, Any[])
+end
+
+"""
+    attach_auxiliary_dof!(st::SimulationState, spec::AuxiliaryDOFSpec) -> st
+
+Attach (or replace by `spec.name`) an extended-Lagrangian [`AuxiliaryDOFSpec`](@ref)
+on `st`. If `spec.couple_to_charge == true`, `length(spec)` must match `length(st.rx)`.
+"""
+function attach_auxiliary_dof!(st::SimulationState, spec)
+    spec isa AuxiliaryDOFSpec ||
+        throw(ArgumentError("attach_auxiliary_dof! expects an AuxiliaryDOFSpec; got $(typeof(spec))."))
+    if spec.couple_to_charge && length(spec) != length(st.rx)
+        throw(DimensionMismatch("couple_to_charge AuxiliaryDOFSpec length ($(length(spec))) != N ($(length(st.rx)))."))
+    end
+    _drop_engine!(st.engine, st)
+    spec_use = (st.rx isa CuArray && !(spec.s isa CuArray) && CUDA.functional()) ? to_device(spec) : spec
+    lst = _aux_dof_list(st)
+    idx = findfirst(x -> x.name === spec_use.name, lst)
+    if idx === nothing
+        push!(lst, spec_use)
+    else
+        lst[idx] = spec_use
+    end
+    invalidate_forces!(st)
+    return st
+end
+
+"""
+    detach_auxiliary_dof!(st::SimulationState, name::Union{Nothing,Symbol}=nothing) -> st
+
+Detach the auxiliary DOF named `name` (or all attached auxiliary DOFs when `name === nothing`).
+"""
+function detach_auxiliary_dof!(st::SimulationState, name::Union{Nothing,Symbol}=nothing)
+    lst = auxiliary_dofs(st)
+    isempty(lst) && return st
+    _drop_engine!(st.engine, st)
+    if name === nothing
+        empty!(lst)
+    else
+        filter!(x -> x.name !== name, lst)
+    end
+    invalidate_forces!(st)
     return st
 end

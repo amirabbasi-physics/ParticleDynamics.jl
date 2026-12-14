@@ -65,10 +65,10 @@ end
 
 @inline function _fene2_body!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
-    fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, E, V,
+    fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf}, E, V,
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
     box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64,
-    ::Val{DO_E}, ::Val{DO_V}) where {T<:AbstractFloat,DO_E,DO_V}
+    ::Val{DO_E}, ::Val{DO_V}) where {T<:AbstractFloat,Tf<:AbstractFloat,DO_E,DO_V}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx)
     i > N && return nothing
@@ -118,10 +118,10 @@ end
             end
         end
         ok || return nothing
-        fx[i] += accx; fy[i] += accy
-        DO_E && (E[i] += eacc)
+        fx[i] += Tf(accx); fy[i] += Tf(accy)
+        DO_E && (E[i] += Tf(eacc))
         if DO_V
-            V[i, 1] = vxx; V[i, 2] = vyy; V[i, 3] = vxy
+            V[i, 1] = Tf(vxx); V[i, 2] = Tf(vyy); V[i, 3] = Tf(vxy)
         end
     end
     return nothing
@@ -129,10 +129,10 @@ end
 
 @inline function _fene3_body!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
-    fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T}, E, V,
+    fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf}, fz::CuDeviceVector{Tf}, E, V,
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
     box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64,
-    ::Val{DO_E}, ::Val{DO_V}) where {T<:AbstractFloat,DO_E,DO_V}
+    ::Val{DO_E}, ::Val{DO_V}) where {T<:AbstractFloat,Tf<:AbstractFloat,DO_E,DO_V}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx)
     i > N && return nothing
@@ -186,11 +186,11 @@ end
             end
         end
         ok || return nothing
-        fx[i] += accx; fy[i] += accy; fz[i] += accz
-        DO_E && (E[i] += eacc)
+        fx[i] += Tf(accx); fy[i] += Tf(accy); fz[i] += Tf(accz)
+        DO_E && (E[i] += Tf(eacc))
         if DO_V
-            V[i, 1] = vxx; V[i, 2] = vyy; V[i, 3] = vzz
-            V[i, 4] = vxy; V[i, 5] = vxz; V[i, 6] = vyz
+            V[i, 1] = Tf(vxx); V[i, 2] = Tf(vyy); V[i, 3] = Tf(vzz)
+            V[i, 4] = Tf(vxy); V[i, 5] = Tf(vxz); V[i, 6] = Tf(vyz)
         end
     end
     return nothing
@@ -198,54 +198,54 @@ end
 
 function _fene2_E!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
-    fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, E::CuDeviceVector{T},
+    fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf}, E::CuDeviceVector{Tf},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
+    box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _fene2_body!(rx, ry, fx, fy, E, nothing, index, flat, counts, box, k, R0, tag, slot_of, nothing, nothing, 0, Int64(0), Val(true), Val(false))
     return
 end
 
 function _fene2_EV!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
-    fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, E::CuDeviceVector{T}, V::CuDeviceMatrix{T},
+    fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf}, E::CuDeviceVector{Tf}, V::CuDeviceMatrix{Tf},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
+    box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _fene2_body!(rx, ry, fx, fy, E, V, index, flat, counts, box, k, R0, tag, slot_of, nothing, nothing, 0, Int64(0), Val(true), Val(true))
     return
 end
 
 function _fene2_noE!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
-    fx::CuDeviceVector{T}, fy::CuDeviceVector{T},
+    fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
+    box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _fene2_body!(rx, ry, fx, fy, nothing, nothing, index, flat, counts, box, k, R0, tag, slot_of, nothing, nothing, 0, Int64(0), Val(false), Val(false))
     return
 end
 
 function _fene3_E!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
-    fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T}, E::CuDeviceVector{T},
+    fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf}, fz::CuDeviceVector{Tf}, E::CuDeviceVector{Tf},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
+    box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _fene3_body!(rx, ry, rz, fx, fy, fz, E, nothing, index, flat, counts, box, k, R0, tag, slot_of, nothing, nothing, 0, Int64(0), Val(true), Val(false))
     return
 end
 
 function _fene3_EV!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
-    fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T}, E::CuDeviceVector{T}, V::CuDeviceMatrix{T},
+    fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf}, fz::CuDeviceVector{Tf}, E::CuDeviceVector{Tf}, V::CuDeviceMatrix{Tf},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
+    box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _fene3_body!(rx, ry, rz, fx, fy, fz, E, V, index, flat, counts, box, k, R0, tag, slot_of, nothing, nothing, 0, Int64(0), Val(true), Val(true))
     return
 end
 
 function _fene3_noE!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
-    fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T},
+    fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf}, fz::CuDeviceVector{Tf},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat}
+    box, k::T, R0::T, tag, slot_of) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _fene3_body!(rx, ry, rz, fx, fy, fz, nothing, nothing, index, flat, counts, box, k, R0, tag, slot_of, nothing, nothing, 0, Int64(0), Val(false), Val(false))
     return
 end
@@ -253,54 +253,54 @@ end
 # 1-kernel device-engine FENE entrypoints with inline domain check + DN_ERROR latch.
 function _fene2_E_checked!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
-    fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, E::CuDeviceVector{T},
+    fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf}, E::CuDeviceVector{Tf},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat}
+    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _fene2_body!(rx, ry, fx, fy, E, nothing, index, flat, counts, box, k, R0, tag, slot_of, invalid, state, err_idx, err_code, Val(true), Val(false))
     return
 end
 
 function _fene2_EV_checked!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
-    fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, E::CuDeviceVector{T}, V::CuDeviceMatrix{T},
+    fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf}, E::CuDeviceVector{Tf}, V::CuDeviceMatrix{Tf},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat}
+    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _fene2_body!(rx, ry, fx, fy, E, V, index, flat, counts, box, k, R0, tag, slot_of, invalid, state, err_idx, err_code, Val(true), Val(true))
     return
 end
 
 function _fene2_noE_checked!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
-    fx::CuDeviceVector{T}, fy::CuDeviceVector{T},
+    fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat}
+    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _fene2_body!(rx, ry, fx, fy, nothing, nothing, index, flat, counts, box, k, R0, tag, slot_of, invalid, state, err_idx, err_code, Val(false), Val(false))
     return
 end
 
 function _fene3_E_checked!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
-    fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T}, E::CuDeviceVector{T},
+    fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf}, fz::CuDeviceVector{Tf}, E::CuDeviceVector{Tf},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat}
+    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _fene3_body!(rx, ry, rz, fx, fy, fz, E, nothing, index, flat, counts, box, k, R0, tag, slot_of, invalid, state, err_idx, err_code, Val(true), Val(false))
     return
 end
 
 function _fene3_EV_checked!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
-    fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T}, E::CuDeviceVector{T}, V::CuDeviceMatrix{T},
+    fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf}, fz::CuDeviceVector{Tf}, E::CuDeviceVector{Tf}, V::CuDeviceMatrix{Tf},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat}
+    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _fene3_body!(rx, ry, rz, fx, fy, fz, E, V, index, flat, counts, box, k, R0, tag, slot_of, invalid, state, err_idx, err_code, Val(true), Val(true))
     return
 end
 
 function _fene3_noE_checked!(
     rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
-    fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T},
+    fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf}, fz::CuDeviceVector{Tf},
     index::CuDeviceVector{Int32}, flat::CuDeviceVector{Int32}, counts::CuDeviceVector{Int32},
-    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat}
+    box, k::T, R0::T, tag, slot_of, invalid, state, err_idx::Int, err_code::Int64) where {T<:AbstractFloat,Tf<:AbstractFloat}
     _fene3_body!(rx, ry, rz, fx, fy, fz, nothing, nothing, index, flat, counts, box, k, R0, tag, slot_of, invalid, state, err_idx, err_code, Val(false), Val(false))
     return
 end
@@ -317,27 +317,29 @@ configuration.
 """
 function fene_forces_soa!(
     rx::CuArray{T,1}, ry::CuArray{T,1},
-    fx::CuArray{T,1}, fy::CuArray{T,1}, E::CuArray{T,1},
+    fx::CuArray{Tf,1}, fy::CuArray{Tf,1}, E::CuArray{Tf,1},
     bonds::BondList, box::Definitions.Box2{T},
-    params::Definitions.FENEParams{T}) where {T<:AbstractFloat}
+    params::Definitions.FENEParams{Tp}) where {T<:AbstractFloat,Tf<:AbstractFloat,Tp<:AbstractFloat}
     _require_fene_domain!((rx, ry), bonds, box, params)
     N = length(rx); N == 0 && return nothing
     threads = min(_bond_threads(N), N); blocks = cld(N, threads)
-    k = CUDA.@cuda launch=false _fene2_E!(rx, ry, fx, fy, E, bonds.index, bonds.flat, bonds.counts, box, params.k, params.R0, nothing, nothing)
-    k(rx, ry, fx, fy, E, bonds.index, bonds.flat, bonds.counts, box, params.k, params.R0, nothing, nothing; threads, blocks)
+    kp = T(params.k); R0p = T(params.R0)
+    k = CUDA.@cuda launch=false _fene2_E!(rx, ry, fx, fy, E, bonds.index, bonds.flat, bonds.counts, box, kp, R0p, nothing, nothing)
+    k(rx, ry, fx, fy, E, bonds.index, bonds.flat, bonds.counts, box, kp, R0p, nothing, nothing; threads, blocks)
     return nothing
 end
 
 function fene_forces_soa!(
     rx::CuArray{T,1}, ry::CuArray{T,1},
-    fx::CuArray{T,1}, fy::CuArray{T,1}, E::CuArray{T,1}, V::CuArray{T,2},
+    fx::CuArray{Tf,1}, fy::CuArray{Tf,1}, E::CuArray{Tf,1}, V::CuArray{Tf,2},
     bonds::BondList, box::Definitions.Box2{T},
-    params::Definitions.FENEParams{T}) where {T<:AbstractFloat}
+    params::Definitions.FENEParams{Tp}) where {T<:AbstractFloat,Tf<:AbstractFloat,Tp<:AbstractFloat}
     _require_fene_domain!((rx, ry), bonds, box, params)
     N = length(rx); N == 0 && return nothing
     threads = min(_bond_threads(N), N); blocks = cld(N, threads)
-    k = CUDA.@cuda launch=false _fene2_EV!(rx, ry, fx, fy, E, V, bonds.index, bonds.flat, bonds.counts, box, params.k, params.R0, nothing, nothing)
-    k(rx, ry, fx, fy, E, V, bonds.index, bonds.flat, bonds.counts, box, params.k, params.R0, nothing, nothing; threads, blocks)
+    kp = T(params.k); R0p = T(params.R0)
+    k = CUDA.@cuda launch=false _fene2_EV!(rx, ry, fx, fy, E, V, bonds.index, bonds.flat, bonds.counts, box, kp, R0p, nothing, nothing)
+    k(rx, ry, fx, fy, E, V, bonds.index, bonds.flat, bonds.counts, box, kp, R0p, nothing, nothing; threads, blocks)
     return nothing
 end
 
@@ -348,52 +350,56 @@ FENE bonds without per-particle energy accumulation.
 """
 function fene_forces_soa_noE!(
     rx::CuArray{T,1}, ry::CuArray{T,1},
-    fx::CuArray{T,1}, fy::CuArray{T,1},
+    fx::CuArray{Tf,1}, fy::CuArray{Tf,1},
     bonds::BondList, box::Definitions.Box2{T},
-    params::Definitions.FENEParams{T}) where {T<:AbstractFloat}
+    params::Definitions.FENEParams{Tp}) where {T<:AbstractFloat,Tf<:AbstractFloat,Tp<:AbstractFloat}
     _require_fene_domain!((rx, ry), bonds, box, params)
     N = length(rx); N == 0 && return nothing
     threads = min(_bond_threads(N), N); blocks = cld(N, threads)
-    k = CUDA.@cuda launch=false _fene2_noE!(rx, ry, fx, fy, bonds.index, bonds.flat, bonds.counts, box, params.k, params.R0, nothing, nothing)
-    k(rx, ry, fx, fy, bonds.index, bonds.flat, bonds.counts, box, params.k, params.R0, nothing, nothing; threads, blocks)
+    kp = T(params.k); R0p = T(params.R0)
+    k = CUDA.@cuda launch=false _fene2_noE!(rx, ry, fx, fy, bonds.index, bonds.flat, bonds.counts, box, kp, R0p, nothing, nothing)
+    k(rx, ry, fx, fy, bonds.index, bonds.flat, bonds.counts, box, kp, R0p, nothing, nothing; threads, blocks)
     return nothing
 end
 
 function fene_forces_soa!(
     rx::CuArray{T,1}, ry::CuArray{T,1}, rz::CuArray{T,1},
-    fx::CuArray{T,1}, fy::CuArray{T,1}, fz::CuArray{T,1}, E::CuArray{T,1},
+    fx::CuArray{Tf,1}, fy::CuArray{Tf,1}, fz::CuArray{Tf,1}, E::CuArray{Tf,1},
     bonds::BondList, box::Definitions.Box3{T},
-    params::Definitions.FENEParams{T}) where {T<:AbstractFloat}
+    params::Definitions.FENEParams{Tp}) where {T<:AbstractFloat,Tf<:AbstractFloat,Tp<:AbstractFloat}
     _require_fene_domain!((rx, ry, rz), bonds, box, params)
     N = length(rx); N == 0 && return nothing
     threads = min(_bond_threads(N), N); blocks = cld(N, threads)
-    k = CUDA.@cuda launch=false _fene3_E!(rx, ry, rz, fx, fy, fz, E, bonds.index, bonds.flat, bonds.counts, box, params.k, params.R0, nothing, nothing)
-    k(rx, ry, rz, fx, fy, fz, E, bonds.index, bonds.flat, bonds.counts, box, params.k, params.R0, nothing, nothing; threads, blocks)
+    kp = T(params.k); R0p = T(params.R0)
+    k = CUDA.@cuda launch=false _fene3_E!(rx, ry, rz, fx, fy, fz, E, bonds.index, bonds.flat, bonds.counts, box, kp, R0p, nothing, nothing)
+    k(rx, ry, rz, fx, fy, fz, E, bonds.index, bonds.flat, bonds.counts, box, kp, R0p, nothing, nothing; threads, blocks)
     return nothing
 end
 
 function fene_forces_soa!(
     rx::CuArray{T,1}, ry::CuArray{T,1}, rz::CuArray{T,1},
-    fx::CuArray{T,1}, fy::CuArray{T,1}, fz::CuArray{T,1}, E::CuArray{T,1}, V::CuArray{T,2},
+    fx::CuArray{Tf,1}, fy::CuArray{Tf,1}, fz::CuArray{Tf,1}, E::CuArray{Tf,1}, V::CuArray{Tf,2},
     bonds::BondList, box::Definitions.Box3{T},
-    params::Definitions.FENEParams{T}) where {T<:AbstractFloat}
+    params::Definitions.FENEParams{Tp}) where {T<:AbstractFloat,Tf<:AbstractFloat,Tp<:AbstractFloat}
     _require_fene_domain!((rx, ry, rz), bonds, box, params)
     N = length(rx); N == 0 && return nothing
     threads = min(_bond_threads(N), N); blocks = cld(N, threads)
-    k = CUDA.@cuda launch=false _fene3_EV!(rx, ry, rz, fx, fy, fz, E, V, bonds.index, bonds.flat, bonds.counts, box, params.k, params.R0, nothing, nothing)
-    k(rx, ry, rz, fx, fy, fz, E, V, bonds.index, bonds.flat, bonds.counts, box, params.k, params.R0, nothing, nothing; threads, blocks)
+    kp = T(params.k); R0p = T(params.R0)
+    k = CUDA.@cuda launch=false _fene3_EV!(rx, ry, rz, fx, fy, fz, E, V, bonds.index, bonds.flat, bonds.counts, box, kp, R0p, nothing, nothing)
+    k(rx, ry, rz, fx, fy, fz, E, V, bonds.index, bonds.flat, bonds.counts, box, kp, R0p, nothing, nothing; threads, blocks)
     return nothing
 end
 
 function fene_forces_soa_noE!(
     rx::CuArray{T,1}, ry::CuArray{T,1}, rz::CuArray{T,1},
-    fx::CuArray{T,1}, fy::CuArray{T,1}, fz::CuArray{T,1},
+    fx::CuArray{Tf,1}, fy::CuArray{Tf,1}, fz::CuArray{Tf,1},
     bonds::BondList, box::Definitions.Box3{T},
-    params::Definitions.FENEParams{T}) where {T<:AbstractFloat}
+    params::Definitions.FENEParams{Tp}) where {T<:AbstractFloat,Tf<:AbstractFloat,Tp<:AbstractFloat}
     _require_fene_domain!((rx, ry, rz), bonds, box, params)
     N = length(rx); N == 0 && return nothing
     threads = min(_bond_threads(N), N); blocks = cld(N, threads)
-    k = CUDA.@cuda launch=false _fene3_noE!(rx, ry, rz, fx, fy, fz, bonds.index, bonds.flat, bonds.counts, box, params.k, params.R0, nothing, nothing)
-    k(rx, ry, rz, fx, fy, fz, bonds.index, bonds.flat, bonds.counts, box, params.k, params.R0, nothing, nothing; threads, blocks)
+    kp = T(params.k); R0p = T(params.R0)
+    k = CUDA.@cuda launch=false _fene3_noE!(rx, ry, rz, fx, fy, fz, bonds.index, bonds.flat, bonds.counts, box, kp, R0p, nothing, nothing)
+    k(rx, ry, rz, fx, fy, fz, bonds.index, bonds.flat, bonds.counts, box, kp, R0p, nothing, nothing; threads, blocks)
     return nothing
 end

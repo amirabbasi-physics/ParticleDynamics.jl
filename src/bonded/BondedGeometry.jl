@@ -8,19 +8,31 @@
 # geometry is reported, never clamped.
 
 """
-Concrete bonded potential kinds. Coefficient tables are plain device vectors
-indexed by a per-interaction parameter id.
-"""
-abstract type BondedPotential end
+    AbstractBondedKind
 
-struct HarmonicBondKind <: BondedPotential end        # (k, r0)
-struct FENEBondKind <: BondedPotential end            # (k, R0)
-struct HarmonicAngleKind <: BondedPotential end       # (k, θ0)
-struct CosineSquaredAngleKind <: BondedPotential end  # (k, cosθ0)
-struct UreyBradleyKind <: BondedPotential end         # (kθ, θ0, kr, r13_0)
-struct FourierTorsionKind <: BondedPotential end      # (offset, count) into (k_m, n_m, δ_m)
-struct HarmonicImproperKind <: BondedPotential end    # (k, χ0)
-struct RyckaertBellemansKind <: BondedPotential end   # (C0..C5), ψ = φ - π
+Open abstract supertype for K-body bonded potential kinds (`K >= 2`).
+External force fields may subtype `AbstractBondedKind` and specialize
+[`bonded_arity`](@ref) and [`eval_bonded_term`](@ref) (and optionally
+[`bonded_can_fail`](@ref) and [`bonded_fast_coeffs`](@ref)) to participate
+directly in the single-pass grouped GPU bonded kernels.
+"""
+abstract type AbstractBondedKind end
+
+"""
+    BondedPotential
+
+Backward-compatible alias for [`AbstractBondedKind`](@ref).
+"""
+const BondedPotential = AbstractBondedKind
+
+struct HarmonicBondKind <: AbstractBondedKind end        # (k, r0)
+struct FENEBondKind <: AbstractBondedKind end            # (k, R0)
+struct HarmonicAngleKind <: AbstractBondedKind end       # (k, θ0)
+struct CosineSquaredAngleKind <: AbstractBondedKind end  # (k, cosθ0)
+struct UreyBradleyKind <: AbstractBondedKind end         # (kθ, θ0, kr, r13_0)
+struct FourierTorsionKind <: AbstractBondedKind end      # (offset, count) into (k_m, n_m, δ_m)
+struct HarmonicImproperKind <: AbstractBondedKind end    # (k, χ0)
+struct RyckaertBellemansKind <: AbstractBondedKind end   # (C0..C5), ψ = φ - π
 
 arity(::HarmonicBondKind) = 2
 arity(::FENEBondKind) = 2
@@ -30,6 +42,70 @@ arity(::UreyBradleyKind) = 3
 arity(::FourierTorsionKind) = 4
 arity(::HarmonicImproperKind) = 4
 arity(::RyckaertBellemansKind) = 4
+
+"""
+    bonded_arity(::Type{K}) -> Val{A}
+    bonded_arity(kind::AbstractBondedKind) -> Val{A}
+
+Compile-time arity `Val(A)` (`A >= 2`) of bonded potential kind `kind`.
+Custom kinds may specialize `bonded_arity(::Type{MyKind}) = Val(A)` or `arity(::MyKind) = A`.
+"""
+@inline bonded_arity(::Type{HarmonicBondKind}) = Val(2)
+@inline bonded_arity(::Type{FENEBondKind}) = Val(2)
+@inline bonded_arity(::Type{HarmonicAngleKind}) = Val(3)
+@inline bonded_arity(::Type{CosineSquaredAngleKind}) = Val(3)
+@inline bonded_arity(::Type{UreyBradleyKind}) = Val(3)
+@inline bonded_arity(::Type{FourierTorsionKind}) = Val(4)
+@inline bonded_arity(::Type{HarmonicImproperKind}) = Val(4)
+@inline bonded_arity(::Type{RyckaertBellemansKind}) = Val(4)
+@inline bonded_arity(::Type{K}) where {K<:AbstractBondedKind} = Val(arity(K()))
+@inline bonded_arity(k::AbstractBondedKind) = bonded_arity(typeof(k))
+
+@inline _arity_int(::Val{K}) where {K} = K
+
+"""
+    bonded_can_fail(::Type{K}) -> Bool
+    bonded_can_fail(kind::AbstractBondedKind) -> Bool
+
+Return `true` if `kind` can report domain/stretch failures during regular MD
+(default `false`; `true` for `FENEBondKind`).
+"""
+@inline bonded_can_fail(::Type{<:AbstractBondedKind}) = false
+@inline bonded_can_fail(::Type{FENEBondKind}) = true
+@inline bonded_can_fail(k::AbstractBondedKind) = bonded_can_fail(typeof(k))
+
+"""
+    bonded_fast_coeffs(kind::AbstractBondedKind, table) -> (coeffs, ptype)
+
+Return the device coefficient storage and parameter-index array passed to
+[`eval_bonded_term`](@ref) inside direct and grouped bonded kernels.
+"""
+@inline bonded_fast_coeffs(::AbstractBondedKind, table) = (table.fast_coeffs, table.fast_ptype)
+@inline function bonded_fast_coeffs(::FourierTorsionKind, table)
+    c_arg = table.fast_ptype isa CuVector{UInt32} ? table.fast_coeffs[2] : table.fast_coeffs
+    return (c_arg, table.fast_ptype)
+end
+
+"""
+    eval_bonded_term(kind::AbstractBondedKind, coeffs, ptype::Int32,
+                     pos::NTuple{K,SVector{D,T}}, ::Val{DO_E}) -> (F, U, ok)
+
+Evaluate one `K`-body bonded interaction on locally unwrapped coordinates `pos`
+whose pairwise differences `pos[b] - pos[a]` are minimum-image displacements.
+Returns `(F::NTuple{K,SVector{D,T}}, U::T, ok::Bool)` where `F` satisfies
+`sum(F) == 0` and `U` is only required when `DO_E == true`.
+"""
+function eval_bonded_term end
+
+# Portable inverse-square-root helper: IEEE on CPU, NVVM SFU rsqrt+NR inside CUDA kernels.
+@inline _bonded_rsqrt(x::Float32) = inv(sqrt(x))
+@inline _bonded_rsqrt(x::Float64) = inv(sqrt(x))
+@inline _bonded_rsqrt(x::T) where {T<:AbstractFloat} = inv(sqrt(x))
+CUDA.CUDACore.@device_override @inline _bonded_rsqrt(x::Float32) = _gpu_rsqrt(x)
+CUDA.CUDACore.@device_override @inline _bonded_rsqrt(x::Float64) = _gpu_rsqrt(x)
+
+@inline _ldg(x::CUDA.CuDeviceArray) = CUDA.Const(x)
+@inline _ldg(x) = x
 
 # Relative degeneracy threshold for sines of bond/plane angles.
 @inline _degenerate_tol(::Type{T}) where {T<:AbstractFloat} = T(16) * eps(T)

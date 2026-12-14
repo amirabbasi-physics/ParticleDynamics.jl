@@ -46,6 +46,12 @@ function _validate_buffers(ws::WaterWorkspace{T}, arrays) where {T}
     return nothing
 end
 
+function _validate_force_buffers(ws::WaterWorkspace{T}, arrays) where {T}
+    all(a -> length(a) == ws.nparticles && (eltype(a) === T || (T === Float64 && eltype(a) === Float32)), arrays) ||
+        throw(ArgumentError("Constraint force buffers must match the workspace particle count and use state or Float32 precision"))
+    return nothing
+end
+
 function _validate_unwrap_buffers(ws::WaterWorkspace{T}, arrays) where {T}
     all(a -> length(a) == ws.nparticles && (eltype(a) === T || eltype(a) === Float64), arrays) ||
         throw(ArgumentError("Unwrapped buffers must match the workspace particle count and use state or Float64 precision"))
@@ -265,18 +271,20 @@ function _constraint_virial_kernel!(out, atoms, weights, status, rx, ry, rz, vx,
         f, ok = constraint_force_water(x, _load_water(vx, vy, vz, ids), _load_water(fx, fy, fz, ids), weights[i])
         status[i] = ok ? Int32(0) : Int32(3)
         tensor = constraint_tensor_water(x, f)
-        out[i, 1] = tensor[1]
-        out[i, 2] = tensor[2]
-        out[i, 3] = tensor[3]
-        out[i, 4] = tensor[4]
-        out[i, 5] = tensor[5]
-        out[i, 6] = tensor[6]
+        Tout = eltype(out)
+        out[i, 1] = Tout(tensor[1])
+        out[i, 2] = Tout(tensor[2])
+        out[i, 3] = Tout(tensor[3])
+        out[i, 4] = Tout(tensor[4])
+        out[i, 5] = Tout(tensor[5])
+        out[i, 6] = Tout(tensor[6])
     end
     return
 end
 
 function constraint_virial!(out, ws::WaterWorkspace, r, v, f, box)
-    _validate_buffers(ws, (r..., v..., f...))
+    _validate_buffers(ws, (r..., v...))
+    _validate_force_buffers(ws, f)
     size(out) == (length(ws.atoms), 6) || throw(ArgumentError("Invalid constraint virial buffer"))
     L = _water_box(ws, box)
     @cuda threads=128 blocks=cld(length(ws.atoms), 128) _constraint_virial_kernel!(out, ws.atoms,

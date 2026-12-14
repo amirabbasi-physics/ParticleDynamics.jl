@@ -50,8 +50,42 @@ Force composition mode of `pot`:
 - `:replace` (default): replaces internal nonbonded and bonded force terms.
 - `:additive`: accumulates forces, energies, and virials on top of internal
   nonbonded, bonded, electrostatics, dispersion, and constraint forces.
+- `:replace_pairs`: replaces internal short-range pair forces while composing
+  with bonds, typed bonded terms, electrostatics/dispersion reciprocal meshes,
+  constraints, `RESPA`, and NPT barostats on `:cluster`.
 """
 external_force_mode(::AbstractExternalPotential)::Symbol = :replace
+
+"""RESPA cadence level for `pot`: `:inner` (default), `:outer`, or `:both`."""
+respa_level(::AbstractExternalPotential)::Symbol = :inner
+
+"""Return `true` if `pot` accumulates its scalar virial trace `Σ r·f` into `vtrace[1]`."""
+provides_vtrace(::AbstractExternalPotential)::Bool = false
+
+"""Return `true` if `pot` implements energy-only `enqueue_external_energy!` for OOP MC."""
+provides_scalar_energy(::AbstractExternalPotential)::Bool = false
+
+"""Return `true` if `pot`'s energy is invariant under rigid-molecule box scaling."""
+external_energy_is_volume_invariant(::AbstractExternalPotential)::Bool = false
+
+"""Return `true` if `pot` is translation-invariant (permits COM momentum removal)."""
+is_translation_invariant(pot::AbstractExternalPotential)::Bool =
+    (external_force_mode(pot) in (:replace, :replace_pairs))
+
+"""Return `true` if `pot` requires host-side `before_step!`/`after_step!` hooks per batch."""
+has_host_step_hooks(pot::AbstractExternalPotential)::Bool = !is_device_capturable(pot)
+
+"""Return a tuple of `ClusterEdgeList` specs (`NamedTuple` or `ClusterEdgeList`) requested by `pot`."""
+cluster_edge_specs(::AbstractExternalPotential) = ()
+
+"""Return `true` if `pot` defines a capturable `enqueue_external_pre_mesh!` hook."""
+has_pre_mesh_hook(::AbstractExternalPotential)::Bool = false
+
+"""Return `true` if `pot` defines a capturable `enqueue_external_post_mesh!` hook."""
+has_post_mesh_hook(::AbstractExternalPotential)::Bool = false
+
+"""In `:replace_pairs` mode, return `true` (default) if `pot` also supplies real-space Coulomb."""
+replaces_short_range_coulomb(::AbstractExternalPotential)::Bool = true
 
 """
     provides_virial(pot::AbstractExternalPotential) -> Bool
@@ -130,9 +164,43 @@ CUDA-graph-capturable device force hook called by `DeviceEngine` when
 `run.neighbors` (`run.neighbors.geom`, `run.neighbors.list`, `run.neighbors.state`).
 Must launch only GPU kernels with zero host synchronizations.
 """
-function enqueue_external_forces!(pot::AbstractExternalPotential, run, energy::Bool, virial::Bool)
+function enqueue_external_forces!(pot::AbstractExternalPotential, run, energy::Bool, virial::Bool;
+                                  vtrace=nothing, accum_mode::Symbol=:add)
     throw(MethodError(enqueue_external_forces!, (pot, run, energy, virial)))
 end
+
+function _call_enqueue_external_forces!(pot::AbstractExternalPotential, run, energy::Bool, virial::Bool;
+                                        vtrace=nothing, accum_mode::Symbol=:add)
+    m = which(enqueue_external_forces!, Tuple{typeof(pot), typeof(run), Bool, Bool})
+    kws = Base.kwarg_decl(m)
+    has_var = any(s -> endswith(String(s), "..."), kws)
+    has_vt = has_var || (:vtrace in kws)
+    has_am = has_var || (:accum_mode in kws)
+    if has_vt && has_am
+        return enqueue_external_forces!(pot, run, energy, virial; vtrace=vtrace, accum_mode=accum_mode)
+    elseif has_vt
+        return enqueue_external_forces!(pot, run, energy, virial; vtrace=vtrace)
+    elseif has_am
+        return enqueue_external_forces!(pot, run, energy, virial; accum_mode=accum_mode)
+    end
+    return enqueue_external_forces!(pot, run, energy, virial)
+end
+
+"""
+    enqueue_external_energy!(pot::AbstractExternalPotential, run, r_trial, geom_trial, E_scalar)
+
+CUDA-graph-capturable energy-only hook for out-of-place MC volume moves when
+[`provides_scalar_energy`](@ref)`(pot) == true`. Adds total trial energy into `E_scalar[1]`.
+"""
+function enqueue_external_energy!(pot::AbstractExternalPotential, run, r_trial, geom_trial, E_scalar)
+    throw(MethodError(enqueue_external_energy!, (pot, run, r_trial, geom_trial, E_scalar)))
+end
+
+"""Optional CUDA-graph-capturable pre-mesh hook (runs after coordinate pack, before pair/mesh fork)."""
+enqueue_external_pre_mesh!(::AbstractExternalPotential, run; launch::Bool=true) = nothing
+
+"""Optional CUDA-graph-capturable post-mesh hook (runs after reciprocal gather, before aux_kick!)."""
+enqueue_external_post_mesh!(::AbstractExternalPotential, run; launch::Bool=true) = nothing
 
 """
     external_energy(pot::AbstractExternalPotential, st) -> Float64
@@ -155,10 +223,19 @@ const _DEFAULT_EXT_ENERGY_METHOD = which(external_energy, Tuple{AbstractExternal
 _has_custom_external_energy(pot::AbstractExternalPotential, st) =
     which(external_energy, Tuple{typeof(pot), typeof(st)}) !== _DEFAULT_EXT_ENERGY_METHOD
 
+const _EXT_MODES = (:replace, :additive, :replace_pairs)
+const _EXT_RESPA_LEVELS = (:inner, :outer, :both)
+_is_composite_ext(::AbstractExternalPotential) = false
+
 function _validate_external_mode(pot::AbstractExternalPotential)
     mode = external_force_mode(pot)
-    (mode === :replace || mode === :additive) ||
-        throw(ArgumentError("external_force_mode($(typeof(pot))) must return :replace or :additive; got :$(mode)"))
+    mode in _EXT_MODES ||
+        throw(ArgumentError("external_force_mode($(typeof(pot))) must return :replace, :additive, or :replace_pairs; got :$(mode)"))
+    lvl = respa_level(pot)
+    lvl in _EXT_RESPA_LEVELS ||
+        throw(ArgumentError("respa_level($(typeof(pot))) must return :inner, :outer, or :both; got :$(lvl)"))
+    (!_is_composite_ext(pot) && lvl === :both) &&
+        throw(ArgumentError("Leaf external potential $(typeof(pot)) must return respa_level :inner or :outer (:both is reserved for CompositeExternalPotential)."))
     return mode
 end
 
@@ -166,6 +243,113 @@ end
 # that do not request DeviceEngine's neighbor list.
 _direct_provider_eval(pot::AbstractExternalPotential) =
     external_force_mode(pot) === :replace && !is_device_capturable(pot) && !needs_neighbor_list(pot)
+
+"""
+    CompositeExternalPotential(pots...) <: AbstractExternalPotential
+
+Composes multiple [`AbstractExternalPotential`](@ref) terms (e.g., an `:inner`
+`:replace_pairs` short-range core plus an `:outer` many-body term or `:additive`
+bias) into a single provider that participates uniformly in all `SimulationCore`
+and `DeviceEngine` traits.
+"""
+struct CompositeExternalPotential{P<:Tuple} <: AbstractExternalPotential
+    potentials::P
+    mode::Symbol
+    function CompositeExternalPotential(pots::AbstractExternalPotential...)
+        isempty(pots) && throw(ArgumentError("CompositeExternalPotential requires at least one potential."))
+        flat = AbstractExternalPotential[]
+        for p in pots
+            if p isa CompositeExternalPotential
+                append!(flat, p.potentials)
+            else
+                push!(flat, p)
+            end
+        end
+        modes = Symbol[_validate_external_mode(p) for p in flat]
+        if length(flat) > 1 && any(==(:replace), modes)
+            throw(ArgumentError("CompositeExternalPotential cannot mix :replace mode with other potentials; use :replace_pairs or :additive."))
+        end
+        eff_mode = any(==(:replace_pairs), modes) ? :replace_pairs : modes[1]
+        tup = Tuple(flat)
+        return new{typeof(tup)}(tup, eff_mode)
+    end
+end
+CompositeExternalPotential(pots::Tuple) = CompositeExternalPotential(pots...)
+_is_composite_ext(::CompositeExternalPotential) = true
+
+_each_external_potential(::Nothing) = ()
+_each_external_potential(p::AbstractExternalPotential) = (p,)
+_each_external_potential(c::CompositeExternalPotential) = c.potentials
+external_potentials(st::SimulationState) = _each_external_potential(st.external_potential)
+
+external_force_mode(c::CompositeExternalPotential)::Symbol = c.mode
+function respa_level(c::CompositeExternalPotential)::Symbol
+    lvls = map(respa_level, c.potentials)
+    return all(==(lvls[1]), lvls) ? lvls[1] : :both
+end
+provides_virial(c::CompositeExternalPotential)::Bool = all(provides_virial, c.potentials)
+provides_vtrace(c::CompositeExternalPotential)::Bool = all(provides_vtrace, c.potentials)
+provides_scalar_energy(c::CompositeExternalPotential)::Bool = all(provides_scalar_energy, c.potentials)
+external_energy_is_volume_invariant(c::CompositeExternalPotential)::Bool =
+    all(external_energy_is_volume_invariant, c.potentials)
+is_translation_invariant(c::CompositeExternalPotential)::Bool = all(is_translation_invariant, c.potentials)
+is_device_capturable(c::CompositeExternalPotential)::Bool = all(is_device_capturable, c.potentials)
+has_host_step_hooks(c::CompositeExternalPotential)::Bool = any(has_host_step_hooks, c.potentials)
+needs_neighbor_list(c::CompositeExternalPotential)::Bool = any(needs_neighbor_list, c.potentials)
+has_pre_mesh_hook(c::CompositeExternalPotential)::Bool = any(has_pre_mesh_hook, c.potentials)
+has_post_mesh_hook(c::CompositeExternalPotential)::Bool = any(has_post_mesh_hook, c.potentials)
+replaces_short_range_coulomb(c::CompositeExternalPotential)::Bool =
+    any(p -> external_force_mode(p) === :replace_pairs && replaces_short_range_coulomb(p), c.potentials)
+external_fingerprint(c::CompositeExternalPotential) =
+    (CompositeExternalPotential, map(external_fingerprint, c.potentials))
+function cluster_edge_specs(c::CompositeExternalPotential)
+    out = Any[]
+    for p in c.potentials
+        for sp in cluster_edge_specs(p)
+            push!(out, sp)
+        end
+    end
+    return Tuple(out)
+end
+
+function external_forces!(c::CompositeExternalPotential, st, compute_energy::Bool)
+    for p in c.potentials
+        external_forces!(p, st, compute_energy)
+    end
+    return nothing
+end
+function external_forces!(c::CompositeExternalPotential, st, compute_energy::Bool, compute_virial::Bool)
+    for p in c.potentials
+        external_forces!(p, st, compute_energy, compute_virial)
+    end
+    return nothing
+end
+function enqueue_external_forces!(c::CompositeExternalPotential, run, energy::Bool, virial::Bool;
+                                  vtrace=nothing, accum_mode::Symbol=:add)
+    for (k, p) in enumerate(c.potentials)
+        _call_enqueue_external_forces!(p, run, energy, virial; vtrace=vtrace,
+                                       accum_mode=(k == 1 ? accum_mode : :add))
+    end
+    return nothing
+end
+function enqueue_external_energy!(c::CompositeExternalPotential, run, r_trial, geom_trial, E_scalar)
+    for p in c.potentials
+        enqueue_external_energy!(p, run, r_trial, geom_trial, E_scalar)
+    end
+    return nothing
+end
+function enqueue_external_pre_mesh!(c::CompositeExternalPotential, run; launch::Bool=true)
+    for p in c.potentials
+        has_pre_mesh_hook(p) && enqueue_external_pre_mesh!(p, run; launch)
+    end
+    return nothing
+end
+function enqueue_external_post_mesh!(c::CompositeExternalPotential, run; launch::Bool=true)
+    for p in c.potentials
+        has_post_mesh_hook(p) && enqueue_external_post_mesh!(p, run; launch)
+    end
+    return nothing
+end
 
 # Fold global virial tensor written by an external potential into virial_nonbonded[1, :]
 # when no mesh solver owns `st.virial_global`, keeping DeviceCRescale, DeviceEngine observables,
@@ -224,14 +408,26 @@ function attach_external_potential!(st::SimulationState{T}, pot::AbstractExterna
         (st.cluster === nothing && st.nonbonded_backend !== :cluster) ||
             error("external potentials with external_force_mode=:replace require the :ell nonbonded backend (nonbonded_backend=:cluster is unsupported)")
         fill!(st.virial_bonded, zero(T))
+    elseif mode === :replace_pairs
+        if !capturable && st.tag !== nothing
+            error("host-synced :replace_pairs external potentials require spatial_reorder=false (storage order must stay fixed)")
+        end
+        st.cluster = nothing
     else
         if !capturable && st.tag !== nothing
             error("host-synced additive external potentials require spatial_reorder=false (storage order must stay fixed)")
         end
+        isempty(cluster_edge_specs(pot)) || (st.cluster = nothing)
     end
     invalidate_forces!(st)
     st.external_potential = pot
     return st
+end
+
+function attach_external_potential!(st::SimulationState, pots::Union{Tuple,AbstractVector})
+    isempty(pots) && return detach_external_potential!(st)
+    length(pots) == 1 && return attach_external_potential!(st, first(pots))
+    return attach_external_potential!(st, CompositeExternalPotential(pots...))
 end
 
 """
@@ -240,8 +436,10 @@ end
 Remove the external provider and restore the internal force path.
 """
 function detach_external_potential!(st::SimulationState)
+    st.external_potential === nothing && return st
     invalidate_forces!(st)
     st.external_potential = nothing
+    st.cluster = nothing
     return st
 end
 
@@ -308,37 +506,52 @@ function _validate_custom_pair_arrays(pot::AbstractPairPotential, st::Simulation
     return nothing
 end
 
-"""
-    attach_pair_potential!(st, pot::AbstractPairPotential) -> st
+_custom_pair_cutoff(pot::AbstractPairPotential, st) = Float64(pair_cutoff(pot))
+_custom_pair_cutoff(pf::ClusterPairs.AbstractClusterPairFunctor, st) =
+    Float64(ClusterPairs.cluster_pair_cutoff(pf, st))
 
-Replace the short-range nonbonded pair interaction of `st` with `pot` on the `:ell`
-backend. Per-particle arrays returned by [`sorted_particle_arrays`](@ref) are registered
-with `DeviceEngine`'s `OrderingWorkspace` so spatial reordering stays consistent.
+_custom_pair_fingerprint(pot::AbstractPairPotential, st) = pair_fingerprint(pot)
+_custom_pair_fingerprint(pf::ClusterPairs.AbstractClusterPairFunctor, st) =
+    ClusterPairs.cluster_pair_fingerprint(pf, st)
+
+"""
+    attach_pair_potential!(st, pot) -> st
+
+Replace the short-range nonbonded pair interaction of `st` with `pot`
+(`AbstractPairPotential` on `:ell` or `:cluster`, or `ClusterPairs.AbstractClusterPairFunctor`
+on `:cluster`). Per-particle arrays returned by [`sorted_particle_arrays`](@ref) are
+registered with `DeviceEngine`'s `OrderingWorkspace` so spatial reordering stays consistent.
 Use [`detach_pair_potential!`](@ref) to restore the previous nonbonded pair setting.
 """
-function attach_pair_potential!(st::SimulationState{T}, pot::AbstractPairPotential) where {T}
-    st.nonbonded_backend === :ell ||
-        throw(ArgumentError("Custom pair potentials run on the :ell nonbonded backend; call set_nonbonded_backend!(st, :ell) first."))
-    st.dispersion === nothing ||
-        throw(ArgumentError("Custom pair potentials cannot be combined with lattice dispersion; call detach_dispersion! first."))
-    rc = Float64(pair_cutoff(pot))
+function attach_pair_potential!(st::SimulationState{T,Tf},
+                                pot::Union{AbstractPairPotential,ClusterPairs.AbstractClusterPairFunctor}) where {T,Tf}
+    if pot isa ClusterPairs.AbstractClusterPairFunctor
+        st.nonbonded_backend === :cluster ||
+            throw(ArgumentError("AbstractClusterPairFunctor requires nonbonded_backend=:cluster; call set_nonbonded_backend!(st, :cluster) first."))
+    elseif st.nonbonded_backend === :ell && st.dispersion !== nothing
+        throw(ArgumentError("Lattice dispersion runs on the :cluster nonbonded backend; call set_nonbonded_backend!(st, :cluster) first."))
+    end
+    rc = _custom_pair_cutoff(pot, st)
     (isfinite(rc) && rc > 0.0) ||
-        throw(ArgumentError("pair_cutoff($(typeof(pot))) must be finite and positive; got $(rc)."))
-    _validate_custom_pair_arrays(pot, st)
-    sarr = sorted_particle_arrays(pot, st)
-    if st.tag !== nothing && st.last_reorder_step >= 0 && !isempty(sarr)
-        throw(ArgumentError("attach_pair_potential! with per-particle arrays must be called before spatial reordering (or pass spatial_reorder=false)."))
+        throw(ArgumentError("pair cutoff for $(typeof(pot)) must be finite and positive; got $(rc)."))
+    if pot isa AbstractPairPotential
+        _validate_custom_pair_arrays(pot, st)
+        sarr = sorted_particle_arrays(pot, st)
+        if st.tag !== nothing && st.last_reorder_step >= 0 && !isempty(sarr)
+            throw(ArgumentError("attach_pair_potential! with per-particle arrays must be called before spatial reordering (or pass spatial_reorder=false)."))
+        end
     end
     if st.nb_kind != NB_KIND_CUSTOM && st._pair_potential_prev === nothing
         st._pair_potential_prev = (st.nb_kind, st.pair_lj)
     end
     st.pair_potential = pot
     st.nb_kind = NB_KIND_CUSTOM
-    st.pair_lj = Definitions.LJParams{T}(st.pair_lj.ϵ, st.pair_lj.σ, T(rc))
+    st.pair_lj = Definitions.LJParams{Tf}(st.pair_lj.ϵ, st.pair_lj.σ, Tf(rc))
     if st.vdw_modifier !== :none
         st.vdw_modifier = :none
         st.vdw_switch_distance = 0.0
     end
+    st.cluster = nothing
     invalidate_forces!(st)
     return st
 end
@@ -346,7 +559,8 @@ end
 """
     detach_pair_potential!(st) -> st
 
-Detach the custom [`AbstractPairPotential`](@ref) and restore the prior nonbonded setting.
+Detach the custom [`AbstractPairPotential`](@ref) or `AbstractClusterPairFunctor`
+and restore the prior nonbonded setting.
 """
 function detach_pair_potential!(st::SimulationState)
     st.pair_potential === nothing && return st
@@ -357,6 +571,7 @@ function detach_pair_potential!(st::SimulationState)
     elseif st.nb_kind == NB_KIND_CUSTOM
         st.nb_kind = NB_KIND_NONE
     end
+    st.cluster = nothing
     invalidate_forces!(st)
     return st
 end

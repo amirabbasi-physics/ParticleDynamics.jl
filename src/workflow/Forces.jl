@@ -10,6 +10,7 @@ Abstract workflow force descriptor. Concrete force objects describe physical
 interactions to include in an integrator.
 """
 abstract type Force end
+abstract type AbstractBondedForceSpec <: Force end
 
 """
     ForceField(; forces=Force[])
@@ -66,9 +67,15 @@ summation is associative and the forces are bitwise reproducible across launches
     prune_buffer::Union{Nothing,Float64} = nothing
     force_accumulation::Symbol = :float32
     list_intervals::Union{Nothing,Tuple{Int,Int}} = nothing
+    role_sort::Union{Nothing,Bool,Symbol} = nothing
+    use_tensor_prune::Union{Nothing,Bool} = nothing
 end
 ClusterPairList(buffer::Real, prune_buffer, force_accumulation::Symbol) =
-    ClusterPairList(Float64(buffer), prune_buffer === nothing ? nothing : Float64(prune_buffer), force_accumulation, nothing)
+    ClusterPairList(Float64(buffer), prune_buffer === nothing ? nothing : Float64(prune_buffer),
+                    force_accumulation, nothing, nothing, nothing)
+ClusterPairList(buffer::Real, prune_buffer, force_accumulation::Symbol, list_intervals) =
+    ClusterPairList(Float64(buffer), prune_buffer === nothing ? nothing : Float64(prune_buffer),
+                    force_accumulation, list_intervals, nothing, nothing)
 
 """
     PairTable(; sigma, epsilon, cutoff, type_names)
@@ -156,7 +163,7 @@ end
 
 Workflow harmonic bond force descriptor.
 """
-@kwdef struct HarmonicBondForce <: Force
+@kwdef struct HarmonicBondForce <: AbstractBondedForceSpec
     k
     r0
     type = :default
@@ -167,7 +174,7 @@ end
 
 Workflow FENE bond force descriptor.
 """
-@kwdef struct FENEBondForce <: Force
+@kwdef struct FENEBondForce <: AbstractBondedForceSpec
     k
     R0
     type = :default
@@ -213,13 +220,7 @@ function _force_list(forces)
 end
 
 function _precision_type(precision)
-    if precision === :f32 || precision === Float32
-        return Float32
-    elseif precision === :f64 || precision === Float64
-        return Float64
-    else
-        throw(ArgumentError("Unsupported workflow precision $(precision). Use :f32, :f64, Float32, or Float64."))
-    end
+    return _workflow_force_type(precision)
 end
 
 function _pair_table_dimension(x, ntypes::Int, label::AbstractString)
@@ -311,8 +312,8 @@ function _neighbor_kwargs(force)
         kwargs[:skin] = Float64(spec.buffer)
         kwargs[:nonbonded_backend] = :cluster
         kwargs[:prune_buffer] = spec.prune_buffer
-        spec.force_accumulation in (:float32, :fixed64, :auto) ||
-            throw(ArgumentError("ClusterPairList force_accumulation must be :float32, :fixed64 or :auto."))
+        spec.force_accumulation in (:float32, :fixed32, :fixed64, :auto) ||
+            throw(ArgumentError("ClusterPairList force_accumulation must be :float32, :fixed32, :fixed64 or :auto."))
         kwargs[:force_accumulation] = spec.force_accumulation
         if spec.list_intervals !== nothing
             nl, np = spec.list_intervals
@@ -555,7 +556,7 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
     for force in force_list
         if force isa Union{LennardJones,WCA,SoftRepulsive}
             push!(nonbonded, force)
-        elseif force isa BondedSectionForce
+        elseif force isa AbstractBondedForceSpec
             push!(bonded, force)
         elseif force isa ElectrostaticsForce
             push!(electrostatic, force)
@@ -583,7 +584,14 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
     post_build_hooks = Function[]
     metadata = Dict{Symbol,Any}()
 
-    elec_spec = isempty(electrostatic) ? nothing : electrostatics_spec(only(electrostatic), T)
+    elec_spec = if isempty(electrostatic)
+        nothing
+    else
+        ef = only(electrostatic)
+        length(system.box) == 3 ?
+            electrostatics_spec(ef, T; box=system.box.lengths, n_atoms=length(system.positions)) :
+            electrostatics_spec(ef, T)
+    end
     rc_coulomb = elec_spec === nothing ? 0.0 : elec_spec.real_cutoff
 
     if !isempty(nonbonded)
@@ -591,10 +599,13 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
         nb_kwargs, nb_post, nb_meta = _compile_nonbonded(system, nb_force, T; list_floor=rc_coulomb)
         merge!(build_kwargs, nb_kwargs)
         push!(post_build_hooks, nb_post)
-        if nb_force.neighborlist isa ClusterPairList && nb_force.neighborlist.list_intervals !== nothing
+        if nb_force.neighborlist isa ClusterPairList
             cpl = nb_force.neighborlist
-            push!(post_build_hooks, st -> SimulationCore.set_nonbonded_backend!(st, :cluster;
-                skin=cpl.buffer, prune_buffer=cpl.prune_buffer, list_intervals=cpl.list_intervals))
+            if cpl.list_intervals !== nothing || cpl.role_sort !== nothing || cpl.use_tensor_prune !== nothing
+                push!(post_build_hooks, st -> SimulationCore.set_nonbonded_backend!(st, :cluster;
+                    skin=cpl.buffer, prune_buffer=cpl.prune_buffer, list_intervals=cpl.list_intervals,
+                    role_sort=cpl.role_sort, use_tensor_prune=cpl.use_tensor_prune))
+            end
         end
         merge!(metadata, nb_meta)
     end
@@ -623,38 +634,17 @@ function compile_forces(system::ParticleSystem, forces; precision=:f64)
     if !isempty(dispersion)
         length(system.box) == 3 || throw(ArgumentError("Lattice dispersion requires a 3D ParticleSystem."))
         dforce = only(dispersion)
-        disp_spec = dispersion_spec(dforce, T)
-        # Co-grid C² ESP + DispersionESP automatically when neither pins conflicting mesh/window,
-        # activating the fused dual-mesh (q, √c6) pipeline in ClusterBackend.
-        if elec_spec !== nothing && dforce isa DispersionESP
-            eforce = only(electrostatic)
-            if eforce isa ESP && eforce.continuity === :c2 &&
-               eforce.mesh === nothing && dforce.mesh === nothing &&
-               eforce.order === nothing && dforce.order === nothing &&
-               eforce.window_shape === nothing && dforce.window_shape === nothing
-                Kq = Electrostatics.resolve_mesh(elec_spec, system.box.lengths)
-                Kd = Electrostatics.resolve_mesh(disp_spec, system.box.lengths)
-                K = max.(Kq, Kd)
-                P = max(elec_spec.window.order, disp_spec.window.order)
-                c1 = max(elec_spec.window.shape, disp_spec.window.shape)
-                win = (elec_spec.window isa Electrostatics.B2ProlateWindow && disp_spec.window isa Electrostatics.B2ProlateWindow) ?
-                      Electrostatics.b2_window_for_precision(P, c1, T) : Electrostatics.C2ProlateWindow(P, c1)
-                elec_spec = Electrostatics.ElectrostaticsSpec(;
-                    coulomb_prefactor=elec_spec.coulomb_prefactor,
-                    relative_permittivity=elec_spec.relative_permittivity,
-                    real_cutoff=elec_spec.real_cutoff, split=elec_spec.split, window=win,
-                    mesh=K, influence=elec_spec.influence, alias_order=elec_spec.alias_order,
-                    net_charge=elec_spec.net_charge, boundary=elec_spec.boundary,
-                    real_space_modifier=elec_spec.real_space_modifier,
-                    net_charge_tolerance=elec_spec.net_charge_tolerance)
-                disp_spec = Electrostatics.DispersionSpec(;
-                    real_cutoff=disp_spec.real_cutoff, split=disp_spec.split, window=win,
-                    mesh=K, influence=disp_spec.influence, alias_order=disp_spec.alias_order,
-                    real_space_modifier=disp_spec.real_space_modifier,
-                    lb_switch_fraction=disp_spec.lb_switch_fraction)
+        disp_spec = (dforce isa DispersionESP || dforce isa DispersionUSeries) ?
+            dispersion_spec(dforce, T; box=system.box.lengths) :
+            dispersion_spec(dforce, T)
+        if elec_spec !== nothing
+            new_elec, new_disp, cogridded = _cogridded_esp_specs(
+                only(electrostatic), dforce, elec_spec, disp_spec, system.box.lengths, T)
+            if cogridded
+                elec_spec = new_elec
+                disp_spec = new_disp
                 exc = metadata[:electrostatic_exceptions]
                 q = copy(system.charges::Vector{Float64})
-                # Replace the electrostatics attachment hook so the co-gridded spec is attached.
                 pop!(post_build_hooks)
                 push!(post_build_hooks, st -> SimulationCore.attach_electrostatics!(st, elec_spec; charges=q, exceptions=exc))
                 metadata[:electrostatics] = elec_spec

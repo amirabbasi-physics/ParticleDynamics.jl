@@ -34,6 +34,7 @@ _split_tolerance(::ES.ProlateSplit, src::ES.ProlateCorrection{ES.ProlateFunction
 _split_tolerance(::ES.C2ProlateSplit, src::ES.ProlateCorrection{ES.GeneralizedProlateFunction}, ::Float64) =
     ES.generalized_prolate_sidelobe(src.pf)[1] / 0.30
 _split_tolerance(sp::ES.FewestPSWFC2Split, ::Any, ::Float64) = sp.tol_est
+_split_tolerance(sp::ES.USeriesSplit, ::Any, ::Float64) = max(sp.Mb, 1e-6)
 function _dispersion_split_tolerance(sp::ES.GaussianDispersionSplit, rc::Float64)
     z = (sp.beta * rc)^2
     return exp(-z) * (1.0 + z + 0.5 * z * z)
@@ -42,6 +43,7 @@ _split_tolerance(::ES.AbstractSplit, ::Any, ::Float64) = 5e-5
 _dispersion_split_tolerance(sp::ES.C2ProlateDispersionSplit, ::Float64) =
     ES.generalized_prolate_sidelobe(sp.pf)[1] / 0.30
 _dispersion_split_tolerance(sp::ES.FewestPSWFC2DispersionSplit, ::Float64) = sp.tol_est
+_dispersion_split_tolerance(sp::ES.USeriesDispersionSplit, ::Float64) = max(sp.Mb, 1e-6)
 _dispersion_split_tolerance(::ES.AbstractDispersionSplit, ::Float64) = 5e-5
 
 # Cancellation-free Float64 force-correction evaluator for host polynomial & cubic-table fitting.
@@ -65,7 +67,7 @@ end
 _exact_disp_pf(split::ES.AbstractDispersionSplit, s::Float64) =
     ES.dispersion_long_range_correction(split, s)[2]
 
-@inline _float32_poly_tol(split_tol::Float64) = clamp(split_tol / 500.0, 1e-7, 1e-6)
+@inline _float32_poly_tol(split_tol::Float64) = clamp(split_tol / 500.0, 1e-7, 2e-7)
 
 # Minimum-degree monomial fit on [-1, 1] achieving relative error <= tol in both
 # Float64 Chebyshev evaluation and Float32 Horner evaluation (falls back to
@@ -163,22 +165,43 @@ PiecewiseCubicTableF32(nbins::Int32, inv_h::Float32, tab::Vector{NTuple{4,Float3
 _PTAdapt.adapt_structure(to, t::PiecewiseCubicTableF32) =
     PiecewiseCubicTableF32(t.nbins, t.inv_h, t.half_h, _PTAdapt.adapt(to, t.tab), _PTAdapt.adapt(to, t.e0))
 
-@inline function _eval_cubic_tab(tab::CuDeviceVector{NTuple{4,Float32}},
-                                 nbins::Int32, inv_h::Float32, r2::Float32)
+@inline function _cubic_bin_ku(nbins::Int32, inv_h::Float32, r2::Float32)
     t = r2 * inv_h
     k = min(unsafe_trunc(Int32, t), nbins - Int32(1))
-    u = t - Float32(k)
+    return k, t - Float32(k)
+end
+
+@inline function _eval_cubic_tab_ku(tab::CuDeviceVector{UInt128,CUDA.AS.Shared}, k::Int32, u::Float32)
+    c0, c1, c2, c3 = _lds_v4f32(tab, k + Int32(1))
+    return muladd(muladd(muladd(c3, u, c2), u, c1), u, c0)
+end
+
+@inline function _eval_cubic_tab_ku(tab::CuDeviceVector{NTuple{4,Float32}}, k::Int32, u::Float32)
     c0, c1, c2, c3 = _ldg_v4f32(tab, k + Int32(1))
     return muladd(muladd(muladd(c3, u, c2), u, c1), u, c0)
 end
 
-@inline function _eval_cubic_tab(tab::AbstractVector{NTuple{4,Float32}},
-                                 nbins::Int32, inv_h::Float32, r2::Float32)
-    t = r2 * inv_h
-    k = min(unsafe_trunc(Int32, t), nbins - Int32(1))
-    u = t - Float32(k)
+@inline function _eval_cubic_tab_ku(tab::AbstractVector{NTuple{4,Float32}}, k::Int32, u::Float32)
     c0, c1, c2, c3 = @inbounds tab[k + Int32(1)]
     return muladd(muladd(muladd(c3, u, c2), u, c1), u, c0)
+end
+
+@inline function _eval_cubic_tab(tab::CuDeviceVector{UInt128,CUDA.AS.Shared},
+                                 nbins::Int32, inv_h::Float32, r2::Float32)
+    k, u = _cubic_bin_ku(nbins, inv_h, r2)
+    return _eval_cubic_tab_ku(tab, k, u)
+end
+
+@inline function _eval_cubic_tab(tab::CuDeviceVector{NTuple{4,Float32}},
+                                 nbins::Int32, inv_h::Float32, r2::Float32)
+    k, u = _cubic_bin_ku(nbins, inv_h, r2)
+    return _eval_cubic_tab_ku(tab, k, u)
+end
+
+@inline function _eval_cubic_tab(tab::AbstractVector{NTuple{4,Float32}},
+                                 nbins::Int32, inv_h::Float32, r2::Float32)
+    k, u = _cubic_bin_ku(nbins, inv_h, r2)
+    return _eval_cubic_tab_ku(tab, k, u)
 end
 
 @inline function _eval_cubic_tab_fe(tab::CuDeviceVector{NTuple{4,Float32}}, e0::CuDeviceVector{Float32},
@@ -230,6 +253,9 @@ end
 
 @inline eval_cubic_table_energy(t::PiecewiseCubicTableF32, r2::Float32) =
     _eval_cubic_tab_e(t.tab, t.e0, t.nbins, t.inv_h, t.half_h, r2)
+
+@inline eval_cubic_table_fe(t::PiecewiseCubicTableF32, r2::Float32) =
+    _eval_cubic_tab_fe(t.tab, t.e0, t.nbins, t.inv_h, t.half_h, r2)
 
 # Analytically integrate each bin's Float32 force cubic backwards from `pe_rc2` in Float64 so
 # `dPe/ds = energy_sign * 0.5 * Pf` holds identically across every bin boundary.
@@ -373,6 +399,51 @@ const _CUBIC_CACHE_LOCK = ReentrantLock()
 const _COUL_CUBIC_CACHE = Dict{Any,PiecewiseCubicTableF32{Vector{NTuple{4,Float32}},Vector{Float32}}}()
 const _DISP_CUBIC_CACHE = Dict{Any,PiecewiseCubicTableF32{Vector{NTuple{4,Float32}},Vector{Float32}}}()
 
+# 5-FMA squared-cubic near-Coulomb descriptor (`v = P₃(r²)`, `f/r = C*qᵢqⱼ*(1/r³ + c0 - v²)`):
+# 5 FMAs total, 0 LUT loads; matches `P_f(r²) = v(r²)² - c0` on `[0, rc2]`.
+struct _FastCoulSqCubic
+    C::Float32
+    rc2::Float32
+    c0::Float32
+    p0::Float32
+    p1::Float32
+    p2::Float32
+    p3::Float32
+    has_mesh::Bool
+end
+
+_FastCoulSqCubic(C::Real, rc2::Real, c0::Real, coeffs::NTuple{4,<:Real}; has_mesh::Bool=true) =
+    _FastCoulSqCubic(Float32(C), Float32(rc2), Float32(c0),
+                     Float32(coeffs[1]), Float32(coeffs[2]), Float32(coeffs[3]), Float32(coeffs[4]),
+                     has_mesh)
+
+fast_coul_sq_cubic(coul::CoulombPolynomial{Float32}, coeffs::NTuple{4,<:Real}, c0::Real) =
+    _FastCoulSqCubic(coul.C, coul.rc2, c0, coeffs; has_mesh=coul.has_mesh)
+
+function fast_coul_sq_cubic(split, C::Real; has_mesh::Bool=true)
+    sq = ES.bcc_squared_near_params(split)
+    sq === nothing && return nothing
+    coeffs, c0, rc2 = sq
+    return _FastCoulSqCubic(C, rc2, c0, coeffs; has_mesh=has_mesh)
+end
+
+const _COUL_SQCUBIC_CACHE = Dict{Any,_FastCoulSqCubic}()
+
+function register_coul_sqcubic!(cp::CoulombPolynomial{Float32}, sq::_FastCoulSqCubic)
+    lock(_CUBIC_CACHE_LOCK) do
+        length(_COUL_SQCUBIC_CACHE) >= 64 && empty!(_COUL_SQCUBIC_CACHE)
+        _COUL_SQCUBIC_CACHE[cp] = sq
+    end
+    return sq
+end
+
+function _lookup_coul_sqcubic(cp::CoulombPolynomial{Float32})
+    lock(_CUBIC_CACHE_LOCK) do
+        get(_COUL_SQCUBIC_CACHE, cp, nothing)
+    end
+end
+_lookup_coul_sqcubic(::Any) = nothing
+
 function _register_cubic_cache!(cache::Dict, key, tbl::PiecewiseCubicTableF32{Vector{NTuple{4,Float32}},Vector{Float32}})
     lock(_CUBIC_CACHE_LOCK) do
         length(cache) >= 64 && empty!(cache)
@@ -387,9 +458,9 @@ function _lookup_cubic_cache(cache::Dict, key)
     end
 end
 
-# Minimum coefficient count (`NF > 6` <=> global monomial degree > 5) for auto-selecting
-# the uniform-r² piecewise cubic table on Float32 GPU paths.
-const CUBIC_TABLE_MIN_COEFFS = 7
+# Minimum coefficient count (`NF >= 6` <=> global monomial degree >= 5) for auto-selecting
+# the uniform-r² piecewise cubic table (SMEM-staged `512 B` in `fast_clean!`).
+const CUBIC_TABLE_MIN_COEFFS = 6
 
 function _get_or_fit_coul_cubic_f32(coul::CoulombPolynomial{Float32,NE,NF,MONO}) where {NE,NF,MONO}
     NF >= CUBIC_TABLE_MIN_COEFFS || return nothing
@@ -535,4 +606,66 @@ function _table_dispersion_weights(table, n::Int; counts=nothing)
         end
     end
     return s6, rc2
+end
+
+function _analyze_lj_types_cp(table, ntypes::Int, has_disp::Bool)
+    has_lj = fill(UInt8(0), ntypes)
+    @inbounds for a in 1:ntypes
+        active = false
+        for b in 1:ntypes
+            c6, c12, _, esh = table[(a - 1) * ntypes + b]
+            c6b, c12b, _, eshb = table[(b - 1) * ntypes + a]
+            if c6 != 0 || c12 != 0 || esh != 0 || c6b != 0 || c12b != 0 || eshb != 0
+                active = true
+                break
+            end
+        end
+        has_lj[a] = active ? UInt8(1) : UInt8(0)
+    end
+    active_types = findall(==(UInt8(1)), has_lj)
+    isempty(active_types) && return has_lj, false, (0.0, 0.0, 0.0, 0.0), 0.0
+    a0 = active_types[1]
+    ref = table[(a0 - 1) * ntypes + a0]
+    uniform = true
+    @inbounds for a in active_types, b in active_types
+        if table[(a - 1) * ntypes + b] != ref
+            uniform = false
+            break
+        end
+    end
+    s6_u = (uniform && has_disp && Float64(ref[1]) >= 0.0) ? sqrt(Float64(ref[1])) : 0.0
+    return has_lj, uniform, (Float64(ref[1]), Float64(ref[2]), Float64(ref[3]), Float64(ref[4])), s6_u
+end
+
+function _find_active_lj_types(ljp_host, n::Int, has_lj_h::Vector{UInt8},
+                               s6_host::AbstractVector, has_disp::Bool)
+    tmap_h = zeros(Int32, max(n, 1))
+    act = Int[]
+    @inbounds for a in 1:n
+        has_lj_h[a] == UInt8(1) || continue
+        dup = 0
+        for (k, b) in enumerate(act)
+            same = !(has_disp && length(s6_host) >= n && s6_host[a] != s6_host[b])
+            if same
+                for c in 1:n
+                    if ljp_host[(a - 1) * n + c] != ljp_host[(b - 1) * n + c] ||
+                       ljp_host[(c - 1) * n + a] != ljp_host[(c - 1) * n + b]
+                        same = false
+                        break
+                    end
+                end
+            end
+            if same
+                dup = k
+                break
+            end
+        end
+        if dup > 0
+            tmap_h[a] = Int32(dup)
+        else
+            push!(act, a)
+            tmap_h[a] = Int32(length(act))
+        end
+    end
+    return tmap_h, act
 end

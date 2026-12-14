@@ -197,6 +197,7 @@ end
                                       tb2::Float32,tp2::Float32,counts_w::NTuple{9,Int32},
                                       ::Val{DO_B2},::Val{PER_MASS},::Val{UNWRAP},::Val{FIXED},::Val{TRACK},
                                       ::Val{PACK_POSQ},::Val{CHARGED}) where {DO_B2,PER_MASS,UNWRAP,FIXED,TRACK,PACK_POSQ,CHARGED}
+    _rw_fc_abort_guard!(state,f) && return nothing
     DF64=eltype(dsqs[1])===RWC.FloatFloat
     c_idx=CUDA.Const(topo[1]); h1=CUDA.Const(topo[2]); h2=CUDA.Const(topo[3]); h3=CUDA.Const(topo[4])
     d1_sq=DF64 ? dsqs[1] : CUDA.Const(dsqs[1]); d2_sq=DF64 ? dsqs[2] : CUDA.Const(dsqs[2]); d3_sq=DF64 ? dsqs[3] : CUDA.Const(dsqs[3])
@@ -359,39 +360,35 @@ end
             ohz=DF64 ? (sub==Int32(0) ? RWC.FloatFloat(0.0f0,0.0f0) : _rw_mic_ff(rz_j,ocz,Lz,iLz)) :
                        (sub==Int32(0) ? 0.0f0 : CC._mic_inv(rz_j-ocz,Lz,iLz))
             bx=-ohx; by=-ohy; bz=-ohz
-            if !DF64
-                b2_my=fma(bx,bx,fma(by,by,bz*bz))
-                b1x=CUDA.shfl_sync(0xffffffff,bx,uL1); b1y=CUDA.shfl_sync(0xffffffff,by,uL1); b1z=CUDA.shfl_sync(0xffffffff,bz,uL1)
-                b2x=CUDA.shfl_sync(0xffffffff,bx,uL2); b2y=CUDA.shfl_sync(0xffffffff,by,uL2); b2z=CUDA.shfl_sync(0xffffffff,bz,uL2)
-                a11=(wc+CUDA.shfl_sync(0xffffffff,w_my,uL1))*CUDA.shfl_sync(0xffffffff,b2_my,uL1)
-                a22=(wc+CUDA.shfl_sync(0xffffffff,w_my,uL2))*CUDA.shfl_sync(0xffffffff,b2_my,uL2)
-                a12=wc*fma(b1x,b2x,fma(b1y,b2y,b1z*b2z))
-            else
-                b1x=0.0f0; b1y=0.0f0; b1z=0.0f0; b2x=0.0f0; b2y=0.0f0; b2z=0.0f0; a11=0.0f0; a12=0.0f0; a22=0.0f0
-            end
+            # Hoist 2×2 inverse Gram matrix ONCE per cluster across B2+B1 and O RATTLE calls.
+            bx_f=DF64 ? bx.hi : bx; by_f=DF64 ? by.hi : by; bz_f=DF64 ? bz.hi : bz
+            wc_f=DF64 ? wc.hi : wc; w_f=DF64 ? w_my.hi : w_my
+            b2_my=fma(bx_f,bx_f,fma(by_f,by_f,bz_f*bz_f))
+            b1x=CUDA.shfl_sync(0xffffffff,bx_f,uL1); b1y=CUDA.shfl_sync(0xffffffff,by_f,uL1); b1z=CUDA.shfl_sync(0xffffffff,bz_f,uL1)
+            b2x=CUDA.shfl_sync(0xffffffff,bx_f,uL2); b2y=CUDA.shfl_sync(0xffffffff,by_f,uL2); b2z=CUDA.shfl_sync(0xffffffff,bz_f,uL2)
+            a11=(wc_f+CUDA.shfl_sync(0xffffffff,w_f,uL1))*CUDA.shfl_sync(0xffffffff,b2_my,uL1)
+            a22=(wc_f+CUDA.shfl_sync(0xffffffff,w_f,uL2))*CUDA.shfl_sync(0xffffffff,b2_my,uL2)
+            a12=wc_f*fma(b1x,b2x,fma(b1y,b2y,b1z*b2z))
+            g11,g12,g22,ok_g=_cc_f32_inv_gram2(a11,a12,a22)
             ci=hT*im_my
             if DO_B2 && !TRACK
                 ci2=dtT*im_my
                 v1x0=fma(ci2,fx_j,vx_j); v1y0=fma(ci2,fy_j,vy_j); v1z0=fma(ci2,fz_j,vz_j)
-                v1x,v1y,v1z,ok_r1=DF64 ? _cc_warp_rattle2_df64(v1x0,v1y0,v1z0,bx,by,bz,wc,w_my,sub,L0,L1,L2) :
-                                         _cc_warp_rattle2(v1x0,v1y0,v1z0,bx,by,bz,b1x,b1y,b1z,b2x,b2y,b2z,wc,w_my,a11,a12,a22,sub,L0,L1,L2)
+                v1x,v1y,v1z,ok_r1=_cc_warp_rattle2_invg(v1x0,v1y0,v1z0,bx_f,by_f,bz_f,b1x,b1y,b1z,b2x,b2y,b2z,wc_f,w_f,g11,g12,g22,ok_g,sub,L0,L1,L2)
                 du_b2=0.0f0; ok_r0=true
             else
                 if DO_B2
                     ux0=fma(ci,fx_j,vx_j); uy0=fma(ci,fy_j,vy_j); uz0=fma(ci,fz_j,vz_j)
-                    ux,uy,uz,ok_r0=DF64 ? _cc_warp_rattle2_df64(ux0,uy0,uz0,bx,by,bz,wc,w_my,sub,L0,L1,L2) :
-                                          _cc_warp_rattle2(ux0,uy0,uz0,bx,by,bz,b1x,b1y,b1z,b2x,b2y,b2z,wc,w_my,a11,a12,a22,sub,L0,L1,L2)
+                    ux,uy,uz,ok_r0=_cc_warp_rattle2_invg(ux0,uy0,uz0,bx_f,by_f,bz_f,b1x,b1y,b1z,b2x,b2y,b2z,wc_f,w_f,g11,g12,g22,ok_g,sub,L0,L1,L2)
                     du_b2=TRACK ? fma(ux,fx_j,fma(uy,fy_j,uz*fz_j)) : 0.0f0
                 else
                     ux=vx_j; uy=vy_j; uz=vz_j; du_b2=0.0f0; ok_r0=true
                 end
                 v1x0=fma(ci,fx_j,ux); v1y0=fma(ci,fy_j,uy); v1z0=fma(ci,fz_j,uz)
-                v1x,v1y,v1z,ok_r1=DF64 ? _cc_warp_rattle2_df64(v1x0,v1y0,v1z0,bx,by,bz,wc,w_my,sub,L0,L1,L2) :
-                                         _cc_warp_rattle2(v1x0,v1y0,v1z0,bx,by,bz,b1x,b1y,b1z,b2x,b2y,b2z,wc,w_my,a11,a12,a22,sub,L0,L1,L2)
+                v1x,v1y,v1z,ok_r1=_cc_warp_rattle2_invg(v1x0,v1y0,v1z0,bx_f,by_f,bz_f,b1x,b1y,b1z,b2x,b2y,b2z,wc_f,w_f,g11,g12,g22,ok_g,sub,L0,L1,L2)
             end
             v2x0,v2y0,v2z0,bt1,bt2,bt3=_cc_warp_o_raw(v1x,v1y,v1z,noise_c,cT_c,rrT_c,tags,seed,step,j,valid)
-            v2x,v2y,v2z,ok_r2=DF64 ? _cc_warp_rattle2_df64(v2x0,v2y0,v2z0,bx,by,bz,wc,w_my,sub,L0,L1,L2) :
-                                     _cc_warp_rattle2(v2x0,v2y0,v2z0,bx,by,bz,b1x,b1y,b1z,b2x,b2y,b2z,wc,w_my,a11,a12,a22,sub,L0,L1,L2)
+            v2x,v2y,v2z,ok_r2=_cc_warp_rattle2_invg(v2x0,v2y0,v2z0,bx_f,by_f,bz_f,b1x,b1y,b1z,b2x,b2y,b2z,wc_f,w_f,g11,g12,g22,ok_g,sub,L0,L1,L2)
             ok_r=ok_r0 & ok_r1 & ok_r2
             if DF64
                 trx,try_,trz=_cc_warp_thermo_drift_df64!(ohx,ohy,ohz,v1x,v1y,v1z,v2x,v2y,v2z,
@@ -497,40 +494,35 @@ end
             ohz=DF64 ? (sub==Int32(0) ? RWC.FloatFloat(0.0f0,0.0f0) : _rw_mic_ff(rz_j,ocz,Lz,iLz)) :
                        (sub==Int32(0) ? 0.0f0 : CC._mic_inv(rz_j-ocz,Lz,iLz))
             bx=-ohx; by=-ohy; bz=-ohz
-            if !DF64
-                b1x=CUDA.shfl_sync(0xffffffff,bx,uL1); b1y=CUDA.shfl_sync(0xffffffff,by,uL1); b1z=CUDA.shfl_sync(0xffffffff,bz,uL1)
-                b2x=CUDA.shfl_sync(0xffffffff,bx,uL2); b2y=CUDA.shfl_sync(0xffffffff,by,uL2); b2z=CUDA.shfl_sync(0xffffffff,bz,uL2)
-                b3x=CUDA.shfl_sync(0xffffffff,bx,uL3); b3y=CUDA.shfl_sync(0xffffffff,by,uL3); b3z=CUDA.shfl_sync(0xffffffff,bz,uL3)
-                mr1=(sub==Int32(1) ? (wc+w_my) : wc)*fma(bx,b1x,fma(by,b1y,bz*b1z))
-                mr2=(sub==Int32(2) ? (wc+w_my) : wc)*fma(bx,b2x,fma(by,b2y,bz*b2z))
-                mr3=(sub==Int32(3) ? (wc+w_my) : wc)*fma(bx,b3x,fma(by,b3y,bz*b3z))
-            else
-                b1x=0.0f0; b1y=0.0f0; b1z=0.0f0; b2x=0.0f0; b2y=0.0f0; b2z=0.0f0
-                b3x=0.0f0; b3y=0.0f0; b3z=0.0f0; mr1=0.0f0; mr2=0.0f0; mr3=0.0f0
-            end
+            # Hoist 3×3 inverse Gram matrix ONCE per cluster across B2+B1 and O RATTLE calls.
+            bx_f=DF64 ? bx.hi : bx; by_f=DF64 ? by.hi : by; bz_f=DF64 ? bz.hi : bz
+            wc_f=DF64 ? wc.hi : wc; w_f=DF64 ? w_my.hi : w_my
+            b1x=CUDA.shfl_sync(0xffffffff,bx_f,uL1); b1y=CUDA.shfl_sync(0xffffffff,by_f,uL1); b1z=CUDA.shfl_sync(0xffffffff,bz_f,uL1)
+            b2x=CUDA.shfl_sync(0xffffffff,bx_f,uL2); b2y=CUDA.shfl_sync(0xffffffff,by_f,uL2); b2z=CUDA.shfl_sync(0xffffffff,bz_f,uL2)
+            b3x=CUDA.shfl_sync(0xffffffff,bx_f,uL3); b3y=CUDA.shfl_sync(0xffffffff,by_f,uL3); b3z=CUDA.shfl_sync(0xffffffff,bz_f,uL3)
+            mr1=(sub==Int32(1) ? (wc_f+w_f) : wc_f)*fma(bx_f,b1x,fma(by_f,b1y,bz_f*b1z))
+            mr2=(sub==Int32(2) ? (wc_f+w_f) : wc_f)*fma(bx_f,b2x,fma(by_f,b2y,bz_f*b2z))
+            mr3=(sub==Int32(3) ? (wc_f+w_f) : wc_f)*fma(bx_f,b3x,fma(by_f,b3y,bz_f*b3z))
+            inv1,inv2,inv3,ok_g=_cc_warp_inv_gram3_f32(mr1,mr2,mr3,L1,L2,L3,sub)
             ci=hT*im_my
             if DO_B2 && !TRACK
                 ci2=dtT*im_my
                 v1x0=fma(ci2,fx_j,vx_j); v1y0=fma(ci2,fy_j,vy_j); v1z0=fma(ci2,fz_j,vz_j)
-                v1x,v1y,v1z,ok_r1=DF64 ? _cc_warp_rattle3_df64(v1x0,v1y0,v1z0,bx,by,bz,wc,w_my,sub,L0,L1,L2,L3) :
-                                         _cc_warp_rattle3(v1x0,v1y0,v1z0,bx,by,bz,b1x,b1y,b1z,b2x,b2y,b2z,b3x,b3y,b3z,wc,w_my,mr1,mr2,mr3,sub,L0,L1,L2,L3)
+                v1x,v1y,v1z,ok_r1=_cc_warp_rattle3_invg(v1x0,v1y0,v1z0,bx_f,by_f,bz_f,b1x,b1y,b1z,b2x,b2y,b2z,b3x,b3y,b3z,wc_f,w_f,inv1,inv2,inv3,ok_g,sub,L0,L1,L2,L3)
                 du_b2=0.0f0; ok_r0=true
             else
                 if DO_B2
                     ux0=fma(ci,fx_j,vx_j); uy0=fma(ci,fy_j,vy_j); uz0=fma(ci,fz_j,vz_j)
-                    ux,uy,uz,ok_r0=DF64 ? _cc_warp_rattle3_df64(ux0,uy0,uz0,bx,by,bz,wc,w_my,sub,L0,L1,L2,L3) :
-                                          _cc_warp_rattle3(ux0,uy0,uz0,bx,by,bz,b1x,b1y,b1z,b2x,b2y,b2z,b3x,b3y,b3z,wc,w_my,mr1,mr2,mr3,sub,L0,L1,L2,L3)
+                    ux,uy,uz,ok_r0=_cc_warp_rattle3_invg(ux0,uy0,uz0,bx_f,by_f,bz_f,b1x,b1y,b1z,b2x,b2y,b2z,b3x,b3y,b3z,wc_f,w_f,inv1,inv2,inv3,ok_g,sub,L0,L1,L2,L3)
                     du_b2=TRACK ? fma(ux,fx_j,fma(uy,fy_j,uz*fz_j)) : 0.0f0
                 else
                     ux=vx_j; uy=vy_j; uz=vz_j; du_b2=0.0f0; ok_r0=true
                 end
                 v1x0=fma(ci,fx_j,ux); v1y0=fma(ci,fy_j,uy); v1z0=fma(ci,fz_j,uz)
-                v1x,v1y,v1z,ok_r1=DF64 ? _cc_warp_rattle3_df64(v1x0,v1y0,v1z0,bx,by,bz,wc,w_my,sub,L0,L1,L2,L3) :
-                                         _cc_warp_rattle3(v1x0,v1y0,v1z0,bx,by,bz,b1x,b1y,b1z,b2x,b2y,b2z,b3x,b3y,b3z,wc,w_my,mr1,mr2,mr3,sub,L0,L1,L2,L3)
+                v1x,v1y,v1z,ok_r1=_cc_warp_rattle3_invg(v1x0,v1y0,v1z0,bx_f,by_f,bz_f,b1x,b1y,b1z,b2x,b2y,b2z,b3x,b3y,b3z,wc_f,w_f,inv1,inv2,inv3,ok_g,sub,L0,L1,L2,L3)
             end
             v2x0,v2y0,v2z0,bt1,bt2,bt3=_cc_warp_o_raw(v1x,v1y,v1z,noise_c,cT_c,rrT_c,tags,seed,step,j,valid)
-            v2x,v2y,v2z,ok_r2=DF64 ? _cc_warp_rattle3_df64(v2x0,v2y0,v2z0,bx,by,bz,wc,w_my,sub,L0,L1,L2,L3) :
-                                     _cc_warp_rattle3(v2x0,v2y0,v2z0,bx,by,bz,b1x,b1y,b1z,b2x,b2y,b2z,b3x,b3y,b3z,wc,w_my,mr1,mr2,mr3,sub,L0,L1,L2,L3)
+            v2x,v2y,v2z,ok_r2=_cc_warp_rattle3_invg(v2x0,v2y0,v2z0,bx_f,by_f,bz_f,b1x,b1y,b1z,b2x,b2y,b2z,b3x,b3y,b3z,wc_f,w_f,inv1,inv2,inv3,ok_g,sub,L0,L1,L2,L3)
             ok_r=ok_r0 & ok_r1 & ok_r2
             if DF64
                 trx,try_,trz=_cc_warp_thermo_drift_df64!(ohx,ohy,ohz,v1x,v1y,v1z,v2x,v2y,v2z,
@@ -672,3 +664,5 @@ function _cc_baoab_drift_warp_kernel!(state,topo,dsqs,invm,status,free_ids,free_
         r,v,f,unwrap,geom,ctrl,lcfg_cc,flags,ref0,pref0,posq_cfg,tb2,tp2,counts_w,
         Val(false),Val(PER_MASS),Val(UNWRAP),Val(FIXED),Val(TRACK),Val(PACK_POSQ),Val(CHARGED))
 end
+
+include("MixedDF64ClusterKernels.jl")

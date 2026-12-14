@@ -163,7 +163,7 @@ end
                                            lj=(table=tab, ntypes=nt, sigma=sig, epsilon=eps, rcut=rcm, shift=shift_flag),
                                            coulomb=cp, dispersion=disp_arg, rmax=rc, skin=0.2,
                                            exceptions=exc_rows, lj_excluded=(disp_arg !== nothing),
-                                           force_accumulation=(T === Float32 ? :fixed64 : :float32), typ=tyg)
+                                           force_accumulation=(T === Float32 ? :fixed64 : :float32), typ=tyg, c_size=8)
                 @test eng.ljk == CP.LJ_SEPARABLE
                 @test eng.n_act == Int32(20)
                 @test eng.ljk_act == CP.LJ_TABLE_SHARED
@@ -231,7 +231,7 @@ end
                                            lj=(table=tab, ntypes=nt, sigma=sig, epsilon=eps, rcut=rcm, shift=shift_flag),
                                            coulomb=cp, dispersion=disp_arg, rmax=rc, skin=0.2,
                                            exceptions=ex_rows, lj_excluded=true, corrections=corr,
-                                           force_accumulation=(T === Float32 ? :fixed64 : :float32), typ=tyg)
+                                           force_accumulation=(T === Float32 ? :fixed64 : :float32), typ=tyg, c_size=8)
                 @test eng.ljk == CP.LJ_LB_SHARED
                 @test eng.ljk_act == CP.LJ_LB_SHARED
                 @test eng.n_act == Int32(48)
@@ -272,7 +272,7 @@ end
             eng = CP.ClusterPairEngine(Float32, N, Lbox; lj=(table=tab_u, ntypes=2), coulomb=cp,
                                        dispersion=disp_arg, rmax=rc, skin=0.2, exceptions=ex_u,
                                        lj_excluded=true, corrections=corr_u,
-                                       force_accumulation=:fixed64, typ=tyg_su)
+                                       force_accumulation=:fixed64, typ=tyg_su, c_size=8)
             @test eng.ljk_act == CP.LJ_UNIFORM
             res = _eval_all_modes(eng, rx, ry, rz, qg, tyg_su, Lbox)
             @test res.fc_zero && res.dF_none < 2e-6 && res.dF_scal < 2e-6 && res.dE_scal < 2e-6 && res.dV_tr < 2e-5
@@ -288,7 +288,7 @@ end
                                        lj=(table=tab4, ntypes=nt4, sigma=sig4, epsilon=eps4, rcut=rcm4),
                                        coulomb=cp, dispersion=disp_arg, rmax=rc, skin=0.2,
                                        exceptions=ex_4, lj_excluded=true, corrections=corr_4,
-                                       force_accumulation=:fixed64, typ=tyg_s4)
+                                       force_accumulation=:fixed64, typ=tyg_s4, c_size=8)
             @test eng.ljk_act == CP.LJ_TABLE_SHARED
             res = _eval_all_modes(eng, rx, ry, rz, qg, tyg_s4, Lbox)
             @test res.fc_zero && res.dF_none < 2e-6 && res.dF_scal < 2e-6 && res.dE_scal < 2e-6 && res.dV_tr < 2e-5
@@ -302,7 +302,7 @@ end
                                       lj=(table=tab4, ntypes=nt4, sigma=sig4, epsilon=eps4, rcut=rcm4),
                                       coulomb=cp, rmax=rc, skin=0.2, exceptions=ex_az,
                                       lj_excluded=true, corrections=corr_az,
-                                      force_accumulation=:fixed64, typ=tyg_az)
+                                      force_accumulation=:fixed64, typ=tyg_az, c_size=8)
         @test eng_az.ljk_act == CP.LJ_TABLE_SHARED
         res_az = _eval_all_modes(eng_az, rx, ry, rz, qg, tyg_az, Lbox)
         @test res_az.fc_zero && res_az.dF_none < 2e-6 && res_az.dF_scal < 2e-6 && res_az.dE_scal < 2e-6
@@ -334,7 +334,7 @@ end
         for fa in (:fixed64, :float32)
             eng = CP.ClusterPairEngine(Float32, N_p, L_p;
                                        lj=(table=tab4, ntypes=nt4, sigma=sig4, epsilon=eps4, rcut=rcm4),
-                                       coulomb=cp, rmax=rc, skin=0.2, force_accumulation=fa, typ=tyg)
+                                       coulomb=cp, rmax=rc, skin=0.2, force_accumulation=fa, typ=tyg, c_size=8)
             CP.update_list!(eng, rx, ry, rz, qg, tyg, L_p)
             CP.enqueue_prune!(eng, rx, ry, rz; mark=true)
             eng.list.prune_pending = false
@@ -453,7 +453,7 @@ end
         for disp_arg in (nothing, dp)
             eng = CP.ClusterPairEngine(Float32, N, Lbox; lj=(table=tab_u, ntypes=2), coulomb=cp,
                                        dispersion=disp_arg, rmax=rc, skin=0.2, exceptions=exc_rows,
-                                       lj_excluded=(disp_arg !== nothing), force_accumulation=:fixed64, typ=tyg_u)
+                                       lj_excluded=(disp_arg !== nothing), force_accumulation=:fixed64, typ=tyg_u, c_size=8)
             CP.update_list!(eng, rx, ry, rz, qg, tyg_u, Lbox)
             L0 = eng.list
             rp2 = nextfloat(max(Float32(Float64(eng.rmax)^2), eng.lrc2u, eng.coul.rc2, eng.disp.rc2))
@@ -495,7 +495,7 @@ end
                                            lj=(table=tab, ntypes=nt, sigma=sig, epsilon=eps, rcut=rcm),
                                            coulomb=cp, dispersion=disp_arg, rmax=rc, skin=0.2,
                                            exceptions=exc_rows, lj_excluded=(disp_arg !== nothing),
-                                           force_accumulation=:fixed64, typ=tyg)
+                                           force_accumulation=:fixed64, typ=tyg, c_size=8)
                 CP.update_list!(eng, rx, ry, rz, qg, tyg, Lbox)
                 L0 = eng.list
                 rp2 = nextfloat(max(Float32(Float64(eng.rmax)^2), eng.lrc2u, eng.coul.rc2, eng.disp.rc2))
@@ -529,7 +529,7 @@ end
                                        lj=(table=tab48, ntypes=nt48, sigma=sig48, epsilon=eps48, rcut=rcm48),
                                        coulomb=cp, dispersion=disp_arg, rmax=rc, skin=0.2,
                                        exceptions=exc_rows, lj_excluded=(disp_arg !== nothing),
-                                       force_accumulation=:fixed64, typ=tyg48)
+                                       force_accumulation=:fixed64, typ=tyg48, c_size=8)
             CP.update_list!(eng, rx, ry, rz, qg, tyg48, Lbox)
             L0 = eng.list
             rp2 = nextfloat(max(Float32(Float64(eng.rmax)^2), eng.lrc2u, eng.coul.rc2, eng.disp.rc2))
@@ -549,13 +549,14 @@ end
             if disp_arg === nothing
                 fx = CUDA.zeros(Float32, N); fy = CUDA.zeros(Float32, N); fz = CUDA.zeros(Float32, N)
                 Ep = CUDA.zeros(Float32, N); V = CUDA.zeros(Float32, N, 6)
-                k_asgn = @cuda launch=false CP._cluster_assign_pack_bbox_kernel!(
-                    L0.perm, L0.slot_of, L0.occ, L0.xs, L0.ys, L0.zs,
-                    L0.bcx, L0.bcy, L0.bcz, L0.bhx, L0.bhy, L0.bhz,
-                    L0.bcx_f, L0.bcy_f, L0.bcz_f,
-                    L0.sbcx, L0.sbcy, L0.sbcz, L0.sbhx, L0.sbhy, L0.sbhz,
-                    L0.bb_lo, L0.bb_hi, L0.border, L0.sc_first, L0.sc_n, L0.counts,
-                    rx, ry, rz, L0.geom, Val(true))
+                k_asgn = @cuda launch=false CP._cluster_assign_pack_bbox_order_kernel!(
+                    L0.perm, L0.slot_of, L0.occ, L0.xs, L0.ys, L0.zs, L0.posq, L0.qs, L0.ts, L0.ts8, L0.s6, L0.s12,
+                    L0.bcx, L0.bcy, L0.bcz, L0.bhx, L0.bhy, L0.bhz, L0.bcx_f, L0.bcy_f, L0.bcz_f,
+                    L0.sbcx, L0.sbcy, L0.sbcz, L0.sbhx, L0.sbhy, L0.sbhz, L0.bb_lo, L0.bb_hi, L0.order,
+                    L0.border, L0.sc_first, L0.sc_n, L0.counts, rx, ry, rz,
+                    qg, tyg48, eng.s6t, eng.s12t, eng.typ_map, eng.has_lj_t, L0.perm, L0.geom,
+                    Val(true), Val(false), Val(false), Val(false), Val(false), Val(true), Val(false), Val(false),
+                    Val(false), Val(true), Val(false))
                 @test CUDA.memory(k_asgn).local == 0
                 k_sc17 = @cuda launch=false CP._scatter_kernel!(
                     fx, fy, fz, Ep, V, CP._slot_forces(eng), eng.Ec, eng.Vc, L0.perm, qg, 0.0f0,

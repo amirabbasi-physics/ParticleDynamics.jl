@@ -27,19 +27,19 @@ hero:
 
   <div class="pd-metrics">
     <div>
-      <div class="pd-metric-value">9,640 steps/s</div>
+      <div class="pd-metric-value">10,681 steps/s</div>
       <div class="pd-metric-label">DHFR 23.6k LJPME</div>
-      <div class="pd-metric-sub">4 fs HMR, RESPA M=2 on RTX 3090 (8,886 steps/s at M=1; 9,147 steps/s CSVR).</div>
+      <div class="pd-metric-sub">4 fs HMR, RESPA M=2 on RTX 3090 (9,980 steps/s at M=1; 9,746 steps/s PME 0.90 nm).</div>
     </div>
     <div>
-      <div class="pd-metric-value">3,175 steps/s</div>
+      <div class="pd-metric-value">3,769 steps/s</div>
       <div class="pd-metric-label">Water 100k LJPME</div>
-      <div class="pd-metric-sub">100,002 atoms, dual-mesh LJPME on RTX 3090 (3,122 steps/s NPT-CR).</div>
+      <div class="pd-metric-sub">100,002 atoms, RESPA M=2 on RTX 3090 (3,330 steps/s M=1; 3,282 steps/s NPT-CR).</div>
     </div>
     <div>
-      <div class="pd-metric-value">15.6×</div>
-      <div class="pd-metric-label">Lower LB C₆ Cross Error</div>
-      <div class="pd-metric-sub">Rank-1 SVD dispersion charges reduce cross-term error from 36.5% to 2.35%.</div>
+      <div class="pd-metric-value">53-bit DF64</div>
+      <div class="pd-metric-label">FP32-ALU :mixed Precision</div>
+      <div class="pd-metric-sub">Full Float64 NVE conservation on FP32 ALUs, default :df64 constraints, #1 force parity (6/6).</div>
     </div>
     <div>
       <div class="pd-metric-value">14 suites</div>
@@ -62,16 +62,16 @@ hero:
       <p>Device-resident CUDA graphs with K-step and NPT super-batching, molecule-anchored cluster pairs, and deterministic 64-bit fixed-point force accumulation.</p>
     </div>
     <div class="pd-pillar">
-      <a class="pd-pillar-title" href="./manual/electrostatics">Dual-Mesh C²-ESP &amp; LJPME</a>
-      <p>Fewest-PSWF C² splits, B₂*g windows, single-tile dual-mesh P=4..6 with heavy-atom compaction, Rank-1 SVD LB dispersion, and CompactFFT up to 256³.</p>
+      <a class="pd-pillar-title" href="./manual/electrostatics">7-Method Electrostatics, BCC &amp; Multipoles</a>
+      <p>Exact grid-inverted C²-ESP (B₂*g / B₄*g), two-coset BCC, u-series, Midtown splines, Rank-2 TriMesh dispersion, L=0–2 MultipoleMesh, TriclinicBox3, and SmallMeshFFT/CompactFFT.</p>
     </div>
     <div class="pd-pillar">
-      <a class="pd-pillar-title" href="./manual/bonded_minimization_npt">Biomolecular Constraints &amp; NPT</a>
-      <p>Grouped GPU bonded terms, 1–4 scaling, default :df64 SETTLE and X–Hₙ ConstraintClusters, Float64 unwrapped coordinates, MC and C-rescale barostats.</p>
+      <a class="pd-pillar-title" href="./manual/bonded_minimization_npt">DF64 :mixed, Bonded v2, NPT &amp; PIMD</a>
+      <p>53-bit DF64 :mixed precision, BondedOwnerTiles v2 with open K=2..6 kinds, :df64 SETTLE/ConstraintClusters, triclinic anisotropic NPT, AuxiliaryDOFSpec, and batched PIMD.</p>
     </div>
     <div class="pd-pillar">
-      <a class="pd-pillar-title" href="./manual/forces">Custom &amp; ML Potentials</a>
-      <p>CUDA-graph-capturable AbstractExternalPotential (with MACE and Orb examples) and GPU-isbits AbstractPairPotential extensions via Julia dispatch.</p>
+      <a class="pd-pillar-title" href="./manual/forces">Custom, Tabulated &amp; ML Potentials</a>
+      <p>Concurrent CUDA-graph-capturable AbstractExternalPotential (:replace, :replace_pairs, :additive), AbstractClusterPairFunctor, warped/multi-channel cubic tables, and ClusterEdgeList.</p>
     </div>
     <div class="pd-pillar">
       <a class="pd-pillar-title" href="./tutorials/T11_active_matter_twot">2D/3D Soft &amp; Active Matter</a>

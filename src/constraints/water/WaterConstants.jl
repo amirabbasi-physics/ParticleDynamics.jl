@@ -5,7 +5,15 @@
 abstract type AbstractWaterWorkspace{T} end
 
 @inline effective_settle_mode(ws::AbstractWaterWorkspace{T}) where {T} = T === Float64 ? :f64 : ws.settle_mode
+@inline function effective_settle_mode(ws::AbstractWaterWorkspace{T}, ::Type{Tf}) where {T,Tf}
+    if T === Float64
+        Tf === Float64 && return :f64
+        return ws.settle_mode === :f64 ? :f64 : :df64
+    end
+    return ws.settle_mode
+end
 @inline effective_settle_mode(::Type{T}) where {T} = T === Float64 ? :f64 : :df64
+@inline effective_settle_mode(::Type{T}, ::Type{Tf}) where {T,Tf} = (T === Float64 && Tf === Float64) ? :f64 : :df64
 @inline use_settle_f64(ws::AbstractWaterWorkspace) = ws.settle_mode === :f64
 
 @inline _edges(x::NTuple{3,SVector{3,T}}) where {T} =

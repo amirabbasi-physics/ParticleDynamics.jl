@@ -61,7 +61,7 @@ function _eval_general_pair_ref!(eng::CP.ClusterPairEngine{T}, rx, ry, rz, q,
     cx, cy, cz = CP._use_f32_shift_active(eng) ? (L.posq, L.posq, L.posq) : (L.xs, L.ys, L.zs)
     k = CP._split_factor(L.NSmax)
     args = (CP._slot_forces(eng), eng.Ec, eng.Vc, cx, cy, cz, L.qs, L.ts, L.s6, L.s12,
-            L.sciw, L.cjw, L.m8w, L.xidw, L.masks, L.counts, L.geom,
+            CP._wlist_sci(L), L.cjw, L.m8w, L.xidw, L.masks, L.counts, L.geom,
             ljp_fb, eng.lj_uniform, n_fb, eng.lrc2u, eng.irc6, eng.coul, eng.disp, eng.ljsw,
             k, L.m8o, rp2, Val(k != Int32(1)), Val(ljk_fb), Val(eng.lj_excluded), Val(eng.coulomb),
             Val(true), Val(eng.irc6 != zero(T)), Val(false), eng.vtrace, Val(false),
@@ -147,7 +147,7 @@ function _compile_v3_spill(eng::CP.ClusterPairEngine{Float32}, cap::Int, em::Sym
     ljp_arg = eng.ljk_act == CP.LJ_LB_SHARED ? eng.lb_ljp_act : (eng.ljk_act == CP.LJ_TABLE_SHARED || eng.ljk_act == CP.LJ_TABLE_GLOBAL ? eng.ljp_act : eng.ljp)
     n_arg = (eng.ljk_act == CP.LJ_TABLE_SHARED || eng.ljk_act == CP.LJ_TABLE_GLOBAL || eng.ljk_act == CP.LJ_LB_SHARED) ? eng.n_act : eng.ntypes
     args = (CP._slot_forces(eng), eng.E_scalar, L.posq, L.ts, L.s6, L.s12,
-            L.sciw, L.cjw, L.m8w, L.xidw, L.masks, L.counts, L.geom,
+            CP._wlist_sci(L), L.cjw, L.m8w, L.xidw, L.masks, L.counts, L.geom,
             ljp_arg, eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, eng.lrc2u, eng.irc6,
             eng.coul, eng.disp, eng.ljsw, Int32(trailing_zeros(ks)), rp2,
             Val(eng.ljk_act), Val(eng.lj_excluded), Val(eng.coulomb), Val(eng.irc6 != 0.0f0),
@@ -162,7 +162,7 @@ function _compile_fast_spill(eng::CP.ClusterPairEngine{Float32}, cap::Int)
     rp2 = nextfloat(max(Float32(Float64(eng.rmax)^2), eng.lrc2u, eng.coul.rc2, eng.disp.rc2))
     n_arg = eng.ljk_act == CP.LJ_TABLE_SHARED ? eng.n_act : eng.ntypes
     args = (CP._slot_forces(eng), L.posq, L.ts, L.s6,
-            L.sciw, L.cjw, L.m8w, L.xidw, L.masks, L.counts, L.geom,
+            CP._wlist_sci(L), L.cjw, L.m8w, L.xidw, L.masks, L.counts, L.geom,
             eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, eng.coul, eng.disp,
             Int32(trailing_zeros(ks)), rp2,
             Val(eng.ljk_act), Val(eng.lj_excluded), Val(eng.dispersion), Val(cap))
@@ -200,7 +200,7 @@ end
                     eng = CP.ClusterPairEngine(Float32, N, Lbox; lj=lj_arg, coulomb=cp,
                                                dispersion=disp_arg, rmax=rc, skin=0.2,
                                                exceptions=exc_rows, lj_excluded=(disp_arg !== nothing),
-                                               force_accumulation=:fixed64, typ=tyg)
+                                               force_accumulation=:fixed64, typ=tyg, c_size=8)
                     @test eng.ljk == (nbfix ? CP.LJ_TABLE_GLOBAL : CP.LJ_LB_SHARED)
                     @test eng.n_act == Int32(n_act)
                     @test eng.ljk_act == exp_ljk_act
@@ -247,7 +247,7 @@ end
             ty = Int32[1 + (i % nt) for i in 1:N]
             tyg = CuArray(ty)
             eng_dup = CP.ClusterPairEngine(Float32, N, Lbox; lj=(table=tab_dup, ntypes=nt), coulomb=cp,
-                                           rmax=rc, skin=0.2, exceptions=exc_rows, force_accumulation=:fixed64, typ=tyg)
+                                           rmax=rc, skin=0.2, exceptions=exc_rows, force_accumulation=:fixed64, typ=tyg, c_size=8)
             @test eng_dup.n_act == Int32(12)
             @test eng_dup.ljk_act == CP.LJ_TABLE_SHARED
             tmap_d = Array(eng_dup.typ_map)
@@ -267,7 +267,7 @@ end
             eps_nb7[13, 7] *= 1.4; eps_nb7[7, 13] *= 1.4
             tab_nb7 = CP.lj_type_table(sig, eps_nb7, rcm; T=Float32)
             eng_nb7 = CP.ClusterPairEngine(Float32, N, Lbox; lj=(table=tab_nb7, ntypes=nt), coulomb=cp,
-                                           rmax=rc, skin=0.2, exceptions=exc_rows, force_accumulation=:fixed64, typ=tyg)
+                                           rmax=rc, skin=0.2, exceptions=exc_rows, force_accumulation=:fixed64, typ=tyg, c_size=8)
             @test eng_nb7.n_act == Int32(13)
             @test Array(eng_nb7.typ_map)[13] != Array(eng_nb7.typ_map)[1]
             @test Array(eng_nb7.typ_map)[14] == Array(eng_nb7.typ_map)[2]
@@ -276,7 +276,7 @@ end
             eps_nb[13, 2] *= 1.4; eps_nb[2, 13] *= 1.4
             tab_nb = CP.lj_type_table(sig, eps_nb, rcm; T=Float32)
             eng_nb = CP.ClusterPairEngine(Float32, N, Lbox; lj=(table=tab_nb, ntypes=nt), coulomb=cp,
-                                          rmax=rc, skin=0.2, exceptions=exc_rows, force_accumulation=:fixed64, typ=tyg)
+                                          rmax=rc, skin=0.2, exceptions=exc_rows, force_accumulation=:fixed64, typ=tyg, c_size=8)
             @test eng_nb.n_act == Int32(14)
             @test Array(eng_nb.typ_map)[13] != Array(eng_nb.typ_map)[1]
             @test Array(eng_nb.typ_map)[14] != Array(eng_nb.typ_map)[2]
@@ -301,7 +301,7 @@ end
                                            ljsw=sw_arg, rmax=rc, skin=0.2,
                                            exceptions=(use_coul ? exc_rows : nothing),
                                            lj_excluded=(disp_arg !== nothing),
-                                           force_accumulation=fa, typ=tyg_u)
+                                           force_accumulation=fa, typ=tyg_u, c_size=8)
                 @test eng.ljk == CP.LJ_UNIFORM
                 @test eng.n_act == Int32(1)
                 res = _eval_all_modes(eng, rx, ry, rz, use_coul ? qg : nothing, tyg_u, Lbox)
@@ -322,7 +322,7 @@ end
             ty20 = Int32[1 + (i % nt20) for i in 1:N]
             tyg20 = CuArray(ty20)
             eng_sr = CP.ClusterPairEngine(Float32, N, Lbox; lj=(table=tab20_sr, ntypes=nt20), coulomb=cp,
-                                          rmax=rc, skin=0.2, exceptions=exc_rows, force_accumulation=:fixed64, typ=tyg20)
+                                          rmax=rc, skin=0.2, exceptions=exc_rows, force_accumulation=:fixed64, typ=tyg20, c_size=8)
             @test eng_sr.same_rc == false && eng_sr.ljk_act == CP.LJ_TABLE_SHARED
             r_sr = _eval_all_modes(eng_sr, rx, ry, rz, qg, tyg20, Lbox)
             @test r_sr.dF_none < 2e-6 && r_sr.dF_scal < 2e-6 && r_sr.dE_scal < 2e-6
@@ -333,7 +333,7 @@ end
             ex_nz, corr_nz = CP.bond_exclusion_rows(Float32, N, bonded, ex; coulomb=true, typ=tyg20, lj_exceptions=lj_ex_nz)
             eng_14 = CP.ClusterPairEngine(Float32, N, Lbox; lj=(table=tab20, ntypes=nt20, sigma=sig20, epsilon=eps20, rcut=rcm20),
                                           coulomb=cp, rmax=rc, skin=0.2, exceptions=ex_nz, lj_excluded=true,
-                                          corrections=corr_nz, force_accumulation=:fixed64, typ=tyg20)
+                                          corrections=corr_nz, force_accumulation=:fixed64, typ=tyg20, c_size=8)
             @test eng_14.n_lj_nz > Int32(0)
             r_14 = _eval_all_modes(eng_14, rx, ry, rz, qg, tyg20, Lbox)
             @test r_14.dF_none < 2e-6 && r_14.dF_scal < 2e-6 && r_14.dE_scal < 2e-6
@@ -341,7 +341,7 @@ end
             ex_z, corr_z = CP.bond_exclusion_rows(Float32, N, bonded, ex; coulomb=true, typ=tyg20)
             eng_z = CP.ClusterPairEngine(Float32, N, Lbox; lj=(table=tab20, ntypes=nt20, sigma=sig20, epsilon=eps20, rcut=rcm20),
                                          coulomb=cp, rmax=rc, skin=0.2, exceptions=ex_z, lj_excluded=true,
-                                         corrections=corr_z, force_accumulation=:fixed64, typ=tyg20)
+                                         corrections=corr_z, force_accumulation=:fixed64, typ=tyg20, c_size=8)
             @test eng_z.n_lj_nz == Int32(0)
             r_z = _eval_all_modes(eng_z, rx, ry, rz, qg, tyg20, Lbox)
             @test r_z.dF_none < 2e-6 && r_z.dF_scal < 2e-6 && r_z.dE_scal < 2e-6
@@ -363,7 +363,7 @@ end
             end
             # Force sh_id == 27 on all working entries
             cjw_h = Array(eng_14.list.cjw)
-            nw = Int(Array(eng_14.list.sciw)[Int(Array(eng_14.list.counts)[CP.CL_NS]) + 1])
+            nw = eng_14.list.ranged_work ? Int(Array(eng_14.list.counts)[CP.CL_NW]) : Int(Array(eng_14.list.sciw)[Int(Array(eng_14.list.counts)[CP.CL_NS]) + 1])
             for e in 1:nw
                 cjw_h[e] = (cjw_h[e] & ~UInt32(31 << 1)) | UInt32(27 << 1)
             end

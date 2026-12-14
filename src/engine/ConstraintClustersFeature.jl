@@ -112,10 +112,11 @@ function _launch_rattle_stars_df64!(run, s::CC.StarClusterData, status, box, lcf
     if tw > 0
         counts_w = (Int32(s1), Int32(n1), Int32(s2), Int32(n2), Int32(s3), Int32(n3), Int32(w1), Int32(w2), Int32(w3))
         args = (topo, CC.star_invm_ff(s), refs, status, run.r, run.v, run.neighbors.geom, lcfg, counts_w, sref, Val(true))
-        k = @cuda launch=false NL._device_if_valid!(run.neighbors.state, _cc_rattle_warp_df64_kernel!, args...)
+        rk = eltype(run.r[1]) === Float64 ? _cc_rattle_warp_mixed_df64_kernel! : _cc_rattle_warp_df64_kernel!
+        k = @cuda launch=false NL._device_if_valid!(run.neighbors.state, rk, args...)
         if launch
             thr, bl = _cc_warp_launch_cfg(k, tw)
-            k(run.neighbors.state, _cc_rattle_warp_df64_kernel!, args...; threads=thr, blocks=bl)
+            k(run.neighbors.state, rk, args...; threads=thr, blocks=bl)
         end
     end
     s4, n4 = CC.star_range(s, 4)
@@ -131,12 +132,12 @@ function _rattle_clusters!(run, f::ConstraintClustersFeature; save_ref::Bool, la
     ws = f.ws
     box = _box3(run)
     lcfg = _cc_latch_cfg(run)
-    T = eltype(run.r[1])
-    mode = CC.effective_constraint_mode(ws)
+    T = eltype(run.r[1]); Tf = force_eltype(run)
+    mode = applicable(CC.effective_constraint_mode, ws, Tf) ? CC.effective_constraint_mode(ws, Tf) : CC.effective_constraint_mode(ws)
     s = ws.stars
     if s.n > 0
         sref = save_ref ? Val(true) : Val(false)
-        if T === Float32 && mode === :df64
+        if (T === Float32 || Tf === Float32) && mode === :df64
             _launch_rattle_stars_df64!(run, s, ws.status, box, lcfg, sref, launch)
         elseif CC.use_high_precision(ws)
             _launch_rattle_stars!(run, s, CC.star_invm(s), ws.status, box, lcfg, Val(true), sref, launch)

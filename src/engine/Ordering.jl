@@ -1,8 +1,8 @@
 # Included in ParticleDynamics.DeviceEngine. Spatial sorting inside the rebuild branch:
 # persistent scratch, stable addresses, identity tags, optional extra particle arrays.
-struct OrderingWorkspace{T,R,I,M,S}
-    scratch::S # NTuple{3D+1}: positions, velocities, forces, energy
-    virial_scratch::CuArray{T,2}
+struct OrderingWorkspace{T,R,I,M,S,Tf}
+    scratch::S # NTuple{3D+1}: positions (T), velocities (T), forces (Tf), energy (Tf)
+    virial_scratch::CuArray{Tf,2}
     tags::CuArray{Int32,1}          # storage slot -> original particle id
     tag_scratch::CuArray{Int32,1}
     cell_scratch::CuArray{Int32,1}
@@ -17,7 +17,8 @@ struct OrderingWorkspace{T,R,I,M,S}
 end
 
 function OrderingWorkspace(::Type{T},N,interval::Integer;tags=nothing,dims::Integer=3,
-                           extra_real::Tuple=(),extra_int::Tuple=(),extra_mat::Tuple=(),slot_of=nothing) where {T}
+                           extra_real::Tuple=(),extra_int::Tuple=(),extra_mat::Tuple=(),
+                           slot_of=nothing,force_type::Type{Tf}=T) where {T,Tf}
     0 < interval <= typemax(Int64) || throw(ArgumentError("Sorting interval must be positive"))
     all(length(a)==N for a in (extra_real...,extra_int...)) && all(size(a,1)==N for a in extra_mat) ||
         throw(DimensionMismatch("Extra particle arrays must have N rows"))
@@ -27,7 +28,9 @@ function OrderingWorkspace(::Type{T},N,interval::Integer;tags=nothing,dims::Inte
     end
     length(tags)==N || throw(DimensionMismatch("Tag array must have N entries"))
     dims in (2,3) || throw(ArgumentError("Sorting supports 2D and 3D"))
-    OrderingWorkspace(ntuple(_->CuArray{T}(undef,N),3dims+1),CuArray{T}(undef,N,dims==3 ? 6 : 3),
+    scratch=(ntuple(_->CuArray{T}(undef,N),2dims)...,ntuple(_->CuArray{Tf}(undef,N),dims+1)...)
+    OrderingWorkspace{T,typeof(extra_real),typeof(extra_int),typeof(extra_mat),typeof(scratch),Tf}(
+        scratch,CuArray{Tf}(undef,N,dims==3 ? 6 : 3),
         tags,similar(tags),similar(tags),CuArray(Int64[0,-1,0]),Int64(interval),
         extra_real,map(similar,extra_real),extra_int,map(similar,extra_int),extra_mat,map(similar,extra_mat),slot_of)
 end
@@ -43,15 +46,25 @@ end
 
 @inline _ordering_requested(state,order)=NL._device_rebuild_requested(state) && (@inbounds order[1]!=0)
 
+@generated function _ordering_tuple_gather!(scratch::Tuple, fields::NTuple{K,Any}, i, j) where {K}
+    stmts = Expr[:(@inbounds scratch[$d][i] = fields[$d][j]) for d in 1:K]
+    return Expr(:block, Expr(:meta, :inline), stmts..., :(return nothing))
+end
+
+@generated function _ordering_tuple_copyback!(fields::NTuple{K,Any}, scratch::Tuple, i) where {K}
+    stmts = Expr[:(@inbounds fields[$d][i] = scratch[$d][i]) for d in 1:K]
+    return Expr(:block, Expr(:meta, :inline), stmts..., :(return nothing))
+end
+
 function _ordering_gather_kernel!(state,order,perm,cells,fields,scratch,
                                   virial,virial_scratch,tags,tag_scratch,cell_scratch,
-                                  ::Val{LIVE_ONLY}=Val(false)) where {LIVE_ONLY}
+                                  ::Val{LIVE_ONLY}) where {LIVE_ONLY}
     _ordering_requested(state,order) || return
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     if i<=length(tags)
         @inbounds begin
             j=perm[i]
-            for d in 1:length(fields); scratch[d][i]=fields[d][j]; end
+            _ordering_tuple_gather!(scratch,fields,i,j)
             if !LIVE_ONLY
                 for d in 1:size(virial,2); virial_scratch[i,d]=virial[j,d]; end
             end
@@ -64,12 +77,12 @@ end
 
 function _ordering_copyback_kernel!(state,order,perm,cells,fields,scratch,
                                     virial,virial_scratch,tags,tag_scratch,cell_scratch,
-                                    ::Val{LIVE_ONLY}=Val(false)) where {LIVE_ONLY}
+                                    ::Val{LIVE_ONLY}) where {LIVE_ONLY}
     _ordering_requested(state,order) || return
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     if i<=length(tags)
         @inbounds begin
-            for d in 1:length(fields); fields[d][i]=scratch[d][i]; end
+            _ordering_tuple_copyback!(fields,scratch,i)
             if !LIVE_ONLY
                 for d in 1:size(virial,2); virial[i,d]=virial_scratch[i,d]; end
             end

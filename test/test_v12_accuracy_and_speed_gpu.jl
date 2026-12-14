@@ -359,8 +359,8 @@ else
             DE._dispose!(st_a.engine); DE._dispose!(st_b.engine)
         end
 
-        # 4b. Grouped 8-family bonded kernel + Val(:vtrace) exact C-rescale parity + 0 B spill
-        @test BF._BONDED_GROUP_MAX == 8
+        # 4b. Grouped bonded kernel (>= 8 families) + Val(:vtrace) exact C-rescale parity + 0 B spill
+        @test BF._BONDED_GROUP_MAX >= 8
         st_bv, _ = build_peptide_ligand_system(Float32; with_esp=true, with_disp=false,
                                                list_intervals=(20, 4), seed=1211)
         evaluate_configuration!(st_bv, EvaluationRequest(; forces=true, energy=true))

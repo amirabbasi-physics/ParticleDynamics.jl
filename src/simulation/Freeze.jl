@@ -19,48 +19,48 @@ end
 # wrapped, so a tethered particle crossing a periodic face keeps a continuous
 # force and energy (any physical tether keeps |r - anchor| < L/2).
 function _freeze_spring2_kernel!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
-                                 fx::CuDeviceVector{T}, fy::CuDeviceVector{T},
+                                 fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf},
                                  mask::CuDeviceVector{UInt8},
                                  ax::CuDeviceVector{T}, ay::CuDeviceVector{T}, k::T,
-                                 L::NTuple{2,T}, h::NTuple{2,T}) where {T<:AbstractFloat}
+                                 L::NTuple{2,T}, h::NTuple{2,T}) where {T<:AbstractFloat,Tf<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx); if i > N; return; end
     @inbounds begin
         if mask[i] != 0
             dx = NeighborLists.mic_fast(rx[i] - ax[i], h[1], L[1])
             dy = NeighborLists.mic_fast(ry[i] - ay[i], h[2], L[2])
-            fx[i] -= k * dx
-            fy[i] -= k * dy
+            fx[i] -= Tf(k * dx)
+            fy[i] -= Tf(k * dy)
         end
     end
     return
 end
 
 function _freeze_spring2_energy_kernel!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T},
-                                        fx::CuDeviceVector{T}, fy::CuDeviceVector{T},
-                                        Epot::CuDeviceVector{T},
+                                        fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf},
+                                        Epot::CuDeviceVector{Tf},
                                         mask::CuDeviceVector{UInt8},
                                         ax::CuDeviceVector{T}, ay::CuDeviceVector{T}, k::T,
-                                        L::NTuple{2,T}, h::NTuple{2,T}) where {T<:AbstractFloat}
+                                        L::NTuple{2,T}, h::NTuple{2,T}) where {T<:AbstractFloat,Tf<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx); if i > N; return; end
     @inbounds begin
         if mask[i] != 0
             dx = NeighborLists.mic_fast(rx[i] - ax[i], h[1], L[1])
             dy = NeighborLists.mic_fast(ry[i] - ay[i], h[2], L[2])
-            fx[i] -= k * dx
-            fy[i] -= k * dy
-            Epot[i] += T(0.5) * k * (dx * dx + dy * dy)
+            fx[i] -= Tf(k * dx)
+            fy[i] -= Tf(k * dy)
+            Epot[i] += Tf(T(0.5) * k * (dx * dx + dy * dy))
         end
     end
     return
 end
 
 function _freeze_spring3_kernel!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
-                                 fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T},
+                                 fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf}, fz::CuDeviceVector{Tf},
                                  mask::CuDeviceVector{UInt8},
                                  ax::CuDeviceVector{T}, ay::CuDeviceVector{T}, az::CuDeviceVector{T}, k::T,
-                                 L::NTuple{3,T}, h::NTuple{3,T}) where {T<:AbstractFloat}
+                                 L::NTuple{3,T}, h::NTuple{3,T}) where {T<:AbstractFloat,Tf<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx); if i > N; return; end
     @inbounds begin
@@ -68,20 +68,20 @@ function _freeze_spring3_kernel!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, r
             dx = NeighborLists.mic_fast(rx[i] - ax[i], h[1], L[1])
             dy = NeighborLists.mic_fast(ry[i] - ay[i], h[2], L[2])
             dz = NeighborLists.mic_fast(rz[i] - az[i], h[3], L[3])
-            fx[i] -= k * dx
-            fy[i] -= k * dy
-            fz[i] -= k * dz
+            fx[i] -= Tf(k * dx)
+            fy[i] -= Tf(k * dy)
+            fz[i] -= Tf(k * dz)
         end
     end
     return
 end
 
 function _freeze_spring3_energy_kernel!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T}, rz::CuDeviceVector{T},
-                                        fx::CuDeviceVector{T}, fy::CuDeviceVector{T}, fz::CuDeviceVector{T},
-                                        Epot::CuDeviceVector{T},
+                                        fx::CuDeviceVector{Tf}, fy::CuDeviceVector{Tf}, fz::CuDeviceVector{Tf},
+                                        Epot::CuDeviceVector{Tf},
                                         mask::CuDeviceVector{UInt8},
                                         ax::CuDeviceVector{T}, ay::CuDeviceVector{T}, az::CuDeviceVector{T}, k::T,
-                                        L::NTuple{3,T}, h::NTuple{3,T}) where {T<:AbstractFloat}
+                                        L::NTuple{3,T}, h::NTuple{3,T}) where {T<:AbstractFloat,Tf<:AbstractFloat}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     N = length(rx); if i > N; return; end
     @inbounds begin
@@ -89,19 +89,19 @@ function _freeze_spring3_energy_kernel!(rx::CuDeviceVector{T}, ry::CuDeviceVecto
             dx = NeighborLists.mic_fast(rx[i] - ax[i], h[1], L[1])
             dy = NeighborLists.mic_fast(ry[i] - ay[i], h[2], L[2])
             dz = NeighborLists.mic_fast(rz[i] - az[i], h[3], L[3])
-            fx[i] -= k * dx
-            fy[i] -= k * dy
-            fz[i] -= k * dz
-            Epot[i] += T(0.5) * k * (dx * dx + dy * dy + dz * dz)
+            fx[i] -= Tf(k * dx)
+            fy[i] -= Tf(k * dy)
+            fz[i] -= Tf(k * dz)
+            Epot[i] += Tf(T(0.5) * k * (dx * dx + dy * dy + dz * dz))
         end
     end
     return
 end
 
 function _freeze_spring2!(rx::CuArray{T,1}, ry::CuArray{T,1},
-                          fx::CuArray{T,1}, fy::CuArray{T,1},
+                          fx::CuArray{Tf,1}, fy::CuArray{Tf,1},
                           mask::CuArray{UInt8,1},
-                          ax::CuArray{T,1}, ay::CuArray{T,1}, k::T, L::NTuple{2,T}) where {T<:AbstractFloat}
+                          ax::CuArray{T,1}, ay::CuArray{T,1}, k::T, L::NTuple{2,T}) where {T<:AbstractFloat,Tf<:AbstractFloat}
     N = length(rx); N == 0 && return nothing
     threads = min(256, N); blocks = cld(N, threads); h = map(x -> T(0.5) * x, L)
     ker = CUDA.@cuda launch=false _freeze_spring2_kernel!(rx, ry, fx, fy, mask, ax, ay, k, L, h)
@@ -110,10 +110,10 @@ function _freeze_spring2!(rx::CuArray{T,1}, ry::CuArray{T,1},
 end
 
 function _freeze_spring2_energy!(rx::CuArray{T,1}, ry::CuArray{T,1},
-                                 fx::CuArray{T,1}, fy::CuArray{T,1},
-                                 Epot::CuArray{T,1},
+                                 fx::CuArray{Tf,1}, fy::CuArray{Tf,1},
+                                 Epot::CuArray{Tf,1},
                                  mask::CuArray{UInt8,1},
-                                 ax::CuArray{T,1}, ay::CuArray{T,1}, k::T, L::NTuple{2,T}) where {T<:AbstractFloat}
+                                 ax::CuArray{T,1}, ay::CuArray{T,1}, k::T, L::NTuple{2,T}) where {T<:AbstractFloat,Tf<:AbstractFloat}
     N = length(rx); N == 0 && return nothing
     threads = min(256, N); blocks = cld(N, threads); h = map(x -> T(0.5) * x, L)
     ker = CUDA.@cuda launch=false _freeze_spring2_energy_kernel!(rx, ry, fx, fy, Epot, mask, ax, ay, k, L, h)
@@ -122,9 +122,9 @@ function _freeze_spring2_energy!(rx::CuArray{T,1}, ry::CuArray{T,1},
 end
 
 function _freeze_spring3!(rx::CuArray{T,1}, ry::CuArray{T,1}, rz::CuArray{T,1},
-                          fx::CuArray{T,1}, fy::CuArray{T,1}, fz::CuArray{T,1},
+                          fx::CuArray{Tf,1}, fy::CuArray{Tf,1}, fz::CuArray{Tf,1},
                           mask::CuArray{UInt8,1},
-                          ax::CuArray{T,1}, ay::CuArray{T,1}, az::CuArray{T,1}, k::T, L::NTuple{3,T}) where {T<:AbstractFloat}
+                          ax::CuArray{T,1}, ay::CuArray{T,1}, az::CuArray{T,1}, k::T, L::NTuple{3,T}) where {T<:AbstractFloat,Tf<:AbstractFloat}
     N = length(rx); N == 0 && return nothing
     threads = min(256, N); blocks = cld(N, threads); h = map(x -> T(0.5) * x, L)
     ker = CUDA.@cuda launch=false _freeze_spring3_kernel!(rx, ry, rz, fx, fy, fz, mask, ax, ay, az, k, L, h)
@@ -133,10 +133,10 @@ function _freeze_spring3!(rx::CuArray{T,1}, ry::CuArray{T,1}, rz::CuArray{T,1},
 end
 
 function _freeze_spring3_energy!(rx::CuArray{T,1}, ry::CuArray{T,1}, rz::CuArray{T,1},
-                                 fx::CuArray{T,1}, fy::CuArray{T,1}, fz::CuArray{T,1},
-                                 Epot::CuArray{T,1},
+                                 fx::CuArray{Tf,1}, fy::CuArray{Tf,1}, fz::CuArray{Tf,1},
+                                 Epot::CuArray{Tf,1},
                                  mask::CuArray{UInt8,1},
-                                 ax::CuArray{T,1}, ay::CuArray{T,1}, az::CuArray{T,1}, k::T, L::NTuple{3,T}) where {T<:AbstractFloat}
+                                 ax::CuArray{T,1}, ay::CuArray{T,1}, az::CuArray{T,1}, k::T, L::NTuple{3,T}) where {T<:AbstractFloat,Tf<:AbstractFloat}
     N = length(rx); N == 0 && return nothing
     threads = min(256, N); blocks = cld(N, threads); h = map(x -> T(0.5) * x, L)
     ker = CUDA.@cuda launch=false _freeze_spring3_energy_kernel!(rx, ry, rz, fx, fy, fz, Epot, mask, ax, ay, az, k, L, h)
@@ -144,10 +144,10 @@ function _freeze_spring3_energy!(rx::CuArray{T,1}, ry::CuArray{T,1}, rz::CuArray
     return nothing
 end
 
-function _apply_freeze_spring!(st::SimulationState{T},
+function _apply_freeze_spring!(st::SimulationState{T,Tf},
                                rx::CuArray{T,1}, ry::CuArray{T,1},
-                               fx::CuArray{T,1}, fy::CuArray{T,1},
-                               E::Union{Nothing,CuArray{T,1}}, compute_energy::Bool) where {T<:AbstractFloat}
+                               fx::CuArray{Tf,1}, fy::CuArray{Tf,1},
+                               E::Union{Nothing,CuArray{Tf,1}}, compute_energy::Bool) where {T<:AbstractFloat,Tf<:AbstractFloat}
     mask = st.freeze_mask
     ax = st.freeze_rx
     ay = st.freeze_ry
@@ -162,10 +162,10 @@ function _apply_freeze_spring!(st::SimulationState{T},
     return _freeze_spring2!(rx, ry, fx, fy, mask, ax, ay, k, st.box2::Definitions.Box2{T})
 end
 
-function _apply_freeze_spring!(st::SimulationState{T},
+function _apply_freeze_spring!(st::SimulationState{T,Tf},
                                rx::CuArray{T,1}, ry::CuArray{T,1}, rz::CuArray{T,1},
-                               fx::CuArray{T,1}, fy::CuArray{T,1}, fz::CuArray{T,1},
-                               E::Union{Nothing,CuArray{T,1}}, compute_energy::Bool) where {T<:AbstractFloat}
+                               fx::CuArray{Tf,1}, fy::CuArray{Tf,1}, fz::CuArray{Tf,1},
+                               E::Union{Nothing,CuArray{Tf,1}}, compute_energy::Bool) where {T<:AbstractFloat,Tf<:AbstractFloat}
     mask = st.freeze_mask
     ax = st.freeze_rx
     ay = st.freeze_ry

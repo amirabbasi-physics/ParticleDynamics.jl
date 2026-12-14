@@ -9,6 +9,7 @@
                                         flags,ref0,pref0,posq_cfg,tb2::Float32,tp2::Float32,
                                         ::Val{CSVR},::Val{UNWRAP},::Val{FIXED},::Val{SOLUTE},
                                         ::Val{PACK_POSQ},::Val{CHARGED},::Val{DF64}=Val(true)) where {CSVR,UNWRAP,FIXED,SOLUTE,PACK_POSQ,CHARGED,DF64}
+    _rw_fc_abort_guard!(state,f) && return nothing
     rx,ry,rz=r; vx,vy,vz=v
     f_ro=_rw_force_ro(f)
     atoms_c=CUDA.Const(atoms); sids_c=CUDA.Const(solute_ids); sim_c=CUDA.Const(solute_imass)
@@ -146,6 +147,7 @@ end
 function _rw_vv_fused_step_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,v,f,unwrap,geom,wcfg,thermo,
                                    flags,ref0,pref0,tb2::T,tp2::T,
                                    ::Val{CSVR},::Val{UNWRAP},::Val{FIXED},::Val{F64},::Val{SOLUTE},::Val{UNIFORM}) where {T,CSVR,UNWRAP,FIXED,F64,SOLUTE,UNIFORM}
+    _rw_fc_abort_guard!(state,f) && return nothing
     rx,ry,rz=r; vx,vy,vz=v; f_ro=_rw_force_ro(f)
     atoms_c=CUDA.Const(atoms); weights_c=CUDA.Const(weights)
     sids_c=CUDA.Const(solute_ids); sim_c=CUDA.Const(solute_imass)

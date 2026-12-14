@@ -42,6 +42,7 @@ function _engine_step!(st::SC.SimulationState{T},spec,dt::Real,compute_energy::B
     isfinite(dtT) && dtT>zero(T) || throw(ArgumentError("dt must be finite and positive"))
     e=st.engine
     e isa StateEngine && e.host_call && error(_REENTRANT_PROVIDER)
+    e isa StateEngine && _flush_pending_kick!(e,st)
     # A cell change (`set_box!`) only moved the cell and coordinates the engine follows:
     # forces at the new cell come from the engine instead of a recapture.
     (e isa StateEngine && e.moved && !st.force_valid && e.fingerprint==_fingerprint(st,dtT,spec)) &&
@@ -451,6 +452,16 @@ function _select_batch_plan(e::StateEngine,avail::Int;need_kinds::Bool=false)
     return nothing
 end
 
+function _materialize_batch_kinds(key,K::Int,kinds)
+    kinds!==nothing && return kinds
+    tag=key[1]
+    tag===:list_cycle && return _plain_schedule_kinds(key[2],K,key[4],key[5],key[6])
+    tag===:prune_cycle && return Symbol[key[2],fill(:fast,K-1)...]
+    tag===:fast_only && return fill(:fast,K)
+    tag===:pending_fast && return Symbol[:plain,fill(:fast,K-1)...]
+    return fill(:plain,K)
+end
+
 function _engine_step_many!(st::SC.SimulationState{T},spec,dt::Real,nsteps::Int,compute_energy::Bool) where {T<:AbstractFloat}
     nsteps<=0 && return nothing
     if nsteps==1 || compute_energy || !engine_config().batch_graph
@@ -479,12 +490,18 @@ function _engine_step_many!(st::SC.SimulationState{T},spec,dt::Real,nsteps::Int,
     end
     integ_id=SC.integrator_id(spec)
     fp_dirty=false
+    try
     while done<nsteps
-        has_host_hooks=(st.freeze_mode!=SC.FREEZE_NONE) || st.force_freeze_spring || (st.external_potential!==nothing)
-        has_host_hooks && all_before_step!(st)
+        has_host_hooks=(st.freeze_mode!=SC.FREEZE_NONE) || st.force_freeze_spring ||
+                       (st.external_potential!==nothing && SC.has_host_step_hooks(st.external_potential))
+        if has_host_hooks
+            _flush_pending_kick!(st.engine,st)
+            all_before_step!(st)
+        end
         e=st.engine
         if !(e isa StateEngine) || !st.force_valid || e.stale ||
            ((fp_dirty || has_host_hooks) && e.fingerprint!=_fingerprint(st,dtT,spec))
+            _flush_pending_kick!(e,st)
             _engine_step!(st,spec,dt,false)
             fp_dirty=true
             done+=1
@@ -500,6 +517,7 @@ function _engine_step_many!(st::SC.SimulationState{T},spec,dt::Real,nsteps::Int,
         tuning=e.tune!==nothing && !e.tune.decided
         splan=_select_super_batch_plan(st,e,rem;need_kinds=tuning)
         if splan!==nothing
+            _flush_pending_kick!(e,st)
             skey,K,smode,skinds,sg=splan
             if !isempty(e.flags) && length(e.flags)+K>BOUNDARY_LAUNCHES
                 SC._engine_boundary!(e,st)
@@ -557,6 +575,7 @@ function _engine_step_many!(st::SC.SimulationState{T},spec,dt::Real,nsteps::Int,
         avail=_plain_batch_limit(st,e,rem)
         plan=avail>=2 ? _select_batch_plan(e,avail;need_kinds=tuning) : nothing
         if plan===nothing
+            _flush_pending_kick!(e,st)
             _engine_step!(st,spec,dt,false)
             fp_dirty=true
             done+=1
@@ -564,13 +583,35 @@ function _engine_step_many!(st::SC.SimulationState{T},spec,dt::Real,nsteps::Int,
         end
         key,K,first_fast,kinds,g=plan
         if tuning
+            _flush_pending_kick!(e,st)
             _tuned_batch_launch!(e.tune,e,key,kinds;warm=true)
         else
-            if g===nothing
-                g=capture_batch_steps(e.run,kinds;high=_fast_high(e))
-                e.batches[key]=g
+            kp_ok=(e.run.cluster!==nothing) && !has_host_hooks && (_engine_respa_interval(e)==1) &&
+                  (_baoab_interstep_fusable(e.run) || _vv_interstep_fusable(e.run))
+            fuse_in_b=e.kick_pending && kp_ok
+            sc_in_b=fuse_in_b ? e.kick_pending_scatter : 0
+            e.kick_pending && !fuse_in_b && _flush_pending_kick!(e,st)
+            defer_out_b=kp_ok && (avail>K) && (length(e.flags)+K<BOUNDARY_LAUNCHES)
+            if fuse_in_b || defer_out_b
+                kp_key=(key,fuse_in_b,sc_in_b,defer_out_b)
+                entry=get(e.batches,kp_key,nothing)
+                if entry===nothing
+                    kinds_kp=_materialize_batch_kinds(key,K,kinds)
+                    g_kp,sc_ex=_capture_batch_steps_kp(e.run,kinds_kp;high=_fast_high(e),warm=!fuse_in_b,
+                                                       fuse_entry=fuse_in_b,entry_scatter=sc_in_b,defer_exit=defer_out_b)
+                    entry=(g_kp,sc_ex)
+                    length(e.batches)<engine_config().max_cached_batches && (e.batches[kp_key]=entry)
+                end
+                CUDA.launch(entry[1])
+                e.kick_pending=defer_out_b
+                e.kick_pending_scatter=defer_out_b ? entry[2] : 0
+            else
+                if g===nothing
+                    g=capture_batch_steps(e.run,kinds;high=_fast_high(e))
+                    e.batches[key]=g
+                end
+                CUDA.launch(g)
             end
-            CUDA.launch(g)
         end
         e.launched+=K; e.moved=false
         e.build_pending && !first_fast && (e.build_pending=false)
@@ -584,6 +625,9 @@ function _engine_step_many!(st::SC.SimulationState{T},spec,dt::Real,nsteps::Int,
         st.step+=K
         st.last_integrator=integ_id
         done+=K
+    end
+    finally
+        st.engine isa StateEngine && _flush_pending_kick!(st.engine,st)
     end
     return nothing
 end

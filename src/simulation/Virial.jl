@@ -93,6 +93,112 @@ function virial_tensor(st::SimulationState{T}; part::Symbol=:total, accumulated:
     return (xx=comps[1], yy=comps[2], zz=comps[3], xy=comps[4], xz=comps[5], yz=comps[6])
 end
 
+"""
+    total_virial_tensor(st::SimulationState) -> Tuple
+
+Evaluate the configuration with virial accumulation enabled and return the total
+configurational virial tensor components as a tuple of `Float64` values
+(`(xx, yy, xy)` in 2D, `(xx, yy, zz, xy, xz, yz)` in 3D).
+"""
+function total_virial_tensor(st::SimulationState)
+    evaluate_configuration!(st, EvaluationRequest(virial=true))
+    vt = virial_tensor(st; part=:total)
+    return st.rz === nothing ?
+        (Float64(vt.xx), Float64(vt.yy), Float64(vt.xy)) :
+        (Float64(vt.xx), Float64(vt.yy), Float64(vt.zz), Float64(vt.xy), Float64(vt.xz), Float64(vt.yz))
+end
+
+function _molecular_virial_tensor(st::SimulationState)
+    W = total_virial_tensor(st)
+    (st.rz === nothing || (st.rigid_water === nothing && st.constraint_clusters === nothing)) && return W
+    cc = _constraint_virial_components(st)
+    w = Float64[W[k] - cc[k] for k in 1:6]
+    rx = Float64.(Array(st.rx)); ry = Float64.(Array(st.ry)); rz = Float64.(Array(st.rz))
+    fx = Float64.(Array(st.fx)); fy = Float64.(Array(st.fy)); fz = Float64.(Array(st.fz))
+    tb = _current_triclinic(st)
+    if st.rigid_water !== nothing
+        ws = st.rigid_water.workspace
+        atoms = Array(ws.atoms); ims = Array(ws.inverse_masses)
+        @inbounds for k in eachindex(atoms)
+            i1, i2, i3 = atoms[k]; im1, im2, im3 = ims[k]
+            m1 = 1.0 / Float64(im1); m2 = 1.0 / Float64(im2); m3 = 1.0 / Float64(im3)
+            invM = 1.0 / (m1 + m2 + m3)
+            d2 = Definitions.triclinic_delta(tb, rx[i2] - rx[i1], ry[i2] - ry[i1], rz[i2] - rz[i1])
+            d3 = Definitions.triclinic_delta(tb, rx[i3] - rx[i1], ry[i3] - ry[i1], rz[i3] - rz[i1])
+            cx = (m2 * d2[1] + m3 * d3[1]) * invM
+            cy = (m2 * d2[2] + m3 * d3[2]) * invM
+            cz = (m2 * d2[3] + m3 * d3[3]) * invM
+            for (idx, dx, dy, dz) in ((i1, -cx, -cy, -cz),
+                                      (i2, d2[1] - cx, d2[2] - cy, d2[3] - cz),
+                                      (i3, d3[1] - cx, d3[2] - cy, d3[3] - cz))
+                w[1] -= dx * fx[idx]; w[2] -= dy * fy[idx]; w[3] -= dz * fz[idx]
+                w[4] -= 0.5 * (dx * fy[idx] + dy * fx[idx])
+                w[5] -= 0.5 * (dx * fz[idx] + dz * fx[idx])
+                w[6] -= 0.5 * (dy * fz[idx] + dz * fy[idx])
+            end
+        end
+    end
+    if st.constraint_clusters !== nothing
+        cws = st.constraint_clusters.workspace
+        im_all = st.inv_mass_particle === nothing ? nothing : Float64.(Array(st.inv_mass_particle))
+        @inline mass_of(i) = im_all === nothing ? Float64(st.mass) : 1.0 / im_all[i]
+        for sc in ConstraintClusters.star_cluster_members(cws)
+            ic = Int(sc.c); k = Int(sc.k); mc = mass_of(ic)
+            mtot = mc; cx = 0.0; cy = 0.0; cz = 0.0
+            ds = Vector{NTuple{3,Float64}}(undef, k)
+            for m in 1:k
+                jm = Int(sc.h[m]); mm = mass_of(jm)
+                d = Definitions.triclinic_delta(tb, rx[jm] - rx[ic], ry[jm] - ry[ic], rz[jm] - rz[ic])
+                ds[m] = d; mtot += mm; cx += mm * d[1]; cy += mm * d[2]; cz += mm * d[3]
+            end
+            invM = 1.0 / mtot; cx *= invM; cy *= invM; cz *= invM
+            w[1] -= (-cx) * fx[ic]; w[2] -= (-cy) * fy[ic]; w[3] -= (-cz) * fz[ic]
+            w[4] -= 0.5 * ((-cx) * fy[ic] + (-cy) * fx[ic])
+            w[5] -= 0.5 * ((-cx) * fz[ic] + (-cz) * fx[ic])
+            w[6] -= 0.5 * ((-cy) * fz[ic] + (-cz) * fy[ic])
+            for m in 1:k
+                jm = Int(sc.h[m]); d = ds[m]
+                dx = d[1] - cx; dy = d[2] - cy; dz = d[3] - cz
+                w[1] -= dx * fx[jm]; w[2] -= dy * fy[jm]; w[3] -= dz * fz[jm]
+                w[4] -= 0.5 * (dx * fy[jm] + dy * fx[jm])
+                w[5] -= 0.5 * (dx * fz[jm] + dz * fx[jm])
+                w[6] -= 0.5 * (dy * fz[jm] + dz * fy[jm])
+            end
+        end
+        for gc in ConstraintClusters.general_cluster_members(cws)
+            na = length(gc.atoms); na > 0 || continue
+            ox = zeros(Float64, na); oy = zeros(Float64, na); oz = zeros(Float64, na)
+            adj = [Int[] for _ in 1:na]
+            for (u, v) in zip(gc.e1, gc.e2); push!(adj[u], v); push!(adj[v], u); end
+            vis = falses(na); vis[1] = true; q = Int[1]
+            while !isempty(q)
+                p = popfirst!(q); jp = Int(gc.atoms[p])
+                for c in adj[p]
+                    vis[c] && continue; vis[c] = true; jc = Int(gc.atoms[c])
+                    d = Definitions.triclinic_delta(tb, rx[jc] - rx[jp], ry[jc] - ry[jp], rz[jc] - rz[jp])
+                    ox[c] = ox[p] + d[1]; oy[c] = oy[p] + d[2]; oz[c] = oz[p] + d[3]
+                    push!(q, c)
+                end
+            end
+            mtot = 0.0; cx = 0.0; cy = 0.0; cz = 0.0
+            for a in 1:na
+                ma = mass_of(Int(gc.atoms[a]))
+                mtot += ma; cx += ma * ox[a]; cy += ma * oy[a]; cz += ma * oz[a]
+            end
+            invM = 1.0 / mtot; cx *= invM; cy *= invM; cz *= invM
+            for a in 1:na
+                ja = Int(gc.atoms[a])
+                dx = ox[a] - cx; dy = oy[a] - cy; dz = oz[a] - cz
+                w[1] -= dx * fx[ja]; w[2] -= dy * fy[ja]; w[3] -= dz * fz[ja]
+                w[4] -= 0.5 * (dx * fy[ja] + dy * fx[ja])
+                w[5] -= 0.5 * (dx * fz[ja] + dz * fx[ja])
+                w[6] -= 0.5 * (dy * fz[ja] + dz * fy[ja])
+            end
+        end
+    end
+    return (w[1], w[2], w[3], w[4], w[5], w[6])
+end
+
 function _combine_virial2_kernel!(virial::CuDeviceVector{T},
                                   total::CuDeviceMatrix{T},
                                   nonbonded::CuDeviceMatrix{T},

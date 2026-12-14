@@ -78,14 +78,14 @@ function _nhc_kinetic_kernel!(K64, K_out, dof64, dof_out, kacc, nacc, cdof, dims
     return nothing
 end
 
-function _nhc_kick_only_kernel!(v::NTuple{D,<:CuDeviceVector{T}}, f::NTuple{D,<:CuDeviceVector{T}},
-                                coef::T, mass::T, fx) where {D,T}
+function _nhc_kick_only_kernel!(v::NTuple{D,<:CuDeviceVector{T}}, f::NTuple{D,<:CuDeviceVector{Tf}},
+                                coef::T, mass::T, fx) where {D,T,Tf}
     i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     i > length(v[1]) && return nothing
     @inbounds begin
         if counted(fx, i)
             c = thermo_kick_coef(fx, coef, mass, i)
-            _put!(v, i, map((a, g) -> muladd(c, g, a), _get(v, i), _get(f, i)))
+            _put!(v, i, map((a, g) -> muladd(c, T(g), a), _get(v, i), _get(f, i)))
         else
             _put!(v, i, ntuple(_ -> zero(T), Val(D)))
         end

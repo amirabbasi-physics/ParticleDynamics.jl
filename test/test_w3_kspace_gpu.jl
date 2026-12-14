@@ -131,12 +131,12 @@ end
             @test p.smem_z <= max_bytes
         end
 
-        # Tuned TX == 8 on 54^3 and 70^3 Float32, TX == 16 preserved on 48^3 & 60^3
+        # Tuned TX == 8 on 54^3 (XYMODE == 3 XY2BCF at 3 blk/SM) and 70^3 (XYMODE == 2 XY15 to unlock 3 blk/SM)
         for m in ((54, 54, 54), (70, 70, 70))
             p = ES.maybe_compact_fft_plan(Float32, m)
             @test p isa ES.CompactPencilFFTPlan
             @test typeof(p).parameters[6] == 8  # TX == 8
-            @test typeof(p).parameters[8] == 3  # XYMODE == 3 (XY2BCF)
+            @test typeof(p).parameters[8] == (m[1] <= 60 ? 3 : 2)
         end
         for m in ((48, 48, 48), (60, 60, 60))
             p = ES.maybe_compact_fft_plan(Float32, m)

@@ -13,12 +13,12 @@
 # leaves x_m in the velocity slots, as staged does. Two neighbor checks and two
 # force kernels per step (`chained_conditional_graph`).
 
-struct BrownianData{T,V<:CuArray{T,1},I}
+struct BrownianData{T,V<:CuArray{T,1},Vf<:CuArray,I}
     midpoint::Bool
     gamma::V        # spec-owned, permuted in place by sorting
     noise::V        # spec-owned, permuted in place
-    dq::V
-    dU::V
+    dq::Vf
+    dU::Vf
     tags::I
     seed::UInt64
 end
@@ -38,14 +38,14 @@ end
 end
 
 # Euler–Maruyama step, and the Heun final step (f at x_m, x0 from `saved`).
-function _bd_step_kernel!(r::NTuple{D,<:CuDeviceVector{T}},saved,f::NTuple{D,<:CuDeviceVector{T}},
-                          gamma,noise,dq,dU,tags,state,seed::UInt64,dt::T,box,fx) where {D,T}
+function _bd_step_kernel!(r::NTuple{D,<:CuDeviceVector{T}},saved,f::NTuple{D,<:CuDeviceVector{Tf}},
+                          gamma,noise,dq,dU,tags,state,seed::UInt64,dt::T,box,fx) where {D,T,Tf}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(r[1]) && return nothing
     @inbounds begin
         μ=one(T)/gamma[i]
         ξ=_bd_noise(T,Val(D),noise,tags,state,seed,i,fx,saved===nothing) # Heun final: OU already advanced
-        fi=_get(f,i)
+        fi=map(T,_get(f,i))
         x0=saved===nothing ? _get(r,i) : _get(saved,i)
         Δ=map((b,c)->μ*b*dt+μ*c,fi,ξ)
         Lbox=Definitions.box_lengths(box,Val(D))
@@ -54,14 +54,14 @@ function _bd_step_kernel!(r::NTuple{D,<:CuDeviceVector{T}},saved,f::NTuple{D,<:C
         w=_dot(fi,map((a,b,L)->_bd_wrap(a-b,L),xw,x0,Lbox))
         saved===nothing || _put!(saved,i,_get(r,i))   # leave x_m in the velocity slots
         _put!(r,i,xw)
-        dq[i]+=w; dU[i]+=w
+        dq[i]+=eltype(dq)(w); dU[i]+=eltype(dU)(w)
     end
     return nothing
 end
 
 # Heun midpoint: save x in the velocity slots, move to x_m.
-function _bd_midpoint_kernel!(r::NTuple{D,<:CuDeviceVector{T}},saved,f::NTuple{D,<:CuDeviceVector{T}},
-                              gamma,noise,tags,state,seed::UInt64,dt::T,box,fx) where {D,T}
+function _bd_midpoint_kernel!(r::NTuple{D,<:CuDeviceVector{T}},saved,f::NTuple{D,<:CuDeviceVector{Tf}},
+                              gamma,noise,tags,state,seed::UInt64,dt::T,box,fx) where {D,T,Tf}
     i=(blockIdx().x-1)*blockDim().x+threadIdx().x
     i>length(r[1]) && return nothing
     @inbounds begin
@@ -69,7 +69,7 @@ function _bd_midpoint_kernel!(r::NTuple{D,<:CuDeviceVector{T}},saved,f::NTuple{D
         ξ=_bd_noise(T,Val(D),noise,tags,state,seed,i,fx,true)
         x=_get(r,i)
         _put!(saved,i,x)
-        _put!(r,i,map((a,b,c,L)->_bd_wrap(a+T(0.5)*(μ*b*dt+μ*c),L),x,_get(f,i),ξ,Definitions.box_lengths(box,Val(D))))
+        _put!(r,i,map((a,b,c,L)->_bd_wrap(a+T(0.5)*(μ*T(b)*dt+μ*c),L),x,_get(f,i),ξ,Definitions.box_lengths(box,Val(D))))
     end
     return nothing
 end

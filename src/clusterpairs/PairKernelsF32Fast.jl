@@ -6,12 +6,12 @@
 # - `LJ_UNIFORM`: 64-thread (2-warp) CTA, `maxregs=64`, `1.5 KB` aliased SMEM (`0 B` spill)
 # - `LJ_TABLE_SHARED`: 128-thread (4-warp) CTA, `maxregs=72`, L1/RO `LDG.64` `ljp2`, `4.8 KB` 1-sync SMEM (`0 B` spill)
 
-@inline function _cluster_pair_kernel_f32shift_fast!(fc, posq, ts, s6, sci, cjl, m8, xid, masks, counts,
-                                             box::Union{NTuple{3,Float32},AbstractVector{Float32}},
-                                             ljp2, s6t, lj_u::NTuple{4,Float32}, ntypes::Int32,
-                                             coul::CP, disp::DPL, _nsplit_shift::Int32, rp2::Float32,
-                                             ::Val{LJK}, ::Val{LJEXCL}, ::Val{DISP},
-                                             ::Val{SLJP_CAP}, ::Val{HAS_DC6}=Val(true)) where {CP,DPL,LJK,LJEXCL,DISP,SLJP_CAP,HAS_DC6}
+@inline function _f32shift_fast_body!(fc, posq, ts, s6, sci, cjl, m8, xid, masks, counts,
+                                      box::Union{NTuple{3,Float32},TriclinicBox3{Float32},AbstractVector{Float32}},
+                                      ljp2, s6t, lj_u::NTuple{4,Float32}, ntypes::Int32,
+                                      coul::CP, disp::DPL, _nsplit_shift::Int32, rp2::Float32,
+                                      ::Val{LJK}, ::Val{LJEXCL}, ::Val{DISP},
+                                      ::Val{SLJP_CAP}, ::Val{HAS_DC6}, ::Val{TRI}) where {CP,DPL,LJK,LJEXCL,DISP,SLJP_CAP,HAS_DC6,TRI}
     NWARP = (LJK == LJ_UNIFORM) ? 2 : 4
     USE_EO = (coul isa _FastCoulTab) ? false : ((NWARP == 2) ? DISP : !DISP)
     SHARE_CX = _has_coul_x(coul)
@@ -20,9 +20,8 @@
     S = blockIdx().y - Int32(1)
     part = blockIdx().x - Int32(1)
     @inbounds begin
-        (S >= counts[CL_NS] || _list_invalid(counts)) && return
-        e0 = sci[S + Int32(1)]
-        eb = sci[S + Int32(2)]
+        (S >= counts[CL_NS] || _list_invalid_or_promote!(counts)) && return
+        e0, eb = _sci_range(sci, S + Int32(1))
     end
     tid = threadIdx().x - Int32(1)
     wid = tid >> Int32(5); lane = tid & Int32(31)
@@ -38,9 +37,10 @@
         e = e_cta + wp
     end
 
+    SSH_N    = TRI ? 30 : 29
     OFF_SXQ  = 0
     OFF_SSH  = 16 * SUPER
-    OFF_STB  = OFF_SSH + 16 * 29
+    OFF_STB  = OFF_SSH + 16 * SSH_N
     OFF_SS6  = OFF_STB + (LJK == LJ_UNIFORM ? 0 : 4 * SUPER)
     OFF_SS6T = OFF_SS6 + (NEED_SS6 ? 4 * SUPER : 0)
     PAIR_BYTES = OFF_SS6T + (NEED_SS6 ? 4 * 32 : 0)
@@ -49,7 +49,7 @@
 
     smem = CuStaticSharedArray(UInt128, TOTAL_U128)
     sxq  = _smem_vec(smem, UInt128, OFF_SXQ, SUPER)
-    ssh  = _smem_vec(smem, UInt128, OFF_SSH, 29)
+    ssh  = _smem_vec(smem, UInt128, OFF_SSH, SSH_N)
     stb  = _smem_vec(smem, Int32, LJK == LJ_UNIFORM ? 0 : OFF_STB, LJK == LJ_UNIFORM ? 1 : SUPER)
     ss6  = _smem_vec(smem, Float32, NEED_SS6 ? OFF_SS6 : 0, NEED_SS6 ? SUPER : 1)
     ss6t = _smem_vec(smem, Float32, NEED_SS6 ? OFF_SS6T : 0, NEED_SS6 ? 32 : 1)
@@ -69,18 +69,12 @@
                 stb[a_loc] = ty_a != Int32(0) ? (ty_a - Int32(1)) * ntypes : Int32(-1)
                 NEED_SS6 && (ss6[a_loc] = s6[a])
             end
-        elseif tid < Int32(SUPER + 29)
+        elseif tid < Int32(SUPER + SSH_N)
             k_sh = tid - Int32(SUPER)
-            Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
-            sv = k_sh < Int32(27) ? _shift_vec(k_sh, Lx, Ly, Lz) :
-                 (k_sh == Int32(27) ? (0.0f0, 0.0f0, 0.0f0, 0.0f0) : (Lx, Ly, Lz, 0.0f0))
-            _sts_v4f32!(ssh, k_sh + Int32(1), sv)
+            _sts_v4f32!(ssh, k_sh + Int32(1), _ssh_box_slot(Float32, k_sh, box))
         end
-        if NWARP == 2 && tid < Int32(29)
-            Lx, Ly, Lz = Definitions.box_lengths(box, Val(3))
-            sv = tid < Int32(27) ? _shift_vec(tid, Lx, Ly, Lz) :
-                 (tid == Int32(27) ? (0.0f0, 0.0f0, 0.0f0, 0.0f0) : (Lx, Ly, Lz, 0.0f0))
-            _sts_v4f32!(ssh, tid + Int32(1), sv)
+        if NWARP == 2 && tid < Int32(SSH_N)
+            _sts_v4f32!(ssh, tid + Int32(1), _ssh_box_slot(Float32, tid, box))
         end
         if LJK == LJ_UNIFORM
             base_a = S * Int32(SUPER) + ti + Int32(1)
@@ -160,11 +154,9 @@
                 sm_u = (NWARP == 2) ? (fsm >> Int32(8)) : sm
                 if sm_u != UInt32(0)
                     ent2 = cjl[e]
-                    cj2 = Int32(ent2 >> Int32(6))
+                    cj_off = Int32(ent2 >> Int32(6)) - ((NWARP == 2) ? (blockIdx().y - Int32(1)) : S) * Int32(8)
                     sh2 = Int32((ent2 >> Int32(1)) & UInt32(31))
-                    hasx2 = (ent2 & UInt32(1)) != UInt32(0)
-                    xb = hasx2 ? (xid[e] - Int32(1)) * Int32(8) : Int32(0)
-                    S8 = ((NWARP == 2) ? (blockIdx().y - Int32(1)) : S) * Int32(8)
+                    xb = (ent2 & UInt32(1)) != UInt32(0) ? (xid[e] - Int32(1)) * Int32(8) : Int32(-1)
                     tj_s = (wj << Int32(2)) + ((NWARP == 2) ? (((threadIdx().x - Int32(1)) & Int32(31)) >> Int32(3)) : tj_loc)
                     tyj_s = (NWARP == 2) ? ts[js] : tyj
                     while sm_u != UInt32(0)
@@ -174,14 +166,11 @@
                         xi, yi, zi, qi = _lds_v4f32(sxq, ii)
                         dx = xi - xj; dy = yi - yj; dz = zi - zj
                         if sh2 == Int32(27)
-                            bx, by, bz, _ = _lds_v4f32(ssh, Int32(29))
-                            dx = muladd(-bx, round(dx / bx), dx)
-                            dy = muladd(-by, round(dy / by), dy)
-                            dz = muladd(-bz, round(dz / bz), dz)
+                            dx, dy, dz = TRI ? _mic_from_ssh(dx, dy, dz, ssh) : _mic_ortho_from_ssh(dx, dy, dz, ssh)
                         end
                         r2 = muladd(dx, dx, muladd(dy, dy, dz * dz))
-                        excluded = hasx2 ? (((masks[xb + c0 + Int32(1)] >> (ti * Int32(8) + tj_s)) & UInt64(1)) != UInt64(0)) : false
-                        ok = ((cj2 != S8 + c0) | (tj_s > ti)) & (r2 < Inf32) & ((r2 > 0.0f0) | excluded)
+                        excluded = xb >= Int32(0) ? (((masks[xb + c0 + Int32(1)] >> (ti * Int32(8) + tj_s)) & UInt64(1)) != UInt64(0)) : false
+                        ok = ((cj_off != c0) | (tj_s > ti)) & (r2 < Inf32) & ((r2 > 0.0f0) | excluded)
                         if ok & ((r2 < rp2) | excluded)
                             ti_off = (LJK == LJ_UNIFORM) ? ((((i_lj_bits >> c0) & UInt32(1)) != UInt32(0)) ? Int32(0) : Int32(-1)) :
                                      (tyj_s != Int32(0) ? stb[ii] : Int32(-1))
@@ -240,5 +229,35 @@
             fz_t != 0.0f0 && (Definitions.@red fc[ai, 3] += _acc_force(fc, fz_t))
         end
     end
+    return
+end
+
+function _cluster_pair_kernel_f32shift_fast!(fc, posq, ts, s6, sci, cjl, m8, xid, masks, counts,
+                                             box::Union{NTuple{3,Float32},TriclinicBox3{Float32},AbstractVector{Float32}},
+                                             ljp2, s6t, lj_u::NTuple{4,Float32}, ntypes::Int32, coul::CP, disp::DPL,
+                                             ns::Int32, rp2::Float32, vlj::Val{LJK}, vljx::Val{LJEXCL}, vd::Val{DISP},
+                                             vcap::Val{SLJP_CAP}) where {CP,DPL,LJK,LJEXCL,DISP,SLJP_CAP}
+    _f32shift_fast_body!(fc, posq, ts, s6, sci, cjl, m8, xid, masks, counts, box, ljp2, s6t, lj_u, ntypes,
+                         coul, disp, ns, rp2, vlj, vljx, vd, vcap, Val(true), Val(false))
+    return
+end
+
+function _cluster_pair_kernel_f32shift_fast!(fc, posq, ts, s6, sci, cjl, m8, xid, masks, counts,
+                                             box::Union{NTuple{3,Float32},TriclinicBox3{Float32},AbstractVector{Float32}},
+                                             ljp2, s6t, lj_u::NTuple{4,Float32}, ntypes::Int32, coul::CP, disp::DPL,
+                                             ns::Int32, rp2::Float32, vlj::Val{LJK}, vljx::Val{LJEXCL}, vd::Val{DISP},
+                                             vcap::Val{SLJP_CAP}, vh::Val{HAS_DC6}) where {CP,DPL,LJK,LJEXCL,DISP,SLJP_CAP,HAS_DC6}
+    _f32shift_fast_body!(fc, posq, ts, s6, sci, cjl, m8, xid, masks, counts, box, ljp2, s6t, lj_u, ntypes,
+                         coul, disp, ns, rp2, vlj, vljx, vd, vcap, vh, Val(false))
+    return
+end
+
+function _cluster_pair_kernel_f32shift_fast!(fc, posq, ts, s6, sci, cjl, m8, xid, masks, counts,
+                                             box::Union{NTuple{3,Float32},TriclinicBox3{Float32},AbstractVector{Float32}},
+                                             ljp2, s6t, lj_u::NTuple{4,Float32}, ntypes::Int32, coul::CP, disp::DPL,
+                                             ns::Int32, rp2::Float32, vlj::Val{LJK}, vljx::Val{LJEXCL}, vd::Val{DISP},
+                                             vcap::Val{SLJP_CAP}, vh::Val{HAS_DC6}, vt::Val{TRI}) where {CP,DPL,LJK,LJEXCL,DISP,SLJP_CAP,HAS_DC6,TRI}
+    _f32shift_fast_body!(fc, posq, ts, s6, sci, cjl, m8, xid, masks, counts, box, ljp2, s6t, lj_u, ntypes,
+                         coul, disp, ns, rp2, vlj, vljx, vd, vcap, vh, vt)
     return
 end

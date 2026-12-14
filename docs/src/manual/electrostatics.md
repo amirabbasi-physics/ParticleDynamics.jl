@@ -18,9 +18,11 @@ exception corrections, charge/`√c6` spreading, 3D FFTs (`CompactFFT` or cuFFT)
 spectral solve (with `Float64` energy and virial reductions), and force gather.
 A warmed force call performs zero device allocations.
 
-Supported scope: 3D orthorhombic periodic boxes, conducting (tin-foil)
-boundary conditions, uniform relative permittivity, fixed charges, a single
-GPU, `Float32` or `Float64`. 2D, slab, triclinic and open-boundary
+Supported scope: 3D orthorhombic (`PeriodicBox`) and general triclinic (`TriclinicBox3`)
+periodic boxes, simple-cubic and two-coset BCC reciprocal lattices, conducting
+(tin-foil) boundary conditions, uniform relative permittivity, fixed or
+auxiliary-coupled charges and multipoles (`L = 0, 1, 2`), a single GPU, and
+`Float32`, `:mixed` (`DF64`), or `Float64` precision. 2D and open-boundary
 electrostatics are rejected at construction.
 
 ## Choose a solver

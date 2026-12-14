@@ -1,5 +1,37 @@
 using StaticArrays: SVector, StaticVector
 using ..Writers: read_gsd_frame!, GSDFrameData, GSDTopology
+using ..Definitions: TriclinicBox3
+
+const WORKFLOW_PRECISIONS = (:f32, :f64, :mixed)
+
+"""Normalize a workflow precision selector (`:f32`/`Float32`, `:f64`/`Float64`, or `:mixed`) to a canonical Symbol."""
+function _normalize_workflow_precision(precision)
+    if precision === :f32 || precision === :float32 || precision === Float32
+        return :f32
+    elseif precision === :f64 || precision === :float64 || precision === Float64
+        return :f64
+    elseif precision === :mixed || precision === Tuple{Float64,Float32} || precision == (Float64, Float32)
+        return :mixed
+    else
+        throw(ArgumentError("Unsupported workflow precision $(precision). Use :f32, :f64, :mixed, Float32, or Float64."))
+    end
+end
+
+"""Coordinate/velocity precision `T` for a workflow precision selector (`:mixed` -> `Float64`)."""
+function _workflow_coord_type(precision)
+    p = _normalize_workflow_precision(precision)
+    return p === :f32 ? Float32 : Float64
+end
+
+"""Force/potential precision `Tf` for a workflow precision selector (`:mixed` -> `Float32`)."""
+function _workflow_force_type(precision)
+    p = _normalize_workflow_precision(precision)
+    return p === :f64 ? Float64 : Float32
+end
+
+"""Return `(T_coord, T_force)` for a workflow precision selector."""
+_workflow_precision_types(precision) = (_workflow_coord_type(precision), _workflow_force_type(precision))
+_is_mixed_workflow_precision(precision) = _normalize_workflow_precision(precision) === :mixed
 
 """
     PeriodicBox(lengths)
@@ -23,6 +55,7 @@ function PeriodicBox(lengths::NTuple{N,<:Real}) where {N}
 end
 
 PeriodicBox(lengths::AbstractVector{<:Real}) = PeriodicBox(Tuple(lengths))
+PeriodicBox(box::TriclinicBox3{T}) where {T<:AbstractFloat} = PeriodicBox{T,3}((box.ax, box.by, box.cz))
 
 Base.length(box::PeriodicBox) = length(box.lengths)
 Base.getindex(box::PeriodicBox, idx::Int) = box.lengths[idx]
@@ -156,6 +189,7 @@ end
 _coerce_box(box::PeriodicBox) = box
 _coerce_box(box::Tuple) = PeriodicBox(box)
 _coerce_box(box::AbstractVector{<:Real}) = PeriodicBox(box)
+_coerce_box(box::TriclinicBox3) = PeriodicBox(box)
 
 function _vector_coordinate_type(data)
     found = false
@@ -388,6 +422,7 @@ function _normalize_charges(charges, types::Vector{Symbol}, typeids::Vector{Int3
 end
 
 Base.length(system::ParticleSystem) = length(system.positions)
+triclinic_box(system::ParticleSystem) = get(system.metadata, :triclinic_box, nothing)
 
 function _particle_system_from_positions(positions;
                                          box,
@@ -405,6 +440,10 @@ function _particle_system_from_positions(positions;
     ids_norm, types_norm = _normalize_types_and_ids(typeids, types, length(positions_norm))
     velocities_norm = velocities === nothing ? nothing : _normalize_velocity_data(velocities, T, D, length(positions_norm))
     masses_norm = _normalize_masses(masses, types_norm, ids_norm, T, length(positions_norm))
+    meta = _metadata_dict(metadata)
+    if box isa TriclinicBox3
+        meta[:triclinic_box] = box
+    end
     return ParticleSystem(
         positions_norm,
         box_norm,
@@ -413,7 +452,7 @@ function _particle_system_from_positions(positions;
         masses_norm,
         velocities_norm,
         topology,
-        _metadata_dict(metadata),
+        meta,
         _normalize_charges(charges, types_norm, ids_norm, length(positions_norm)),
     )
 end

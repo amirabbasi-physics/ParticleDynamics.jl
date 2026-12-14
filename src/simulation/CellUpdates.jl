@@ -10,12 +10,19 @@
 _current_box(st::SimulationState{T}) where {T} =
     _is_3d(st) ? (st.box3::Definitions.Box3{T}) : (st.box2::Definitions.Box2{T})
 
+_current_triclinic(st::SimulationState{T}) where {T} =
+    st.triclinic_box !== nothing ? (st.triclinic_box::Definitions.TriclinicBox3{T}) :
+    Definitions.TriclinicBox3(st.box3::Definitions.Box3{T})
+
 """
     cell_volume(st) -> Float64
 
-Box volume (area in 2D).
+Box volume (area in 2D; `ax * by * cz` for 3D orthorhombic or triclinic cells).
 """
-cell_volume(st::SimulationState) = prod(Float64, _current_box(st))
+function cell_volume(st::SimulationState)
+    st.triclinic_box !== nothing && return Float64(Definitions.triclinic_volume(st.triclinic_box))
+    return prod(Float64, _current_box(st))
+end
 
 # Largest pair cutoff of the short-range term (all-pairs traversal relies on
 # the minimum-image convention, which needs rc ≤ L/2).
@@ -75,6 +82,96 @@ function cell_supported(st::SimulationState{T}, box) where {T}
             return "real-space dispersion cutoff exceeds half the box $(newbox)"
     end
     return nothing
+end
+
+function cell_supported(st::SimulationState{T}, tb::Definitions.TriclinicBox3) where {T}
+    _is_3d(st) || return "triclinic cells are supported in 3D only"
+    tbT = Definitions.TriclinicBox3{T}(T(tb.ax), T(tb.by), T(tb.cz), T(tb.bx), T(tb.cx), T(tb.cy))
+    (isfinite(tbT.ax) && isfinite(tbT.by) && isfinite(tbT.cz) &&
+     tbT.ax > zero(T) && tbT.by > zero(T) && tbT.cz > zero(T)) ||
+        return "triclinic box diagonal lengths must be finite and positive"
+    (isfinite(tbT.bx) && isfinite(tbT.cx) && isfinite(tbT.cy)) ||
+        return "triclinic box shear components must be finite"
+    heights = Definitions.triclinic_perp_heights(tbT)
+    hmin = min(heights[1], min(heights[2], heights[3]))
+    nbh = st.nbh
+    if nbh isa NeighborLists.StencilNeighborMatrix
+        return "typed stencil neighbor lists cannot follow a changing box"
+    elseif nbh isa NeighborLists.NeighborMatrix
+        nx, ny, nz = NeighborLists._choose_grid(heights, nbh.cell_size, 3)
+        (nx >= 3 && ny >= 3 && nz >= 3) ||
+            return "triclinic box heights $(heights) leave fewer than 3 neighbor cells (cutoff+skin = $(nbh.cell_size))"
+    else
+        rc = _max_pair_cutoff(st)
+        2 * rc <= hmin || return "pair cutoff $(rc) exceeds half the minimum triclinic height $(hmin)"
+    end
+    if st.electrostatics !== nothing
+        2 * st.electrostatics.spec.real_cutoff <= hmin ||
+            return "real-space Coulomb cutoff exceeds half the minimum triclinic height $(hmin)"
+    end
+    if st.dispersion !== nothing
+        2 * st.dispersion.spec.real_cutoff <= hmin ||
+            return "real-space dispersion cutoff exceeds half the minimum triclinic height $(hmin)"
+    end
+    return nothing
+end
+
+# Exact upper-triangular affine map M = h_new * h_old^{-1} preserving fractional coordinates s = H^{-T} r.
+@inline function _triclinic_affine_map(oldb::Definitions.TriclinicBox3{T},
+                                       newb::Definitions.TriclinicBox3{T}) where {T}
+    m11 = newb.ax * oldb.inv_ax
+    m12 = muladd(newb.ax, oldb.u21, newb.bx * oldb.inv_by)
+    m13 = muladd(newb.ax, oldb.u31, muladd(newb.bx, oldb.u32, newb.cx * oldb.inv_cz))
+    m22 = newb.by * oldb.inv_by
+    m23 = muladd(newb.by, oldb.u32, newb.cy * oldb.inv_cz)
+    m33 = newb.cz * oldb.inv_cz
+    return (m11, m12, m13, m22, m23, m33)
+end
+
+function _scale_triclinic_coords_kernel!(rx, ry, rz, m::NTuple{6,T},
+                                         newb::Definitions.TriclinicBox3{T}, ::Val{WRAP}) where {T,WRAP}
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i > length(rx) && return
+    TU = eltype(rx)
+    @inbounds begin
+        x0 = rx[i]; y0 = ry[i]; z0 = rz[i]
+        x = muladd(TU(m[1]), x0, muladd(TU(m[2]), y0, TU(m[3]) * z0))
+        y = muladd(TU(m[4]), y0, TU(m[5]) * z0)
+        z = TU(m[6]) * z0
+        if WRAP
+            bU = Definitions.triclinic_box_from_geom(newb, TU)
+            x, y, z = Definitions.triclinic_wrap(bU, x, y, z)
+        end
+        rx[i] = x; ry[i] = y; rz[i] = z
+    end
+    return
+end
+
+function _scale_triclinic_coords!(st::SimulationState{T}, x, y, z, m::NTuple{6,T},
+                                  newb::Definitions.TriclinicBox3{T}, wrap::Bool) where {T}
+    x === nothing && return nothing
+    threads, blocks = _launch1d(length(x))
+    CUDA.@cuda threads=threads blocks=blocks _scale_triclinic_coords_kernel!(x, y, z, m, newb, Val(wrap))
+    return nothing
+end
+
+function set_cell_and_positions!(st::SimulationState{T}, tb::Definitions.TriclinicBox3) where {T<:AbstractFloat}
+    (st.rigid_water === nothing && st.constraint_clusters === nothing) ||
+        throw(ArgumentError("Atom-wise scaling would stretch holonomic constraints; use set_cell_and_molecules!"))
+    reason = cell_supported(st, tb)
+    reason === nothing || throw(DomainError(tb, reason))
+    _engine_boundary!(st.engine, st)
+    oldb = _current_triclinic(st)
+    newb = Definitions.minkowski_reduce(
+        Definitions.TriclinicBox3{T}(T(tb.ax), T(tb.by), T(tb.cz), T(tb.bx), T(tb.cx), T(tb.cy)))
+    m = _triclinic_affine_map(oldb, newb)
+    _scale_triclinic_coords!(st, st.rx, st.ry, st.rz, m, newb, true)
+    _scale_triclinic_coords!(st, st.rx_unwrap, st.ry_unwrap, st.rz_unwrap, m, newb, false)
+    st.freeze_rx === nothing || _scale_triclinic_coords!(st, st.freeze_rx, st.freeze_ry, st.freeze_rz, m, newb, true)
+    st.triclinic_box = newb
+    set_box!(st, (newb.ax, newb.by, newb.cz))
+    _collisions_snapshot!(st)
+    return st
 end
 
 function _scale_coords_kernel!(rx, ry, rz, s::NTuple{D,T}, L::NTuple{D,T}, ::Val{WRAP}) where {D,T,WRAP}
@@ -200,6 +297,105 @@ through [`set_box!`](@ref) and forces, energies and virials are invalidated.
 Without rigid water this is `set_cell_and_positions!`. An unsupported cell
 throws before anything is modified.
 """
+function _scale_triclinic_water_kernel!(rx, ry, rz, atoms, inverse_masses, m::NTuple{6,T},
+                                        oldb::Definitions.TriclinicBox3{T}, newb::Definitions.TriclinicBox3{T},
+                                        ::Val{WRAP}) where {T,WRAP}
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i > length(atoms) && return
+    TU = eltype(rx)
+    @inbounds begin
+        ids = atoms[i]; w = inverse_masses[i]
+        raw = RigidWaterConstraints._load_water(rx, ry, rz, ids)
+        oU = Definitions.triclinic_box_from_geom(oldb, TU)
+        nU = Definitions.triclinic_box_from_geom(newb, TU)
+        if WRAP
+            d2 = Definitions.triclinic_delta(oU, raw[2][1] - raw[1][1], raw[2][2] - raw[1][2], raw[2][3] - raw[1][3])
+            d3 = Definitions.triclinic_delta(oU, raw[3][1] - raw[1][1], raw[3][2] - raw[1][2], raw[3][3] - raw[1][3])
+        else
+            d2 = (raw[2][1] - raw[1][1], raw[2][2] - raw[1][2], raw[2][3] - raw[1][3])
+            d3 = (raw[3][1] - raw[1][1], raw[3][2] - raw[1][2], raw[3][3] - raw[1][3])
+        end
+        m1 = one(TU) / TU(w[1]); m2 = one(TU) / TU(w[2]); m3 = one(TU) / TU(w[3])
+        invm = one(TU) / (m1 + m2 + m3)
+        cx = raw[1][1] + (m2 * d2[1] + m3 * d3[1]) * invm
+        cy = raw[1][2] + (m2 * d2[2] + m3 * d3[2]) * invm
+        cz = raw[1][3] + (m2 * d2[3] + m3 * d3[3]) * invm
+        nx = muladd(TU(m[1]), cx, muladd(TU(m[2]), cy, TU(m[3]) * cz))
+        ny = muladd(TU(m[4]), cy, TU(m[5]) * cz)
+        nz = TU(m[6]) * cz
+        dx = nx - cx; dy = ny - cy; dz = nz - cz
+        p1 = (raw[1][1] + dx, raw[1][2] + dy, raw[1][3] + dz)
+        p2 = (raw[1][1] + d2[1] + dx, raw[1][2] + d2[2] + dy, raw[1][3] + d2[3] + dz)
+        p3 = (raw[1][1] + d3[1] + dx, raw[1][2] + d3[2] + dy, raw[1][3] + d3[3] + dz)
+        pts = (p1, p2, p3)
+        for k in 1:3
+            j = ids[k]; px, py, pz = pts[k]
+            if WRAP
+                px, py, pz = Definitions.triclinic_wrap(nU, px, py, pz)
+            end
+            rx[j] = px; ry[j] = py; rz[j] = pz
+        end
+    end
+    return
+end
+
+function _scale_triclinic_free_kernel!(rx, ry, rz, in_mol, m::NTuple{6,T},
+                                       newb::Definitions.TriclinicBox3{T}, ::Val{WRAP}) where {T,WRAP}
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    (i > length(rx) || @inbounds(in_mol[i])) && return
+    TU = eltype(rx)
+    @inbounds begin
+        x0 = rx[i]; y0 = ry[i]; z0 = rz[i]
+        x = muladd(TU(m[1]), x0, muladd(TU(m[2]), y0, TU(m[3]) * z0))
+        y = muladd(TU(m[4]), y0, TU(m[5]) * z0)
+        z = TU(m[6]) * z0
+        if WRAP
+            bU = Definitions.triclinic_box_from_geom(newb, TU)
+            x, y, z = Definitions.triclinic_wrap(bU, x, y, z)
+        end
+        rx[i] = x; ry[i] = y; rz[i] = z
+    end
+    return
+end
+
+"""
+    set_cell_and_molecules!(st, box) -> st
+
+Molecular counterpart of [`set_cell_and_positions!`](@ref) for states with rigid
+water or constraint clusters (supporting orthorhombic boxes and
+`Definitions.TriclinicBox3`): each molecule's centre of mass is mapped with the
+cell and the molecule is translated rigidly (bond lengths, angles and velocities
+unchanged); every other particle is scaled atom-wise. Wrapped and unwrapped
+coordinates are scaled consistently, constraint references are re-saved, geometry
+is refreshed through [`set_box!`](@ref), and forces/energies/virials are
+invalidated. Without rigid water or constraint clusters this delegates to
+`set_cell_and_positions!`. An unsupported cell throws before anything is modified.
+"""
+function set_cell_and_molecules!(st::SimulationState{T}, tb::Definitions.TriclinicBox3) where {T<:AbstractFloat}
+    (st.rigid_water === nothing && st.constraint_clusters === nothing) && return set_cell_and_positions!(st, tb)
+    st.constraint_clusters === nothing ||
+        throw(ArgumentError("Host triclinic molecular scaling for ConstraintClusters uses DeviceEngine AnisotropicBarostat"))
+    reason = cell_supported(st, tb)
+    reason === nothing || throw(DomainError(tb, reason))
+    _engine_boundary!(st.engine, st)
+    oldb = _current_triclinic(st)
+    newb = Definitions.minkowski_reduce(
+        Definitions.TriclinicBox3{T}(T(tb.ax), T(tb.by), T(tb.cz), T(tb.bx), T(tb.cx), T(tb.cy)))
+    m = _triclinic_affine_map(oldb, newb)
+    rw = st.rigid_water; ws = rw.workspace; nw = length(ws.atoms)
+    for (x, y, z, wrap) in ((st.rx, st.ry, st.rz, true), (st.rx_unwrap, st.ry_unwrap, st.rz_unwrap, false))
+        x === nothing && continue
+        threads, blocks = _launch1d(length(x))
+        CUDA.@cuda threads=threads blocks=blocks _scale_triclinic_free_kernel!(x, y, z, rw.in_water, m, newb, Val(wrap))
+        CUDA.@cuda threads=128 blocks=cld(nw, 128) _scale_triclinic_water_kernel!(
+            x, y, z, ws.atoms, ws.inverse_masses, m, oldb, newb, Val(wrap))
+    end
+    st.triclinic_box = newb
+    set_box!(st, (newb.ax, newb.by, newb.cz))
+    _save_rigid_reference!(st)
+    return st
+end
+
 function set_cell_and_molecules!(st::SimulationState{T}, box) where {T<:AbstractFloat}
     (st.rigid_water === nothing && st.constraint_clusters === nothing) && return set_cell_and_positions!(st, box)
     reason = cell_supported(st, box)
@@ -231,36 +427,39 @@ Preallocated copy of the committed configuration (cell, coordinates, force
 slot, energy/virial buffers and their validity) used to restore the exact
 state after a rejected trial.
 """
-mutable struct TrialWorkspace{T<:AbstractFloat}
+mutable struct TrialWorkspace{T<:AbstractFloat,Tf<:AbstractFloat}
     pos::Vector{CuVector{T}}
     unwrap::Vector{CuVector{Float64}}
-    force::Vector{CuVector{T}}
-    Epot::CuVector{T}
-    virial::CuVector{T}
-    virial_nonbonded::CuMatrix{T}
-    virial_bonded::CuMatrix{T}
-    virial_tensor::CuMatrix{T}
-    virial_global::CuVector{T}
+    force::Vector{CuVector{Tf}}
+    Epot::CuVector{Tf}
+    virial::CuVector{Tf}
+    virial_nonbonded::CuMatrix{Tf}
+    virial_bonded::CuMatrix{Tf}
+    virial_tensor::CuMatrix{Tf}
+    virial_global::CuVector{Tf}
     box::Any
+    triclinic_box::Union{Nothing,Definitions.TriclinicBox3{T}}
     force_valid::Bool
     energy_valid::Bool
     force_freeze_spring::Bool
 end
 
-function TrialWorkspace(st::SimulationState{T}) where {T<:AbstractFloat}
+function TrialWorkspace(st::SimulationState{T,Tf}) where {T<:AbstractFloat,Tf<:AbstractFloat}
     st.freeze_rx === nothing ||
         throw(ArgumentError("trial transactions do not support freeze anchors"))
     # Sorted states are fine: save, trial and restore happen at one step boundary, where
     # nothing sorts (evaluations never permute storage).
     d3 = _is_3d(st)
     N = length(st.rx)
-    v() = CuVector{T}(undef, N)
+    vp() = CuVector{T}(undef, N)
+    vf() = CuVector{Tf}(undef, N)
     vu() = CuVector{Float64}(undef, N)
-    pos = d3 ? [v(), v(), v()] : [v(), v()]
+    pos = d3 ? [vp(), vp(), vp()] : [vp(), vp()]
     unwrap = st.rx_unwrap === nothing ? CuVector{Float64}[] : (d3 ? [vu(), vu(), vu()] : [vu(), vu()])
-    force = d3 ? [v(), v(), v()] : [v(), v()]
-    return TrialWorkspace{T}(pos, unwrap, force, v(), v(), similar(st.virial_nonbonded), similar(st.virial_bonded),
-                             similar(st.virial_tensor), similar(st.virial_global), _current_box(st), false, false, false)
+    force = d3 ? [vf(), vf(), vf()] : [vf(), vf()]
+    return TrialWorkspace{T,Tf}(pos, unwrap, force, vf(), vf(), similar(st.virial_nonbonded), similar(st.virial_bonded),
+                                similar(st.virial_tensor), similar(st.virial_global), _current_box(st),
+                                st.triclinic_box, false, false, false)
 end
 
 _state_pos(st) = _is_3d(st) ? (st.rx, st.ry, st.rz) : (st.rx, st.ry)
@@ -280,6 +479,7 @@ function save_trial_state!(ws::TrialWorkspace, st::SimulationState)
     copyto!(ws.virial_nonbonded, st.virial_nonbonded); copyto!(ws.virial_bonded, st.virial_bonded)
     copyto!(ws.virial_tensor, st.virial_tensor); copyto!(ws.virial_global, st.virial_global)
     ws.box = _current_box(st)
+    ws.triclinic_box = st.triclinic_box
     ws.force_valid, ws.energy_valid, ws.force_freeze_spring = st.force_valid, st.energy_valid, st.force_freeze_spring
     return ws
 end
@@ -291,7 +491,9 @@ Restore exactly the configuration saved by [`save_trial_state!`](@ref): cell
 geometry, coordinates, force slot, energy/virial buffers and validity flags.
 """
 function restore_trial_state!(ws::TrialWorkspace, st::SimulationState)
-    _current_box(st) == ws.box || set_box!(st, ws.box)
+    need_box = _current_box(st) != ws.box || st.triclinic_box != ws.triclinic_box
+    st.triclinic_box = ws.triclinic_box
+    need_box && set_box!(st, ws.box)
     foreach(copyto!, _state_pos(st), ws.pos)
     isempty(ws.unwrap) || foreach(copyto!, _state_unwrap(st), ws.unwrap)
     foreach(copyto!, _state_force(st), ws.force)

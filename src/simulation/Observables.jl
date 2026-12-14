@@ -220,7 +220,7 @@ end
 @inline _langevin_bath_heat_sign(::VVSpec) = 1
 @inline _langevin_bath_heat_sign(::Union{BAOABSpec,BAOASpec,GSMSpec}) = -1
 
-@inline function _langevin_entropy_term(dq::T, g::T, s::T, dt64::Float64) where {T<:AbstractFloat}
+@inline function _langevin_entropy_term(dq::Tf, g::T, s::T, dt64::Float64) where {Tf<:AbstractFloat,T<:AbstractFloat}
     g64 = Float64(g)
     s64 = Float64(s)
     return (g64 > 0.0 && s64 > 0.0) ? Float64(dq) * ((2.0 * g64 * dt64) / (s64 * s64)) : 0.0
@@ -276,9 +276,9 @@ end
 
 _collect_bath_observables(spec::IntegratorSpec, st::SimulationState) = NamedTuple()
 
-function _reset_particle_exchange_buffers!(st::SimulationState{T}) where {T<:AbstractFloat}
-    fill!(st.dq, zero(T))
-    fill!(st.dU, zero(T))
+function _reset_particle_exchange_buffers!(st::SimulationState{T,Tf}) where {T<:AbstractFloat,Tf<:AbstractFloat}
+    fill!(st.dq, zero(Tf))
+    fill!(st.dU, zero(Tf))
     return nothing
 end
 

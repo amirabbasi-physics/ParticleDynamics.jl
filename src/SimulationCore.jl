@@ -45,23 +45,32 @@ export collect_step_observables
 export reset_bath_exchange_accumulators!
 export IntegratorSpec, VVSpec, BAOABSpec, BAOASpec, GSMSpec, BrownianSpec, EMSpec, NVESpec, NHCParams, NHCSpec, CSVRParams, CSVRSpec
 export velocityverlet, baoab, baoab_fast, baoa, gsm, eulerheun, eulermaruyama, nve, nosehooverchain, csvr
-export AbstractExternalPotential, external_forces!, attach_external_potential!, detach_external_potential!
+export AbstractExternalPotential, external_forces!, attach_external_potential!, detach_external_potential!,
+       CompositeExternalPotential, external_potentials
 export external_force_mode, provides_virial, external_energy, is_device_capturable, enqueue_external_forces!,
-       needs_neighbor_list, external_fingerprint
+       needs_neighbor_list, external_fingerprint, respa_level, provides_vtrace, provides_scalar_energy,
+       external_energy_is_volume_invariant, is_translation_invariant, has_host_step_hooks, cluster_edge_specs,
+       has_pre_mesh_hook, has_post_mesh_hook, replaces_short_range_coulomb,
+       enqueue_external_energy!, enqueue_external_pre_mesh!, enqueue_external_post_mesh!
 export AbstractPairPotential, pair_cutoff, pair_data, sorted_particle_arrays, pair_context, pair_eval,
        pair_self_energy, pair_fingerprint, attach_pair_potential!, detach_pair_potential!,
        MorsePotential, YukawaPotential
 export attach_electrostatics!, detach_electrostatics!, set_charges!, charges, electrostatic_energy, set_box!
-export attach_dispersion!, detach_dispersion!, dispersion_energy
+export attach_dispersion!, detach_dispersion!, dispersion_energy, dispersion_weights_rank2
 export set_nonbonded_backend!, nonbonded_backend, set_vdw_modifier!, vdw_modifier, set_force_accumulation!, force_accumulation, set_lj_exceptions!, lj_exceptions
 export attach_rigid_water!, attach_constraint_clusters!, kinetic_dof, constraint_virial_trace, molecular_virial_trace,
        attach_pressure_control!, detach_pressure_control!
-export EvaluationRequest, evaluate_configuration!, total_potential_energy, total_virial_trace, total_configurational_virial
+export EvaluationRequest, evaluate_configuration!, total_potential_energy, total_virial_trace, total_virial_tensor, total_configurational_virial
 export attach_bonded_terms!, detach_bonded_terms!, bonded_energy_components
 export minimize!, SteepestDescent, FIRE, MinimizationResult
-export set_cell_and_positions!, set_cell_and_molecules!, cell_volume, cell_supported, TrialWorkspace, save_trial_state!, restore_trial_state!
+export set_cell_and_positions!, set_cell_and_molecules!, cell_volume, cell_supported, TrialWorkspace, save_trial_state!, restore_trial_state!,
+       coord_eltype, force_eltype, is_mixed_precision, resolve_precision, triclinic_box, is_triclinic, set_triclinic_box!, anisotropic_crescale_step
 export total_kinetic_energy, mechanical_pressure, MonteCarloVolumeMove, monte_carlo_volume_move!, acceptance_ratio, MonteCarloBarostatSpec,
        StochasticCellRescalingState, stochastic_cell_rescale!
+export AbstractAuxConstraint, NoAuxConstraint, SumConstraint, HardWallConstraint, AuxiliaryDOFSpec,
+       aux_constraint_dof, aux_dof, aux_kinetic_energy, aux_temperature, aux_fingerprint,
+       apply_aux_constraint!, project_aux_forces!, aux_step_host!, to_device, to_host,
+       attach_auxiliary_dof!, detach_auxiliary_dof!, auxiliary_dofs
 
 include("SimulationState.jl")
 
@@ -291,6 +300,7 @@ include("simulation/ConfigurationEvaluation.jl")
 include("simulation/Minimization.jl")
 include("simulation/CellUpdates.jl")
 include("simulation/Barostats.jl")
+include("simulation/AuxiliaryDOF.jl")
 
 """
     _refresh_kinetic_buffer!(st)

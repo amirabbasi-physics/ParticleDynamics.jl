@@ -104,6 +104,27 @@ end
     """, "entry"), Int32, Tuple{Core.LLVMPtr{Int32,1},Int32,Int32}, p, cmp, val)
 end
 
+@inline function _atomic_or_u32!(p::Core.LLVMPtr{UInt32,1}, v::UInt32)
+    Base.llvmcall(("""
+    define void @entry(ptr addrspace(1) %p, i32 %v) #0 {
+        %old = atomicrmw or ptr addrspace(1) %p, i32 %v syncscope("device") monotonic
+        ret void
+    }
+    attributes #0 = { alwaysinline }
+    """, "entry"), Cvoid, Tuple{Core.LLVMPtr{UInt32,1},UInt32}, p, v)
+    return nothing
+end
+
+@inline function _atomic_max_i32!(p::Core.LLVMPtr{Int32,1}, v::Int32)
+    return Base.llvmcall(("""
+    define i32 @entry(ptr addrspace(1) %p, i32 %v) #0 {
+        %old = atomicrmw max ptr addrspace(1) %p, i32 %v syncscope("device") monotonic
+        ret i32 %old
+    }
+    attributes #0 = { alwaysinline }
+    """, "entry"), Int32, Tuple{Core.LLVMPtr{Int32,1},Int32}, p, v)
+end
+
 # ---------- aligned 16-bit packed mask loads/stores ----------
 
 @inline function _ldg_u16_aligned(a, e::Int32)
@@ -299,11 +320,28 @@ end
 @inline _fmax(a::Float32, b::Float32) = ccall("llvm.maxnum.f32", llvmcall, Float32, (Float32, Float32), a, b)
 @inline _fmin(a::Float32, b::Float32) = ccall("llvm.minnum.f32", llvmcall, Float32, (Float32, Float32), a, b)
 
-# Flush-to-zero Float32 reciprocal square root (`X1`): lowers to a single `MUFU.RSQ`
-# instruction on NVPTX instead of the 5-instruction subnormal-safe wrapper of `CUDA.rsqrt`.
-# Identical for every normal `r² ≥ 1.18e-38`; Float64 continues to use `CUDA.rsqrt`.
-@inline _rsqrt_ftz(x::Float32) = ccall("llvm.nvvm.rsqrt.approx.ftz.f", llvmcall, Cfloat, (Cfloat,), x)
-@inline _rsqrt_ftz(x::Float64) = CUDA.rsqrt(x)
+# Flush-to-zero Float32 reciprocal square root & reciprocal (`MUFU.RSQ` / `MUFU.RCP`):
+# single-cycle SFU instructions on NVPTX with exact CPU fallbacks for host unit tests.
+@inline _rsqrt_ftz(x::Float32) = inv(sqrt(x))
+CUDA.CUDACore.@device_override @inline _rsqrt_ftz(x::Float32) =
+    ccall("llvm.nvvm.rsqrt.approx.ftz.f", llvmcall, Cfloat, (Cfloat,), x)
+@inline _rsqrt_ftz(x::Float64) = inv(sqrt(x))
+CUDA.CUDACore.@device_override @inline _rsqrt_ftz(x::Float64) = CUDA.rsqrt(x)
+
+@inline _rcp_ftz(x::Float32) = inv(x)
+CUDA.CUDACore.@device_override @inline _rcp_ftz(x::Float32) =
+    ccall("llvm.nvvm.rcp.approx.ftz.f", llvmcall, Cfloat, (Cfloat,), x)
+@inline _rcp_ftz(x::Float64) = inv(x)
+
+@inline _log2_ftz(x::Float32) = log2(x)
+CUDA.CUDACore.@device_override @inline _log2_ftz(x::Float32) =
+    ccall("llvm.nvvm.lg2.approx.ftz.f", llvmcall, Cfloat, (Cfloat,), x)
+
+@inline _warp_any(cond::Bool) = cond
+CUDA.CUDACore.@device_override @inline _warp_any(cond::Bool) = vote_any_sync(CUDA.active_mask(), cond)
+
+@inline _cond_skip(::Nothing, ::Int32) = false
+@inline _cond_skip(flag, idx::Int32) = (@inbounds flag[idx] == zero(eltype(flag)))
 
 # Division-free periodic shift decode for 0..26 (avoids integer ÷/% DivideError stack frames).
 @inline function _shift_vec(k::Int32, Lx::T, Ly::T, Lz::T) where {T}
@@ -393,5 +431,48 @@ function _copy3_kernel!(d1, d2, d3, s1, s2, s3)
     return
 end
 
+function _copy3_cast_kernel!(d1, d2, d3, s1, s2, s3)
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    i > length(d1) && return
+    T = eltype(d1)
+    s1_c = CUDA.Const(s1); s2_c = CUDA.Const(s2); s3_c = CUDA.Const(s3)
+    @inbounds begin
+        d1[i] = T(s1_c[i]); d2[i] = T(s2_c[i]); d3[i] = T(s3_c[i])
+    end
+    return
+end
+
+function _copy_coords3!(d1::CuVector{T}, d2::CuVector{T}, d3::CuVector{T}, s1, s2, s3) where {T}
+    th, bl = _launch1(length(d1))
+    if eltype(s1) === T
+        @cuda threads=th blocks=bl _copy3_kernel!(d1, d2, d3, s1, s2, s3)
+    else
+        @cuda threads=th blocks=bl _copy3_cast_kernel!(d1, d2, d3, s1, s2, s3)
+    end
+    return nothing
+end
+
 kfill!(a, v) = (@cuda threads=256 blocks=cld(max(length(a), 1), 256) _fill_kernel!(a, convert(eltype(a), v)); a)
 kcopy!(dst, src) = (@cuda threads=256 blocks=cld(max(length(dst), 1), 256) _copy_kernel!(dst, src); dst)
+
+# Zero-overhead GPU-adaptable ranged super-cluster slice `(off[S], off[S] + len[S])`
+# allowing every pair/edge kernel to accept either CSR `sciw` or 1-pass ranged `(scw_off, scw_len)`.
+struct _RangedSlice{A<:AbstractVector{Int32}}
+    off::A
+    len::A
+end
+const _PrimAdapt = isdefined(CUDA, :Adapt) ? CUDA.Adapt : CUDA.CUDACore.Adapt
+_PrimAdapt.adapt_structure(to, r::_RangedSlice) =
+    _RangedSlice(_PrimAdapt.adapt(to, r.off), _PrimAdapt.adapt(to, r.len))
+
+@inline _sci_range(sci::AbstractVector{Int32}, S1::Int32) =
+    (@inbounds sci[S1], @inbounds sci[S1 + Int32(1)])
+@inline function _sci_range(sci::_RangedSlice, S1::Int32)
+    @inbounds begin
+        e0 = sci.off[S1]
+        return e0, e0 + sci.len[S1]
+    end
+end
+@inline _const_sci(sci::CuDeviceVector) = CUDA.Const(sci)
+@inline _const_sci(sci::_RangedSlice) = _RangedSlice(CUDA.Const(sci.off), CUDA.Const(sci.len))
+@inline _const_sci(sci) = sci

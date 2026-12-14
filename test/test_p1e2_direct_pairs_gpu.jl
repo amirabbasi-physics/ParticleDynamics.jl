@@ -1,6 +1,6 @@
 module P1E2DirectPairsGPUChecks
 # Targeted GPU test suite for Phase 1E-Final Direct-Space Pair Kernel optimizations:
-#   1. Fused intra-C8 zero-LJ segregation (`_cluster_assign_pack_bbox_kernel!` `Val(SEG_ZLJ)`):
+#   1. Fused intra-C8 zero-LJ segregation (`_cluster_assign_pack_bbox_order_kernel!` `Val(SEG_ZLJ)`):
 #      - 0.000 nm AABB invariance (bit-exact cluster & super-cluster AABBs and C8 membership)
 #      - intra-C8 ordering (`has_lj == 1` in 0..k-1, `has_lj == 0` in k..7, padding after)
 #      - `zero_LJ_J4 > 40%` on water (`LJ_UNIFORM`, no `corrections`), NaCl+water, and protein-like
@@ -84,23 +84,36 @@ function _zero_lj_j4_fraction(eng::CP.ClusterPairEngine)
     L = eng.list
     cnt = Array(L.counts)
     ns = Int(cnt[CP.CL_NS])
-    sciw = Array(L.sciw)[1:(ns + 1)]
-    ne_w = Int(sciw[end])
-    m8w = Array(L.m8w)[1:(2 * ne_w)]
+    ne_w = L.ranged_work ? Int(cnt[CP.CL_NW]) : Int(Array(L.sciw)[ns + 1])
     cjw = Array(L.cjw)[1:ne_w]
     ts = Array(L.ts)
     zlj = 0
     tot = 0
-    @inbounds for e in 1:ne_w
-        cj = Int(cjw[e] >> 6)
-        for wj in 0:1
-            m8w[2 * e - 1 + wj] == 0 && continue
+    if CP.list_c_size(eng) == 4
+        m8w = Array(L.m8w)[1:ne_w]
+        @inbounds for e in 1:ne_w
+            m8w[e] == 0 && continue
+            cj = Int(cjw[e] >> 6)
             tot += 1
             all0 = true
             for t in 1:4
-                ts[cj * 8 + wj * 4 + t] != 0 && (all0 = false; break)
+                ts[cj * 4 + t] != 0 && (all0 = false; break)
             end
             all0 && (zlj += 1)
+        end
+    else
+        m8w = Array(L.m8w)[1:(2 * ne_w)]
+        @inbounds for e in 1:ne_w
+            cj = Int(cjw[e] >> 6)
+            for wj in 0:1
+                m8w[2 * e - 1 + wj] == 0 && continue
+                tot += 1
+                all0 = true
+                for t in 1:4
+                    ts[cj * 8 + wj * 4 + t] != 0 && (all0 = false; break)
+                end
+                all0 && (zlj += 1)
+            end
         end
     end
     return tot == 0 ? 0.0 : zlj / tot
@@ -114,7 +127,7 @@ function _eval_general_ref!(eng::CP.ClusterPairEngine{T}, rx, ry, rz, q,
     cx, cy, cz = CP._use_f32_shift_active(eng) ? (L.posq, L.posq, L.posq) : (L.xs, L.ys, L.zs)
     k = CP._split_factor(L.NSmax)
     args = (CP._slot_forces(eng), eng.Ec, eng.Vc, cx, cy, cz, L.qs, L.ts, L.s6, L.s12,
-            L.sciw, L.cjw, L.m8w, L.xidw, L.masks, L.counts, L.geom,
+            CP._wlist_sci(L), L.cjw, L.m8w, L.xidw, L.masks, L.counts, L.geom,
             ljp_fb, eng.lj_uniform, n_fb, eng.lrc2u, eng.irc6, eng.coul, eng.disp, eng.ljsw,
             k, L.m8o, rp2, Val(k != Int32(1)), Val(ljk_fb), Val(eng.lj_excluded), Val(eng.coulomb),
             Val(true), Val(eng.irc6 != zero(T)), Val(false), eng.vtrace, Val(false),
@@ -220,23 +233,24 @@ end
         exc_rows = ESX._exception_rows(Float32, N, ex)
 
         eng_noseg = CP.ClusterPairEngine(Float32, N, Lbox; lj=(table=tab_u, ntypes=2), coulomb=cp32,
-                                         rmax=rc, skin=0.20, exceptions=exc_rows, force_accumulation=:fixed64)
+                                         rmax=rc, skin=0.20, exceptions=exc_rows, force_accumulation=:fixed64, c_size=8)
         eng_seg   = CP.ClusterPairEngine(Float32, N, Lbox; lj=(table=tab_u, ntypes=2), coulomb=cp32,
-                                         rmax=rc, skin=0.20, exceptions=exc_rows, force_accumulation=:fixed64)
+                                         rmax=rc, skin=0.20, exceptions=exc_rows, force_accumulation=:fixed64, c_size=8)
 
-        # Compare `_cluster_assign_pack_bbox_kernel!` `Val(false)` vs `Val(true)` on the EXACT SAME
+        # Compare `_cluster_assign_pack_bbox_order_kernel!` `Val(false)` vs `Val(true)` on the EXACT SAME
         # binned supercluster ordering (`L0.border, L0.sc_first, L0.sc_n`) BEFORE pruning overwrites
         # `bb_lo`/`bb_hi` with per-J4 bounds, isolating exact 0.000 nm AABB & C8 invariance.
         L0 = eng_noseg.list
         CP.setup!(eng_noseg, Lbox)
         CP._build_bin_and_cols!(L0, rx, ry, rz)
-        @cuda threads=CP.SUPER blocks=L0.NSmax CP._cluster_assign_pack_bbox_kernel!(
-            L0.perm, L0.slot_of, L0.occ, L0.xs, L0.ys, L0.zs,
-            L0.bcx, L0.bcy, L0.bcz, L0.bhx, L0.bhy, L0.bhz,
-            L0.bcx_f, L0.bcy_f, L0.bcz_f,
-            L0.sbcx, L0.sbcy, L0.sbcz, L0.sbhx, L0.sbhy, L0.sbhz,
-            L0.bb_lo, L0.bb_hi, L0.border, L0.sc_first, L0.sc_n, L0.counts,
-            rx, ry, rz, L0.geom, Val(true))
+        @cuda threads=CP.SUPER blocks=L0.NSmax CP._cluster_assign_pack_bbox_order_kernel!(
+            L0.perm, L0.slot_of, L0.occ, L0.xs, L0.ys, L0.zs, L0.posq, L0.qs, L0.ts, L0.ts8, L0.s6, L0.s12,
+            L0.bcx, L0.bcy, L0.bcz, L0.bhx, L0.bhy, L0.bhz, L0.bcx_f, L0.bcy_f, L0.bcz_f,
+            L0.sbcx, L0.sbcy, L0.sbcz, L0.sbhx, L0.sbhy, L0.sbhz, L0.bb_lo, L0.bb_hi, L0.order,
+            L0.border, L0.sc_first, L0.sc_n, L0.counts, rx, ry, rz,
+            qg, tyg, eng_noseg.s6t, eng_noseg.s12t, eng_noseg.typ_map, eng_noseg.has_lj_t, L0.perm, L0.geom,
+            Val(true), Val(false), Val(false), Val(false), Val(false), Val(true), Val(false), Val(false),
+            Val(false), Val(true), Val(false))
         CUDA.synchronize()
         ns0 = Int(Array(L0.counts)[CP.CL_NS])
         @test ns0 > 0
@@ -246,13 +260,14 @@ end
         bb_lo0 = Array(L0.bb_lo)[1:(2 * nc)]; bb_hi0 = Array(L0.bb_hi)[1:(2 * ns0)]
         p0 = Array(L0.perm)
 
-        @cuda threads=CP.SUPER blocks=L0.NSmax CP._cluster_assign_pack_bbox_kernel!(
-            L0.perm, L0.slot_of, L0.occ, L0.xs, L0.ys, L0.zs,
-            L0.bcx, L0.bcy, L0.bcz, L0.bhx, L0.bhy, L0.bhz,
-            L0.bcx_f, L0.bcy_f, L0.bcz_f,
-            L0.sbcx, L0.sbcy, L0.sbcz, L0.sbhx, L0.sbhy, L0.sbhz,
-            L0.bb_lo, L0.bb_hi, L0.border, L0.sc_first, L0.sc_n, L0.counts,
-            rx, ry, rz, tyg, eng_noseg.has_lj_t, L0.geom, Val(true), Val(true))
+        @cuda threads=CP.SUPER blocks=L0.NSmax CP._cluster_assign_pack_bbox_order_kernel!(
+            L0.perm, L0.slot_of, L0.occ, L0.xs, L0.ys, L0.zs, L0.posq, L0.qs, L0.ts, L0.ts8, L0.s6, L0.s12,
+            L0.bcx, L0.bcy, L0.bcz, L0.bhx, L0.bhy, L0.bhz, L0.bcx_f, L0.bcy_f, L0.bcz_f,
+            L0.sbcx, L0.sbcy, L0.sbcz, L0.sbhx, L0.sbhy, L0.sbhz, L0.bb_lo, L0.bb_hi, L0.order,
+            L0.border, L0.sc_first, L0.sc_n, L0.counts, rx, ry, rz,
+            qg, tyg, eng_noseg.s6t, eng_noseg.s12t, eng_noseg.typ_map, eng_noseg.has_lj_t, L0.perm, L0.geom,
+            Val(true), Val(true), Val(false), Val(false), Val(false), Val(true), Val(false), Val(false),
+            Val(false), Val(true), Val(false))
         CUDA.synchronize()
 
         # Exact 0.000 nm AABB invariance across EVERY cluster and super-cluster
@@ -307,32 +322,38 @@ end
 
         # 1b. DeviceEngine end-to-end check:
         #     (i)  NaCl+water LJPME (`LJ_TABLE_SHARED` + `dispersion`, NO `corrections`, uses `eng.source[12]`)
-        #          -> auto `seg_zlj=true`, `zero_LJ_J4 > 40%` across MD rebuilds!
-        #     (ii) Water (`LJ_UNIFORM`) -> auto `seg_zlj=false` for tight z-bisected J4 AABBs, finite forces!
-        ty_salt = Int32[i <= 60 ? (isodd(i) ? 3 : 4) : ty[i] for i in 1:N]
+        #          at rc=1.20 (auto C_8) -> auto `seg_zlj=true`, `zero_LJ_J4 > 40%` across MD rebuilds!
+        #     (ii) Water (`LJ_UNIFORM`) at rc=0.90 (auto C_4) -> finite forces across MD rebuilds!
+        rc_s1b = 1.20
+        Lbox_s1b = (3.6, 3.6, 3.6)
+        R_s1b, q_s1b, ty_s1b, ex_s1b, _ = _water_coords(512, Lbox_s1b; seed=312)
+        ty_salt = Int32[i <= 60 ? (isodd(i) ? 3 : 4) : ty_s1b[i] for i in 1:N]
         sig_s = Float32[0.315061 0.0 0.285 0.378; 0.0 0.0 0.0 0.0; 0.285 0.0 0.255 0.348; 0.378 0.0 0.348 0.440]
         eps_s = Float32[0.636386 0.0 0.300 0.450; 0.0 0.0 0.0 0.0; 0.300 0.0 0.141 0.212; 0.450 0.0 0.212 0.318]
-        rc_s  = Float32[eps_s[a, b] > 0 ? Float32(rc) : 0.0f0 for a in 1:4, b in 1:4]
-        q_salt = Float64[i <= 60 ? (isodd(i) ? 1.0 : -1.0) : q[i] for i in 1:N]
-        st_s = SC.build_simulation(; N=N, box=Lbox, nonbonded=:lj, cutoff=Float32(rc), skin=0.20f0,
+        rc_s  = Float32[eps_s[a, b] > 0 ? Float32(rc_s1b) : 0.0f0 for a in 1:4, b in 1:4]
+        q_salt = Float64[i <= 60 ? (isodd(i) ? 1.0 : -1.0) : q_s1b[i] for i in 1:N]
+        st_s = SC.build_simulation(; N=N, box=Lbox_s1b, nonbonded=:lj, cutoff=Float32(rc_s1b), skin=0.20f0,
                                    cap=Int32(256), epsilon=0.636386f0, sigma=0.315061f0, mass=16.0f0,
                                    dt=0.002f0, precision=:f32, charges=q_salt, spatial_reorder=false,
                                    neigh_interval=10_000, nonbonded_backend=:cluster, force_accumulation=:fixed64)
-        copyto!(st_s.rx, Float32.(R[1, :])); copyto!(st_s.ry, Float32.(R[2, :])); copyto!(st_s.rz, Float32.(R[3, :]))
+        copyto!(st_s.rx, Float32.(R_s1b[1, :])); copyto!(st_s.ry, Float32.(R_s1b[2, :])); copyto!(st_s.rz, Float32.(R_s1b[3, :]))
         copyto!(st_s.typeid, ty_salt)
         st_s.sigma_pair = CuArray(sig_s)
         st_s.epsilon_pair = CuArray(eps_s)
         st_s.rcut_pair = CuArray(rc_s)
         SC.set_nonbonded_backend!(st_s, :cluster; skin=0.20, prune_buffer=0.09, list_intervals=(10, 5))
-        espec = ESX.ElectrostaticsSpec(coulomb_prefactor=138.935458, real_cutoff=rc, split=c_sp,
-                                       window=ESX.C2ProlateWindow(4, ESX.generalized_prolate_shape_for_tolerance(5e-4, 3)),
-                                       mesh=(32, 32, 32), influence=:c2_esp)
-        dspec = ESX.DispersionSpec(real_cutoff=rc, split=d_sp,
-                                   window=ESX.C2ProlateWindow(4, ESX.generalized_prolate_shape_for_tolerance(5e-4, 3)),
-                                   mesh=(24, 24, 24), influence=:c2_esp)
-        SC.attach_electrostatics!(st_s, espec; exceptions=ex)
-        SC.attach_dispersion!(st_s, dspec)
+        c_sp_s = ESX.C2ProlateSplit(rc_s1b, ESX.generalized_prolate_shape_for_tolerance(5e-4, 2))
+        d_sp_s = ESX.C2ProlateDispersionSplit(rc_s1b, ESX.generalized_prolate_shape_for_tolerance(5e-4, 2))
+        espec_s = ESX.ElectrostaticsSpec(coulomb_prefactor=138.935458, real_cutoff=rc_s1b, split=c_sp_s,
+                                         window=ESX.C2ProlateWindow(4, ESX.generalized_prolate_shape_for_tolerance(5e-4, 3)),
+                                         mesh=(32, 32, 32), influence=:c2_esp)
+        dspec_s = ESX.DispersionSpec(real_cutoff=rc_s1b, split=d_sp_s,
+                                     window=ESX.C2ProlateWindow(4, ESX.generalized_prolate_shape_for_tolerance(5e-4, 3)),
+                                     mesh=(24, 24, 24), influence=:c2_esp)
+        SC.attach_electrostatics!(st_s, espec_s; exceptions=ex_s1b)
+        SC.attach_dispersion!(st_s, dspec_s)
         SC.evaluate_forces_into_f!(st_s, true); CUDA.synchronize()
+        @test CP.list_c_size(st_s.cluster) == 8
         @test st_s.cluster.corrections === nothing
         @test st_s.cluster.ljk_act == CP.LJ_TABLE_SHARED
         @test st_s.cluster.dispersion == true
@@ -344,6 +365,10 @@ end
         @test all(isfinite, Array(st_s.fx))
         @test _zero_lj_j4_fraction(st_s.cluster) > 0.40
         st_s.engine !== nothing && DE._dispose!(st_s.engine)
+
+        espec = ESX.ElectrostaticsSpec(coulomb_prefactor=138.935458, real_cutoff=rc, split=c_sp,
+                                       window=ESX.C2ProlateWindow(4, ESX.generalized_prolate_shape_for_tolerance(5e-4, 3)),
+                                       mesh=(32, 32, 32), influence=:c2_esp)
 
         st_w = SC.build_simulation(; N=N, box=Lbox, nonbonded=:lj, cutoff=Float32(rc), skin=0.20f0,
                                    cap=Int32(256), epsilon=0.636386f0, sigma=0.315061f0, mass=16.0f0,
@@ -386,7 +411,7 @@ end
                                          lj=(table=tab, ntypes=nt, sigma=sig, epsilon=eps, rcut=rcm),
                                          coulomb=cp32, dispersion=disp_arg, rmax=rc, skin=0.20,
                                          exceptions=ex_m, lj_excluded=with_corr, corrections=corr_m,
-                                         force_accumulation=:fixed64)
+                                         force_accumulation=:fixed64, c_size=8)
             @test eng_m.ljk_act == exp_ljk
             @test eng_m.has_zero_lj == true
             CP.setup!(eng_m, Lbox)
@@ -415,7 +440,7 @@ end
         for disp_arg in (nothing, dp32)
             eng = CP.ClusterPairEngine(Float32, N, Lbox; lj=(table=tab_u, ntypes=2), coulomb=cp32,
                                        dispersion=disp_arg, rmax=rc, skin=0.20, exceptions=ex_u,
-                                       lj_excluded=true, corrections=corr_u, force_accumulation=:fixed64)
+                                       lj_excluded=true, corrections=corr_u, force_accumulation=:fixed64, c_size=8)
             res = _eval_seg_parity(eng, rx, ry, rz, qg, tyg_u, Lbox; check_det=(disp_arg === nothing))
             @test res.zlj_frac > 0.40
             @test res.fc_zero && res.det_exact
@@ -432,7 +457,7 @@ end
                                        lj=(table=tab16, ntypes=nt16, sigma=sig16, epsilon=eps16, rcut=rcm16),
                                        coulomb=cp32, dispersion=disp_arg, rmax=rc, skin=0.20,
                                        exceptions=ex16, lj_excluded=true, corrections=corr16,
-                                       force_accumulation=:fixed64)
+                                       force_accumulation=:fixed64, c_size=8)
             @test eng.ljk_act == CP.LJ_TABLE_SHARED
             res = _eval_seg_parity(eng, rx, ry, rz, qg, tyg16, Lbox; check_det=(disp_arg === nothing))
             @test res.zlj_frac > 0.40
@@ -449,7 +474,7 @@ end
                                        lj=(table=tab36, ntypes=nt36, sigma=sig36, epsilon=eps36, rcut=rcm36),
                                        coulomb=cp32, dispersion=disp_arg, rmax=rc, skin=0.20,
                                        exceptions=ex36, lj_excluded=true, corrections=corr36,
-                                       force_accumulation=:fixed64)
+                                       force_accumulation=:fixed64, c_size=8)
             @test eng.ljk_act == CP.LJ_LB_SHARED
             res = _eval_seg_parity(eng, rx, ry, rz, qg, tyg36, Lbox)
             @test res.zlj_frac > 0.40
@@ -459,13 +484,13 @@ end
         # 2d. 100% zero-LJ particle assignment (every J4 takes !j_has_lj COUL_ONLY) + COUL=false mixed zero-LJ
         ty_az = fill(Int32(2), N); tyg_az = CuArray(ty_az)
         eng_az = CP.ClusterPairEngine(Float32, N, Lbox; lj=(table=tab_u, ntypes=2), coulomb=cp32,
-                                      rmax=rc, skin=0.20, exceptions=exc_rows, force_accumulation=:fixed64)
+                                      rmax=rc, skin=0.20, exceptions=exc_rows, force_accumulation=:fixed64, c_size=8)
         res_az = _eval_seg_parity(eng_az, rx, ry, rz, qg, tyg_az, Lbox; check_det=true)
         @test res_az.zlj_frac == 1.0
         @test res_az.fc_zero && res_az.det_exact && res_az.dF_none < 2e-6 && res_az.dF_scal < 2e-6 && res_az.dE_scal < 2e-6
 
         eng_nc = CP.ClusterPairEngine(Float32, N, Lbox; lj=(table=tab_u, ntypes=2), coulomb=nothing,
-                                      rmax=rc, skin=0.20, force_accumulation=:fixed64)
+                                      rmax=rc, skin=0.20, force_accumulation=:fixed64, c_size=8)
         res_nc = _eval_seg_parity(eng_nc, rx, ry, rz, nothing, tyg_u, Lbox)
         @test res_nc.zlj_frac > 0.40
         @test res_nc.fc_zero && res_nc.dF_none < 2e-6 && res_nc.dF_scal < 2e-6 && res_nc.dE_scal < 2e-6 && res_nc.dV_tr < 2e-5
@@ -483,13 +508,13 @@ end
         # Non-power-of-two interleaved ks ∈ (3, 5, 7) exact parity on BOTH 128-th LJ_TABLE_SHARED & 64-th LJ_UNIFORM
         eng_np = CP.ClusterPairEngine(Float32, N, Lbox; lj=(table=tab16, ntypes=nt16, sigma=sig16, epsilon=eps16, rcut=rcm16),
                                       coulomb=cp32, rmax=rc, skin=0.20, exceptions=ex16,
-                                      lj_excluded=true, corrections=corr16, force_accumulation=:fixed64)
+                                      lj_excluded=true, corrections=corr16, force_accumulation=:fixed64, c_size=8)
         _build_prune_seg!(eng_np, rx, ry, rz, qg, tyg16, Lbox; seg_zlj=true)
         Lnp = eng_np.list; fc_np = CP._slot_forces(eng_np)
         rp2_np = nextfloat(max(Float32(Float64(eng_np.rmax)^2), eng_np.lrc2u, eng_np.coul.rc2, eng_np.disp.rc2))
         fill!(fc_np.data, Int64(0))
         @cuda threads=2*CP.SUPER blocks=(2, Lnp.NSmax) maxregs=72 CP._cluster_pair_kernel_f32shift_fast!(
-            fc_np, Lnp.posq, Lnp.ts, Lnp.s6, Lnp.sciw, Lnp.cjw, Lnp.m8w, Lnp.xidw, Lnp.masks, Lnp.counts,
+            fc_np, Lnp.posq, Lnp.ts, Lnp.s6, CP._wlist_sci(Lnp), Lnp.cjw, Lnp.m8w, Lnp.xidw, Lnp.masks, Lnp.counts,
             Lnp.geom, eng_np.ljp2_act, eng_np.s6t_act, eng_np.lj_uniform, eng_np.n_act, c_nm, eng_np.disp,
             Int32(0), rp2_np, Val(CP.LJ_TABLE_SHARED), Val(true), Val(false), Val(256))
         CUDA.synchronize()
@@ -497,7 +522,7 @@ end
         for ks_np in (1, 3, 5, 7)
             fill!(fc_np.data, Int64(0))
             @cuda threads=2*CP.SUPER blocks=(ks_np, Lnp.NSmax) maxregs=72 CP._cluster_pair_kernel_f32shift_fast!(
-                fc_np, Lnp.posq, Lnp.ts, Lnp.s6, Lnp.sciw, Lnp.cjw, Lnp.m8w, Lnp.xidw, Lnp.masks, Lnp.counts,
+                fc_np, Lnp.posq, Lnp.ts, Lnp.s6, CP._wlist_sci(Lnp), Lnp.cjw, Lnp.m8w, Lnp.xidw, Lnp.masks, Lnp.counts,
                 Lnp.geom, eng_np.ljp2_act, eng_np.s6t_act, eng_np.lj_uniform, eng_np.n_act, c_nm, eng_np.disp,
                 Int32(0), rp2_np, Val(CP.LJ_TABLE_SHARED), Val(true), Val(false), Val(256))
             CUDA.synchronize()
@@ -505,13 +530,13 @@ end
         end
         eng_npu = CP.ClusterPairEngine(Float32, N, Lbox; lj=(table=tab_u, ntypes=2),
                                        coulomb=cp32, rmax=rc, skin=0.20, exceptions=ex_u,
-                                       lj_excluded=true, corrections=corr_u, force_accumulation=:fixed64)
+                                       lj_excluded=true, corrections=corr_u, force_accumulation=:fixed64, c_size=8)
         _build_prune_seg!(eng_npu, rx, ry, rz, qg, tyg_u, Lbox; seg_zlj=false)
         Lnpu = eng_npu.list; fc_npu = CP._slot_forces(eng_npu)
         rp2_npu = nextfloat(max(Float32(Float64(eng_npu.rmax)^2), eng_npu.lrc2u, eng_npu.coul.rc2, eng_npu.disp.rc2))
         fill!(fc_npu.data, Int64(0))
         @cuda threads=CP.SUPER blocks=(2, Lnpu.NSmax) maxregs=64 CP._cluster_pair_kernel_f32shift_fast!(
-            fc_npu, Lnpu.posq, Lnpu.ts, Lnpu.s6, Lnpu.sciw, Lnpu.cjw, Lnpu.m8w, Lnpu.xidw, Lnpu.masks, Lnpu.counts,
+            fc_npu, Lnpu.posq, Lnpu.ts, Lnpu.s6, CP._wlist_sci(Lnpu), Lnpu.cjw, Lnpu.m8w, Lnpu.xidw, Lnpu.masks, Lnpu.counts,
             Lnpu.geom, eng_npu.ljp2_act, eng_npu.s6t_act, eng_npu.lj_uniform, eng_npu.ntypes, c_nm, eng_npu.disp,
             Int32(0), rp2_npu, Val(CP.LJ_UNIFORM), Val(true), Val(false), Val(256))
         CUDA.synchronize()
@@ -519,7 +544,7 @@ end
         for ks_np in (3, 5, 7)
             fill!(fc_npu.data, Int64(0))
             @cuda threads=CP.SUPER blocks=(ks_np, Lnpu.NSmax) maxregs=64 CP._cluster_pair_kernel_f32shift_fast!(
-                fc_npu, Lnpu.posq, Lnpu.ts, Lnpu.s6, Lnpu.sciw, Lnpu.cjw, Lnpu.m8w, Lnpu.xidw, Lnpu.masks, Lnpu.counts,
+                fc_npu, Lnpu.posq, Lnpu.ts, Lnpu.s6, CP._wlist_sci(Lnpu), Lnpu.cjw, Lnpu.m8w, Lnpu.xidw, Lnpu.masks, Lnpu.counts,
                 Lnpu.geom, eng_npu.ljp2_act, eng_npu.s6t_act, eng_npu.lj_uniform, eng_npu.ntypes, c_nm, eng_npu.disp,
                 Int32(0), rp2_npu, Val(CP.LJ_UNIFORM), Val(true), Val(false), Val(256))
             CUDA.synchronize()
@@ -607,19 +632,20 @@ end
         tab_u = CP.lj_type_table([0.315 0.0; 0.0 0.0], [0.64 0.0; 0.0 0.0], [rc 0.0; 0.0 0.0]; T=Float32)
         ty_u = Int32[iszero(i % 3) ? 1 : 2 for i in 1:N]; tyg_u = CuArray(ty_u)
         eng_u = CP.ClusterPairEngine(Float32, N, Lbox; lj=(table=tab_u, ntypes=2), coulomb=cp32,
-                                     rmax=rc, skin=0.20, exceptions=exc_rows, force_accumulation=:fixed64)
+                                     rmax=rc, skin=0.20, exceptions=exc_rows, force_accumulation=:fixed64, c_size=8)
         _build_prune_seg!(eng_u, rx, ry, rz, qg, tyg_u, Lbox; seg_zlj=true)
         L0 = eng_u.list
 
-        # Segregated and unsegregated `_cluster_assign_pack_bbox_kernel!` (Float32 & Float64)
+        # Segregated and unsegregated `_cluster_assign_pack_bbox_order_kernel!` (Float32)
         for seg_v in (false, true)
-            k_a32 = @cuda launch=false CP._cluster_assign_pack_bbox_kernel!(
-                L0.perm, L0.slot_of, L0.occ, L0.xs, L0.ys, L0.zs,
-                L0.bcx, L0.bcy, L0.bcz, L0.bhx, L0.bhy, L0.bhz,
-                L0.bcx_f, L0.bcy_f, L0.bcz_f,
-                L0.sbcx, L0.sbcy, L0.sbcz, L0.sbhx, L0.sbhy, L0.sbhz,
-                L0.bb_lo, L0.bb_hi, L0.border, L0.sc_first, L0.sc_n, L0.counts,
-                rx, ry, rz, tyg_u, eng_u.has_lj_t, L0.geom, Val(true), Val(seg_v))
+            k_a32 = @cuda launch=false CP._cluster_assign_pack_bbox_order_kernel!(
+                L0.perm, L0.slot_of, L0.occ, L0.xs, L0.ys, L0.zs, L0.posq, L0.qs, L0.ts, L0.ts8, L0.s6, L0.s12,
+                L0.bcx, L0.bcy, L0.bcz, L0.bhx, L0.bhy, L0.bhz, L0.bcx_f, L0.bcy_f, L0.bcz_f,
+                L0.sbcx, L0.sbcy, L0.sbcz, L0.sbhx, L0.sbhy, L0.sbhz, L0.bb_lo, L0.bb_hi, L0.order,
+                L0.border, L0.sc_first, L0.sc_n, L0.counts, rx, ry, rz,
+                qg, tyg_u, eng_u.s6t, eng_u.s12t, eng_u.typ_map, eng_u.has_lj_t, L0.perm, L0.geom,
+                Val(true), Val(seg_v), Val(false), Val(false), Val(false), Val(true), Val(false), Val(false),
+                Val(false), Val(true), Val(false))
             @test CUDA.memory(k_a32).local == 0
         end
 
@@ -633,7 +659,7 @@ end
             for disp_arg in (nothing, dp32)
                 eng = CP.ClusterPairEngine(Float32, N, Lbox; lj=lj_arg, coulomb=cp32, dispersion=disp_arg,
                                            rmax=rc, skin=0.20, exceptions=exc_rows,
-                                           lj_excluded=(disp_arg !== nothing), force_accumulation=:fixed64)
+                                           lj_excluded=(disp_arg !== nothing), force_accumulation=:fixed64, c_size=8)
                 _build_prune_seg!(eng, rx, ry, rz, qg, ty_arg, Lbox; seg_zlj=true)
                 Le = eng.list
                 rp2 = nextfloat(max(Float32(Float64(eng.rmax)^2), eng.lrc2u, eng.coul.rc2, eng.disp.rc2))
@@ -642,20 +668,20 @@ end
                 c_f = CP._fast_coul_arg(eng.coul)
                 d_f = eng.dispersion ? CP._fast_disp_arg(eng.disp) : eng.disp
                 kf = @cuda launch=false maxregs=mr_f CP._cluster_pair_kernel_f32shift_fast!(
-                    CP._slot_forces(eng), Le.posq, Le.ts, Le.s6, Le.sciw, Le.cjw, Le.m8w, Le.xidw, Le.masks, Le.counts,
+                    CP._slot_forces(eng), Le.posq, Le.ts, Le.s6, CP._wlist_sci(Le), Le.cjw, Le.m8w, Le.xidw, Le.masks, Le.counts,
                     Le.geom, eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, c_f, d_f,
                     Int32(0), rp2, Val(exp_ljk), Val(eng.lj_excluded), Val(eng.dispersion), Val(256))
                 @test CUDA.memory(kf).local == 0
                 smem_lim = (exp_ljk == CP.LJ_UNIFORM) ? 1600 : (eng.dispersion ? 5300 : 5000)
                 @test CUDA.memory(kf).shared <= smem_lim
                 kf_raw = @cuda launch=false maxregs=mr_f CP._cluster_pair_kernel_f32shift_fast!(
-                    CP._slot_forces(eng), Le.posq, Le.ts, Le.s6, Le.sciw, Le.cjw, Le.m8w, Le.xidw, Le.masks, Le.counts,
+                    CP._slot_forces(eng), Le.posq, Le.ts, Le.s6, CP._wlist_sci(Le), Le.cjw, Le.m8w, Le.xidw, Le.masks, Le.counts,
                     Le.geom, eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, eng.coul, eng.disp,
                     Int32(0), rp2, Val(exp_ljk), Val(eng.lj_excluded), Val(eng.dispersion), Val(256))
                 @test CUDA.memory(kf_raw).local == 0
                 kv = @cuda launch=false maxregs=mr CP._cluster_pair_kernel_f32shift_v3!(
                     CP._slot_forces(eng), eng.E_scalar, Le.posq, Le.ts, Le.s6, Le.s12,
-                    Le.sciw, Le.cjw, Le.m8w, Le.xidw, Le.masks, Le.counts, Le.geom,
+                    CP._wlist_sci(Le), Le.cjw, Le.m8w, Le.xidw, Le.masks, Le.counts, Le.geom,
                     eng.ljp_act, eng.ljp2_act, eng.s6t_act, eng.lj_uniform, n_arg, eng.lrc2u, eng.irc6,
                     eng.coul, eng.disp, eng.ljsw, Int32(0), rp2, Val(exp_ljk), Val(eng.lj_excluded),
                     Val(true), Val(false), eng.vtrace, Val(false), Val(eng.dispersion), Val(eng.same_rc),

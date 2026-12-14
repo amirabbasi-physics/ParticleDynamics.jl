@@ -156,7 +156,18 @@ end
 
 @inline use_constraint_f64(ws::ConstraintClusterWorkspace{T}) where {T} = ws.constraint_f64 || (T === Float64)
 @inline effective_constraint_mode(ws::ConstraintClusterWorkspace{T}) where {T} = T === Float64 ? :f64 : ws.constraint_mode
+@inline function effective_constraint_mode(ws::ConstraintClusterWorkspace{T}, ::Type{Tf}) where {T,Tf}
+    if T === Float64
+        Tf === Float64 && return :f64
+        return ws.constraint_f64 ? :f64 : :df64
+    end
+    return ws.constraint_mode
+end
+@inline use_constraint_f64(ws::ConstraintClusterWorkspace{T}, ::Type{Tf}) where {T,Tf} =
+    effective_constraint_mode(ws, Tf) === :f64
 @inline use_high_precision(ws::ConstraintClusterWorkspace{T}) where {T} = effective_constraint_mode(ws) in (:df64, :f64)
+@inline use_high_precision(ws::ConstraintClusterWorkspace{T}, ::Type{Tf}) where {T,Tf} =
+    effective_constraint_mode(ws, Tf) in (:df64, :f64)
 
 function _build_star_data(stars::Vector{HostStarCluster})
     n = length(stars)
@@ -256,12 +267,13 @@ function ConstraintClusterWorkspace(::Type{T}, constraints, masses::AbstractVect
                                     constraint_f64::Bool=false,
                                     constraint_mode::Symbol=:auto) where {T<:AbstractFloat}
     T in (Float32, Float64) || throw(ArgumentError("ConstraintClusters requires Float32 or Float64"))
-    mode = if constraint_f64
+    explicit_f64 = constraint_f64 || (constraint_mode === :f64)
+    mode = if explicit_f64
         :f64
     elseif constraint_mode === :auto
-        T === Float64 ? :f64 : :df64
-    elseif constraint_mode in (:df64, :f64, :f32)
-        T === Float64 ? :f64 : constraint_mode
+        :df64
+    elseif constraint_mode in (:df64, :f32)
+        T === Float64 ? :df64 : constraint_mode
     else
         throw(ArgumentError("Invalid constraint_mode=$constraint_mode (expected :auto, :df64, :f64, or :f32)"))
     end
@@ -270,7 +282,7 @@ function ConstraintClusterWorkspace(::Type{T}, constraints, masses::AbstractVect
         throw(ArgumentError("Invalid constraint tolerance/iteration limit"))
     stars, generals, pairs, max_dist = partition_constraints(constraints, masses)
     sdata = _build_star_data(stars)
-    gdata = _build_general_data(generals, mode in (:df64, :f64))
+    gdata = _build_general_data(generals, (T === Float64) || (mode in (:df64, :f64)))
     n_clusters = sdata.n + gdata.n
     n_constraints = length(pairs)
     n_reduced = sum(s -> Int(s.k), stars; init=0) + sum(g -> length(g.atoms) - 1, generals; init=0)
@@ -278,7 +290,7 @@ function ConstraintClusterWorkspace(::Type{T}, constraints, masses::AbstractVect
         sdata, gdata, CUDA.zeros(Int32, n_clusters),
         tol, Int32(maxiter), max_dist, length(masses),
         n_constraints, n_reduced, n_clusters, false,
-        stars, generals, pairs, nothing, mode === :f64, mode,
+        stars, generals, pairs, nothing, explicit_f64, mode,
     )
 end
 

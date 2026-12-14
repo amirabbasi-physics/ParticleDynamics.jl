@@ -5,7 +5,21 @@
 """Check device status at a host boundary: a neighbor-capacity overflow is repaired
 (`_recover_capacity!`), other latched errors throw here, and the device step
 counter must match the graph launches issued since capture."""
+function _flush_pending_kick!(e::StateEngine,st=nothing)
+    e.kick_pending || return nothing
+    sc=e.kick_pending_scatter
+    g=get!(e.flush_graphs,sc) do
+        _capture_flush_kick_graph(e.run,sc)
+    end
+    CUDA.launch(g)
+    e.kick_pending=false
+    e.kick_pending_scatter=0
+    return nothing
+end
+_flush_pending_kick!(::Any,st=nothing)=nothing
+
 function SC._engine_boundary!(e::StateEngine,st)
+    _flush_pending_kick!(e,st)
     CUDA.device_synchronize()
     while true
         status=NL.device_neighbor_status(e.run.neighbors;check=false)
@@ -15,6 +29,10 @@ function SC._engine_boundary!(e::StateEngine,st)
             _recover_mc_fallback!(e,st,status)
         elseif status.error==DN_CRESCALE_FALLBACK
             _recover_crescale_fallback!(e,st,status)
+        elseif status.error==0 && e.run.cluster!==nothing &&
+               isdefined(CP,:Fixed32ForceMatrix) && CP._slot_forces(e.run.cluster.eng) isa CP.Fixed32ForceMatrix &&
+               (Array(e.run.cluster.eng.list.counts)[CP.CL_ERR] in (Int32(8),Int32(9)))
+            _recover_cluster!(e,st,status)
         else
             break
         end
@@ -144,12 +162,50 @@ that step from its decision (the drift already ran) and replay the skipped steps
 function _recover_cluster!(e::StateEngine,st,status)
     run=e.run; ws=run.neighbors; eng=run.cluster.eng
     lost=e.launched-(status.step-e.device_step0)
-    1<=lost<=length(e.flags) ||
-        error("Device engine capacity recovery: $lost skipped steps, $(length(e.flags)) recorded")
-    flags=copy(e.flags[end-lost+1:end]); section=NL.section_of(ws)
     L=eng.list
+    # Clear any partial concurrent writes to `fc_i32`/`fc_i64`/`fc` from the failed step before replay.
+    _zero_slot_forces!(eng)
     c=Array(L.counts)
-    if c[CP.CL_ERR]==CP.CL_ERR_CAPACITY   # the cluster outer list overflowed
+    cl_err=c[CP.CL_ERR]
+    is_f32_ovf=(cl_err==Int32(8) || cl_err==Int32(9))
+    min_lost=is_f32_ovf ? 0 : 1
+    min_lost<=lost<=length(e.flags) ||
+        error("Device engine capacity recovery: $lost skipped steps, $(length(e.flags)) recorded")
+    flags=lost>0 ? copy(e.flags[end-lost+1:end]) : Int8[]; section=NL.section_of(ws)
+    e.kick_pending=false; e.kick_pending_scatter=0
+    any_aux_dof(run) && features_aux_reset_bufs!(run)
+    if is_f32_ovf
+        isdefined(CP,:promote_fixed64!) && CP.promote_fixed64!(eng)
+        CUDA.@allowscalar L.counts[CP.CL_ERR]=Int32(0)
+        _zero_slot_forces!(eng)
+        @info "Device engine: fixed32 slot-force overflow (code $cl_err) → promoted to :fixed64; replaying $lost step(s)"
+        control_valid!(ws)
+        _recapture!(e)
+        if cl_err==Int32(8) && section==99
+            # Deferred step t's fc_i32 overflowed and step t+1's fuse_in (or flush) aborted before B2/drift:
+            # recompute forces at r(t) in :fixed64 and complete step t's deferred B2 kick (DN_STEP already advanced).
+            CP.request_build!(L)
+            enqueue_force!(run;energy=false)
+            enqueue_kick!(run;advance=false,report=!csvr_lazy_report(run))
+            any_aux_dof(run) && features_aux_kick!(run,run.dt)
+            _features_after_kick!(run;energy=false)
+        elseif cl_err==Int32(8) && lost>=1
+            # Non-deferred step t's scatter aborted after drift (DN_STEP not advanced): resume flags[1] at section.
+            CP.request_build!(L)
+            section==0 && (section=1)
+            @goto resume_cluster_step
+        elseif lost>0
+            # Stage-2 promoted on step t and subsequent queued steps may have run a deferred build while invalid:
+            # rebuild cluster list cleanly before replaying skipped steps in :fixed64.
+            CP.request_build!(L)
+            enqueue_force!(run;energy=false)
+        end
+        M=_engine_respa_interval(e); b=run.cluster
+        M>1 && (b.respa_phase=(status.step-e.device_step0)%M)
+        !isempty(flags) && _replay_cluster_flags!(e,st,flags)
+        e.recoveries+=1
+        return nothing
+    elseif cl_err==CP.CL_ERR_CAPACITY   # the cluster outer list overflowed
         old=L.necap; need=max(Int(status.required),Int(c[CP.CL_REQ]))
         CP._alloc_entries!(L,ceil(Int,1.25*need)+1024)
         @info "Device engine: cluster-pair list capacity $old → $(L.necap) entries; replaying $lost step(s)"
@@ -163,6 +219,29 @@ function _recover_cluster!(e::StateEngine,st,status)
         CP.request_build!(L)
         control_valid!(ws)
         _recapture!(e)
+    elseif c[CP.CL_ERR]==CP.CL_ERR_EDGE_CAPACITY   # CSR ClusterEdgeList overflowed
+        need=max(Int(status.required),Int(c[CP.CL_REQ]),Int(c[CP.CL_NEDGE]))
+        CP._grow_overflowed_edge_lists!(L,need)
+        @info "Device engine: cluster edge-list capacity grown for $need edges; replaying $lost step(s)"
+        CP.request_build!(L)
+        control_valid!(ws)
+        _recapture!(e)
+    elseif run.cluster.static14!==nothing && only(Array(run.cluster.static14.static_ok))==Int32(0)
+        # Rare stretched 1-4 pair fell outside rlist while fused Static14 owner-tile/grouped plan was active:
+        # disable static14 (dynamic exception path handles out-of-list pairs natively), recapture, and replay.
+        if run.cluster.owner_s14_plan!==nothing
+            b_own=run.cluster.owner_s14_plan
+            _dispose_owner_plan!(b_own.plan)
+            _safe_free!(b_own.empty_ij)
+            run.cluster.owner_s14_plan=nothing
+        end
+        s14=run.cluster.static14
+        _safe_free!(s14.ij); _safe_free!(s14.c0); _safe_free!(s14.ce); _safe_free!(s14.static_ok)
+        run.cluster.static14=nothing
+        @info "Device engine: Static14 pair outside rlist → switched to dynamic 1-4 path; replaying $lost step(s)"
+        control_valid!(ws)
+        _recapture!(e)
+        section==0 && (section=1)
     else                                   # the ELL contact rows (collision counting)
         old=Int(ws.list.cap); cap=max(ceil(Int,1.3*status.required)+16,ceil(Int,1.25*old))
         @info "Device engine: contact-row capacity $old → $cap; replaying $lost step(s)"
@@ -170,6 +249,7 @@ function _recover_cluster!(e::StateEngine,st,status)
         _recapture!(e)
         NL.rearm_capacity_rebuild!(ws)
     end
+    @label resume_cluster_step
     # If a concurrent-branch capacity overflow skipped the guarded CSVR side bath on the
     # failed step, finish consuming its pending half-step K before the resume kick reads scale[1].
     if rw_fast_path(run) && run.thermostat isa CSVRData && Int(only(Array(run.thermostat.nacc)))>0
@@ -207,6 +287,10 @@ forces/energies at the frozen state, run the host-assisted fallback attempt, rec
 storage changed, and replay any skipped steps."""
 function _recover_mc_fallback!(e::StateEngine,st,status)
     run=e.run; ws=run.neighbors
+    if run.cluster!==nothing
+        _zero_slot_forces!(run.cluster.eng)
+    end
+    any_aux_dof(run) && features_aux_reset_bufs!(run)
     lost=e.launched-(status.step-e.device_step0)
     0<=lost<=length(e.flags) ||
         error("Device engine MC fallback recovery: $lost skipped steps, $(length(e.flags)) recorded")
@@ -255,10 +339,21 @@ function SC._engine_evaluate!(e::StateEngine,st::SC.SimulationState,energy::Bool
             end
             features_after_force!(run;energy)
             energy && st.external_potential!==nothing &&
-                (SC.external_force_mode(st.external_potential)===:additive || SC.provides_virial(st.external_potential)) &&
+                (SC.external_force_mode(st.external_potential) in (:additive,:replace_pairs) || SC.provides_virial(st.external_potential)) &&
                 SC._combine_virial!(st)
         else
             enqueue_force!(run;energy)
+            if run.cluster!==nothing && isdefined(CP,:Fixed32ForceMatrix) &&
+               CP._slot_forces(run.cluster.eng) isa CP.Fixed32ForceMatrix
+                eng=run.cluster.eng
+                if Array(eng.list.counts)[CP.CL_ERR] in (Int32(8),Int32(9))
+                    CP.promote_fixed64!(eng)
+                    CUDA.@allowscalar eng.list.counts[CP.CL_ERR]=Int32(0)
+                    _zero_slot_forces!(eng)
+                    e.spec!==nothing && _recapture!(e)
+                    enqueue_force!(run;energy)
+                end
+            end
             run.cluster!==nothing && (e.build_pending=false)
             energy && run.sample_hook!==nothing && run.sample_hook()
         end
@@ -296,7 +391,7 @@ end
 
 _needs_engine_eval(st)=st.external_potential===nothing ||
     SC.is_device_capturable(st.external_potential) ||
-    SC.external_force_mode(st.external_potential)===:additive ||
+    SC.external_force_mode(st.external_potential) in (:additive,:replace_pairs) ||
     SC.needs_neighbor_list(st.external_potential)
 
 _evaluation_eligible(st,spring)=isfinite(st.dt) && st.dt>0 && _needs_engine_eval(st) &&
@@ -313,28 +408,38 @@ rows)."""
 function SC._engine_set_box!(e::StateEngine,st,box)
     try
         SC._engine_boundary!(e,st)    # earlier steps settle first (recovery replays them in the old box)
+        is_tb=box isa Definitions.TriclinicBox3
+        box3=is_tb ? (box.ax,box.by,box.cz) : box
+        tb64=is_tb ? Definitions.triclinic_box_from_geom(box,Float64) :
+                     (length(box3)==3 ? Definitions.triclinic_box_from_geom(box3,Float64) : nothing)
+        ref_vec=is_tb ? collect(Definitions.triclinic_perp_heights(tb64)) : Float64.(collect(box3))
         if e.run.cluster!==nothing   # cluster list geometry; the control block keeps the volume
             realloc=CP.setup!(e.run.cluster.eng,box)
             realloc && _sync_mesh_perm!(e.run.cluster)
             e.build_pending=true
             bar=e.run.cluster.barostat   # device pressure control: grid reference = this setup
             if bar isa DeviceCRescale
-                copyto!(view(bar.buf,_BARO_REF:_BARO_REF+2),Float64.(collect(box)))
+                copyto!(view(bar.buf,_BARO_REF:_BARO_REF+2),ref_vec)
+                tb64!==nothing && copyto!(bar.geom_triclinic,Definitions.triclinic_geom_vector(tb64))
             elseif bar isa DeviceMonteCarloBarostat
-                copyto!(view(bar.buf,Int(_MC_REF):Int(_MC_REF+2)),Float64.(collect(box)))
+                copyto!(view(bar.buf,Int(_MC_REF):Int(_MC_REF+2)),ref_vec)
+                tb64!==nothing && copyto!(bar.geom_triclinic,Definitions.triclinic_geom_vector(tb64))
             end
-            NL.set_device_box!(e.run.neighbors,box,_coords(st))
+            NL.set_device_box!(e.run.neighbors,box3,_coords(st))
+            is_tb || _enqueue_sync_cluster_geom!(e.run.cluster.eng,e.run.neighbors.geom)
         else
-            realloc=NL.set_device_box!(e.run.neighbors,box,_coords(st))
+            realloc=NL.set_device_box!(e.run.neighbors,box3,_coords(st))
             bar=e.run.barostat
             if bar isa DeviceCRescale
-                copyto!(view(bar.buf,_BARO_REF:_BARO_REF+2),Float64.(collect(box)))
+                copyto!(view(bar.buf,_BARO_REF:_BARO_REF+2),ref_vec)
+                tb64!==nothing && copyto!(bar.geom_triclinic,Definitions.triclinic_geom_vector(tb64))
             elseif bar isa DeviceMonteCarloBarostat
-                copyto!(view(bar.buf,Int(_MC_REF):Int(_MC_REF+2)),Float64.(collect(box)))
+                copyto!(view(bar.buf,Int(_MC_REF):Int(_MC_REF+2)),ref_vec)
+                tb64!==nothing && copyto!(bar.geom_triclinic,Definitions.triclinic_geom_vector(tb64))
             end
         end
         e.stale_storage|=realloc
-        e.stale=e.stale_storage || box!=e.graph_box
+        e.stale=e.stale_storage || box3!=e.graph_box || is_tb
         e.fingerprint=_engine_fingerprint(st,e)
         e.moved=!st.force_valid
     catch err

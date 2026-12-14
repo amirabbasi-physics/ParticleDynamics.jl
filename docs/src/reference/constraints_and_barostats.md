@@ -67,4 +67,26 @@ ParticleDynamics.cell_volume
 ParticleDynamics.set_box!
 ParticleDynamics.set_cell_and_positions!
 ParticleDynamics.set_cell_and_molecules!
+ParticleDynamics.anisotropic_crescale_step
+```
+
+## Triclinic periodic cell geometry
+
+```@docs
+ParticleDynamics.TriclinicBox3
+ParticleDynamics.triclinic_box_from_lengths_angles
+ParticleDynamics.triclinic_box_from_geom
+ParticleDynamics.is_minkowski_reduced
+ParticleDynamics.triclinic_perp_heights
+ParticleDynamics.cart_to_frac
+ParticleDynamics.frac_to_cart
+ParticleDynamics.triclinic_wrap
+ParticleDynamics.triclinic_delta
+ParticleDynamics.minkowski_reduce
+ParticleDynamics.minkowski_reduce_transform
+ParticleDynamics.triclinic_shift_vec
+ParticleDynamics.triclinic_shift_vectors
+ParticleDynamics.triclinic_box
+ParticleDynamics.is_triclinic
+ParticleDynamics.set_triclinic_box!
 ```

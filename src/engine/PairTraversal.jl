@@ -46,18 +46,18 @@ end
 end
 # Displacement, r² and pair terms of neighbor j: from the coordinate arrays, or (xqp) from the
 # packed (x, y, z, w), one 16-byte load per neighbor instead of D + 1 separate ones.
-@inline function _pair_at(::Nothing,r::NTuple{D},ri,j,box,model,data,ctx) where {D}
+@inline function _pair_at(::Nothing,r::NTuple{D},ri,j,box,model,data,ctx,::Type{Tf}) where {D,Tf}
     T=eltype(ri)
-    dr=ntuple(d->NB.periodic_delta(ri[d],(@inbounds r[d][j]),T(0.5)*box[d],box[d]),Val(D))
+    dr_t=ntuple(d->NB.periodic_delta(ri[d],(@inbounds r[d][j]),T(0.5)*box[d],box[d]),Val(D))
+    dr=Tf===T ? dr_t : map(Tf,dr_t)
     r2=_r2(dr)
     inside,fr,u=pair_eval(model,data,ctx,j,r2)
     return dr,r2,inside,fr,u
 end
-@inline function _pair_at(xqp,r::NTuple{D},ri,j,box,model,data,ctx) where {D}
-    T=eltype(ri)
+@inline function _pair_at(xqp,r::NTuple{D},ri,j,box,model,data,ctx,::Type{Tf}) where {D,Tf}
     pj=@inbounds xqp.xq[j]
     rj=_xyz(pj,Val(D))
-    dr=ntuple(d->NB.periodic_delta(ri[d],rj[d],T(0.5)*box[d],box[d]),Val(D))
+    dr=ntuple(d->NB.periodic_delta(Tf(ri[d]),rj[d],Tf(0.5)*Tf(box[d]),Tf(box[d])),Val(D))
     r2=_r2(dr)
     inside,fr,u=pair_eval_w(model,data,ctx,j,r2,pj[4].value)
     return dr,r2,inside,fr,u
@@ -66,10 +66,10 @@ end
 function _pair_cooperative_kernel!(r::NTuple{D},f::NTuple{D},energy,virial,indices,counts,
                                    slot_groups,box,model,data,fx,
                                    ::Val{G},::Val{L},::Val{E},kick) where {D,G,L,E}
-    T=eltype(r[1]); box=NL._boxlen(box,Val(D))   # host tuple or device geometry
+    Tf=eltype(f[1]); box=NL._boxlen(box,Val(D))   # host tuple or device geometry
     tid=(blockIdx().x-1)*blockDim().x+threadIdx().x-1
     i=tid÷G+1; lane=tid%G; N=length(r[1])
-    a=ntuple(_->zero(T),Val(D)); e=zero(T); w=_virial_zero(Val(D),T)
+    a=ntuple(_->zero(Tf),Val(D)); e=zero(Tf); w=_virial_zero(Val(D),Tf)
     if i<=N
         @inbounds begin
             xqp=_find(fx,Val(:xq))   # packed (x, y, z, w) of this step, when the graph provides them
@@ -82,15 +82,15 @@ function _pair_cooperative_kernel!(r::NTuple{D},f::NTuple{D},energy,virial,indic
             while G<=4 && slot+G<cnt   # (8 lanes: no gain, salt 31.9 → 33.7 µs; argon NVE 0.0315 → 0.0324 ms/step)
                 j1=indices[_traversal_neighbor_index(i,slot,N,slot_groups,Val(G),Val(L))]
                 j2=indices[_traversal_neighbor_index(i,slot+G,N,slot_groups,Val(G),Val(L))]
-                p1=_pair_at(xqp,r,ri,j1,box,model,data,ctx)
-                p2=_pair_at(xqp,r,ri,j2,box,model,data,ctx)
+                p1=_pair_at(xqp,r,ri,j1,box,model,data,ctx,Tf)
+                p2=_pair_at(xqp,r,ri,j2,box,model,data,ctx,Tf)
                 a,e,w=_pair_acc(a,e,w,p1,fx,i,j1,Val(E))
                 a,e,w=_pair_acc(a,e,w,p2,fx,i,j2,Val(E))
                 slot+=2G
             end
             while slot<cnt   # the remainder (one neighbor), or every neighbor when G > 4
                 j=indices[_traversal_neighbor_index(i,slot,N,slot_groups,Val(G),Val(L))]
-                a,e,w=_pair_acc(a,e,w,_pair_at(xqp,r,ri,j,box,model,data,ctx),fx,i,j,Val(E))
+                a,e,w=_pair_acc(a,e,w,_pair_at(xqp,r,ri,j,box,model,data,ctx,Tf),fx,i,j,Val(E))
                 slot+=G
             end
         end
@@ -105,7 +105,7 @@ function _pair_cooperative_kernel!(r::NTuple{D},f::NTuple{D},energy,virial,indic
         @inbounds begin
             _tstore!(f,i,a)
             if E
-                energy[i]=e+pair_self_energy(model,data,i,T)
+                energy[i]=e+pair_self_energy(model,data,i,Tf)
                 _rowstore!(virial,i,w)
             end
             if kick!==nothing # fused final kick: identical to SC's kick kernels
@@ -113,8 +113,9 @@ function _pair_cooperative_kernel!(r::NTuple{D},f::NTuple{D},energy,virial,indic
                 if cs===nothing
                     _tkick!(v,i,c,a)
                 else   # CSVR: v(t+h) = s·v(t+h/2) + h/2m·f, Ekin of the completed step
-                    u=_tskick!(v,i,c,T(cs[1][1]),a)
-                    ekin=T(0.5)*cs[7]*_r2(u)
+                    Tv=eltype(v[1])
+                    u=_tskick!(v,i,c,Tv(cs[1][1]),a)
+                    ekin=Tv(0.5)*cs[7]*_r2(u)
                     cs[2][i]=ekin
                 end
             end

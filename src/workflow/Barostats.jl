@@ -94,17 +94,17 @@ function _barostat_covers_all(sim, methods)
 end
 
 function _normalize_barostat_mode(b::StochasticCellRescaling)
-    b.mode === :isotropic ||
-        throw(ArgumentError("StochasticCellRescaling mode=$(b.mode) is not implemented; use :isotropic (or MonteCarloBarostat for :semiisotropic / :z)."))
+    b.mode in (:isotropic, :semiisotropic, :anisotropic, :triclinic) ||
+        throw(ArgumentError("StochasticCellRescaling mode must be :isotropic, :semiisotropic, :anisotropic, or :triclinic; got :$(b.mode)."))
     b.scale in (:atoms, :molecules) ||
         throw(ArgumentError("StochasticCellRescaling scale must be :atoms or :molecules; got :$(b.scale)."))
-    return :isotropic
+    return b.mode
 end
 
 function _normalize_barostat_mode(b::MonteCarloBarostat)
     m = b.mode === :z_only ? :z : b.mode
-    m in (:isotropic, :semiisotropic, :z) ||
-        throw(ArgumentError("MonteCarloBarostat mode must be :isotropic, :semiisotropic, or :z (:z_only); got :$(b.mode)."))
+    m in (:isotropic, :semiisotropic, :z, :anisotropic, :triclinic) ||
+        throw(ArgumentError("MonteCarloBarostat mode must be :isotropic, :semiisotropic, :z (:z_only), :anisotropic, or :triclinic; got :$(b.mode)."))
     b.scale in (:atoms, :molecules) ||
         throw(ArgumentError("MonteCarloBarostat scale must be :atoms or :molecules; got :$(b.scale)."))
     return m
@@ -163,9 +163,9 @@ function _mc_step_frac(b::MonteCarloBarostat)
 end
 
 function _build_barostat_control(sim, b::StochasticCellRescaling)
-    _normalize_barostat_mode(b)
+    mode = _normalize_barostat_mode(b)
     return SimulationCore.StochasticCellRescalingState(sim.state; pressure=b.pressure, kT=b.kT,
-        compressibility=b.compressibility, tau=b.tau, seed=b.seed)
+        compressibility=b.compressibility, tau=b.tau, seed=b.seed, mode=mode)
 end
 
 function _build_barostat_control(sim, b::MonteCarloBarostat)

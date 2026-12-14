@@ -1,12 +1,12 @@
 # System Architecture
 
-This guide documents the internal architecture of `ParticleDynamics` (`v1.2.0`): the strictly acyclic module graph, the 6-layer `DeviceEngine` CUDA-graph runtime, the `ClusterPairs` direct-space tile engine, the `Electrostatics` mesh/FFT subsystem, and the exact feature-composition truth table enforced at runtime.
+This guide documents the internal architecture of `ParticleDynamics` (`v1.3.0`): the strictly acyclic module graph, the 6-layer `DeviceEngine` CUDA-graph runtime, the `ClusterPairs` direct-space tile engine, the `Electrostatics` mesh/FFT subsystem, and the exact feature-composition truth table enforced at runtime.
 
 ---
 
 ## 1. Strictly Acyclic Module Include DAG
 
-`src/ParticleDynamics.jl` includes 18 submodules in a fixed topological order (19 Julia `module` definitions including the root `ParticleDynamics`, across 20 top-level `src/*.jl` files plus `src/constraints/ConstraintClusters.jl`).
+`src/ParticleDynamics.jl` includes 19 submodules in a fixed topological order (20 Julia `module` definitions including the root `ParticleDynamics`, across 21 top-level `src/*.jl` files plus `src/constraints/ConstraintClusters.jl`).
 
 | Load Order | Module | Primary Entry File(s) | Direct Internal Dependencies |
 | :--- | :--- | :--- | :--- |
@@ -24,11 +24,12 @@ This guide documents the internal architecture of `ParticleDynamics` (`v1.2.0`):
 | 12 | `ParticleGroups` | `src/ParticleGroups.jl` | `Backends`, `Definitions` |
 | 13 | `SimulationCore` | `src/SimulationCore.jl`, `src/SimulationState.jl`, `src/SimulationBuild.jl` (+ `src/simulation/*.jl`, `src/random/NoiseConstruction.jl`) | `IntegratorInterfaces`, `Definitions`, `Backends`, `NeighborLists`, `NonBondedForces`, `BondedForces`, `Collisions`, `Electrostatics`, `ClusterPairs`, `RigidWaterConstraints`, `ConstraintClusters` |
 | 14 | `DeviceEngine` | `src/DeviceEngine.jl` (+ `src/engine/**/*.jl`) | `Definitions`, `NeighborLists`, `NonBondedForces`, `BondedForces`, `Collisions`, `Electrostatics`, `ClusterPairs`, `RigidWaterConstraints`, `ConstraintClusters`, `SimulationCore` |
-| 15 | `Filters` | `src/Filters.jl` (+ `src/filters/*.jl`) | `Backends`, `Definitions`, `ParticleGroups`, `SimulationCore` |
-| 16 | `Writers` | `src/Writers.jl` (+ `src/io/**/*.jl`) | `SimulationCore`, `Electrostatics` |
-| 17 | `InitGenerators` | `src/InitGenerators.jl` | `Definitions` |
-| 18 | `Workflow` | `src/Workflow.jl` (+ `src/workflow/**/*.jl`) | `Backends`, `Definitions`, `NeighborLists`, `BondedForces`, `Electrostatics`, `Collisions`, `SimulationCore`, `DeviceEngine`, `Filters`, `Writers` |
-| 19 | `ParticleDynamics` | `src/ParticleDynamics.jl` | Re-exports public symbols from all submodules |
+| 15 | `PIMD` | `src/PIMD.jl` (+ `src/pimd/*.jl`) | `Definitions`, `SimulationCore`, `DeviceEngine` |
+| 16 | `Filters` | `src/Filters.jl` (+ `src/filters/*.jl`) | `Backends`, `Definitions`, `ParticleGroups`, `SimulationCore` |
+| 17 | `Writers` | `src/Writers.jl` (+ `src/io/**/*.jl`) | `SimulationCore`, `Electrostatics` |
+| 18 | `InitGenerators` | `src/InitGenerators.jl` | `Definitions` |
+| 19 | `Workflow` | `src/Workflow.jl` (+ `src/workflow/**/*.jl`) | `Backends`, `Definitions`, `NeighborLists`, `BondedForces`, `Electrostatics`, `Collisions`, `SimulationCore`, `DeviceEngine`, `Filters`, `Writers` |
+| 20 | `ParticleDynamics` | `src/ParticleDynamics.jl` | Re-exports public symbols from all submodules |
 
 ```mermaid
 flowchart TD
@@ -136,7 +137,7 @@ flowchart TD
   - `write_ekin=false` omits per-atom `Ekin` global writes on plain non-energy BAOAB steps (`refresh_rw_ekin!` refreshes `Ekin` at host boundaries).
   - `cc_skip_drift` and `cc_skip_kick` allow `_append_cluster_step_dag!` to split rigid-water and solute+`ConstraintClusters` work onto concurrent CUDA child-graph branches or defer kicks into fused inter-step kernels.
 - **`EngineConfig` & `DEFAULT_ENGINE_CONFIG`** (`src/engine/cluster/ClusterSetup.jl`): Immutable configuration struct hashed directly into `StateEngine`'s fingerprint (`DEFAULT_ENGINE_CONFIG[]` in `src/engine/state/Fingerprint.jl`):
-  - Fields: `skin::Float64=NaN`, `cell_sub::Int=0`, `mesh_priority::Bool=false`, `mesh_parallel::Bool=true`, `batch_graph::Bool=true`, `max_batch_steps::Int=40`, `max_super_batch_steps::Int=50`, `max_cached_batches::Int=16`, `diagnostics::Bool=false`, `mts_mesh_interval::Int=1`.
+  - Fields: `skin::Float64=NaN`, `cell_sub::Int=0`, `mesh_priority::Bool=false`, `mesh_parallel::Bool=true`, `batch_graph::Bool=true`, `max_batch_steps::Int=20`, `max_super_batch_steps::Int=50`, `max_cached_batches::Int=16`, `diagnostics::Bool=false`, `mts_mesh_interval::Int=1`, `use_bonded_owner_tiles::Union{Bool,Symbol}=:auto`, `use_mega_interstep::Bool=false`.
   - Scoped overrides use `DeviceEngine.with_engine_config(; kwargs...) do ... end`; because `DEFAULT_ENGINE_CONFIG[]` is part of `_fingerprint`, any knob change automatically triggers clean recapture without stale graph reuse. Setting `mts_mesh_interval > 1` (validated via `check_respa_stability` / `respa_engine_config`) activates symplectic reciprocal-space `BAOAB-RESPA` / `r-RESPA`.
 
 ### `StateEngine` Fingerprint, Lifecycle, and Recovery

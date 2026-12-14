@@ -10,6 +10,7 @@
                                            flags,ref0,pref0,posq_cfg,tb2::Float32,tp2::Float32,
                                            ::Val{UNWRAP},::Val{FIXED},::Val{SOLUTE},::Val{TRACK},::Val{UNIF_BATH},
                                            ::Val{PACK_POSQ},::Val{CHARGED},::Val{DF64}=Val(true)) where {UNWRAP,FIXED,SOLUTE,TRACK,UNIF_BATH,PACK_POSQ,CHARGED,DF64}
+    _rw_fc_abort_guard!(state,f) && return nothing
     rx,ry,rz=r; vx,vy,vz=v
     f_ro=_rw_force_ro(f)
     atoms_c=CUDA.Const(atoms); sids_c=CUDA.Const(solute_ids); sim_c=CUDA.Const(solute_imass)
@@ -53,17 +54,18 @@
             oldx=_rw_local_old(rx_j,ox,Lx,iLx,sub,Val(DF64))
             oldy=_rw_local_old(ry_j,oy,Ly,iLy,sub,Val(DF64))
             oldz=_rw_local_old(rz_j,oz,Lz,iLz,sub,Val(DF64))
-            # Hoist water bond vectors once across RATTLE projections at r_n.
+            # Hoist Float32 water bond vectors once across intermediate BAOAB RATTLE projections
+            # while keeping SETTLE 100% DF64 (drops live regs 96 -> <=64, 0 B spill).
             # When !TRACK, linearity/idempotence of RATTLE P gives P(P(v + h·w·f) + h·w·f) == P(v + dt·w·f).
-            dax,day,daz=_rw_rattle_bonds(oldx,oldy,oldz,sub,L0,Val(DF64))
+            dax,day,daz=RWC.rattle_water_warp_f32_bonds(Float32(oldx),Float32(oldy),Float32(oldz),sub,L0)
             w_my=sub==Int32(0) ? sc_df.wO.hi : sc_df.wH.hi
             if TRACK
                 hw32=(0.5f0*dtT)*w_my
                 ux0=muladd(hw32,fx_j,vx_j); uy0=muladd(hw32,fy_j,vy_j); uz0=muladd(hw32,fz_j,vz_j)
-                u1,u2,u3,ok_r0=_rw_rattle_d(dax,day,daz,ux0,uy0,uz0,sc_df,sub,L0,Val(DF64))
+                u1,u2,u3,ok_r0=RWC.rattle_water_warp_f32_d(dax,day,daz,ux0,uy0,uz0,sc_df,sub,L0)
                 du_b2=muladd(u1,fx_j,muladd(u2,fy_j,u3*fz_j))
                 v1x0=muladd(hw32,fx_j,u1); v1y0=muladd(hw32,fy_j,u2); v1z0=muladd(hw32,fz_j,u3)
-                v1x,v1y,v1z,ok_r1=_rw_rattle_d(dax,day,daz,v1x0,v1y0,v1z0,sc_df,sub,L0,Val(DF64))
+                v1x,v1y,v1z,ok_r1=RWC.rattle_water_warp_f32_d(dax,day,daz,v1x0,v1y0,v1z0,sc_df,sub,L0)
                 if valid && ok_r0 && ok_r1
                     du_b1=muladd(v1x,fx_j,muladd(v1y,fy_j,v1z*fz_j))
                     dU[j]=(dU[j]+du_b2)+du_b1
@@ -71,7 +73,7 @@
             else
                 dw32=dtT*w_my
                 v1x0=muladd(dw32,fx_j,vx_j); v1y0=muladd(dw32,fy_j,vy_j); v1z0=muladd(dw32,fz_j,vz_j)
-                v1x,v1y,v1z,ok_r1=_rw_rattle_d(dax,day,daz,v1x0,v1y0,v1z0,sc_df,sub,L0,Val(DF64))
+                v1x,v1y,v1z,ok_r1=RWC.rattle_water_warp_f32_d(dax,day,daz,v1x0,v1y0,v1z0,sc_df,sub,L0)
                 ok_r0=true
             end
             # O(t, DN_STEP) + RATTLE(r_n) + A1(t)+A2(t) combined as old + (dt/2)*(v1 + v2)
@@ -89,7 +91,7 @@
             end
             b1=s_my*xi[1]; b2=s_my*xi[2]; b3=s_my*xi[3]
             v2x0=fma(c_my,v1x,rr_my*b1); v2y0=fma(c_my,v1y,rr_my*b2); v2z0=fma(c_my,v1z,rr_my*b3)
-            v2x,v2y,v2z,ok_r2=_rw_rattle_d(dax,day,daz,v2x0,v2y0,v2z0,sc_df,sub,L0,Val(DF64))
+            v2x,v2y,v2z,ok_r2=RWC.rattle_water_warp_f32_d(dax,day,daz,v2x0,v2y0,v2z0,sc_df,sub,L0)
             ok_r=ok_r0 & ok_r1 & ok_r2
             if TRACK && valid && ok_r
                 g_my=UNIF_BATH ? (sub==Int32(0) ? wdf.gO : wdf.gH) : gamma_c[j]
@@ -179,6 +181,7 @@ end
 function _rw_baoab_fused_step_kernel!(state,atoms,weights,status,solute_ids,solute_imass,r,v,f,unwrap,geom,wcfg,lcfg,
                                       flags,ref0,pref0,tb2::T,tp2::T,
                                       ::Val{UNWRAP},::Val{FIXED},::Val{F64},::Val{SOLUTE},::Val{UNIFORM},::Val{TRACK}) where {T,UNWRAP,FIXED,F64,SOLUTE,UNIFORM,TRACK}
+    _rw_fc_abort_guard!(state,f) && return nothing
     rx,ry,rz=r; vx,vy,vz=v; f_ro=_rw_force_ro(f)
     atoms=CUDA.Const(atoms); weights=CUDA.Const(weights)
     solute_ids=CUDA.Const(solute_ids); solute_imass=CUDA.Const(solute_imass)
@@ -440,16 +443,20 @@ end
 end
 
 # ==============================================================================
-# Dry-system unconstrained fused inter-step BAOAB kernel (zero RigidWater dep):
-# loads (r, v, f) ONCE -> B2(t-1) + B1(t) + O(t, DN_STEP) + A1(t) + A2(t)
-# -> stores (r(t+1), v_half(t)) [+ optional packed Float32 posq] + flags ONCE!
+# Universal slot-ordered unconstrained fused inter-step BAOAB kernel:
+# traverses slots `s = 1..n_live` (`j = perm[s]`) for coalesced SoA `fc_i64`
+# read+zero and coalesced Float32 `posq[s]` pack across both `:f32` and `:mixed`
+# (`Float64` coords/vels, `Float32` forces), `Val(0/1/2/3)`, and `C_4`/`C_8`.
 # ==============================================================================
-function _dry_baoab_fused_step_kernel!(state,im_arr,scalar_im::T,r,v,f,unwrap,geom,
+@inline function _dry_baoab_step_body!(state,perm,counts,super_size::Int32,
+                                       im_arr,scalar_im::T,r,v,f,unwrap,geom,
                                        dtT::T,inv_dtT::T,lcfg_cc,flags,ref0,pref0,posq_cfg,
-                                       tb2::T,tp2::T,::Val{PER_MASS},::Val{UNWRAP},::Val{FIXED},
-                                       ::Val{TRACK},::Val{PACK_POSQ},::Val{CHARGED}) where {T,PER_MASS,UNWRAP,FIXED,TRACK,PACK_POSQ,CHARGED}
+                                       tb2::T,tp2::T,::Val{SLOT_ORD},::Val{PER_MASS},::Val{UNWRAP},::Val{FIXED},
+                                       ::Val{TRACK},::Val{PACK_POSQ},::Val{CHARGED}) where {T,SLOT_ORD,PER_MASS,UNWRAP,FIXED,TRACK,PACK_POSQ,CHARGED}
+    _rw_fc_abort_guard!(state,f) && return nothing
     rx,ry,rz=r; vx,vy,vz=v
     f_ro=_rw_force_ro(f)
+    perm_c=SLOT_ORD ? CUDA.Const(perm) : nothing
     gamma,noise,_,_,cT_arr,rrT_arr,dq,dU,tags,seed=lcfg_cc
     gamma_c=CUDA.Const(gamma); noise_c=CUDA.Const(noise); cT_c=CUDA.Const(cT_arr); rrT_c=CUDA.Const(rrT_arr)
     sbox=CuStaticSharedArray(T,6)
@@ -457,52 +464,66 @@ function _dry_baoab_fused_step_kernel!(state,im_arr,scalar_im::T,r,v,f,unwrap,ge
     _load_sbox_T!(sbox,geom,tid)
     @inbounds begin Lx=sbox[1]; Ly=sbox[2]; Lz=sbox[3]; iLx=sbox[4]; iLy=sbox[5]; iLz=sbox[6] end
     lane=tid & Int32(31)
-    j=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    s=(blockIdx().x-Int32(1))*blockDim().x+threadIdx().x
+    n_lim=SLOT_ORD ? min(unsafe_trunc(Int32,length(perm_c)),(@inbounds counts[ClusterPairs.CL_NS])*super_size) : (length(rx)%Int32)
     hT=T(0.5)*dtT
     rb=0.0f0; rp=0.0f0; bad=false
-    if j<=length(rx)%Int32
+    if s<=n_lim
         @inbounds begin
-            step=state[NL.DN_STEP]%UInt64
-            imj=PER_MASS ? CUDA.Const(im_arr)[j] : scalar_im
-            ci=hT*imj
-            rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
-            fx_j,fy_j,fz_j,s0_j=_rw_load_force_slot!(T,f_ro,j,Val(false))
-            ux=fma(ci,fx_j,vx[j]); uy=fma(ci,fy_j,vy[j]); uz=fma(ci,fz_j,vz[j])
-            du_b2=TRACK ? fma(ux,fx_j,fma(uy,fy_j,uz*fz_j)) : zero(T)
-            v1x=fma(ci,fx_j,ux); v1y=fma(ci,fy_j,uy); v1z=fma(ci,fz_j,uz)
-            du_b1=TRACK ? fma(v1x,fx_j,fma(v1y,fy_j,v1z*fz_j)) : zero(T)
-            xi=philox_normals(T,Val(3),seed,step,_noise_id(tags,j),UInt32(0))
-            s_j=noise_c[j]; c_j=cT_c[j]; rr_j=rrT_c[j]
-            bt1=s_j*xi[1]; bt2=s_j*xi[2]; bt3=s_j*xi[3]
-            v2x=fma(c_j,v1x,rr_j*bt1); v2y=fma(c_j,v1y,rr_j*bt2); v2z=fma(c_j,v1z,rr_j*bt3)
-            if TRACK
-                dU[j]=(dU[j]+du_b2)+du_b1
-                vb1=T(0.5)*(v1x+v2x); vb2=T(0.5)*(v1y+v2y); vb3=T(0.5)*(v1z+v2z)
-                vb2n=fma(vb1,vb1,fma(vb2,vb2,vb3*vb3))
-                vbb=fma(vb1,bt1,fma(vb2,bt2,vb3*bt3))
-                dq[j]+=fma(-gamma_c[j],vb2n,vbb*inv_dtT)
-            end
-            tx_abs=fma(hT,v2x,fma(hT,v1x,rx_j))
-            ty_abs=fma(hT,v2y,fma(hT,v1y,ry_j))
-            tz_abs=fma(hT,v2z,fma(hT,v1z,rz_j))
-            p1=_rw_wrap_box(tx_abs,Lx,iLx); p2=_rw_wrap_box(ty_abs,Ly,iLy); p3=_rw_wrap_box(tz_abs,Lz,iLz)
-            rx[j]=p1; ry[j]=p2; rz[j]=p3
-            vx[j]=v2x; vy[j]=v2y; vz[j]=v2z
-            if T===Float32 && PACK_POSQ
-                _rw_pack_posq_s0!(posq_cfg,j,s0_j,p1,p2,p3,Lx,Ly,Lz,iLx,iLy,iLz,Val(true),Val(CHARGED))
-            end
-            if UNWRAP
-                unwrap[1][j]+=tx_abs-rx_j; unwrap[2][j]+=ty_abs-ry_j; unwrap[3][j]+=tz_abs-rz_j
-            end
-            if FIXED
-                bad=!(isfinite(p1) & isfinite(p2) & isfinite(p3))
-            else
-                rx0=CUDA.Const(ref0[1]); ry0=CUDA.Const(ref0[2]); rz0=CUDA.Const(ref0[3])
-                px0=CUDA.Const(pref0[1]); py0=CUDA.Const(pref0[2]); pz0=CUDA.Const(pref0[3])
-                d1=ClusterPairs._mic(p1-rx0[j],Lx); d2=ClusterPairs._mic(p2-ry0[j],Ly); d3=ClusterPairs._mic(p3-rz0[j],Lz)
-                rt=ClusterPairs._ratio(d1*d1+d2*d2+d3*d3,tb2); rb=max(rb,isfinite(rt) ? Float32(rt) : Inf32)
-                d1=ClusterPairs._mic(p1-px0[j],Lx); d2=ClusterPairs._mic(p2-py0[j],Ly); d3=ClusterPairs._mic(p3-pz0[j],Lz)
-                rp=max(rp,Float32(ClusterPairs._ratio(d1*d1+d2*d2+d3*d3,tp2)))
+            j=SLOT_ORD ? perm_c[s] : s
+            if !SLOT_ORD || j>Int32(0)
+                step=state[NL.DN_STEP]%UInt64
+                imj=PER_MASS ? CUDA.Const(im_arr)[j] : scalar_im
+                ci=hT*imj
+                rx_j=rx[j]; ry_j=ry[j]; rz_j=rz[j]
+                if SLOT_ORD
+                    fx_j,fy_j,fz_j=_rw_load_force_at_slot!(T,f_ro,j,s,Val(false))
+                    s0_j=s-Int32(1)
+                else
+                    fx_j,fy_j,fz_j,s0_j=_rw_load_force_slot!(T,f_ro,j,Val(false))
+                end
+                ux=fma(ci,fx_j,vx[j]); uy=fma(ci,fy_j,vy[j]); uz=fma(ci,fz_j,vz[j])
+                du_b2=TRACK ? fma(ux,fx_j,fma(uy,fy_j,uz*fz_j)) : zero(T)
+                v1x=fma(ci,fx_j,ux); v1y=fma(ci,fy_j,uy); v1z=fma(ci,fz_j,uz)
+                du_b1=TRACK ? fma(v1x,fx_j,fma(v1y,fy_j,v1z*fz_j)) : zero(T)
+                Tf_n=eltype(f[1])
+                xi=philox_normals_fast(T,Val(3),seed,step,_noise_id(tags,j),UInt32(0),Tf_n)
+                s_j=noise_c[j]; c_j=cT_c[j]; rr_j=rrT_c[j]
+                bt1=s_j*xi[1]; bt2=s_j*xi[2]; bt3=s_j*xi[3]
+                v2x=fma(c_j,v1x,rr_j*bt1); v2y=fma(c_j,v1y,rr_j*bt2); v2z=fma(c_j,v1z,rr_j*bt3)
+                if TRACK
+                    Tf=eltype(dU)
+                    dU[j]=Tf(T(dU[j])+du_b2+du_b1)
+                    vb1=T(0.5)*(v1x+v2x); vb2=T(0.5)*(v1y+v2y); vb3=T(0.5)*(v1z+v2z)
+                    vb2n=fma(vb1,vb1,fma(vb2,vb2,vb3*vb3))
+                    vbb=fma(vb1,bt1,fma(vb2,bt2,vb3*bt3))
+                    dq[j]=Tf(T(dq[j])+fma(-gamma_c[j],vb2n,vbb*inv_dtT))
+                end
+                tx_abs=fma(hT,v2x,fma(hT,v1x,rx_j))
+                ty_abs=fma(hT,v2y,fma(hT,v1y,ry_j))
+                tz_abs=fma(hT,v2z,fma(hT,v1z,rz_j))
+                p1=_rw_wrap_box(tx_abs,Lx,iLx); p2=_rw_wrap_box(ty_abs,Ly,iLy); p3=_rw_wrap_box(tz_abs,Lz,iLz)
+                rx[j]=p1; ry[j]=p2; rz[j]=p3
+                vx[j]=v2x; vy[j]=v2y; vz[j]=v2z
+                if PACK_POSQ
+                    _rw_pack_posq_s0!(posq_cfg,j,s0_j,Float32(p1),Float32(p2),Float32(p3),
+                                      Float32(Lx),Float32(Ly),Float32(Lz),
+                                      Float32(iLx),Float32(iLy),Float32(iLz),Val(true),Val(CHARGED))
+                end
+                if UNWRAP
+                    TU=eltype(unwrap[1])
+                    unwrap[1][j]+=TU(tx_abs-rx_j); unwrap[2][j]+=TU(ty_abs-ry_j); unwrap[3][j]+=TU(tz_abs-rz_j)
+                end
+                if FIXED
+                    bad=!(isfinite(p1) & isfinite(p2) & isfinite(p3))
+                else
+                    rx0=CUDA.Const(ref0[1]); ry0=CUDA.Const(ref0[2]); rz0=CUDA.Const(ref0[3])
+                    px0=CUDA.Const(pref0[1]); py0=CUDA.Const(pref0[2]); pz0=CUDA.Const(pref0[3])
+                    d1=ClusterPairs._mic(p1-rx0[j],Lx); d2=ClusterPairs._mic(p2-ry0[j],Ly); d3=ClusterPairs._mic(p3-rz0[j],Lz)
+                    rt=ClusterPairs._ratio(d1*d1+d2*d2+d3*d3,tb2); rb=max(rb,isfinite(rt) ? Float32(rt) : Inf32)
+                    d1=ClusterPairs._mic(p1-px0[j],Lx); d2=ClusterPairs._mic(p2-py0[j],Ly); d3=ClusterPairs._mic(p3-pz0[j],Lz)
+                    rp=max(rp,Float32(ClusterPairs._ratio(d1*d1+d2*d2+d3*d3,tp2)))
+                end
             end
         end
     end
@@ -510,11 +531,29 @@ function _dry_baoab_fused_step_kernel!(state,im_arr,scalar_im::T,r,v,f,unwrap,ge
     return nothing
 end
 
+function _dry_baoab_fused_step_kernel!(state,perm,counts,super_size::Int32,
+                                       im_arr,scalar_im::T,r,v,f,unwrap,geom,
+                                       dtT::T,inv_dtT::T,lcfg_cc,flags,ref0,pref0,posq_cfg,
+                                       tb2::T,tp2::T,pm::Val,unw::Val,fix::Val,trk::Val,pq::Val,chg::Val) where {T}
+    return _dry_baoab_step_body!(state,perm,counts,super_size,im_arr,scalar_im,r,v,f,unwrap,geom,
+                                 dtT,inv_dtT,lcfg_cc,flags,ref0,pref0,posq_cfg,tb2,tp2,
+                                 Val(true),pm,unw,fix,trk,pq,chg)
+end
+
+function _dry_baoab_fused_step_kernel!(state,im_arr,scalar_im::T,r,v,f,unwrap,geom,
+                                       dtT::T,inv_dtT::T,lcfg_cc,flags,ref0,pref0,posq_cfg,
+                                       tb2::T,tp2::T,pm::Val,unw::Val,fix::Val,trk::Val,pq::Val,chg::Val) where {T}
+    return _dry_baoab_step_body!(state,nothing,nothing,Int32(0),im_arr,scalar_im,r,v,f,unwrap,geom,
+                                 dtT,inv_dtT,lcfg_cc,flags,ref0,pref0,posq_cfg,tb2,tp2,
+                                 Val(false),pm,unw,fix,trk,pq,chg)
+end
+
 # Disjoint general-cluster (rings/chains/deg>=5) inter-step BAOAB kernels (G1, G3, G5;
 # G2=CC._rattle_general_kernel!, G4=CC._shake_general_kernel!).
 function _cc_general_kick_save_kernel!(g_atoms,g_refs,im_arr,scalar_im::T,r,v,f,dtT::T,
                                        ::Val{SOL_F64},::Val{PER_MASS},::Val{FULL_DT}) where {T,SOL_F64,PER_MASS,FULL_DT}
     g_atoms=CUDA.Const(g_atoms)
+    (f isa Tuple && length(f)==6 && _fc_has_stage1_overflow(f[4])) && return nothing
     rx,ry,rz=r; vx,vy,vz=v
     f_rw=_rw_force_rw(f)
     ref_x,ref_y,ref_z=g_refs
@@ -542,6 +581,7 @@ function _cc_general_baoab_drift_kernel!(state,status,s_offset::Int32,gn::Int32,
                                          r,v,f,unwrap,geom,dtT::T,dt64::Float64,inv_dt64::Float64,lcfg_cc,
                                          ::Val{SOL_F64},::Val{PER_MASS},::Val{UNWRAP},::Val{TRACK}) where {T,SOL_F64,PER_MASS,UNWRAP,TRACK}
     g_atoms=CUDA.Const(g_atoms)
+    _rw_fc_abort_guard!(state,f) && return nothing
     rx,ry,rz=r; vx,vy,vz=v
     fx_c=CUDA.Const(f[1]); fy_c=CUDA.Const(f[2]); fz_c=CUDA.Const(f[3])
     gamma,noise,c64_arr,rr64_arr,cT_arr,rrT_arr,dq,dU,tags,seed=lcfg_cc
@@ -622,8 +662,10 @@ function _cc_general_post_shake_kernel!(state,status,s_offset::Int32,gn::Int32,g
         @inbounds begin
             j=g_atoms[idx]
             p1=rx[j]; p2=ry[j]; p3=rz[j]
-            if T===Float32 && PACK_POSQ
-                _rw_pack_posq!(posq_cfg,j,p1,p2,p3,Lx,Ly,Lz,iLx,iLy,iLz,Val(true),Val(CHARGED))
+            if PACK_POSQ
+                _rw_pack_posq!(posq_cfg,j,Float32(p1),Float32(p2),Float32(p3),
+                               Float32(Lx),Float32(Ly),Float32(Lz),
+                               Float32(iLx),Float32(iLy),Float32(iLz),Val(true),Val(CHARGED))
             end
             if FIXED
                 bad=!(isfinite(p1) & isfinite(p2) & isfinite(p3))
@@ -643,3 +685,4 @@ end
 
 include("GeneralInterstepKernel.jl")
 include("WaterNveCsvrKernels.jl")
+include("MixedDF64WaterKernels.jl")

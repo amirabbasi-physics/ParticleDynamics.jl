@@ -13,8 +13,13 @@ using ..Definitions
 export BondList, build_bondlist,
        harmonic_forces_soa!, harmonic_forces_soa_noE!,
        fene_forces_soa!, fene_forces_soa_noE!,
+       AbstractBondedKind, BondedPotential,
+       bonded_arity, eval_bonded_term, bonded_can_fail, bonded_fast_coeffs,
        InteractionTable, build_interaction_table, BondedFamily, BondedTerms,
-       evaluate_bonded!, bonded_status
+       evaluate_bonded!, bonded_status,
+       BondedOwnerTileHostPlan, BondedOwnerTilePlan, OwnerStatic14Payload,
+       owner_tile_fix_limit, plan_bonded_owner_tiles_host,
+       build_bonded_owner_tile_plan, enqueue_bonded_owner_tiles!
 
 # ------------------------------------------------------------------
 # Shared helpers
@@ -47,5 +52,6 @@ include("bonded/BondedGeometry.jl")
 include("bonded/InteractionTables.jl")
 include("bonded/BondedTermsCore.jl")
 include("bonded/BondedGroupedKernels.jl")
+include("bonded/BondedOwnerTiles.jl")
 
 end # module BondedForces

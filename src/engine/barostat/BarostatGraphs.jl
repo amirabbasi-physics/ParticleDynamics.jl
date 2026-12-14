@@ -50,7 +50,7 @@ function _append_mc_energy_step!(graph::CUDA.CuGraph, deps, run, b;
     bar = b.barostat::DeviceMonteCarloBarostat
     is_respa = respa_role !== :none && _respa_active(b)
     M = is_respa ? b.mts_interval : 1
-    save_f_slow = is_respa && _has_mesh(b)
+    save_f_slow = is_respa && (_has_mesh(b) || b.has_outer_ext)
     early = _has_mesh(b) && _gather_sets(b) && !save_f_slow
     early_slow = save_f_slow && _gather_sets(b)
     sidebath = rw_fast_path(run) && th isa CSVRData && resume == 0
@@ -67,7 +67,8 @@ function _append_mc_energy_step!(graph::CUDA.CuGraph, deps, run, b;
     has_bonded_e = _mc_has_bonded_energy(run)
     eff_bonded_e = has_bonded_e && bonded_e_flag
     need_zero_e = (use_scalar && eff_bonded_e) || (!use_scalar && early)
-    overlap_bonded_mc = early && use_scalar && resume == 0 && engine_config().mesh_parallel
+    mp = engine_config().mesh_parallel
+    overlap_bonded_mc = early && use_scalar && resume == 0 && mp
     in_rlist = _exclusions_within_rlist(run, b)
     overlap_14_mc = overlap_bonded_mc && skip_14_e && fast && b.static14 !== nothing
     use_posq_mesh = fast && do_skip_pack && CP._use_f32_shift_active(eng) && resume == 0
@@ -88,7 +89,7 @@ function _append_mc_energy_step!(graph::CUDA.CuGraph, deps, run, b;
         end
     end
     mesh_fn = !_has_mesh(b) ? nothing : () -> begin
-        _mesh_transform!(b, r, true, b.spread_order; geom, virial=false, precleared, posq=m_posq, s6_slot=m_s6, bc=m_bc)
+        _mesh_transform!(b, r, true, b.spread_order; geom, virial=false, precleared, posq=m_posq, s6_slot=m_s6, bc=m_bc, concurrent=mp)
         if early
             _mesh_gather!(b, r, run.f, run.energy, false, b.order; geom, set=true, posq=m_posq, s6_slot=m_s6, bc=m_bc)
         elseif early_slow
@@ -101,7 +102,7 @@ function _append_mc_energy_step!(graph::CUDA.CuGraph, deps, run, b;
             features_after_force!(run; energy=bonded_e_flag, virial=false)
             if overlap_14_mc
                 _enqueue_exceptions!(eng, r..., b.q, b.typ, run.f..., run.energy, run.virial, false;
-                                     trace=false, in_rlist, static14=b.static14)
+                                     trace=false, in_rlist, static14=b.static14, geom)
             end
         end
         nothing
@@ -124,6 +125,11 @@ function _append_mc_energy_step!(graph::CUDA.CuGraph, deps, run, b;
             _kcopy_mesh_order_perm!(b, known === :build)
         end
         overlap_bonded_mc || features_after_force!(run; energy=bonded_e_flag, virial=false)
+        if save_f_slow && b.has_outer_ext
+            _has_mesh(b) || _enqueue_respa_zero3!(ws, b.f_slow)
+            ext = _ext_feature(run)
+            ext !== nothing && enqueue_ext_outer!(_run_with_f(run, b.f_slow), ext; energy=true, virial=false, accum_mode=:add)
+        end
         _mc_reduce_total_energy!(bar.buf, _MC_UOLD, bar.reduce_scratch, run, b, geom;
                                  state=ws.state, skip_bonded_epot=skip_bonded_e)
         save_f_slow && _enqueue_respa_axpy3!(ws, run.f, b.f_slow, T(M))
@@ -150,9 +156,13 @@ function capture_mc_step_graph(run; resume::Integer=0, high::Bool=engine_config(
     return CUDA.instantiate(graph, (high || _rw_cc_parallel(run, false, resume)) ? GRAPH_FLAGS() : 0)
 end
 
-@inline _crescale_bonded_vtrace_ok(run) =
-    !any(f -> f isa Union{BondFeature,ExternalPotentialFeature}, run.features) &&
-    any(f -> f isa BondedTermsFeature, run.features)
+@inline function _crescale_bonded_vtrace_ok(run)
+    bar = run.cluster === nothing ? nothing : run.cluster.barostat
+    (bar isa DeviceCRescale && bar.mode != _CR_MODE_ISO) && return false
+    any(f -> f isa BondFeature, run.features) && return false
+    any(f -> f isa ExternalPotentialFeature && !(f.capturable && _ext_provides_vtrace(f.pot)), run.features) && return false
+    return any(f -> f isa BondedTermsFeature, run.features)
+end
 
 function _compile_crescale_virial!(run; warm::Bool=true)
     cb = run.cluster; eng = cb.eng
@@ -198,42 +208,50 @@ function _append_crescale_virial_step!(graph::CUDA.CuGraph, deps, run, cb;
     sections, do_skip_pack = _cluster_simple_sections(run, cb; resume=0, fast, known, skip_drift, skip_pack,
         allow_self_pack=true, sidebath, opts, label="C-rescale virial step")
     in_rlist = _exclusions_within_rlist(run, cb)
-    overlap_bonded_v = early && engine_config().mesh_parallel
+    mp = engine_config().mesh_parallel
+    overlap_bonded_v = early && mp
+    overlap_14_v = overlap_bonded_v && cb.static14 !== nothing && (fast || known === :prune)
     use_bvt = _crescale_bonded_vtrace_ok(run)
-    do_clear = emit_next_clear && _can_hidden_grid_clear(cb) && (early || early_slow) && engine_config().mesh_parallel
-    use_posq_mesh = fast && do_skip_pack && CP._use_f32_shift_active(eng)
+    need_pre_vtr = use_bvt || overlap_14_v
+    do_clear = emit_next_clear && _can_hidden_grid_clear(cb) && (early || early_slow) && mp
+    use_posq_mesh = (fast || known === :prune) && do_skip_pack && CP._use_f32_shift_active(eng)
     m_posq = use_posq_mesh ? L.posq : nothing
     m_s6 = (use_posq_mesh && eng.dispersion) ? L.s6 : nothing
     m_bc = use_posq_mesh ? (L.sbcx, L.sbcy, L.sbcz) : nothing
     T = eltype(run.f[1])
     need_pre_axpy = is_respa && respa_role === :first && !skip_drift
-    pre_step_fn = if use_bvt && need_pre_axpy
+    pre_step_fn = if need_pre_vtr && need_pre_axpy
         () -> begin
             @cuda threads=1 blocks=1 _baro_zero_vtr_kernel!(eng.vtrace)
             _enqueue_respa_axpy3!(ws, run.f, cb.f_slow, T(M - 1))
         end
-    elseif use_bvt
+    elseif need_pre_vtr
         () -> (@cuda threads=1 blocks=1 _baro_zero_vtr_kernel!(eng.vtrace); nothing)
     elseif need_pre_axpy
         () -> _enqueue_respa_axpy3!(ws, run.f, cb.f_slow, T(M - 1))
     else
         nothing
     end
-    bonded_vir_fn = () -> features_after_force!(run; energy=!use_bvt, virial=!use_bvt,
-                                                vtrace=use_bvt ? eng.vtrace : nothing)
+    bonded_vir_fn = () -> begin
+        features_after_force!(run; energy=!use_bvt, virial=!use_bvt,
+                              vtrace=use_bvt ? eng.vtrace : nothing)
+        overlap_14_v && _enqueue_exceptions!(eng, r..., cb.q, cb.typ, run.f..., run.energy, run.virial, false;
+                                             trace=true, in_rlist, static14=cb.static14, geom)
+        nothing
+    end
     pairs_fn = () -> begin
-        use_bvt || (@cuda threads=1 blocks=1 _baro_zero_vtr_kernel!(eng.vtrace))
+        need_pre_vtr || (@cuda threads=1 blocks=1 _baro_zero_vtr_kernel!(eng.vtrace))
         CP.enqueue_pairs!(eng, false, Val(false); trace=true)
         if !early
-            _enqueue_scatter_only!(eng, r..., cb.q, run.f..., run.energy, run.virial, false; add=false)
-            _enqueue_exceptions!(eng, r..., cb.q, cb.typ, run.f..., run.energy, run.virial, false; trace=true, in_rlist, static14=cb.static14)
+            _enqueue_scatter_only!(eng, r..., cb.q, run.f..., run.energy, run.virial, false; add=false, err_state=ws.state, err_sec=Int64(1))
+            _enqueue_exceptions!(eng, r..., cb.q, cb.typ, run.f..., run.energy, run.virial, false; trace=true, in_rlist, static14=cb.static14, geom)
         end
     end
     mesh_fn = if !_has_mesh(cb)
         nothing
     elseif do_clear
         tg_fn = () -> begin
-            _mesh_transform!(cb, r, true, cb.spread_order; geom, precleared, posq=m_posq, s6_slot=m_s6, bc=m_bc)
+            _mesh_transform!(cb, r, true, cb.spread_order; geom, precleared, posq=m_posq, s6_slot=m_s6, bc=m_bc, concurrent=mp)
             if early
                 _mesh_gather!(cb, r, run.f, run.energy, false, cb.order; geom, set=true, posq=m_posq, s6_slot=m_s6, bc=m_bc)
             elseif early_slow
@@ -245,7 +263,7 @@ function _append_crescale_virial_step!(graph::CUDA.CuGraph, deps, run, cb;
         (tg_fn, post_fn)
     else
         () -> begin
-            _mesh_transform!(cb, r, true, cb.spread_order; geom, precleared, posq=m_posq, s6_slot=m_s6, bc=m_bc)
+            _mesh_transform!(cb, r, true, cb.spread_order; geom, precleared, posq=m_posq, s6_slot=m_s6, bc=m_bc, concurrent=mp)
             if early
                 _mesh_gather!(cb, r, run.f, run.energy, false, cb.order; geom, set=true, posq=m_posq, s6_slot=m_s6, bc=m_bc)
             elseif early_slow
@@ -258,8 +276,8 @@ function _append_crescale_virial_step!(graph::CUDA.CuGraph, deps, run, cb;
     side_fn = sidebath ? (() -> enqueue_rw_bath!(run)) : nothing
     join_fn = () -> begin
         if early
-            _enqueue_scatter_only!(eng, r..., cb.q, run.f..., run.energy, run.virial, false; add=true)
-            _enqueue_exceptions!(eng, r..., cb.q, cb.typ, run.f..., run.energy, run.virial, false; trace=true, in_rlist, static14=cb.static14)
+            _enqueue_scatter_only!(eng, r..., cb.q, run.f..., run.energy, run.virial, false; add=true, err_state=ws.state, err_sec=Int64(1))
+            overlap_14_v || _enqueue_exceptions!(eng, r..., cb.q, cb.typ, run.f..., run.energy, run.virial, false; trace=true, in_rlist, static14=cb.static14, geom)
         elseif _has_mesh(cb) && !early_slow
             if save_f_slow
                 _enqueue_respa_zero3!(ws, cb.f_slow)
@@ -310,6 +328,7 @@ function capture_crescale_virial_graph(run; high::Bool=engine_config().mesh_prio
 end
 
 _crescale_fast_virial_ok(run, st) = run.cluster !== nothing && !_host_forces(run) &&
+    !run.cluster.replace_pairs && run.cluster.tri === nothing && run.cluster.dw2 === nothing &&
     (st.rigid_water === nothing || rw_fast_path(run)) &&
     !any(needs_neighbors, run.features) &&
     !(run.thermostat isa BrownianData && run.thermostat.midpoint)
@@ -325,7 +344,9 @@ function _compile_mc_fast!(run, bar::DeviceMonteCarloBarostat)
     early = _has_mesh(cb) && _gather_sets(cb)
     ccf = _cc_feature(run)
     has_cc = ccf !== nothing
-    wsave = _mc_ensure_wlist_save!(bar, L)
+    use_alt = _CP_HAS_ALT_WLIST
+    use_alt && CP.ensure_mc_alt_buffers!(L)
+    wsave = use_alt ? nothing : _mc_ensure_wlist_save!(bar, L)
     wlive = (L.sciw, L.cjw, L.m8w, L.xidw)
     use_scalar = _mc_use_scalar_energy(eng)
     invar_bonded, _ = _mc_invariance_flags(run, cb, bar)
@@ -342,17 +363,23 @@ function _compile_mc_fast!(run, bar::DeviceMonteCarloBarostat)
     @cuda launch=false _mc_save_state_opt_kernel!(bar.r_save..., bar.f_save..., bar.Epot_save, run.r..., run.f..., run.energy, Val(need_epot), Val(need_zero_e))
     @cuda launch=false _mc_save_state_opt_kernel!(run.r..., run.f..., run.energy, bar.r_save..., bar.f_save..., bar.Epot_save, Val(need_epot), Val(false))
     bar.unwrap !== nothing && (@cuda launch=false _mc_copy3_kernel!(bar.unwrap_save..., bar.unwrap...))
-    (cb.solver !== nothing && bar.G_save !== nothing) && (@cuda launch=false _mc_copy_vec_kernel!(bar.G_save, cb.solver.ws.G))
-    (cb.dsolver !== nothing && bar.dG_save !== nothing) && (@cuda launch=false _mc_copy_vec_kernel!(bar.dG_save, cb.dsolver.ws.G))
-    _mc_copy_wlist!(wsave, wlive, L.counts; launch=false)
-    CP.rebuild_split_from_wlist!(L; launch=false)
+    _copy_infl_dev!(bar.G_save, _solver_influence_bufs(cb.solver); launch=false)
+    _copy_infl_dev!(bar.dG_save, _solver_influence_bufs(cb.dsolver); launch=false)
+    if use_alt
+        CP.enqueue_save_live_wlist_to_alt!(L; launch=false)
+        CP.enqueue_restore_alt_wlist_to_live!(L; launch=false)
+    else
+        _mc_copy_wlist!(wsave, wlive, L.counts; launch=false)
+        CP.rebuild_split_from_wlist!(L; launch=false)
+    end
     @cuda launch=false _mc_propose_fast_kernel!(ws.state, bar.buf, bar.mc_flags, geom, bar.seed, bar.mode,
                                                bar.min_box_cutoff, CP.GEOMETRY_SHRINK, bar.check_grid, max_ds)
     @cuda launch=false _mc_decide_fast_kernel!(bar.buf, bar.mc_flags, bar.pressure_xy, bar.pressure_z,
                                                bar.kT, bar.n_mol, bar.V0, bar.tune)
     @cuda launch=false _mc_restore_geom_kernel!(geom, bar.buf)
-    cb.solver === nothing || ES.device_influence!(cb.solver, geom; launch=false, virial_mode=:none)
-    cb.dsolver === nothing || ES.device_dispersion_influence!(cb.dsolver, geom; launch=false, virial_mode=:none)
+    _enqueue_sync_cluster_geom!(eng, geom; launch=false)
+    _enqueue_solver_influence!(cb.solver, geom; launch=false, virial_mode=:none)
+    _enqueue_disp_influence!(cb.dsolver, geom; launch=false, virial_mode=:none)
     for (coords, wrap) in ((run.r, Val(true)), (bar.unwrap, Val(false)))
         coords === nothing && continue
         length(bar.free_idx) > 0 && (@cuda launch=false _mc_scale_free_kernel!(coords..., bar.free_idx, bar.buf, geom, wrap))
@@ -369,6 +396,14 @@ function _compile_mc_fast!(run, bar::DeviceMonteCarloBarostat)
         cws.stars.n > 0 && (@cuda launch=false CC._save_star_kernel!(CC.star_refs(cws.stars), CC.star_topo(cws.stars), run.r))
         cws.general.n > 0 && (@cuda launch=false CC._save_general_kernel!(CC.gen_refs(cws.general), cws.general.atoms, run.r))
     end
+    _aux_mc_save!(run, bar; launch=false)
+    _aux_mc_restore!(run, bar; launch=false)
+    _aux_mc_scale!(run, bar, geom; launch=false)
+    any_pre_mesh(run) && any_aux_dof(run) && features_pre_mesh!(run; launch=false)
+    if _respa_active(cb) && cb.has_outer_ext
+        ext = _ext_feature(run)
+        ext !== nothing && enqueue_ext_outer!(_run_with_f(run, cb.f_slow), ext; energy=false, virial=false, accum_mode=:add, launch=false)
+    end
     return nothing
 end
 
@@ -376,9 +411,10 @@ end
 returning its terminal node(s). Shared by standalone `_capture_mc_fast_graph` and full-cycle
 NPT-MC super-batch graphs."""
 function _append_mc_fast_body!(graph::CUDA.CuGraph, deps, run, bar::DeviceMonteCarloBarostat;
-                               high::Bool=engine_config().mesh_priority, streams=nothing)
+                               high::Bool=engine_config().mesh_priority, streams=nothing,
+                               defer_scatter::Bool=false)
     if _mc_oop_eonly_eligible(run, run.cluster, bar)
-        return _append_mc_oop_body!(graph, deps, run, bar; high, streams)
+        return _append_mc_oop_body!(graph, deps, run, bar; high, streams, defer_scatter)
     end
     CCm = NL.ConditionalCUDA
     st = streams === nothing ? NL._GraphCaptureStreams() : streams
@@ -388,9 +424,11 @@ function _append_mc_fast_body!(graph::CUDA.CuGraph, deps, run, bar::DeviceMonteC
     early = _has_mesh(cb) && _gather_sets(cb)
     ccf = _cc_feature(run)
     has_cc = ccf !== nothing
-    is_respa = _respa_active(cb) && _has_mesh(cb)
+    is_respa = _respa_active(cb) && (_has_mesh(cb) || cb.has_outer_ext)
     has_acc = has_cc || is_respa
-    wsave = _mc_ensure_wlist_save!(bar, L)
+    use_alt = _CP_HAS_ALT_WLIST
+    use_alt && CP.ensure_mc_alt_buffers!(L)
+    wsave = use_alt ? nothing : _mc_ensure_wlist_save!(bar, L)
     wlive = (L.sciw, L.cjw, L.m8w, L.xidw)
     use_scalar = _mc_use_scalar_energy(eng)
     invar_bonded, invar_14 = _mc_invariance_flags(run, cb, bar)
@@ -434,6 +472,10 @@ function _append_mc_fast_body!(graph::CUDA.CuGraph, deps, run, bar::DeviceMonteC
             bar.r_save..., bar.f_save..., bar.Epot_save, run.r..., run.f..., run.energy,
             Val(need_epot), Val(need_zero_e))
         bar.unwrap !== nothing && (@cuda threads=256 blocks=nblk _mc_copy3_kernel!(bar.unwrap_save..., bar.unwrap...))
+        _enqueue_sync_cluster_geom!(eng, geom)
+        _aux_mc_save!(run, bar)
+        _aux_mc_scale!(run, bar, geom)
+        any_pre_mesh(run) && any_aux_dof(run) && features_pre_mesh!(run)
     end
 
     # Disjoint molecular buckets scale concurrently after n_save
@@ -479,7 +521,7 @@ function _append_mc_fast_body!(graph::CUDA.CuGraph, deps, run, bar::DeviceMonteC
     isempty(scale_deps) && (scale_deps = n_save)
 
     n_wsave = NL._capture_into!(trial_graph, CCm.CUgraphNode[]; streams=st) do
-        _mc_copy_wlist!(wsave, wlive, L.counts)
+        use_alt ? CP.enqueue_save_live_wlist_to_alt!(L) : _mc_copy_wlist!(wsave, wlive, L.counts)
     end
     pair_deps = NL._merge_nodes(scale_deps, n_wsave)
 
@@ -489,41 +531,41 @@ function _append_mc_fast_body!(graph::CUDA.CuGraph, deps, run, bar::DeviceMonteC
         infl_deps = CCm.CUgraphNode[]
         if cb.solver !== nothing
             infl_deps = NL._merge_nodes(infl_deps, NL._capture_into!(trial_graph, CCm.CUgraphNode[]; streams=st) do
-                bar.G_save !== nothing && _mc_copy_vec!(bar.G_save, cb.solver.ws.G)
-                ES.device_influence!(cb.solver, geom; virial_mode=:none)
+                _copy_infl_dev!(bar.G_save, _solver_influence_bufs(cb.solver))
+                _enqueue_solver_influence!(cb.solver, geom; virial_mode=:none)
             end)
         end
         if cb.dsolver !== nothing
             infl_deps = NL._merge_nodes(infl_deps, NL._capture_into!(trial_graph, CCm.CUgraphNode[]; streams=st) do
-                bar.dG_save !== nothing && _mc_copy_vec!(bar.dG_save, cb.dsolver.ws.G)
-                ES.device_dispersion_influence!(cb.dsolver, geom; virial_mode=:none)
+                _copy_infl_dev!(bar.dG_save, _solver_influence_bufs(cb.dsolver))
+                _enqueue_disp_influence!(cb.dsolver, geom; virial_mode=:none)
             end)
         end
         if _can_hidden_grid_clear(cb)
             sp_nodes = NL._capture_into!(trial_graph, scale_deps; high, streams=st) do
-                _mesh_transform!(cb, r, true, cb.spread_order; geom, virial=false, part=:pre_solve)
+                _mesh_transform!(cb, r, true, cb.spread_order; geom, virial=false, part=:pre_solve, concurrent=true)
             end
             mesh_deps = NL._capture_into!(trial_graph, NL._merge_nodes(sp_nodes, infl_deps); high, streams=st) do
-                _mesh_transform!(cb, r, true, cb.spread_order; geom, virial=false, part=:post_solve)
+                _mesh_transform!(cb, r, true, cb.spread_order; geom, virial=false, part=:post_solve, concurrent=true)
                 early && _mesh_gather!(cb, r, run.f, run.energy, false, cb.order; geom, set=true)
                 if overlap_bonded_mc
                     features_after_force!(run; energy=bonded_e_flag, virial=false)
                     if overlap_14_mc
                         _enqueue_exceptions!(eng, r..., cb.q, cb.typ, run.f..., run.energy, run.virial, false;
-                                             trace=false, in_rlist, static14=cb.static14)
+                                             trace=false, in_rlist, static14=cb.static14, geom)
                     end
                 end
                 nothing
             end
         else
             mesh_deps = NL._capture_into!(trial_graph, NL._merge_nodes(scale_deps, infl_deps); high, streams=st) do
-                _mesh_transform!(cb, r, true, cb.spread_order; geom, virial=false)
+                _mesh_transform!(cb, r, true, cb.spread_order; geom, virial=false, concurrent=true)
                 early && _mesh_gather!(cb, r, run.f, run.energy, false, cb.order; geom, set=true)
                 if overlap_bonded_mc
                     features_after_force!(run; energy=bonded_e_flag, virial=false)
                     if overlap_14_mc
                         _enqueue_exceptions!(eng, r..., cb.q, cb.typ, run.f..., run.energy, run.virial, false;
-                                             trace=false, in_rlist, static14=cb.static14)
+                                             trace=false, in_rlist, static14=cb.static14, geom)
                     end
                 end
                 nothing
@@ -570,22 +612,29 @@ function _append_mc_fast_body!(graph::CUDA.CuGraph, deps, run, bar::DeviceMonteC
     cond_rej, body_rej = NL._add_conditional_graph_deps!(graph, h_reject[], n_setpost)
     NL._add_child_graph!(body_rej, NL.capture_graph() do
         @cuda threads=1 blocks=1 _mc_restore_geom_kernel!(geom, bar.buf)
+        _enqueue_sync_cluster_geom!(eng, geom)
         @cuda threads=256 blocks=nblk _mc_save_state_opt_kernel!(
             run.r..., run.f..., run.energy, bar.r_save..., bar.f_save..., bar.Epot_save,
             Val(need_epot), Val(false))
         bar.unwrap !== nothing && (@cuda threads=256 blocks=nblk _mc_copy3_kernel!(bar.unwrap..., bar.unwrap_save...))
         if cb.solver !== nothing && bar.G_save !== nothing
-            _mc_copy_vec!(cb.solver.ws.G, bar.G_save)
+            _copy_infl_dev!(_solver_influence_bufs(cb.solver), bar.G_save)
         elseif cb.solver !== nothing
-            ES.device_influence!(cb.solver, geom; virial_mode=:none)
+            _enqueue_solver_influence!(cb.solver, geom; virial_mode=:none)
         end
         if cb.dsolver !== nothing && bar.dG_save !== nothing
-            _mc_copy_vec!(cb.dsolver.ws.G, bar.dG_save)
+            _copy_infl_dev!(_solver_influence_bufs(cb.dsolver), bar.dG_save)
         elseif cb.dsolver !== nothing
-            ES.device_dispersion_influence!(cb.dsolver, geom; virial_mode=:none)
+            _enqueue_disp_influence!(cb.dsolver, geom; virial_mode=:none)
         end
-        _mc_copy_wlist!(wlive, wsave, L.counts)
-        CP.rebuild_split_from_wlist!(L)
+        if use_alt
+            CP.enqueue_restore_alt_wlist_to_live!(L)
+        else
+            _mc_copy_wlist!(wlive, wsave, L.counts)
+            CP.rebuild_split_from_wlist!(L)
+        end
+        _aux_mc_restore!(run, bar)
+        any_pre_mesh(run) && any_aux_dof(run) && features_pre_mesh!(run)
     end, CCm.CUgraphNode[])
 
     # Conditional Node 3: accept reference refresh (ConstraintClusters and/or RESPA `f_slow`)
@@ -594,11 +643,19 @@ function _append_mc_fast_body!(graph::CUDA.CuGraph, deps, run, bar::DeviceMonteC
         NL._add_child_graph!(body_acc, NL.capture_graph() do
             has_cc && CC.save_reference!(ccf.ws, run.r...)
             if is_respa
-                if _gather_sets(cb)
-                    _mesh_gather!(cb, r, cb.f_slow, run.energy, false, cb.order; geom, set=true)
+                if _has_mesh(cb)
+                    if _gather_sets(cb)
+                        _mesh_gather!(cb, r, cb.f_slow, run.energy, false, cb.order; geom, set=true)
+                    else
+                        _enqueue_respa_zero3!(ws, cb.f_slow; guarded=false)
+                        _mesh_gather!(cb, r, cb.f_slow, run.energy, false, cb.order; geom, set=false)
+                    end
                 else
                     _enqueue_respa_zero3!(ws, cb.f_slow; guarded=false)
-                    _mesh_gather!(cb, r, cb.f_slow, run.energy, false, cb.order; geom, set=false)
+                end
+                if cb.has_outer_ext
+                    ext = _ext_feature(run)
+                    ext !== nothing && enqueue_ext_outer!(_run_with_f(run, cb.f_slow), ext; energy=false, virial=false, accum_mode=:add)
                 end
             end
         end, CCm.CUgraphNode[])

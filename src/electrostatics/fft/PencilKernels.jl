@@ -9,100 +9,8 @@
 # final forward stage (or a flat SMEM pass with virials) so the spectrum is
 # read/written only once across Z.
 
-function _emit_vc_acc!(ex::Expr, DUAL::Bool, asym::Symbol, as3sym::Symbol)
-    if DUAL
-        push!(ex.args, :(@inbounds if ch == Int32(1)
-            vt1 = muladd($asym, Vcd[1, mr], vt1); vt2 = muladd($asym, Vcd[2, mr], vt2); vt3 = muladd($asym, Vcd[3, mr], vt3)
-            vt4 = muladd($asym, Vcd[4, mr], vt4); vt5 = muladd($as3sym, Vcd[5, mr], vt5); vt6 = muladd($as3sym, Vcd[6, mr], vt6)
-        else
-            vt1 = muladd($asym, Vcq[1, mr], vt1); vt2 = muladd($asym, Vcq[2, mr], vt2); vt3 = muladd($asym, Vcq[3, mr], vt3)
-            vt4 = muladd($asym, Vcq[4, mr], vt4); vt5 = muladd($as3sym, Vcq[5, mr], vt5); vt6 = muladd($as3sym, Vcq[6, mr], vt6)
-        end))
-    else
-        push!(ex.args, :(@inbounds begin
-            vt1 = muladd($asym, Vcq[1, mr], vt1); vt2 = muladd($asym, Vcq[2, mr], vt2); vt3 = muladd($asym, Vcq[3, mr], vt3)
-            vt4 = muladd($asym, Vcq[4, mr], vt4); vt5 = muladd($as3sym, Vcq[5, mr], vt5); vt6 = muladd($as3sym, Vcq[6, mr], vt6)
-        end))
-    end
-end
-
-function _gen_solve_store_expr(R::Int, N::Int, M::Int, ENERGY::Bool, VIRIAL::Bool, DUAL::Bool)
-    ex = Expr(:block, Expr(:meta, :inline))
-    rh = R ÷ 2; nh = N >> 1
-    for r in 0:(R - 1)
-        if r < rh
-            push!(ex.args, :(kz_o = j + Int32($(r * M))))
-            neg_expr = false
-        elseif iseven(R) || r > rh
-            push!(ex.args, :(kz_o = Int32($(N - r * M)) - j))
-            neg_expr = (iseven(R) && r == rh) ? :(j != Int32(0)) : true
-        else
-            push!(ex.args, :(kz_r = j + Int32($(r * M))), :(neg_zr = kz_r > Int32($nh)), :(kz_o = neg_zr ? (Int32($N) - kz_r) : kz_r))
-            neg_expr = :neg_zr
-        end
-        push!(ex.args, :(mr = m_lx + kz_o * g_stride_oct), :(yr = y[$(r + 1)]))
-        push!(ex.args, DUAL ? :(Gm = @inbounds (ch == Int32(1) ? Gd[mr] : Gq[mr])) : :(Gm = @inbounds Gq[mr]))
-        if ENERGY
-            push!(ex.args, :(a = abs2(yr)), :(et = muladd(a, Gm, et)))
-            if VIRIAL
-                as3_ex = neg_expr === false ? :a : (neg_expr === true ? :(-a) : :($neg_expr ? -a : a))
-                push!(ex.args, :(as3 = $as3_ex))
-                _emit_vc_acc!(ex, DUAL, :a, :as3)
-            end
-        end
-        push!(ex.args, :(@inbounds dst[out0 + Int32($r) * ostep] = yr * Gm))
-    end
-    push!(ex.args, :(return et, vt1, vt2, vt3, vt4, vt5, vt6))
-    return ex
-end
-
-# Single-stage Z (N == R): pairs conjugate modes (r, R - r) so G_oct and Vc_oct are loaded ONCE per pair.
-function _gen_solve_reg_pair_expr(R::Int, ENERGY::Bool, VIRIAL::Bool, DUAL::Bool)
-    ex = Expr(:block, Expr(:meta, :inline))
-    outs = Vector{Symbol}(undef, R)
-    function emit_single(r::Int)
-        mr_ex = r == 0 ? :m0 : :(m0 + Int32($r) * g_stride_oct)
-        sym = Symbol(:ys_, r); outs[r + 1] = sym
-        push!(ex.args, :(mr = $mr_ex), :(yr = y[$(r + 1)]))
-        push!(ex.args, DUAL ? :(Gm = @inbounds (ch == Int32(1) ? Gd[mr] : Gq[mr])) : :(Gm = @inbounds Gq[mr]))
-        push!(ex.args, :($sym = yr * Gm))
-        if ENERGY
-            push!(ex.args, :(a = abs2(yr)), :(et = muladd(a, Gm, et)))
-            VIRIAL && _emit_vc_acc!(ex, DUAL, :a, :a)
-        end
-    end
-    emit_single(0)
-    for r in 1:((R - 1) ÷ 2)
-        rc = R - r
-        sr = Symbol(:ys_, r); src = Symbol(:ys_, rc)
-        outs[r + 1] = sr; outs[rc + 1] = src
-        push!(ex.args, :(mr = m0 + Int32($r) * g_stride_oct), :(yp = y[$(r + 1)]), :(yn = y[$(rc + 1)]))
-        push!(ex.args, DUAL ? :(Gm = @inbounds (ch == Int32(1) ? Gd[mr] : Gq[mr])) : :(Gm = @inbounds Gq[mr]))
-        push!(ex.args, :($sr = yp * Gm), :($src = yn * Gm))
-        if ENERGY
-            push!(ex.args, :(ap = abs2(yp)), :(an = abs2(yn)), :(asum = ap + an), :(et = muladd(asum, Gm, et)))
-            if VIRIAL
-                push!(ex.args, :(adif = ap - an))
-                _emit_vc_acc!(ex, DUAL, :asum, :adif)
-            end
-        end
-    end
-    iseven(R) && emit_single(R ÷ 2)
-    push!(ex.args, :(return $(Expr(:tuple, outs...)), et, vt1, vt2, vt3, vt4, vt5, vt6))
-    return ex
-end
-
-@generated _solve_store_tuple!(dst, out0::Int32, ostep::Int32, y::NTuple{R,Complex{T}},
-                               m_lx::Int32, g_stride_oct::Int32, j::Int32,
-                               Gq, Vcq, Gd, Vcd, ch::Int32,
-                               et::T, vt1::T, vt2::T, vt3::T, vt4::T, vt5::T, vt6::T,
-                               ::Val{N}, ::Val{M}, ::Val{ENERGY}, ::Val{VIRIAL}, ::Val{DUAL}) where {R,T,N,M,ENERGY,VIRIAL,DUAL} =
-    _gen_solve_store_expr(R, N, M, ENERGY, VIRIAL, DUAL)
-
-@generated _solve_tuple_reg(y::NTuple{R,Complex{T}}, m0::Int32, g_stride_oct::Int32, Gq, Vcq, Gd, Vcd, ch::Int32,
-                            et::T, vt1::T, vt2::T, vt3::T, vt4::T, vt5::T, vt6::T,
-                            ::Val{ENERGY}, ::Val{VIRIAL}, ::Val{DUAL}) where {R,T,ENERGY,VIRIAL,DUAL} =
-    _gen_solve_reg_pair_expr(R, ENERGY, VIRIAL, DUAL)
+# Solve tuple expression helpers (`_load_g_oct_tuple`, `_solve_scale_store!`,
+# `_solve_store_selfconj!`, `_solve_tuple_reg`) live in `Plan.jl`.
 
 @generated function _pencil_dims(::Val{EVENX}, ::Val{FX}, ::Val{FY}, ::Val{FZ}, ::Val{TX}) where {EVENX,FX,FY,FZ,TX}
     k1f = prod(FX)
@@ -111,7 +19,7 @@ end
     k2 = prod(FY)
     k3 = prod(FZ)
     ntx = cld(k1h, TX)
-    return :((Val($k1), Val($k1h), Val($k1f), Val($k2), Val($k3), Val($ntx)))
+    return Expr(:block, Expr(:meta, :inline), :(return (Val($k1), Val($k1h), Val($k1f), Val($k2), Val($k3), Val($ntx))))
 end
 
 # Transposed-in-SMEM Stockham stage: buf[k * SP + lx + 1], lx fastest (0..TX-1).
@@ -151,8 +59,10 @@ end
 end
 
 # Fused Stage 1 (M == 1, twiddle-free): coalesced global read -> SMEM write.
+# `lx_stride = 1` for regular kx-tiles; `lx_stride = K1h` for Nyquist-packed kx = K1/2 tiles.
 @inline function _pencil_stage_g2s!(dst, spec, g_base::Int32, g_stride::Int32, chunk_len::Int32, tw,
-                                    ::Val{TX}, ::Val{SP}, ::Val{N}, ::Val{R}, ::Val{SIGN}) where {TX,SP,N,R,SIGN}
+                                    ::Val{TX}, ::Val{SP}, ::Val{N}, ::Val{R}, ::Val{SIGN},
+                                    lx_stride::Int32=Int32(1)) where {TX,SP,N,R,SIGN}
     nbf = Int32(N ÷ R)
     total = Int32(TX) * nbf
     tid = threadIdx().x - Int32(1)
@@ -166,7 +76,7 @@ end
         lx = b & mask_x
         if lx < chunk_len
             l = b >> shift_x
-            in0 = g_base + l * g_stride + lx + Int32(1)
+            in0 = g_base + l * g_stride + lx * lx_stride + Int32(1)
             out0 = (Int32(R) * l) * Int32(SP) + lx + Int32(1)
             _bf_step!(dst, spec, in0, istep, out0, ostep, Int32(0), tw, Val(R), Val(1), Val(SIGN))
         end
@@ -178,7 +88,8 @@ end
 
 # Fused final stage (Q == 1): SMEM read -> coalesced global write.
 @inline function _pencil_stage_s2g!(spec, src, g_base::Int32, g_stride::Int32, chunk_len::Int32, tw,
-                                    ::Val{TX}, ::Val{SP}, ::Val{N}, ::Val{R}, ::Val{SIGN}) where {TX,SP,N,R,SIGN}
+                                    ::Val{TX}, ::Val{SP}, ::Val{N}, ::Val{R}, ::Val{SIGN},
+                                    lx_stride::Int32=Int32(1)) where {TX,SP,N,R,SIGN}
     nbf = Int32(N ÷ R)
     total = Int32(TX) * nbf
     tid = threadIdx().x - Int32(1)
@@ -193,12 +104,28 @@ end
         if lx < chunk_len
             j = b >> shift_x
             in0 = j * Int32(SP) + lx + Int32(1)
-            out0 = g_base + j * g_stride + lx + Int32(1)
+            out0 = g_base + j * g_stride + lx * lx_stride + Int32(1)
             _bf_step!(spec, src, in0, istep, out0, ostep, j, tw, Val(R), Val(N ÷ R), Val(SIGN))
         end
         b += nthreads
     end
     return nothing
+end
+
+# Lane-indexed modal base + y-sign helper supporting both regular kx-tiles and packed Nyquist tiles.
+@inline function _z_lane_modal(nyq::Bool, m_base::Int32, lx::Int32, y0::Int32, K1h::Int32, K2::Int32,
+                               neg_y_reg::Bool, kx_start::Int32, k1half::Int32, ::Val{TRICLINIC}) where {TRICLINIC}
+    if nyq
+        yl = y0 + lx
+        if TRICLINIC
+            return (K1h - Int32(1)) + K1h * yl + Int32(1), false, k1half
+        else
+            negy = yl > (K2 >> Int32(1))
+            kyo = negy ? (K2 - yl) : yl
+            return kyo * K1h + (K1h - Int32(1)) + Int32(1), negy, k1half
+        end
+    end
+    return m_base + lx + Int32(1), neg_y_reg, kx_start + lx
 end
 
 # Single-stage (N == R <= 10) in-register global -> global butterfly.
@@ -212,65 +139,58 @@ end
     return nothing
 end
 
-# Fused forward final Z stage (Q == 1) + octant G/Vc spectral solve -> SMEM write.
+# Fused forward final Z stage (Q == 1) + flat branchless octant G spectral solve -> SMEM write.
+# Keeps all TX * M butterflies active in one uniform wave with zero half-warp divergence and minimal regs.
 @inline function _pencil_stage_solve!(dst::CuDeviceVector{Complex{T}}, src, m_base_oct::Int32, g_stride_oct::Int32,
-                                      neg_y::Bool, kx_start::Int32, chunk_len::Int32, k1half::Int32, even1::Bool,
-                                      ch::Int32, Gq, Vcq, Gd, Vcd, tw,
+                                      kx_start::Int32, chunk_len::Int32, k1half::Int32, even1::Bool,
+                                      nyq::Bool, y0::Int32, K1h::Int32, K2::Int32,
+                                      ch::Int32, Gs, tw,
                                       ::Val{TX}, ::Val{N}, ::Val{M}, ::Val{R},
-                                      ::Val{ENERGY}, ::Val{VIRIAL}, ::Val{DUAL}) where {T,TX,N,M,R,ENERGY,VIRIAL,DUAL}
-    nbf = Int32(M)
-    total = Int32(TX) * nbf
+                                      ::Val{ENERGY}) where {T,TX,N,M,R,ENERGY}
+    total = Int32(TX * M)
     tid = threadIdx().x - Int32(1)
     nthreads = blockDim().x
     mask_x = Int32(TX - 1)
     shift_x = Int32(trailing_zeros(TX))
     istep = Int32(M * TX)
     ostep = Int32(M * TX)
-    et = zero(T); vt1 = zero(T); vt2 = zero(T); vt3 = zero(T); vt4 = zero(T); vt5 = zero(T); vt6 = zero(T)
+    et = zero(T)
     b = tid
     @inbounds while b < total
         lx = b & mask_x
         if lx < chunk_len
             j = b >> shift_x
             in0 = j * Int32(TX) + lx + Int32(1)
-            m_lx = m_base_oct + lx + Int32(1)
+            m_lx, _, _ = _z_lane_modal(nyq, m_base_oct, lx, y0, K1h, K2, false, kx_start, k1half, Val(false))
             y = _bf_eval(src, in0, istep, j, tw, Val(R), Val(M), Val(-1))
-            et, vt1, vt2, vt3, vt4, vt5, vt6 = _solve_store_tuple!(
-                dst, in0, ostep, y, m_lx, g_stride_oct, j, Gq, Vcq, Gd, Vcd, ch,
-                et, vt1, vt2, vt3, vt4, vt5, vt6, Val(N), Val(M), Val(ENERGY), Val(VIRIAL), Val(DUAL))
+            et = _solve_store_flat!(dst, in0, ostep, y, m_lx, g_stride_oct, j, Gs, ch, et, Val(N), Val(M), Val(ENERGY))
         end
         b += nthreads
     end
     sync_threads()
     if ENERGY
-        # blockDim().x is always a multiple of 32 (>= TX), so every iteration had the same lx = tid & mask_x.
         lx0 = tid & mask_x
-        kx = kx_start + lx0
+        kx = nyq ? k1half : (kx_start + lx0)
         w = (kx == Int32(0)) | (even1 & (kx == k1half)) ? 0.5 : 1.0
-        e = w * Float64(et)
-        if VIRIAL
-            ws2 = neg_y ? -w : w
-            return e, w * Float64(vt1), w * Float64(vt2), w * Float64(vt3), ws2 * Float64(vt4), w * Float64(vt5), ws2 * Float64(vt6)
-        end
-        return e, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        return w * Float64(et), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
     end
     return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
 end
 
 # Flat SMEM octant G/Vc solve pass for ENERGY && VIRIAL: pairs conjugate modes (kz, N - kz)
 # to halve G and Vc loads, applies exact sign parity (sgn2, sgn3, sgn2*sgn3) on Vc[4:6] (0 B spill).
-@inline function _pencil_z_virial_pass!(sbuf::CuDeviceVector{Complex{T}}, m_base_oct::Int32, g_stride_oct::Int32,
-                                        neg_y::Bool, lx_s::Int32, tid_s::Int32, kx_start::Int32, k1half::Int32, even1::Bool,
-                                        G, Vc, ::Val{TX}, ::Val{N}) where {T,TX,N}
+@inline function _pencil_z_virial_pass!(sbuf::CuDeviceVector{Complex{T}}, m_lx::Int32, g_stride_oct::Int32,
+                                        neg_y::Bool, lx_s::Int32, tid_s::Int32, kx_l::Int32, k1half::Int32, even1::Bool,
+                                        ch::Int32, Gs, Vcs, ::Val{TX}, ::Val{N}) where {T,TX,N}
     shift_x = Int32(trailing_zeros(TX))
     K3h = Int32((N >> 1) + 1)
     et = zero(T); vt1 = zero(T); vt2 = zero(T); vt3 = zero(T); vt4 = zero(T); vt5 = zero(T); vt6 = zero(T)
     kz = tid_s >> shift_x
     kz_step = blockDim().x >> shift_x
     @inbounds while kz < K3h
-        m_idx = m_base_oct + kz * g_stride_oct + lx_s + Int32(1)
+        m_idx = m_lx + kz * g_stride_oct
         p_pos = (kz << shift_x) + lx_s + Int32(1)
-        Gm = G[m_idx]
+        Gm = _ch_g(Gs, ch, m_idx)
         v_pos = sbuf[p_pos]
         sbuf[p_pos] = v_pos * Gm
         a_sum = abs2(v_pos)
@@ -285,12 +205,15 @@ end
             a_dif -= a_neg
         end
         et = muladd(a_sum, Gm, et)
-        vt1 = muladd(a_sum, Vc[1, m_idx], vt1); vt2 = muladd(a_sum, Vc[2, m_idx], vt2); vt3 = muladd(a_sum, Vc[3, m_idx], vt3)
-        vt4 = muladd(a_sum, Vc[4, m_idx], vt4); vt5 = muladd(a_dif, Vc[5, m_idx], vt5); vt6 = muladd(a_dif, Vc[6, m_idx], vt6)
+        vt1 = muladd(a_sum, _ch_vc(Vcs, Int32(1), ch, m_idx), vt1)
+        vt2 = muladd(a_sum, _ch_vc(Vcs, Int32(2), ch, m_idx), vt2)
+        vt3 = muladd(a_sum, _ch_vc(Vcs, Int32(3), ch, m_idx), vt3)
+        vt4 = muladd(a_sum, _ch_vc(Vcs, Int32(4), ch, m_idx), vt4)
+        vt5 = muladd(a_dif, _ch_vc(Vcs, Int32(5), ch, m_idx), vt5)
+        vt6 = muladd(a_dif, _ch_vc(Vcs, Int32(6), ch, m_idx), vt6)
         kz += kz_step
     end
-    kx = kx_start + lx_s
-    w = (kx == Int32(0)) | (even1 & (kx == k1half)) ? 0.5 : 1.0
+    w = (kx_l == Int32(0)) | (even1 & (kx_l == k1half)) ? 0.5 : 1.0
     ws2 = neg_y ? -w : w
     return (w * Float64(et),
             w * Float64(vt1), w * Float64(vt2), w * Float64(vt3),
@@ -343,32 +266,31 @@ end
     return Expr(:block, Expr(:meta, :inline), exs...)
 end
 
-@generated function _pencil_z_run!(spec::CuDeviceVector{Complex{T}}, g_base::Int32, g_stride::Int32,
-                                   m_base_oct::Int32, g_stride_oct::Int32, neg_y::Bool,
-                                   kx_start::Int32, chunk_len::Int32, k1half::Int32, even1::Bool, ch::Int32,
-                                   Gq, Vcq, Gd, Vcd, acc, tw,
-                                   ::Val{TX}, ::Val{N}, ::Val{F},
-                                   ::Val{ENERGY}, ::Val{VIRIAL}, ::Val{DUAL}) where {T,TX,N,F,ENERGY,VIRIAL,DUAL}
+@generated function _pencil_z_tile_run!(spec::CuDeviceVector{Complex{T}}, g_base::Int32, g_stride::Int32,
+                                        m_base::Int32, g_stride_m::Int32, neg_y::Bool,
+                                        kx_start::Int32, chunk_len::Int32, k1half::Int32, even1::Bool,
+                                        nyq::Bool, y0::Int32, K1h::Int32, K2::Int32, lx_stride::Int32,
+                                        ch::Int32, Gs, Vcs, tw,
+                                        ::Val{TX}, ::Val{N}, ::Val{F},
+                                        ::Val{ENERGY}, ::Val{VIRIAL}, ::Val{TRICLINIC}) where {T,TX,N,F,ENERGY,VIRIAL,TRICLINIC}
     ns = length(F)
-    exs = Expr[]
+    exs = Expr[:(e = 0.0; v1 = 0.0; v2 = 0.0; v3 = 0.0; v4 = 0.0; v5 = 0.0; v6 = 0.0)]
     if ns == 1
         R1 = F[1]
-        push!(exs, :(e = 0.0; v1 = 0.0; v2 = 0.0; v3 = 0.0; v4 = 0.0; v5 = 0.0; v6 = 0.0))
         push!(exs, :(tid = threadIdx().x - Int32(1)))
         push!(exs, :(if tid < chunk_len
-            in0 = g_base + tid + Int32(1)
-            m0 = m_base_oct + tid + Int32(1)
+            in0 = g_base + tid * lx_stride + Int32(1)
+            m0, neg_yl, kx_l = _z_lane_modal(nyq, m_base, tid, y0, K1h, K2, neg_y, kx_start, k1half, Val($TRICLINIC))
             y = _bf_eval(spec, in0, g_stride, Int32(0), tw, Val($R1), Val(1), Val(-1))
             et = zero($T); vt1 = zero($T); vt2 = zero($T); vt3 = zero($T); vt4 = zero($T); vt5 = zero($T); vt6 = zero($T)
             (ys, et, vt1, vt2, vt3, vt4, vt5, vt6) = _solve_tuple_reg(
-                y, m0, g_stride_oct, Gq, Vcq, Gd, Vcd, ch,
-                et, vt1, vt2, vt3, vt4, vt5, vt6, Val($ENERGY), Val($VIRIAL), Val($DUAL))
+                y, m0, g_stride_m, Gs, Vcs, ch,
+                et, vt1, vt2, vt3, vt4, vt5, vt6, Val($ENERGY), Val($VIRIAL), Val($TRICLINIC))
             if $ENERGY
-                kx = kx_start + tid
-                w = (kx == Int32(0)) | (even1 & (kx == k1half)) ? 0.5 : 1.0
+                w = (kx_l == Int32(0)) | (even1 & (kx_l == k1half)) ? 0.5 : 1.0
                 e = w * Float64(et)
                 if $VIRIAL
-                    ws2 = neg_y ? -w : w
+                    ws2 = $TRICLINIC ? w : (neg_yl ? -w : w)
                     v1 = w * Float64(vt1); v2 = w * Float64(vt2); v3 = w * Float64(vt3)
                     v4 = ws2 * Float64(vt4); v5 = w * Float64(vt5); v6 = ws2 * Float64(vt6)
                 end
@@ -381,7 +303,7 @@ end
         push!(exs, :(buf0 = @inbounds CuDynamicSharedArray(Complex{$T}, $bufsz, 0)))
         push!(exs, :(buf1 = @inbounds CuDynamicSharedArray(Complex{$T}, $bufsz, $(bufsz * sizeof(Complex{T})))))
         R1 = F[1]
-        push!(exs, :(_pencil_stage_g2s!(buf0, spec, g_base, g_stride, chunk_len, tw, Val($TX), Val($TX), Val($N), Val($R1), Val(-1))))
+        push!(exs, :(_pencil_stage_g2s!(buf0, spec, g_base, g_stride, chunk_len, tw, Val($TX), Val($TX), Val($N), Val($R1), Val(-1), lx_stride)))
         m = R1; ping = true
         for k in 2:(ns - 1)
             R = F[k]; q = N ÷ (R * m)
@@ -391,31 +313,28 @@ end
         end
         Rs = F[ns]
         dst, src = ping ? (:buf1, :buf0) : (:buf0, :buf1)
-        if ENERGY && VIRIAL
+        if TRICLINIC || (ENERGY && VIRIAL)
             push!(exs, :(_pencil_stockham_stage!($dst, $src, chunk_len, tw, Val($TX), Val($TX), Val($N), Val($m), Val(1), Val($Rs), Val(-1))))
             ping = !ping
             sbuf = ping ? :buf0 : :buf1
             mask_x_v = Int32(TX - 1)
-            push!(exs, :(e = 0.0; v1 = 0.0; v2 = 0.0; v3 = 0.0; v4 = 0.0; v5 = 0.0; v6 = 0.0))
             push!(exs, :(tid_s = threadIdx().x - Int32(1); lx_s = tid_s & $mask_x_v))
-            if DUAL
+            if TRICLINIC
                 push!(exs, :(if lx_s < chunk_len
-                    if ch == Int32(1)
-                        e, v1, v2, v3, v4, v5, v6 = _pencil_z_virial_pass!($sbuf, m_base_oct, g_stride_oct, neg_y, lx_s, tid_s, kx_start, k1half, even1, Gd, Vcd, Val($TX), Val($N))
-                    else
-                        e, v1, v2, v3, v4, v5, v6 = _pencil_z_virial_pass!($sbuf, m_base_oct, g_stride_oct, neg_y, lx_s, tid_s, kx_start, k1half, even1, Gq, Vcq, Val($TX), Val($N))
-                    end
+                    m_lx, _, kx_l = _z_lane_modal(nyq, m_base, lx_s, y0, K1h, K2, false, kx_start, k1half, Val(true))
+                    e, v1, v2, v3, v4, v5, v6 = _pencil_z_triclinic_pass!($sbuf, m_lx, g_stride_m, lx_s, tid_s, kx_l, k1half, even1, ch, Gs, Vcs, Val($TX), Val($N), Val($ENERGY), Val($VIRIAL))
                 end))
             else
                 push!(exs, :(if lx_s < chunk_len
-                    e, v1, v2, v3, v4, v5, v6 = _pencil_z_virial_pass!($sbuf, m_base_oct, g_stride_oct, neg_y, lx_s, tid_s, kx_start, k1half, even1, Gq, Vcq, Val($TX), Val($N))
+                    m_lx, neg_yl, kx_l = _z_lane_modal(nyq, m_base, lx_s, y0, K1h, K2, neg_y, kx_start, k1half, Val(false))
+                    e, v1, v2, v3, v4, v5, v6 = _pencil_z_virial_pass!($sbuf, m_lx, g_stride_m, neg_yl, lx_s, tid_s, kx_l, k1half, even1, ch, Gs, Vcs, Val($TX), Val($N))
                 end))
             end
             push!(exs, :(sync_threads()))
         else
             push!(exs, :((e, v1, v2, v3, v4, v5, v6) = _pencil_stage_solve!(
-                $dst, $src, m_base_oct, g_stride_oct, neg_y, kx_start, chunk_len, k1half, even1, ch,
-                Gq, Vcq, Gd, Vcd, tw, Val($TX), Val($N), Val($m), Val($Rs), Val($ENERGY), Val($VIRIAL), Val($DUAL))))
+                $dst, $src, m_base, g_stride_m, kx_start, chunk_len, k1half, even1, nyq, y0, K1h, K2, ch,
+                Gs, tw, Val($TX), Val($N), Val($m), Val($Rs), Val($ENERGY))))
             ping = !ping
         end
         mb = 1
@@ -426,12 +345,9 @@ end
             mb *= R; ping = !ping
         end
         src_sym = ping ? :buf0 : :buf1
-        push!(exs, :(_pencil_stage_s2g!(spec, $src_sym, g_base, g_stride, chunk_len, tw, Val($TX), Val($TX), Val($N), Val($Rs), Val(1))))
+        push!(exs, :(_pencil_stage_s2g!(spec, $src_sym, g_base, g_stride, chunk_len, tw, Val($TX), Val($TX), Val($N), Val($Rs), Val(1), lx_stride)))
     end
-    if ENERGY
-        push!(exs, VIRIAL ? :(_block_accumulate7!(acc, (e, v1, v2, v3, v4, v5, v6))) : :(_block_accumulate1!(acc, e)))
-    end
-    push!(exs, :(return nothing))
+    push!(exs, :(return (e, v1, v2, v3, v4, v5, v6)))
     return Expr(:block, Expr(:meta, :inline), exs...)
 end
 
@@ -519,13 +435,14 @@ end
 
 @inline function _pencil_y_body!(spec::CuDeviceVector{Complex{T}}, tw_y,
                                  ::Val{K1hV}, ::Val{K2V}, ::Val{K3V}, ::Val{NTXV},
-                                 ::Val{FY}, ::Val{TX}, ::Val{SIGN}, ::Val{DUAL}) where {T,K1hV,K2V,K3V,NTXV,FY,TX,SIGN,DUAL}
+                                 ::Val{FY}, ::Val{TX}, ::Val{SIGN}, ::Val{NF}) where {T,K1hV,K2V,K3V,NTXV,FY,TX,SIGN,NF}
     tw_y = CUDA.Const(tw_y)
+    batched = _nf_is_batched(Val(NF)) === Val(true)
     K1h = Int32(K1hV); K2 = Int32(K2V); K3 = Int32(K3V)
     bid = blockIdx().x - Int32(1)
     z_tiles = K3 * Int32(NTXV)
-    ch = DUAL ? (bid ÷ z_tiles) : Int32(0)
-    rem_b = DUAL ? (bid - ch * z_tiles) : bid
+    ch = batched ? (bid ÷ z_tiles) : Int32(0)
+    rem_b = batched ? (bid - ch * z_tiles) : bid
     z = rem_b ÷ Int32(NTXV)
     cx = rem_b - z * Int32(NTXV)
     kx_start = cx * Int32(TX)
@@ -538,13 +455,101 @@ end
 # Pencil Kernel 2: Coalesced tiled forward C2C along Y (blocks = cld(K1h, TX) * K3 * B)
 function _pencil_y_c2c_fwd_kernel!(spec::CuDeviceVector{Complex{T}}, tw_y::CuDeviceVector{Complex{T}},
                                    ::Val{EVENX}, ::Val{FX}, ::Val{FY}, ::Val{FZ},
-                                   ::Val{TX}, ::Val{DUAL}) where {T,EVENX,FX,FY,FZ,TX,DUAL}
+                                   ::Val{TX}, ::Val{NF}) where {T,EVENX,FX,FY,FZ,TX,NF}
     _, vK1h, _, vK2, vK3, vNTX = _pencil_dims(Val(EVENX), Val(FX), Val(FY), Val(FZ), Val(TX))
-    _pencil_y_body!(spec, tw_y, vK1h, vK2, vK3, vNTX, Val(FY), Val(TX), Val(-1), Val(DUAL))
+    _pencil_y_body!(spec, tw_y, vK1h, vK2, vK3, vNTX, Val(FY), Val(TX), Val(-1), Val(NF))
     return nothing
 end
 
-# Pencil Kernel 3: Fused forward Z C2C + G/Vc spectral solve + backward Z C2C (blocks = cld(K1h, TX) * K2 * B)
+@inline function _pencil_z_tile_eval!(spec::CuDeviceVector{Complex{T}}, bid::Int32,
+                                      Gs, Vcs, tw_z,
+                                      ::Val{K1V}, ::Val{K1hV}, ::Val{K2V}, ::Val{K3V}, ::Val{NTXV},
+                                      ::Val{FZ}, ::Val{TX}, ::Val{ENERGY}, ::Val{VIRIAL},
+                                      ::Val{NF}, ::Val{TRICLINIC}) where {T,K1V,K1hV,K2V,K3V,NTXV,FZ,TX,ENERGY,VIRIAL,NF,TRICLINIC}
+    batched = _nf_is_batched(Val(NF)) === Val(true)
+    K1 = Int32(K1V); K1h = Int32(K1hV); K2 = Int32(K2V); K3 = Int32(K3V)
+    g_stride = K1h * K2
+    k1half = K1 ÷ Int32(2)
+    even1 = iseven(K1)
+    if (K1hV > 1) && (K1hV % TX == 1)
+        ntx_full = Int32(K1hV ÷ TX)
+        n_reg = ntx_full * K2
+        y_tiles = n_reg + Int32(cld(K2V, TX))
+        ch = batched ? (bid ÷ y_tiles) : Int32(0)
+        rem_b = batched ? (bid - ch * y_tiles) : bid
+        nyq = rem_b >= n_reg
+        if nyq
+            y0 = (rem_b - n_reg) * Int32(TX)
+            y = y0
+            kx_start = K1h - Int32(1)
+            chunk_len = min(Int32(TX), K2 - y0)
+            g_base = ch * g_stride * K3 + y0 * K1h + (K1h - Int32(1))
+            lx_stride = K1h
+        else
+            y = rem_b ÷ ntx_full
+            cx = rem_b - y * ntx_full
+            y0 = Int32(0)
+            kx_start = cx * Int32(TX)
+            chunk_len = Int32(TX)
+            g_base = ch * g_stride * K3 + y * K1h + kx_start
+            lx_stride = Int32(1)
+        end
+    else
+        nyq = false; y0 = Int32(0); lx_stride = Int32(1)
+        y_tiles = K2 * Int32(NTXV)
+        ch = batched ? (bid ÷ y_tiles) : Int32(0)
+        rem_b = batched ? (bid - ch * y_tiles) : bid
+        y = rem_b ÷ Int32(NTXV)
+        cx = rem_b - y * Int32(NTXV)
+        kx_start = cx * Int32(TX)
+        chunk_len = min(Int32(TX), K1h - kx_start)
+        g_base = ch * g_stride * K3 + y * K1h + kx_start
+    end
+    if TRICLINIC
+        neg_y = false
+        m_base = y * K1h + kx_start
+        g_stride_m = g_stride
+    else
+        K2h = (K2 >> Int32(1)) + Int32(1)
+        neg_y = y > (K2 >> Int32(1))
+        ky_o = neg_y ? (K2 - y) : y
+        m_base = ky_o * K1h + kx_start
+        g_stride_m = K1h * K2h
+    end
+    vals = _pencil_z_tile_run!(spec, g_base, g_stride, m_base, g_stride_m, neg_y, kx_start, chunk_len, k1half, even1,
+                               nyq, y0, K1h, K2, lx_stride, ch,
+                               Gs, Vcs, tw_z, Val(TX), Val(K3V), Val(FZ),
+                               Val(ENERGY), Val(VIRIAL), Val(TRICLINIC))
+    return ch, vals
+end
+
+@inline function _pencil_z_body!(spec::CuDeviceVector{Complex{T}}, Gs, Vcs, acc, tw_z,
+                                 ::Val{K1V}, ::Val{K1hV}, ::Val{K2V}, ::Val{K3V}, ::Val{NTXV},
+                                 ::Val{FZ}, ::Val{TX}, ::Val{ENERGY}, ::Val{VIRIAL},
+                                 ::Val{NF}, ::Val{TRICLINIC}) where {T,K1V,K1hV,K2V,K3V,NTXV,FZ,TX,ENERGY,VIRIAL,NF,TRICLINIC}
+    Gs = _const_ch(Gs); Vcs = _const_ch(Vcs); tw_z = CUDA.Const(tw_z)
+    ch, vals = _pencil_z_tile_eval!(spec, blockIdx().x - Int32(1), Gs, Vcs, tw_z,
+                                    Val(K1V), Val(K1hV), Val(K2V), Val(K3V), Val(NTXV),
+                                    Val(FZ), Val(TX), Val(ENERGY), Val(VIRIAL), Val(NF), Val(TRICLINIC))
+    if ENERGY
+        VIRIAL ? _block_accumulate_ch7!(acc, ch, vals) : _block_accumulate_ch1!(acc, ch, vals[1])
+    end
+    return nothing
+end
+
+# Pencil Kernel 3 (generalized Val(NF) & Val(TRICLINIC)): blocks = cld(K1h, TX) * K2 * NF
+function _pencil_z_solve_batch_kernel!(spec::CuDeviceVector{Complex{T}}, Gs, Vcs, acc,
+                                       tw_z::CuDeviceVector{Complex{T}},
+                                       ::Val{EVENX}, ::Val{FX}, ::Val{FY}, ::Val{FZ}, ::Val{TX},
+                                       ::Val{ENERGY}, ::Val{VIRIAL}, ::Val{NF},
+                                       ::Val{TRICLINIC}) where {T,EVENX,FX,FY,FZ,TX,ENERGY,VIRIAL,NF,TRICLINIC}
+    vK1, vK1h, _, vK2, vK3, vNTX = _pencil_dims(Val(EVENX), Val(FX), Val(FY), Val(FZ), Val(TX))
+    _pencil_z_body!(spec, Gs, Vcs, acc, tw_z, vK1, vK1h, vK2, vK3, vNTX,
+                    Val(FZ), Val(TX), Val(ENERGY), Val(VIRIAL), Val(NF), Val(TRICLINIC))
+    return nothing
+end
+
+# Backward-compatible legacy 15-arg single/dual Z-solve entrypoint.
 function _pencil_z_solve_bwd_kernel!(spec::CuDeviceVector{Complex{T}},
                                      Gq::CuDeviceVector{T}, Vcq::CuDeviceMatrix{T},
                                      Gd::CuDeviceVector{T}, Vcd::CuDeviceMatrix{T},
@@ -553,48 +558,19 @@ function _pencil_z_solve_bwd_kernel!(spec::CuDeviceVector{Complex{T}},
                                      ::Val{EVENX}, ::Val{FX}, ::Val{FY}, ::Val{FZ}, ::Val{TX},
                                      ::Val{ENERGY}, ::Val{VIRIAL}, ::Val{DUAL}) where {T,EVENX,FX,FY,FZ,TX,ENERGY,VIRIAL,DUAL}
     vK1, vK1h, _, vK2, vK3, vNTX = _pencil_dims(Val(EVENX), Val(FX), Val(FY), Val(FZ), Val(TX))
-    _pencil_z_body!(spec, Gq, Vcq, Gd, Vcd, acc, tw_z, vK1, vK1h, vK2, vK3, vNTX,
-                    Val(FZ), Val(TX), Val(ENERGY), Val(VIRIAL), Val(DUAL))
-    return nothing
-end
-
-@inline function _pencil_z_body!(spec::CuDeviceVector{Complex{T}},
-                                 Gq, Vcq, Gd, Vcd, acc, tw_z,
-                                 ::Val{K1V}, ::Val{K1hV}, ::Val{K2V}, ::Val{K3V}, ::Val{NTXV},
-                                 ::Val{FZ}, ::Val{TX}, ::Val{ENERGY}, ::Val{VIRIAL}, ::Val{DUAL}) where {T,K1V,K1hV,K2V,K3V,NTXV,FZ,TX,ENERGY,VIRIAL,DUAL}
-    Gq = CUDA.Const(Gq); Vcq = CUDA.Const(Vcq)
-    Gd = CUDA.Const(Gd); Vcd = CUDA.Const(Vcd)
-    tw_z = CUDA.Const(tw_z)
-    K1 = Int32(K1V); K1h = Int32(K1hV); K2 = Int32(K2V); K3 = Int32(K3V)
-    bid = blockIdx().x - Int32(1)
-    y_tiles = K2 * Int32(NTXV)
-    ch = DUAL ? (bid ÷ y_tiles) : Int32(0)
-    rem_b = DUAL ? (bid - ch * y_tiles) : bid
-    y = rem_b ÷ Int32(NTXV)
-    cx = rem_b - y * Int32(NTXV)
-    kx_start = cx * Int32(TX)
-    chunk_len = min(Int32(TX), K1h - kx_start)
-    K2h = (K2 >> Int32(1)) + Int32(1)
-    neg_y = y > (K2 >> Int32(1))
-    ky_o = neg_y ? (K2 - y) : y
-    g_stride = K1h * K2
-    g_base = ch * g_stride * K3 + y * K1h + kx_start
-    g_stride_oct = K1h * K2h
-    m_base_oct = ky_o * K1h + kx_start
-    k1half = K1 ÷ Int32(2)
-    even1 = iseven(K1)
-    _pencil_z_run!(spec, g_base, g_stride, m_base_oct, g_stride_oct, neg_y, kx_start, chunk_len, k1half, even1, ch,
-                   Gq, Vcq, Gd, Vcd, acc, tw_z, Val(TX), Val(K3V), Val(FZ),
-                   Val(ENERGY), Val(VIRIAL), Val(DUAL))
+    Gs = DUAL ? (Gq, Gd) : Gq
+    Vcs = DUAL ? (Vcq, Vcd) : Vcq
+    _pencil_z_body!(spec, Gs, Vcs, acc, tw_z, vK1, vK1h, vK2, vK3, vNTX,
+                    Val(FZ), Val(TX), Val(ENERGY), Val(VIRIAL), _nf_val(Val(DUAL)), Val(false))
     return nothing
 end
 
 # Pencil Kernel 4: Coalesced tiled backward C2C along Y (blocks = cld(K1h, TX) * K3 * B)
 function _pencil_y_c2c_bwd_kernel!(spec::CuDeviceVector{Complex{T}}, tw_y::CuDeviceVector{Complex{T}},
                                    ::Val{EVENX}, ::Val{FX}, ::Val{FY}, ::Val{FZ},
-                                   ::Val{TX}, ::Val{DUAL}) where {T,EVENX,FX,FY,FZ,TX,DUAL}
+                                   ::Val{TX}, ::Val{NF}) where {T,EVENX,FX,FY,FZ,TX,NF}
     _, vK1h, _, vK2, vK3, vNTX = _pencil_dims(Val(EVENX), Val(FX), Val(FY), Val(FZ), Val(TX))
-    _pencil_y_body!(spec, tw_y, vK1h, vK2, vK3, vNTX, Val(FY), Val(TX), Val(1), Val(DUAL))
+    _pencil_y_body!(spec, tw_y, vK1h, vK2, vK3, vNTX, Val(FY), Val(TX), Val(1), Val(NF))
     return nothing
 end
 

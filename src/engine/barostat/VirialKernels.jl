@@ -92,6 +92,44 @@ end
     return x
 end
 
+@inline function _warp_sum(x::Float64)
+    x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(16))
+    x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(8))
+    x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(4))
+    x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(2))
+    x += CUDA.shfl_down_sync(0xffffffff, x, UInt32(1))
+    return x
+end
+
+# Race-free single-barrier block sum of 6 Float64s per thread (blockDim <= 1024, multiple of 32).
+@inline function _block_sum6(x1::Float64, x2::Float64, x3::Float64,
+                             x4::Float64, x5::Float64, x6::Float64)
+    tid = threadIdx().x
+    lane = (tid - Int32(1)) & Int32(31)
+    wid  = (tid - Int32(1)) >> Int32(5)
+    x1 = _warp_sum(x1); x2 = _warp_sum(x2); x3 = _warp_sum(x3)
+    x4 = _warp_sum(x4); x5 = _warp_sum(x5); x6 = _warp_sum(x6)
+    sh = CuStaticSharedArray(Float64, (32, 6))
+    if lane == Int32(0)
+        @inbounds begin
+            w = wid + Int32(1)
+            sh[w, 1] = x1; sh[w, 2] = x2; sh[w, 3] = x3
+            sh[w, 4] = x4; sh[w, 5] = x5; sh[w, 6] = x6
+        end
+    end
+    sync_threads()
+    nw = (blockDim().x + Int32(31)) >> Int32(5)
+    in_nw = tid <= nw
+    x1 = in_nw ? (@inbounds sh[tid, 1]) : 0.0; x2 = in_nw ? (@inbounds sh[tid, 2]) : 0.0
+    x3 = in_nw ? (@inbounds sh[tid, 3]) : 0.0; x4 = in_nw ? (@inbounds sh[tid, 4]) : 0.0
+    x5 = in_nw ? (@inbounds sh[tid, 5]) : 0.0; x6 = in_nw ? (@inbounds sh[tid, 6]) : 0.0
+    if wid == Int32(0)
+        x1 = _warp_sum(x1); x2 = _warp_sum(x2); x3 = _warp_sum(x3)
+        x4 = _warp_sum(x4); x5 = _warp_sum(x5); x6 = _warp_sum(x6)
+    end
+    return (x1, x2, x3, x4, x5, x6)
+end
+
 # ---- 1. molecular virial kernels -----------------------------------------------------
 function _baro_zero_kernel!(buf)
     @inbounds buf[_BARO_W] = 0.0
@@ -527,3 +565,5 @@ function _baro_invalidate_refs_kernel!(refs, r, buf, geom)
     end
     return nothing
 end
+
+include("BarostatFusedKernels.jl")

@@ -55,8 +55,8 @@ bond lists, cached LJ parameters, etc.) and should be treated as read-only.
 Current backend abstraction is storage-level only: `SimulationState` remains
 CuArray-backed today, and the execution kernels are still CUDA-specific.
 """
-mutable struct SimulationState{T<:AbstractFloat}
-    # SoA arrays
+mutable struct SimulationState{T<:AbstractFloat,Tf<:AbstractFloat}
+    # SoA arrays (coordinates & velocities in T; forces in Tf)
     rx::CuArray{T,1}; ry::CuArray{T,1}
     rz::Union{Nothing,CuArray{T,1}}
     rx_unwrap::Union{Nothing,CuArray{Float64,1}}
@@ -64,12 +64,12 @@ mutable struct SimulationState{T<:AbstractFloat}
     rz_unwrap::Union{Nothing,CuArray{Float64,1}}
     vx::CuArray{T,1}; vy::CuArray{T,1}
     vz::Union{Nothing,CuArray{T,1}}
-    fx::CuArray{T,1}; fy::CuArray{T,1}
-    fz::Union{Nothing,CuArray{T,1}}
+    fx::CuArray{Tf,1}; fy::CuArray{Tf,1}
+    fz::Union{Nothing,CuArray{Tf,1}}
 
     # previous forces (to avoid per-step allocations)
-    f0x::CuArray{T,1}; f0y::CuArray{T,1}
-    f0z::Union{Nothing,CuArray{T,1}}
+    f0x::CuArray{Tf,1}; f0y::CuArray{Tf,1}
+    f0z::Union{Nothing,CuArray{Tf,1}}
 
     # per-particle type id
     typeid::CuArray{Int32,1}
@@ -83,18 +83,18 @@ mutable struct SimulationState{T<:AbstractFloat}
     neigh_interval::Int
 
     # pair params (global LJ)
-    pair_lj::Definitions.LJParams{T}
+    pair_lj::Definitions.LJParams{Tf}
     # optional per-particle size (mixed interactions)
-    sigma_particle::Union{Nothing,CuArray{T,1}}
-    rcut_factor::T
+    sigma_particle::Union{Nothing,CuArray{Tf,1}}
+    rcut_factor::Tf
     # optional per-type pair parameters
-    sigma_pair::Union{Nothing,CuArray{T,2}}
-    epsilon_pair::Union{Nothing,CuArray{T,2}}
-    rcut_pair::Union{Nothing,CuArray{T,2}}
+    sigma_pair::Union{Nothing,CuArray{Tf,2}}
+    epsilon_pair::Union{Nothing,CuArray{Tf,2}}
+    rcut_pair::Union{Nothing,CuArray{Tf,2}}
 
     # bonded interactions (optional)
     bonds::Union{Nothing,BondedForces.BondList}
-    bonding::Union{Nothing,Definitions.BondPotential{T}}
+    bonding::Union{Nothing,Definitions.BondPotential{Tf}}
 
     # integration metadata
     mass::T
@@ -103,14 +103,14 @@ mutable struct SimulationState{T<:AbstractFloat}
     dt::T
 
     # observables buffers
-    Epot::CuArray{T,1}
-    dq::CuArray{T,1}
-    dU::CuArray{T,1}
+    Epot::CuArray{Tf,1}
+    dq::CuArray{Tf,1}
+    dU::CuArray{Tf,1}
     Ekin::CuArray{T,1}
-    virial::CuArray{T,1}
-    virial_nonbonded::CuArray{T,2}
-    virial_bonded::CuArray{T,2}
-    virial_tensor::CuArray{T,2}
+    virial::CuArray{Tf,1}
+    virial_nonbonded::CuArray{Tf,2}
+    virial_bonded::CuArray{Tf,2}
+    virial_tensor::CuArray{Tf,2}
     # interval accumulators (GPU, Float64 to prevent catastrophic summation drift in Float32 runs)
     Epot_accum::CuArray{Float64,1}
     Ekin_accum::CuArray{Float64,1}
@@ -122,7 +122,7 @@ mutable struct SimulationState{T<:AbstractFloat}
     # last integrator used: 1=Langevin, 2=Brownian, 3=NHC, 4=CSVR, 5=NVE, 0=unknown
     last_integrator::UInt8
     nb_kind::UInt8
-    softrep::Union{Nothing,Definitions.SoftRepulsiveParams{T}}
+    softrep::Union{Nothing,Definitions.SoftRepulsiveParams{Tf}}
     # freeze controls (optional)
     freeze_mode::UInt8
     freeze_until::Int
@@ -161,13 +161,13 @@ mutable struct SimulationState{T<:AbstractFloat}
     coll_ref_y::Union{Nothing,CuArray{T,1}}
     coll_ref_z::Union{Nothing,CuArray{T,1}}
     # Per-particle charges in the caller's charge unit (`nothing` = uncharged).
-    charge::Union{Nothing,CuArray{T,1}}
+    charge::Union{Nothing,CuArray{Tf,1}}
     # Long-range electrostatics solver (opt-in). Typed `Any` on purpose: it is
     # dispatched once per force evaluation behind a function barrier.
     electrostatics::Any
     # Global (not per-particle) configurational virial contributions, currently
     # the reciprocal-space electrostatic tensor, in `virial_components` order.
-    virial_global::CuArray{T,1}
+    virial_global::CuArray{Tf,1}
     virial_global_accum::CuArray{Float64,1}
     # True only while `Epot`/virial buffers describe the current coordinates
     # (set by force evaluations with `compute_energy=true`).
@@ -204,7 +204,7 @@ mutable struct SimulationState{T<:AbstractFloat}
     vdw_switch_distance::Float64
     # Optional long-range `1/r⁶` lattice dispersion solver (`DispersionSolver`) and per-particle `√c6` weights.
     dispersion::Any
-    dispersion_s6::Union{Nothing,CuArray{T,1}}
+    dispersion_s6::Union{Nothing,CuArray{Tf,1}}
     # Nonbonded slot force accumulation mode on `:cluster` (`:float32` default, `:fixed64` deterministic Int64).
     force_accumulation::Symbol
     # Optional per-pair Lennard-Jones exceptions `(i, j, lj_scale)` in build-time particle ids.
@@ -217,12 +217,168 @@ mutable struct SimulationState{T<:AbstractFloat}
     _pair_potential_prev::Any
     # Periodic center-of-mass linear momentum removal interval in steps (`0` disables).
     com_remove_interval::Int
+    # Optional 3D triclinic cell (`Definitions.TriclinicBox3{T}`); `nothing` for orthorhombic boxes.
+    triclinic_box::Union{Nothing,Definitions.TriclinicBox3{T}}
+    # Attached auxiliary dynamical degrees of freedom (e.g. Drude / extended-Lagrangian vars).
+    aux_dofs::Vector{Any}
 end
+
+# Positional outer constructors inferring `(T, Tf)` from `(rx, fx)` while preserving
+# backward compatibility with 93-arg (`SimulationBuild.jl`), 94-arg, and 95-arg callers.
+function SimulationState(
+    rx::CuArray{T,1}, ry::CuArray{T,1}, rz, rx_unwrap, ry_unwrap, rz_unwrap,
+    vx::CuArray{T,1}, vy::CuArray{T,1}, vz, fx::CuArray{Tf,1}, fy::CuArray{Tf,1}, fz,
+    f0x::CuArray{Tf,1}, f0y::CuArray{Tf,1}, f0z,
+    typeid, box2, box3, nbh, neigh_interval, pair_lj,
+    sigma_particle, rcut_factor, sigma_pair, epsilon_pair, rcut_pair,
+    bonds, bonding, mass, mass_particle, inv_mass_particle, dt,
+    Epot, dq, dU, Ekin, virial, virial_nonbonded, virial_bonded, virial_tensor,
+    Epot_accum, Ekin_accum, virial_accum, virial_tensor_accum,
+    step, last_integrator, nb_kind, softrep,
+    freeze_mode, freeze_until, freeze_include_energy, freeze_mask, freeze_k, freeze_rx, freeze_ry, freeze_rz,
+    coll_enabled, coll_prev, coll_counts, coll_bins,
+    tag, last_reorder_step, reorder_interval,
+    external_potential, exclude_bonded, force_valid, force_freeze_spring, coll_ref_x, coll_ref_y, coll_ref_z,
+    charge, electrostatics, virial_global, virial_global_accum, energy_valid,
+    nonbonded_backend, cluster, cluster_config,
+    bonded, rigid_water, engine, vdw_modifier, slot_of, pressure_control,
+    vdw_switch_distance, dispersion, dispersion_s6, force_accumulation, lj_exceptions, constraint_clusters,
+    pair_potential, _pair_potential_prev, com_remove_interval,
+    triclinic_box::Union{Nothing,Definitions.TriclinicBox3}=nothing,
+    aux_dofs::Vector{Any}=Any[],
+) where {T<:AbstractFloat,Tf<:AbstractFloat}
+    tbox = triclinic_box === nothing ? nothing :
+        Definitions.TriclinicBox3{T}(
+            T(triclinic_box.ax), T(triclinic_box.by), T(triclinic_box.cz),
+            T(triclinic_box.bx), T(triclinic_box.cx), T(triclinic_box.cy),
+        )
+    return SimulationState{T,Tf}(
+        rx, ry, rz, rx_unwrap, ry_unwrap, rz_unwrap,
+        vx, vy, vz, fx, fy, fz, f0x, f0y, f0z,
+        typeid, box2, box3, nbh, neigh_interval, pair_lj,
+        sigma_particle, Tf(rcut_factor), sigma_pair, epsilon_pair, rcut_pair,
+        bonds, bonding, T(mass), mass_particle, inv_mass_particle, T(dt),
+        Epot, dq, dU, Ekin, virial, virial_nonbonded, virial_bonded, virial_tensor,
+        Epot_accum, Ekin_accum, virial_accum, virial_tensor_accum,
+        step, last_integrator, nb_kind, softrep,
+        freeze_mode, freeze_until, freeze_include_energy, freeze_mask, T(freeze_k), freeze_rx, freeze_ry, freeze_rz,
+        coll_enabled, coll_prev, coll_counts, coll_bins,
+        tag, last_reorder_step, reorder_interval,
+        external_potential, exclude_bonded, force_valid, force_freeze_spring, coll_ref_x, coll_ref_y, coll_ref_z,
+        charge, electrostatics, virial_global, virial_global_accum, energy_valid,
+        nonbonded_backend, cluster, cluster_config,
+        bonded, rigid_water, engine, vdw_modifier, slot_of, pressure_control,
+        vdw_switch_distance, dispersion, dispersion_s6, force_accumulation, lj_exceptions, constraint_clusters,
+        pair_potential, _pair_potential_prev, com_remove_interval,
+        tbox, aux_dofs,
+    )
+end
+
+function SimulationState(
+    rx::CuArray{T,1}, ry::CuArray{T,1}, rz, rx_unwrap, ry_unwrap, rz_unwrap,
+    vx::CuArray{T,1}, vy::CuArray{T,1}, vz, fx::CuArray{Tf,1}, fy::CuArray{Tf,1}, fz,
+    f0x::CuArray{Tf,1}, f0y::CuArray{Tf,1}, f0z,
+    typeid, box2, box3, nbh, neigh_interval, pair_lj,
+    sigma_particle, rcut_factor, sigma_pair, epsilon_pair, rcut_pair,
+    bonds, bonding, mass, mass_particle, inv_mass_particle, dt,
+    Epot, dq, dU, Ekin, virial, virial_nonbonded, virial_bonded, virial_tensor,
+    Epot_accum, Ekin_accum, virial_accum, virial_tensor_accum,
+    step, last_integrator, nb_kind, softrep,
+    freeze_mode, freeze_until, freeze_include_energy, freeze_mask, freeze_k, freeze_rx, freeze_ry, freeze_rz,
+    coll_enabled, coll_prev, coll_counts, coll_bins,
+    tag, last_reorder_step, reorder_interval,
+    external_potential, exclude_bonded, force_valid, force_freeze_spring, coll_ref_x, coll_ref_y, coll_ref_z,
+    charge, electrostatics, virial_global, virial_global_accum, energy_valid,
+    nonbonded_backend, cluster, cluster_config,
+    bonded, rigid_water, engine, vdw_modifier, slot_of, pressure_control,
+    vdw_switch_distance, dispersion, dispersion_s6, force_accumulation, lj_exceptions, constraint_clusters,
+    pair_potential, _pair_potential_prev, com_remove_interval,
+    aux_dofs::Vector{Any},
+) where {T<:AbstractFloat,Tf<:AbstractFloat}
+    return SimulationState(
+        rx, ry, rz, rx_unwrap, ry_unwrap, rz_unwrap,
+        vx, vy, vz, fx, fy, fz, f0x, f0y, f0z,
+        typeid, box2, box3, nbh, neigh_interval, pair_lj,
+        sigma_particle, rcut_factor, sigma_pair, epsilon_pair, rcut_pair,
+        bonds, bonding, mass, mass_particle, inv_mass_particle, dt,
+        Epot, dq, dU, Ekin, virial, virial_nonbonded, virial_bonded, virial_tensor,
+        Epot_accum, Ekin_accum, virial_accum, virial_tensor_accum,
+        step, last_integrator, nb_kind, softrep,
+        freeze_mode, freeze_until, freeze_include_energy, freeze_mask, freeze_k, freeze_rx, freeze_ry, freeze_rz,
+        coll_enabled, coll_prev, coll_counts, coll_bins,
+        tag, last_reorder_step, reorder_interval,
+        external_potential, exclude_bonded, force_valid, force_freeze_spring, coll_ref_x, coll_ref_y, coll_ref_z,
+        charge, electrostatics, virial_global, virial_global_accum, energy_valid,
+        nonbonded_backend, cluster, cluster_config,
+        bonded, rigid_water, engine, vdw_modifier, slot_of, pressure_control,
+        vdw_switch_distance, dispersion, dispersion_s6, force_accumulation, lj_exceptions, constraint_clusters,
+        pair_potential, _pair_potential_prev, com_remove_interval,
+        nothing, aux_dofs,
+    )
+end
+
+"""Coordinate/velocity storage precision `T` of a `SimulationState{T,Tf}`."""
+@inline coord_eltype(::SimulationState{T,Tf}) where {T,Tf} = T
+@inline coord_eltype(::Type{<:SimulationState{T}}) where {T} = T
+"""Force/potential/parameter storage precision `Tf` of a `SimulationState{T,Tf}`."""
+@inline force_eltype(::SimulationState{T,Tf}) where {T,Tf} = Tf
+@inline force_eltype(::Type{<:SimulationState{T,Tf}}) where {T,Tf} = Tf
+"""Whether `st` uses true mixed precision (`T !== Tf`, e.g. `Float64` coords/vels with `Float32` forces)."""
+@inline is_mixed_precision(::SimulationState{T,Tf}) where {T,Tf} = T !== Tf
+@inline is_mixed_precision(::Type{<:SimulationState{T,Tf}}) where {T,Tf} = T !== Tf
+
+"""
+    resolve_precision(precision) -> (T, Tf)
+
+Map a precision selector (`:f32`/`Float32`, `:f64`/`Float64`, or `:mixed`) to
+the `(coord_eltype, force_eltype)` pair `(T, Tf)`.
+`:mixed` selects true mixed precision `(Float64, Float32)`.
+"""
+function resolve_precision(precision)
+    if precision === :f32 || precision === :float32 || precision === Float32
+        return (Float32, Float32)
+    elseif precision === :f64 || precision === :float64 || precision === Float64
+        return (Float64, Float64)
+    elseif precision === :mixed || precision === Tuple{Float64,Float32} || precision == (Float64, Float32)
+        return (Float64, Float32)
+    else
+        throw(ArgumentError("Unsupported precision $(precision). Use :f32, :f64, :mixed, Float32, or Float64."))
+    end
+end
+
+"""Return the attached 3D triclinic cell (`Definitions.TriclinicBox3{T}`), or `nothing` if orthorhombic."""
+@inline triclinic_box(st::SimulationState) = st.triclinic_box
+"""Whether `st` has a general triclinic 3D cell attached."""
+@inline is_triclinic(st::SimulationState) = st.triclinic_box !== nothing
+
+"""
+    set_triclinic_box!(st, tb) -> st
+
+Attach or update a 3D triclinic periodic cell `Definitions.TriclinicBox3` on `st`
+(or pass `nothing` to revert to orthorhombic `st.box3`), synchronizing `st.box3`
+to `(tb.ax, tb.by, tb.cz)` and invalidating cached forces.
+"""
+function set_triclinic_box!(st::SimulationState{T}, tb::Union{Nothing,Definitions.TriclinicBox3}) where {T<:AbstractFloat}
+    st.rz === nothing && throw(ArgumentError("Triclinic cells are supported in 3D only."))
+    _drop_engine!(st.engine, st)
+    if tb === nothing
+        st.triclinic_box = nothing
+    else
+        tbT = Definitions.TriclinicBox3{T}(T(tb.ax), T(tb.by), T(tb.cz), T(tb.bx), T(tb.cx), T(tb.cy))
+        st.triclinic_box = tbT
+        st.box3 = (tbT.ax, tbT.by, tbT.cz)
+    end
+    invalidate_forces!(st)
+    return st
+end
+
+@inline _ext_translation_invariant(pot) =
+    isdefined(@__MODULE__, :is_translation_invariant) ? is_translation_invariant(pot) : false
 
 _com_removal_active(st::SimulationState) =
     st.com_remove_interval > 0 &&
     st.freeze_mode == FREEZE_NONE &&
-    st.external_potential === nothing &&
+    (st.external_potential === nothing || _ext_translation_invariant(st.external_potential)) &&
     length(st.rx) > 1
 
 """
@@ -315,12 +471,15 @@ vdw_switch_distance(st::SimulationState) = st.vdw_switch_distance
 
 Set the slot force accumulation mode of the `:cluster` nonbonded backend:
 - `:float32` (default): native floating-point relaxed atomics;
-- `:fixed64` / `:auto`: deterministic 64-bit integer fixed-point accumulation on `Float32` states
-  (`2⁻³⁰` resolution, clamped at `±2⁶⁰` per atomic add; bitwise reproducible across launches).
+- `:fixed32`: deterministic 32-bit integer fixed-point accumulation with 2-tier overflow guard
+  and automatic promotion to `:fixed64` on clash or large force sums;
+- `:fixed64`: deterministic 64-bit integer fixed-point accumulation on `Float32` states;
+- `:auto`: selects `:fixed64` on `Float32` (zero overflow replays and exact NVE conservation);
+  explicit `:fixed32` remains available as an opt-in mode.
 """
 function set_force_accumulation!(st::SimulationState, mode::Symbol)
-    mode in (:float32, :fixed64, :auto) ||
-        throw(ArgumentError("force_accumulation must be :float32, :fixed64 or :auto."))
+    mode in (:float32, :fixed32, :fixed64, :auto) ||
+        throw(ArgumentError("force_accumulation must be :float32, :fixed32, :fixed64 or :auto."))
     st.force_accumulation === mode && return st
     _drop_engine!(st.engine, st)
     st.force_accumulation = mode
@@ -332,7 +491,7 @@ end
 """
     force_accumulation(st) -> Symbol
 
-Current cluster-pair slot force accumulation mode (`:float32`, `:fixed64`, or `:auto`).
+Current cluster-pair slot force accumulation mode (`:float32`, `:fixed32`, `:fixed64`, or `:auto`).
 """
 force_accumulation(st::SimulationState) = st.force_accumulation
 
@@ -364,10 +523,10 @@ Fill `st.fx`, `st.fy`, (`st.fz` if present) with zeros. Called by the tests
 before running isolated force kernels and safe to use between manual force
 evaluations.
 """
-function zero_forces!(st::SimulationState{T}) where {T<:AbstractFloat}
+function zero_forces!(st::SimulationState{T,Tf}) where {T<:AbstractFloat,Tf<:AbstractFloat}
     invalidate_forces!(st)
-    fill!(st.fx, zero(T)); fill!(st.fy, zero(T))
-    st.fz === nothing || fill!(st.fz, zero(T))
+    fill!(st.fx, zero(Tf)); fill!(st.fy, zero(Tf))
+    st.fz === nothing || fill!(st.fz, zero(Tf))
     return nothing
 end
 

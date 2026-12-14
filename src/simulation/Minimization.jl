@@ -309,7 +309,14 @@ function _min_axpby!(st::SimulationState{T}, ws::MinimizerWorkspace{T}, a, b) wh
     return nothing
 end
 
-_copy3!(dst, src, d3::Bool) = (copyto!(dst[1], src[1]); copyto!(dst[2], src[2]); d3 && copyto!(dst[3], src[3]); nothing)
+function _copy3!(dst, src, d3::Bool)
+    if eltype(dst[1]) === eltype(src[1])
+        copyto!(dst[1], src[1]); copyto!(dst[2], src[2]); d3 && copyto!(dst[3], src[3])
+    else
+        dst[1] .= src[1]; dst[2] .= src[2]; d3 && (dst[3] .= src[3])
+    end
+    return nothing
+end
 
 _positions(st) = (st.rx, st.ry, st.rz)
 _unwrapped(st) = (st.rx_unwrap, st.ry_unwrap, st.rz_unwrap)

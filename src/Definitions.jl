@@ -14,8 +14,15 @@ using StaticArrays
 include("geometry/PeriodicDisplacement.jl")
 include("gpu/RelaxedAtomics.jl")
 
-export IntX, Dim2, Dim3, Box2, Box3,
+export IntX, Dim2, Dim3, Box2, Box3, TriclinicBox3,
        LJParams, wrap_pbc2!, wrap_pbc3!,
+       triclinic_delta, triclinic_wrap, cart_to_frac, frac_to_cart,
+       minkowski_reduce, minkowski_reduce_transform,
+       triclinic_perp_heights, triclinic_volume,
+       triclinic_shift_vectors, triclinic_shift_vec,
+       triclinic_box_from_geom, triclinic_box_from_lengths_angles,
+       triclinic_geom_vector, triclinic_geom_tuple, triclinic_matrix,
+       is_minkowski_reduced, is_orthorhombic,
        HarmonicBondParams, FENEParams,
        SoftRepulsiveParams, OUSpectrum,
        BondPotential, HarmonicBond, FENEBond,
@@ -37,6 +44,8 @@ const Dim3 = 3
 
 const Box2{T} = NTuple{2,T}
 const Box3{T} = NTuple{3,T}
+
+include("geometry/TriclinicGeometry.jl")
 
 """
     LJParams{T}(ϵ, σ, rcut)
@@ -270,6 +279,7 @@ box): its first D entries are the current lengths, so captured
 graphs stay valid when the box changes.
 """
 @inline box_lengths(b::Tuple, ::Val{D}) where {D} = b
+@inline box_lengths(b::TriclinicBox3, ::Val{3}) = (b.ax, b.by, b.cz)
 @inline box_lengths(g::AbstractVector, ::Val{D}) where {D} = ntuple(i -> @inbounds(g[i]), Val(D))
 
 end # module

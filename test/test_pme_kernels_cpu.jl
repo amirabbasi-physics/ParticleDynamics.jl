@@ -76,10 +76,14 @@ const WF = ParticleDynamics.Workflow
                     @test isapprox(phi6, (1.0 - ES._leg_eval(R6, t)) / (r^6); rtol=1e-9)
                 end
                 h = 1e-6 * rc
-                if r > 2h && r + h < rc
+                if r >= 1e-3 && r + h < rc
                     p_p = ES.dispersion_long_range_correction(sp, (r + h)^2)[1]
                     p_m = ES.dispersion_long_range_correction(sp, (r - h)^2)[1]
                     @test isapprox(pf6, -(p_p - p_m) / (2h * r); rtol=1e-6)
+                elseif r < 1e-3
+                    du = 1e-6 * rc^2
+                    p_p = ES.dispersion_long_range_correction(sp, r * r + du)[1]
+                    @test isapprox(pf6, -2.0 * (p_p - phi6) / du; rtol=1e-5)
                 end
             end
         end

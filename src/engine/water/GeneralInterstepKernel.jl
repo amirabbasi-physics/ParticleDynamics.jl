@@ -203,7 +203,7 @@ end
                 dU[j] += fma(T(v1x), T(smem[o_fx + k]), fma(T(v1y), T(smem[o_fy + k]), T(v1z) * T(smem[o_fz + k])))
             end
             smem[o_fx + k] = v1x; smem[o_fy + k] = v1y; smem[o_fz + k] = v1z
-            xi = philox_normals(T, Val(3), seed, step, _noise_id(tags, j), UInt32(0))
+            xi = philox_normals_fast(T, Val(3), seed, step, _noise_id(tags, j), UInt32(0), eltype(f_ro[1]))
             s_j = noise_c[j]
             bt1 = s_j * xi[1]; bt2 = s_j * xi[2]; bt3 = s_j * xi[3]
             if SOL_F64
@@ -229,7 +229,7 @@ end
             v1x = smem[o_fx + k]; v1y = smem[o_fy + k]; v1z = smem[o_fz + k]
             v2x = smem[o_vx + k]; v2y = smem[o_vy + k]; v2z = smem[o_vz + k]
             if TRACK
-                xi = philox_normals(T, Val(3), seed, step, _noise_id(tags, j), UInt32(0))
+                xi = philox_normals_fast(T, Val(3), seed, step, _noise_id(tags, j), UInt32(0), eltype(f_ro[1]))
                 s_j = noise_c[j]
                 bt1 = s_j * xi[1]; bt2 = s_j * xi[2]; bt3 = s_j * xi[3]
                 vb1 = T(0.5) * (T(v1x) + T(v2x)); vb2 = T(0.5) * (T(v1y) + T(v2y)); vb3 = T(0.5) * (T(v1z) + T(v2z))
@@ -352,8 +352,10 @@ end
             vx[j] = T(fma(ddx, inv_dtP, smem[o_vx + k]))
             vy[j] = T(fma(ddy, inv_dtP, smem[o_vy + k]))
             vz[j] = T(fma(ddz, inv_dtP, smem[o_vz + k]))
-            if T === Float32 && PACK_POSQ
-                _rw_pack_posq!(posq_cfg, j, p1, p2, p3, LxT, LyT, LzT, iLxT, iLyT, iLzT, Val(true), Val(CHARGED))
+            if PACK_POSQ
+                _rw_pack_posq!(posq_cfg, j, Float32(p1), Float32(p2), Float32(p3),
+                               Float32(LxT), Float32(LyT), Float32(LzT),
+                               Float32(iLxT), Float32(iLyT), Float32(iLzT), Val(true), Val(CHARGED))
             end
             if UNWRAP
                 TU = eltype(unwrap[1])
@@ -380,6 +382,7 @@ end
     ::Val{DO_B2}, ::Val{F64}, ::Val{SOL_F64}, ::Val{PER_MASS}, ::Val{UNWRAP},
     ::Val{FIXED}, ::Val{TRACK}, ::Val{PACK_POSQ}, ::Val{CHARGED}
 ) where {DO_B2,F64,SOL_F64,PER_MASS,UNWRAP,FIXED,TRACK,PACK_POSQ,CHARGED}
+    _rw_fc_abort_guard!(state, f) && return nothing
     atom_off = gtopo[1]; atom_len = gtopo[2]; edge_off = gtopo[3]; edge_len = gtopo[4]
     rx, ry, rz = r; vx, vy, vz = v
     f_ro = _rw_force_ro(f)
@@ -520,7 +523,7 @@ function _cc_general_o_save_v1_kernel!(state, status, s_offset::Int32, gn::Int32
         if TRACK
             dU[j] += fma(v1x, fx_c[j], fma(v1y, fy_c[j], v1z * fz_c[j]))
         end
-        xi = philox_normals(T, Val(3), seed, step, _noise_id(tags, j), UInt32(0))
+        xi = philox_normals_fast(T, Val(3), seed, step, _noise_id(tags, j), UInt32(0), eltype(fx_c))
         s_j = noise_c[j]
         bt1 = s_j * xi[1]; bt2 = s_j * xi[2]; bt3 = s_j * xi[3]
         if SOL_F64
@@ -560,7 +563,7 @@ function _cc_general_a12_kernel!(state, status, s_offset::Int32, gn::Int32, g_at
         v2x = vx[j]; v2y = vy[j]; v2z = vz[j]
         if TRACK
             step = state[NL.DN_STEP] % UInt64
-            xi = philox_normals(T, Val(3), seed, step, _noise_id(tags, j), UInt32(0))
+            xi = philox_normals_fast(T, Val(3), seed, step, _noise_id(tags, j), UInt32(0), eltype(dq))
             s_j = noise_c[j]
             bt1 = s_j * xi[1]; bt2 = s_j * xi[2]; bt3 = s_j * xi[3]
             vb1 = T(0.5) * (v1x + v2x); vb2 = T(0.5) * (v1y + v2y); vb3 = T(0.5) * (v1z + v2z)
