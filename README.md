@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://amirabbasi-physics.github.io/ParticleDynamics.jl/"><img src="https://img.shields.io/badge/docs-v1.3.0-blue.svg" alt="Documentation v1.3.0"></a>
+  <a href="https://amirabbasi-physics.github.io/ParticleDynamics.jl/"><img src="https://img.shields.io/badge/docs-v1.3.1-blue.svg" alt="Documentation v1.3.1"></a>
   <a href="https://github.com/amirabbasi-physics/ParticleDynamics.jl/actions/workflows/ci-cpu.yml"><img src="https://github.com/amirabbasi-physics/ParticleDynamics.jl/actions/workflows/ci-cpu.yml/badge.svg" alt="CI"></a>
   <a href="https://julialang.org"><img src="https://img.shields.io/badge/Julia-1.11%2B-9558B2.svg" alt="Julia 1.11+"></a>
   <a href="https://developer.nvidia.com/cuda-toolkit"><img src="https://img.shields.io/badge/Backend-CUDA-76B900.svg" alt="CUDA Backend"></a>

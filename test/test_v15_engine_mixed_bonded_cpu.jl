@@ -329,6 +329,14 @@ struct V15NoSlotExtPot <: SC.AbstractExternalPotential end
             txt = read(joinpath(src_root, rel), String)
             @test count("concurrent=", txt) >= min_hits
         end
+        # Direct `fc_out` mesh gather order guard (`P ∈ 4..6` for dual/tri SC, `P <= 8` for single SC)
+        ES_mod = ParticleDynamics.Electrostatics
+        @test DE._solver_fc_ok(nothing, 4, 6) === true
+        for P in (4, 5, 6, 7, 8, 9, 10)
+            st_fake = (ws=nothing, stencil=ES_mod.BSplineStencil{P}())
+            @test DE._solver_fc_ok(st_fake, 4, 6) === (4 <= P <= 6)
+            @test DE._solver_fc_ok(st_fake, 1, 8) === (P <= 8)
+        end
     end
 
     # ==================================================================

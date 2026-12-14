@@ -480,13 +480,19 @@ function _zero_slot_forces!(eng)
 end
 @inline _list_s6_2(L)=hasproperty(L,:s6_2) ? getproperty(L,:s6_2) : nothing
 
+@inline function _solver_fc_ok(s,pmin::Int,pmax::Int)::Bool
+    s===nothing && return true
+    (s.ws isa ES.BccMeshWorkspace || s.stencil isa ES.AbstractMidtownCubeSStencil) && return true
+    P=ES._stencil_order(s.stencil)
+    return P>=pmin && P<=pmax && !(s isa ES.ElectrostaticsSolver && ES.is_ik(s))
+end
+
 @inline function _mesh_gather_fc_ok(b::ClusterBackend)
-    (b.perm!==nothing && b.nsup!==nothing) || return false
-    (_gather_sets(b) && _mesh_any_smem(b)) || return false
-    b.tri!==nothing && return _TRI_GATHER_HAS_FC
-    b.dual!==nothing && return _DUAL_GATHER_HAS_FC
-    return (b.solver===nothing || _COUL_GATHER_HAS_FC) &&
-           (b.dsolver===nothing || (_DISP_GATHER_HAS_FC && b.dw2===nothing))
+    (b.perm!==nothing && b.nsup!==nothing && _gather_sets(b) && _mesh_any_smem(b)) || return false
+    b.tri!==nothing && return _TRI_GATHER_HAS_FC && _solver_fc_ok(b.solver,4,6) && _solver_fc_ok(b.dsolver,4,6)
+    b.dual!==nothing && return _DUAL_GATHER_HAS_FC && _solver_fc_ok(b.solver,4,6) && _solver_fc_ok(b.dsolver,4,6)
+    return (b.solver===nothing || (_COUL_GATHER_HAS_FC && _solver_fc_ok(b.solver,1,8))) &&
+           (b.dsolver===nothing || (_DISP_GATHER_HAS_FC && b.dw2===nothing && _solver_fc_ok(b.dsolver,1,8)))
 end
 
 function _mesh_clear!(b::ClusterBackend,r;geom=nothing)

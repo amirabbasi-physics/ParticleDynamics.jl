@@ -2,6 +2,12 @@
 
 All notable user-visible changes to this project will be documented in this file.
 
+## 1.3.1 — 2026-12-14
+
+### Bug fixes
+
+- **High-order (`P >= 7`) dual-mesh / `TriMesh` & single-mesh direct `fc_out` gather guard (`ClusterSetup.jl`):** Added stencil-order and differentiation checks (`_solver_fc_ok`) to `_mesh_gather_fc_ok` so dual-mesh and `TriMesh` LJPME runs at high accuracy (`tol <= 1e-5`, `P >= 7`), single-mesh runs with `P > 8`, and `:ik` meshes fall back cleanly to standard gather instead of throwing `ArgumentError` in direct slot-force (`fc_out`) gather. Added CPU regression coverage in `test/test_v15_engine_mixed_bonded_cpu.jl`.
+
 ## 1.3.0 — 2026-12-14
 
 ### Electrostatics, BCC meshes, multipoles, triclinic boxes & FFTs
