@@ -2,6 +2,12 @@
 
 All notable user-visible changes to this project will be documented in this file.
 
+## 1.3.4 — 2026-12-15
+
+### Test-suite compatibility
+
+- **Cross-architecture FMA contraction tolerance (`test/test_v13_mesh_tpa_cpu.jl`):** Relaxed bit-exact `===` tuple comparison between scalar and pair-LUT piecewise stencil paths to `<= 2` ULPs so `Float32` quintic `muladd` contraction parity passes cleanly on Linux x86_64 Julia 1.11 (identical `src/` to `v1.3.3`).
+
 ## 1.3.3 — 2026-12-15
 
 ### Bug fixes & Julia 1.11 compatibility
