@@ -50,7 +50,7 @@ end
 function _cuda_ir_clean(f, tt)
     src = GC.methodinstance(typeof(f), tt)
     target = GC.PTXCompilerTarget(; cap=v"8.6")
-    params = CUDA.CUDACore.CUDACompilerParams(CUDA.CUDACore.SMVersion(8, 6), v"7.5")
+    params = CUDA.CUDACore.CUDACompilerParams(; sm=CUDA.CUDACore.SMVersion(8, 6), ptx=v"7.5")
     cfg = GC.CompilerConfig(target, params; kernel=true, libraries=false)
     job = GC.CompilerJob(src, cfg)
     try
@@ -67,7 +67,7 @@ function _cuda_ir_clean(f, tt)
                 is_allowed_ext = is_unknown_call && (
                     occursin("\"__nv_", msg) ||
                     occursin("\"gpu_report_exception\"", msg) ||
-                    occursin("\"gpu_signal_exception\"", msg)
+                    occursin("gpu_signal_exception", msg) || occursin("gpu_exception_site", msg)
                 )
                 is_allowed_ext || push!(bad, msg)
             end

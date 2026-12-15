@@ -747,9 +747,12 @@ end
         if isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore, :GPUCompiler)
             GCmp = CUDA.CUDACore.GPUCompiler
             sm_v = CUDA.CUDACore.SMVersion(v"8.6")
+            cfg_val = GCmp.CompilerConfig(GCmp.PTXCompilerTarget(; cap=v"8.6", ptx=v"7.5"),
+                                          CUDA.CUDACore.CUDACompilerParams(; sm=sm_v, ptx=v"7.5");
+                                          kernel=true, libraries=false)
             cfg = GCmp.CompilerConfig(GCmp.PTXCompilerTarget(; cap=v"8.6", ptx=v"7.5"),
-                                      CUDA.CUDACore.CUDACompilerParams(sm_v, v"7.5");
-                                      kernel=true, libraries=false)
+                                      CUDA.CUDACore.CUDACompilerParams(; sm=sm_v, ptx=v"7.5");
+                                      kernel=true, libraries=false, validate=false)
             DV32 = CUDA.CuDeviceVector{Float32, CUDA.AS.Global}
             CV32 = CUDA.CuDeviceVector{ComplexF32, CUDA.AS.Global}
             DM32 = CUDA.CuDeviceMatrix{Float32, CUDA.AS.Global}
@@ -761,9 +764,18 @@ end
             )
                 tt = Tuple{GT, DV32, DM32, FV64, CV32, CV32, CV32, CV32, Int32, Int32, Int32,
                            Val{EV}, Val{FX}, Val{FY}, Val{FZ}, Val{EN}, Val{VIR}, Val{1}, Val{TRI}}
-                job = GCmp.CompilerJob(GCmp.methodinstance(typeof(SM._small_mesh_1cta_kernel!), tt), cfg)
+                mi = GCmp.methodinstance(typeof(SM._small_mesh_1cta_kernel!), tt)
+                try
+                    GCmp.JuliaContext() do _; GCmp.compile(:llvm, GCmp.CompilerJob(mi, cfg_val)); end
+                catch err
+                    err isa GCmp.InvalidIRError || rethrow(err)
+                    for e in err.errors
+                        msg = string(e)
+                        (occursin("call to an unknown function", msg) && (occursin("__nv_", msg) || occursin("gpu_report_exception", msg) || occursin("gpu_signal_exception", msg) || occursin("gpu_exception_site", msg))) || rethrow(err)
+                    end
+                end
                 ir_len = GCmp.JuliaContext() do _
-                    length(string(GCmp.compile(:llvm, job)[1]))
+                    length(string(GCmp.compile(:llvm, GCmp.CompilerJob(mi, cfg))[1]))
                 end
                 @test ir_len > 10_000
             end

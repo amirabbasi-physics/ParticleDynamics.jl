@@ -607,10 +607,10 @@ struct V15NoSlotExtPot <: SC.AbstractExternalPotential end
         GCmp = CUDA.CUDACore.GPUCompiler
         sm_v = CUDA.CUDACore.SMVersion(8, 6)
         cfg_val = GCmp.CompilerConfig(GCmp.PTXCompilerTarget(; cap=v"8.6", ptx=v"7.5"),
-                                      CUDA.CUDACore.CUDACompilerParams(sm_v, v"7.5");
+                                      CUDA.CUDACore.CUDACompilerParams(; sm=sm_v, ptx=v"7.5");
                                       kernel=true, libraries=false)
         cfg_ir  = GCmp.CompilerConfig(GCmp.PTXCompilerTarget(; cap=v"8.6", ptx=v"7.5"),
-                                      CUDA.CUDACore.CUDACompilerParams(sm_v, v"7.5");
+                                      CUDA.CUDACore.CUDACompilerParams(; sm=sm_v, ptx=v"7.5");
                                       kernel=true, libraries=false, validate=false)
 
         function check_ir_zero_spill(f, tt; forbid_fp64_trig::Bool=false)
@@ -627,7 +627,7 @@ struct V15NoSlotExtPot <: SC.AbstractExternalPotential end
                     ok = occursin("call to an unknown function", msg) && (
                         occursin("__nv_", msg) ||
                         occursin("gpu_report_exception", msg) ||
-                        occursin("gpu_signal_exception", msg))
+                        occursin("gpu_signal_exception", msg) || occursin("gpu_exception_site", msg))
                     ok || push!(bad, msg)
                 end
                 isempty(bad) || (@error "CUDA IR validation failed" kernel=f types=tt errors=bad; return false)

@@ -580,7 +580,8 @@ end
 # Reference custom pair potentials: Morse & Screened Yukawa
 # -------------------------
 
-@inline _ext_rsqrt_approx_f32(x::Float32) = ccall("llvm.nvvm.rsqrt.approx.ftz.f", llvmcall, Cfloat, (Cfloat,), x)
+@inline _ext_rsqrt_approx_f32(x::Float32) = inv(sqrt(x))
+CUDA.CUDACore.@device_override @inline _ext_rsqrt_approx_f32(x::Float32) = ccall("llvm.nvvm.rsqrt.approx.ftz.f", llvmcall, Cfloat, (Cfloat,), x)
 @inline function _gpu_rsqrt(x::Float32)
     y = _ext_rsqrt_approx_f32(x)
     return y * fma(-0.5f0 * (x * y), y, 1.5f0)

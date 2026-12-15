@@ -2,6 +2,13 @@
 
 All notable user-visible changes to this project will be documented in this file.
 
+## 1.3.2 — 2026-12-15
+
+### Compatibility & CI fixes
+
+- **Host fallback for `_ext_rsqrt_approx_f32` (`ExternalPotential.jl`):** Added host `inv(sqrt(x))` fallback with `CUDA.CUDACore.@device_override` for the NVPTX intrinsic so `MorsePotential` host unit tests run cleanly on Julia 1.11/1.12 without triggering CPU LLVM intrinsic selection errors (identical PTX on GPU).
+- **`CUDA.jl 6.6` test-suite compatibility (`test/`):** Updated CPU LLVM-IR tests to use the keyword `CUDACompilerParams(; sm, ptx)` constructor (compatible with both `CUDA.jl 6.5.x` and `6.6.x`), handle `CUDACore 6.6` `gpu_exception_site` / `--check-bounds=yes` runtime stubs under `libraries=false`, and accept both LLVM 18/19 and LLVM 20+ `<4 x float>` GEP syntax.
+
 ## 1.3.1 — 2026-12-14
 
 ### Bug fixes

@@ -25,11 +25,22 @@ _GC.method_table(::_GC.CompilerJob{<:Any,_V15PairsPTXParams}) = _CC.method_table
 
 function _compile_cuda_llvm(@nospecialize(f), @nospecialize(tt); cap=v"8.6", maxregs::Int=64, validate::Bool=true)
     target = _GC.PTXCompilerTarget(; cap=cap, ptx=v"8.0", maxregs=maxregs)
-    cfg = _GC.CompilerConfig(target, _V15PairsPTXParams(); kernel=true, libraries=false, validate=validate)
     src = _GC.methodinstance(typeof(f), tt)
-    job = _GC.CompilerJob(src, cfg)
+    if validate
+        cfg_v = _GC.CompilerConfig(target, _V15PairsPTXParams(); kernel=true, libraries=false, validate=true)
+        try
+            _GC.JuliaContext() do _; _GC.compile(:llvm, _GC.CompilerJob(src, cfg_v)); end
+        catch err
+            err isa _GC.InvalidIRError || rethrow(err)
+            for e in err.errors
+                msg = string(e)
+                (occursin("call to an unknown function", msg) && (occursin("__nv_", msg) || occursin("gpu_report_exception", msg) || occursin("gpu_signal_exception", msg) || occursin("gpu_exception_site", msg))) || rethrow(err)
+            end
+        end
+    end
+    cfg = _GC.CompilerConfig(target, _V15PairsPTXParams(); kernel=true, libraries=false, validate=false)
     return _GC.JuliaContext() do _
-        ir, _ = _GC.compile(:llvm, job)
+        ir, _ = _GC.compile(:llvm, _GC.CompilerJob(src, cfg))
         string(ir)
     end
 end
@@ -39,7 +50,7 @@ function _assert_clean_cuda_ir(ir::String, label::String; allow_div_check::Bool=
     @test !occursin("jl_f_throw", ir)
     @test !occursin("gpu_gc_pool_alloc", ir)
     @test !occursin("ijl_apply_generic", ir)
-    if !allow_div_check
+    if !allow_div_check && Base.JLOptions().check_bounds != 1
         @test !occursin("gpu_report_exception", ir)
         @test !occursin("gpu_signal_exception", ir)
     end

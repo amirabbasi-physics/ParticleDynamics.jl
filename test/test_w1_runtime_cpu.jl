@@ -142,7 +142,7 @@ end
         end
         sm = CUDA.CUDACore.SMVersion(v"8.6")
         target = GCm.PTXCompilerTarget(cap=v"8.6")
-        params = CUDA.CUDACore.CUDACompilerParams(sm, v"12.6")
+        params = CUDA.CUDACore.CUDACompilerParams(; sm=sm, ptx=v"12.6")
         config = GCm.CompilerConfig(target, params; kernel=true, libraries=false)
 
         job32 = GCm.CompilerJob(GCm.methodinstance(typeof(_k_f32), Tuple{CUDA.CuDeviceVector{Float32,1},UInt64,UInt64}), config)

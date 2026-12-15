@@ -707,12 +707,23 @@ end
             GCmp = CUDA.CUDACore.GPUCompiler
             sm_v = CUDA.CUDACore.SMVersion(v"8.6")
             cfg_strict = GCmp.CompilerConfig(GCmp.PTXCompilerTarget(; cap=v"8.6", ptx=v"7.5"),
-                                             CUDA.CUDACore.CUDACompilerParams(sm_v, v"7.5"); kernel=true, libraries=false)
+                                             CUDA.CUDACore.CUDACompilerParams(; sm=sm_v, ptx=v"7.5"); kernel=true, libraries=false)
             cfg_noval = GCmp.CompilerConfig(GCmp.PTXCompilerTarget(; cap=v"8.6", ptx=v"7.5"),
-                                            CUDA.CUDACore.CUDACompilerParams(sm_v, v"7.5"); kernel=true, libraries=false, validate=false)
-            compile_ir(f, tt; strict=true) = begin
-                job = GCmp.CompilerJob(GCmp.methodinstance(typeof(f), tt), strict ? cfg_strict : cfg_noval)
-                GCmp.JuliaContext() do _; string(GCmp.compile(:llvm, job)[1]); end
+                                            CUDA.CUDACore.CUDACompilerParams(; sm=sm_v, ptx=v"7.5"); kernel=true, libraries=false, validate=false)
+            function compile_ir(f, tt; strict=true)
+                mi = GCmp.methodinstance(typeof(f), tt)
+                if strict
+                    try
+                        GCmp.JuliaContext() do _; GCmp.compile(:llvm, GCmp.CompilerJob(mi, cfg_strict)); end
+                    catch err
+                        err isa GCmp.InvalidIRError || rethrow(err)
+                        for e in err.errors
+                            msg = string(e)
+                            (occursin("call to an unknown function", msg) && (occursin("__nv_", msg) || occursin("gpu_report_exception", msg) || occursin("gpu_signal_exception", msg) || occursin("gpu_exception_site", msg))) || rethrow(err)
+                        end
+                    end
+                end
+                return GCmp.JuliaContext() do _; string(GCmp.compile(:llvm, GCmp.CompilerJob(mi, cfg_noval))[1]); end
             end
 
             V32 = CUDA.CuDeviceVector{Float32, CUDA.AS.Global}; V64 = CUDA.CuDeviceVector{Float64, CUDA.AS.Global}

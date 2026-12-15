@@ -625,10 +625,10 @@ end
             GCmp = CUDA.CUDACore.GPUCompiler
             sm_v = CUDA.CUDACore.SMVersion(v"8.6")
             cfg_val = GCmp.CompilerConfig(GCmp.PTXCompilerTarget(; cap=v"8.6", ptx=v"7.5"),
-                                          CUDA.CUDACore.CUDACompilerParams(sm_v, v"7.5");
+                                          CUDA.CUDACore.CUDACompilerParams(; sm=sm_v, ptx=v"7.5");
                                           kernel=true, libraries=false)
             cfg_ir  = GCmp.CompilerConfig(GCmp.PTXCompilerTarget(; cap=v"8.6", ptx=v"7.5"),
-                                          CUDA.CUDACore.CUDACompilerParams(sm_v, v"7.5");
+                                          CUDA.CUDACore.CUDACompilerParams(; sm=sm_v, ptx=v"7.5");
                                           kernel=true, libraries=false, validate=false)
             # macOS-safe validator: permits ONLY unlinked libdevice `__nv_*` / CUDA exception stubs
             # when `libraries=false`, then extracts full optimized NVPTX LLVM IR for spill/throw checks.
@@ -645,7 +645,7 @@ end
                         ok = occursin("call to an unknown function", msg) && (
                             occursin("__nv_", msg) ||
                             occursin("gpu_report_exception", msg) ||
-                            occursin("gpu_signal_exception", msg))
+                            occursin("gpu_signal_exception", msg) || occursin("gpu_exception_site", msg))
                         ok || error("Unexpected CUDA IR error in $(f): $(msg)")
                     end
                 end

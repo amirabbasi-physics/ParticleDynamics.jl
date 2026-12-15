@@ -721,15 +721,27 @@ end
         @test isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore, :GPUCompiler)
         GCmp = CUDA.CUDACore.GPUCompiler
         sm_v = CUDA.CUDACore.SMVersion(v"8.6")
-        cfg = GCmp.CompilerConfig(GCmp.PTXCompilerTarget(; cap=v"8.6", ptx=v"7.5"),
-                                  CUDA.CUDACore.CUDACompilerParams(sm_v, v"7.5");
-                                  kernel=true, libraries=false)
-        function compile_ir(f, tt)
-            job = GCmp.CompilerJob(GCmp.methodinstance(typeof(f), tt), cfg)
-            return GCmp.JuliaContext() do _
-                string(GCmp.compile(:llvm, job)[1])
+        cfg_val = GCmp.CompilerConfig(GCmp.PTXCompilerTarget(; cap=v"8.6", ptx=v"7.5"),
+                                      CUDA.CUDACore.CUDACompilerParams(; sm=sm_v, ptx=v"7.5");
+                                      kernel=true, libraries=false)
+            cfg_ir  = GCmp.CompilerConfig(GCmp.PTXCompilerTarget(; cap=v"8.6", ptx=v"7.5"),
+                                      CUDA.CUDACore.CUDACompilerParams(; sm=sm_v, ptx=v"7.5");
+                                      kernel=true, libraries=false, validate=false)
+            function compile_ir(f, tt)
+                mi = GCmp.methodinstance(typeof(f), tt)
+                try
+                    GCmp.JuliaContext() do _; GCmp.compile(:llvm, GCmp.CompilerJob(mi, cfg_val)); end
+                catch err
+                    err isa GCmp.InvalidIRError || rethrow(err)
+                    for e in err.errors
+                        msg = string(e)
+                        (occursin("call to an unknown function", msg) && (occursin("__nv_", msg) || occursin("gpu_report_exception", msg) || occursin("gpu_signal_exception", msg) || occursin("gpu_exception_site", msg))) || rethrow(err)
+                    end
+                end
+                return GCmp.JuliaContext() do _
+                    string(GCmp.compile(:llvm, GCmp.CompilerJob(mi, cfg_ir))[1])
+                end
             end
-        end
         # Verify zero dynamically-indexed local-memory allocas (real PTX spills) in LLVM IR
         function has_dyn_alloca(ir::AbstractString)
             alloc_vars = Set{String}()
@@ -778,7 +790,7 @@ end
             return
         end
         ir_pw8 = compile_ir(_test_pw8_kernel!, Tuple{DV32, ST_Q6_8, Float32})
-        @test occursin("align 16", ir_pw8) && occursin("i64 16", ir_pw8)
+        @test occursin("align 16", ir_pw8) && (occursin("i64 16", ir_pw8) || occursin("<4 x float>", ir_pw8))
         @test !occursin("alloca [", ir_pw8) && !occursin("jl_f_throw", ir_pw8)
         src_b4 = read(joinpath(@__DIR__, "..", "src", "electrostatics", "windows", "B4Windows.jl"), String)
         @test count("load <4 x float>, ptr addrspace(1)", src_b4) == 2

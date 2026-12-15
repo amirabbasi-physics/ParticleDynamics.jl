@@ -796,13 +796,25 @@ end
         if isdefined(CUDA, :CUDACore) && isdefined(CUDA.CUDACore, :GPUCompiler)
             GCmp = CUDA.CUDACore.GPUCompiler
             sm_v = CUDA.CUDACore.SMVersion(v"8.6")
-            cfg = GCmp.CompilerConfig(GCmp.PTXCompilerTarget(; cap=v"8.6", ptx=v"7.5"),
-                                      CUDA.CUDACore.CUDACompilerParams(sm_v, v"7.5");
+            cfg_val = GCmp.CompilerConfig(GCmp.PTXCompilerTarget(; cap=v"8.6", ptx=v"7.5"),
+                                      CUDA.CUDACore.CUDACompilerParams(; sm=sm_v, ptx=v"7.5");
                                       kernel=true, libraries=false)
+            cfg_ir  = GCmp.CompilerConfig(GCmp.PTXCompilerTarget(; cap=v"8.6", ptx=v"7.5"),
+                                      CUDA.CUDACore.CUDACompilerParams(; sm=sm_v, ptx=v"7.5");
+                                      kernel=true, libraries=false, validate=false)
             function compile_ir(f, tt)
-                job = GCmp.CompilerJob(GCmp.methodinstance(typeof(f), tt), cfg)
+                mi = GCmp.methodinstance(typeof(f), tt)
+                try
+                    GCmp.JuliaContext() do _; GCmp.compile(:llvm, GCmp.CompilerJob(mi, cfg_val)); end
+                catch err
+                    err isa GCmp.InvalidIRError || rethrow(err)
+                    for e in err.errors
+                        msg = string(e)
+                        (occursin("call to an unknown function", msg) && (occursin("__nv_", msg) || occursin("gpu_report_exception", msg) || occursin("gpu_signal_exception", msg) || occursin("gpu_exception_site", msg))) || rethrow(err)
+                    end
+                end
                 return GCmp.JuliaContext() do _
-                    string(GCmp.compile(:llvm, job)[1])
+                    string(GCmp.compile(:llvm, GCmp.CompilerJob(mi, cfg_ir))[1])
                 end
             end
             DV32 = CUDA.CuDeviceVector{Float32, CUDA.AS.Global}
@@ -923,7 +935,7 @@ end
             ir_t4 = compile_ir(ES._gather_ad_tri_lines_kernel!,
                                Tuple{DV32, DV32, DV32, DV32, DV64, DV64, DV64, DV32, DV32, DV32, DI32, DV32, DV32, DV32, DV64,
                                      Int32, Int32, Int32, ST_PW4_32, Float64, Float64, Float64, Val{true}, Val{false}, Float32})
-            @test !occursin("jl_f_throw", ir_t4) && !occursin("throw_boundserror", ir_t4)
+            @test !occursin("jl_f_throw", ir_t4) && !occursin("gpu_report_exception", ir_t4) && (Base.JLOptions().check_bounds == 1 || !occursin("throw_boundserror", ir_t4))
 
             # 8g. Audit #321 #2: MultipoleMesh ALL 4 kernels in :mixed (L=0, 1, 2)
             for (L, ST) in ((0, ST_BS4_32), (1, ST_BS4_32), (2, ST_BS5_32), (2, ST_PW6_B4))
