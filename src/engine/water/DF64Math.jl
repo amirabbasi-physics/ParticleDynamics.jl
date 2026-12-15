@@ -210,20 +210,25 @@ end
 end
 
 # True 16-byte aligned 128-bit vector global store (NVPTX STG.E.128) for packed Float32 `posq`.
-@inline function _rw_stg_v4f32!(a,idx::Int32,x::Float32,y::Float32,z::Float32,w::Float32)
-    p=pointer(a,idx)
-    Base.llvmcall(("""
-    define void @entry(ptr addrspace(1) %p, float %x, float %y, float %z, float %w) #0 {
-        %v0 = insertelement <4 x float> undef, float %x, i32 0
+let (sig, cast, ptr) = VERSION >= v"1.12-" ?
+        ("ptr addrspace(1) %p", "", "ptr addrspace(1) %p") :
+        ("i8 addrspace(1)* %p", "%q = bitcast i8 addrspace(1)* %p to <4 x float> addrspace(1)*\n        ", "<4 x float> addrspace(1)* %q")
+    ir = """
+    define void @entry($sig, float %x, float %y, float %z, float %w) #0 {
+        $(cast)%v0 = insertelement <4 x float> undef, float %x, i32 0
         %v1 = insertelement <4 x float> %v0, float %y, i32 1
         %v2 = insertelement <4 x float> %v1, float %z, i32 2
         %v3 = insertelement <4 x float> %v2, float %w, i32 3
-        store <4 x float> %v3, ptr addrspace(1) %p, align 16
+        store <4 x float> %v3, $ptr, align 16
         ret void
     }
     attributes #0 = { alwaysinline nounwind }
-    """, "entry"), Cvoid, Tuple{Core.LLVMPtr{NTuple{4,Float32},1},Float32,Float32,Float32,Float32}, p, x, y, z, w)
-    return nothing
+    """
+    @eval @inline function _rw_stg_v4f32!(a,idx::Int32,x::Float32,y::Float32,z::Float32,w::Float32)
+        p=pointer(a,idx)
+        Base.llvmcall(($ir, "entry"), Cvoid, Tuple{Core.LLVMPtr{NTuple{4,Float32},1},Float32,Float32,Float32,Float32}, p, x, y, z, w)
+        return nothing
+    end
 end
 
 @inline function _rw_pack_posq_s0!(posq_cfg,j::Int32,s0::Int32,p1::Float32,p2::Float32,p3::Float32,

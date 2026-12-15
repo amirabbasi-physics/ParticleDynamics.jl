@@ -10,11 +10,12 @@
 
 # 16-byte aligned LDG.128 load for slot-packed `(x, y, z, q)` coordinates.
 # Do NOT wrap `posq` in `CUDA.Const` when passing here (`!invariant.load` is emitted directly).
-@inline function _ldg_posq(posq::CuDeviceVector{NTuple{4,Float32}}, idx::Int32)
-    p = pointer(posq, idx)
-    return Base.llvmcall(("""
-    define [4 x float] @entry(ptr addrspace(1) %p) #0 {
-        %v = load <4 x float>, ptr addrspace(1) %p, align 16, !invariant.load !0
+let (sig, cast, ptr) = VERSION >= v"1.12-" ?
+        ("ptr addrspace(1) %p", "", "ptr addrspace(1) %p") :
+        ("i8 addrspace(1)* %p", "%q = bitcast i8 addrspace(1)* %p to <4 x float> addrspace(1)*\n        ", "<4 x float> addrspace(1)* %q")
+    ir = """
+    define [4 x float] @entry($sig) #0 {
+        $(cast)%v = load <4 x float>, $ptr, align 16, !invariant.load !0
         %x = extractelement <4 x float> %v, i32 0
         %y = extractelement <4 x float> %v, i32 1
         %z = extractelement <4 x float> %v, i32 2
@@ -27,7 +28,10 @@
     }
     attributes #0 = { alwaysinline nounwind readonly }
     !0 = !{}
-    """, "entry"), NTuple{4,Float32}, Tuple{Core.LLVMPtr{NTuple{4,Float32},1}}, p)
+    """
+    @eval @inline function _ldg_posq(posq::CuDeviceVector{NTuple{4,Float32}}, idx::Int32)
+        return Base.llvmcall(($ir, "entry"), NTuple{4,Float32}, Tuple{Core.LLVMPtr{NTuple{4,Float32},1}}, pointer(posq, idx))
+    end
 end
 @inline _ldg_posq(posq, idx::Int32) = @inbounds posq[idx]
 

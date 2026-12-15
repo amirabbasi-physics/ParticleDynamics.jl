@@ -365,17 +365,21 @@ end
     old == cmp && (@inbounds counts[idx] = val)
     return old
 end
-CUDA.CUDACore.@device_override @inline function _mesh_cas_i32!(counts::CuDeviceVector{Int32,1},
-                                                               idx::Int32, cmp::Int32, val::Int32)
-    p = pointer(counts, idx)
-    return Base.llvmcall(("""
-    define i32 @entry(ptr addrspace(1) %p, i32 %cmp, i32 %val) #0 {
-        %res = cmpxchg ptr addrspace(1) %p, i32 %cmp, i32 %val syncscope("device") monotonic monotonic
+let (sig, cast, ptr) = VERSION >= v"1.12-" ?
+        ("ptr addrspace(1) %p", "", "ptr addrspace(1) %p") :
+        ("i8 addrspace(1)* %p", "%q = bitcast i8 addrspace(1)* %p to i32 addrspace(1)*\n        ", "i32 addrspace(1)* %q")
+    ir = """
+    define i32 @entry($sig, i32 %cmp, i32 %val) #0 {
+        $(cast)%res = cmpxchg $ptr, i32 %cmp, i32 %val syncscope("device") monotonic monotonic
         %old = extractvalue { i32, i1 } %res, 0
         ret i32 %old
     }
     attributes #0 = { alwaysinline }
-    """, "entry"), Int32, Tuple{Core.LLVMPtr{Int32,1},Int32,Int32}, p, cmp, val)
+    """
+    @eval CUDA.CUDACore.@device_override @inline function _mesh_cas_i32!(counts::CuDeviceVector{Int32,1},
+                                                                         idx::Int32, cmp::Int32, val::Int32)
+        return Base.llvmcall(($ir, "entry"), Int32, Tuple{Core.LLVMPtr{Int32,1},Int32,Int32}, pointer(counts, idx), cmp, val)
+    end
 end
 
 @inline _mesh_f32_to_i32_rni(s::Float32) = round(Int32, s)

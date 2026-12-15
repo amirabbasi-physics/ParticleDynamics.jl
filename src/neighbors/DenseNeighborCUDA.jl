@@ -17,14 +17,22 @@ import ..Definitions
 
 # Relaxed (monotonic) device-scope Int32 fetch-add (`atom.relaxed.gpu.global.add.s32`):
 # returns the previous slot without `MEMBAR.ALL.GPU` / `CCTL.IVALL` fencing.
-@inline function _fetch_add_i32!(p::Core.LLVMPtr{Int32,1}, v::Int32)
-    return Base.llvmcall(("""
+let ir = VERSION >= v"1.12-" ? """
     define i32 @entry(ptr addrspace(1) %p, i32 %v) #0 {
         %old = atomicrmw add ptr addrspace(1) %p, i32 %v syncscope("device") monotonic
         ret i32 %old
     }
     attributes #0 = { alwaysinline }
-    """, "entry"), Int32, Tuple{Core.LLVMPtr{Int32,1},Int32}, p, v)
+    """ : """
+    define i32 @entry(i8 addrspace(1)* %p, i32 %v) #0 {
+        %q = bitcast i8 addrspace(1)* %p to i32 addrspace(1)*
+        %old = atomicrmw add i32 addrspace(1)* %q, i32 %v syncscope("device") monotonic
+        ret i32 %old
+    }
+    attributes #0 = { alwaysinline }
+    """
+    @eval @inline _fetch_add_i32!(p::Core.LLVMPtr{Int32,1}, v::Int32) =
+        Base.llvmcall(($ir, "entry"), Int32, Tuple{Core.LLVMPtr{Int32,1},Int32}, p, v)
 end
 
 function _kernel_cell_ids2!(rx::CuDeviceVector{T}, ry::CuDeviceVector{T},

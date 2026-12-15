@@ -307,7 +307,7 @@ end
         slots = _load_slots(atoms, t, nothing); p = _ldg(ptype)[t]
         r = _owner_v2_coords(slots, base_u, s_rx, s_ry, s_rz, rx_c, ry_c, rz_c, vt)
         pos_t = _chain_positions_box(r, box, L, h)
-        pos = Tc === Tr ? pos_t : map(v -> SVector{3,Tc}(v), pos_t)
+        pos = Tc === Tr ? pos_t : map(SVector{3,Tc}, pos_t)
         F, _, ok = eval_bonded_term(kind, coeffs, p, pos, Val(false))
         ok || (_record_bonded_error!(status, state, err_idx, err_code, fam_idx, t); return nothing)
         _owner_v2_accum_owned!(s_f, s_i, base_u, slots, F, fix_limit, vt, vs, vf)
@@ -452,7 +452,7 @@ end
     t_start = Int(@inbounds ts_c[bx])
     total_end = Int(@inbounds s_ends[n_segs])
     L = map(Tr, @inbounds Definitions.box_lengths(box, Val(3)))
-    h = map(x -> Tr(0.5) * x, L)
+    half = Tr(0.5); h = (half * L[1], half * L[2], half * L[3])
     s14_active = HAS_S14 ? ((@inbounds s14.static_ok[1]) == Int32(1)) : false
     if HAS_S14 && !s14_active && bx == 1 && tx == 1 && state !== nothing && s14_err_code != Int64(0)
         @inbounds if state[err_idx] == Int64(0)
@@ -566,7 +566,7 @@ function _grouped_bonded_s14_kernel!(fams::NTuple{NF,Any}, ends::NTuple{NF,Int},
     bx = Int(blockIdx().x); tx = Int(threadIdx().x); bdim = Int(blockDim().x)
     Tr = eltype(rx)
     L = map(Tr, @inbounds Definitions.box_lengths(box, Val(3)))
-    h = map(x -> Tr(0.5) * x, L)
+    half = Tr(0.5); h = (half * L[1], half * L[2], half * L[3])
     rx_c = _ldg(rx); ry_c = _ldg(ry); rz_c = _ldg(rz)
     slot_c = _const_arr(slot_of); fc_slot_c = _const_arr(fc_slot_of)
     ev = fc_out === nothing ? Val(false) : Val(:fc_i64)

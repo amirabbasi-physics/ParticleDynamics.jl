@@ -382,7 +382,7 @@ end
                 @test jump_d2 < 1e-4
             end
             # Analytic gradient vs 4th-order central FD at interior point
-            u0 = (0.19, -0.27, 0.31); h = 1e-4
+            u0 = (0.19, -0.27, 0.31); h = 5e-4
             _, gx, gy, gz = ES.midtown_cubes_stencil(w, u0)
             for (d, g_an) in ((1, gx), (2, gy), (3, gz))
                 e = ntuple(j -> j == d ? h : 0.0, 3)

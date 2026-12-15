@@ -405,7 +405,7 @@ end
         slots = _load_slots(atoms, t, nothing); p = _ldg(ptype)[t]
         r = _load_coords(rx, ry, rz, slots, Val(3))
         pos_t = _chain_positions_box(r, box, L, h)
-        pos = Tc === Tr ? pos_t : map(v -> SVector{3,Tc}(v), pos_t)
+        pos = Tc === Tr ? pos_t : map(SVector{3,Tc}, pos_t)
         F, _, ok = eval_bonded_term(kind, coeffs, p, pos, Val(false))
         ok || (_record_bonded_error!(status, state, err_idx, err_code, fam_idx, t); return nothing)
         _owner_accum_owned!(s_f, s_q, s_z, base_u, slots, F, fix_limit, vt, vf)
@@ -464,7 +464,7 @@ end
     t_start = Int(@inbounds ts_c[bx])
     total_end = Int(@inbounds te_c[HAS_S14 ? (NF + 1) : NF, bx])
     L = map(Tr, @inbounds Definitions.box_lengths(box, Val(3)))
-    h = map(x -> Tr(0.5) * x, L)
+    half = Tr(0.5); h = (half * L[1], half * L[2], half * L[3])
     is_tri = (box isa AbstractVector) && (length(box) >= 12)
     s14_active = HAS_S14 ? ((@inbounds s14.static_ok[1]) == Int32(1)) : false
 

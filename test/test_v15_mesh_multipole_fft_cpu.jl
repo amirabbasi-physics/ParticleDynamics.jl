@@ -793,7 +793,7 @@ end
         @test occursin("align 16", ir_pw8) && (occursin("i64 16", ir_pw8) || occursin("<4 x float>", ir_pw8))
         @test !occursin("alloca [", ir_pw8) && !occursin("jl_f_throw", ir_pw8)
         src_b4 = read(joinpath(@__DIR__, "..", "src", "electrostatics", "windows", "B4Windows.jl"), String)
-        @test count("load <4 x float>, ptr addrspace(1)", src_b4) == 2
+        @test count("load <4 x float>,", src_b4) == 2
         @test count("!invariant.load !0", src_b4) == 2
 
         # 7b. TriMeshP56 Spread + Triclinic Solve + TriMeshGather (TWODISP=true/false, posq, fc_i32, cp.async, TriclinicBox3)

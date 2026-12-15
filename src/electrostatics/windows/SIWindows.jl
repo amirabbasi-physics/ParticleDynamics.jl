@@ -282,11 +282,12 @@ function host_piecewise_stencil(w::B2ProlateWindow, ::Type{T};
     return ProlatePiecewiseStencil{w.order,T,subintervals,typeof(htab)}(htab, Int32(w.kernel_id))
 end
 
-@inline function _pw_load_bin(tab::CuDeviceVector{NTuple{4,Float32}}, k::Int32)
-    p = pointer(tab, k)
-    return Base.llvmcall(("""
-    define [4 x float] @entry(ptr addrspace(1) %p) #0 {
-        %v = load <4 x float>, ptr addrspace(1) %p, align 16, !invariant.load !0
+let (sig, cast, ptr) = VERSION >= v"1.12-" ?
+        ("ptr addrspace(1) %p", "", "ptr addrspace(1) %p") :
+        ("i8 addrspace(1)* %p", "%q = bitcast i8 addrspace(1)* %p to <4 x float> addrspace(1)*\n        ", "<4 x float> addrspace(1)* %q")
+    ir = """
+    define [4 x float] @entry($sig) #0 {
+        $(cast)%v = load <4 x float>, $ptr, align 16, !invariant.load !0
         %x = extractelement <4 x float> %v, i32 0
         %y = extractelement <4 x float> %v, i32 1
         %z = extractelement <4 x float> %v, i32 2
@@ -299,7 +300,9 @@ end
     }
     attributes #0 = { alwaysinline nounwind readonly }
     !0 = !{}
-    """, "entry"), NTuple{4,Float32}, Tuple{Core.LLVMPtr{NTuple{4,Float32},1}}, p)
+    """
+    @eval @inline _pw_load_bin(tab::CuDeviceVector{NTuple{4,Float32}}, k::Int32) =
+        Base.llvmcall(($ir, "entry"), NTuple{4,Float32}, Tuple{Core.LLVMPtr{NTuple{4,Float32},1}}, pointer(tab, k))
 end
 @inline _pw_load_bin(tab::AbstractVector{NTuple{4,T}}, k::Int32) where {T} = @inbounds tab[k]
 

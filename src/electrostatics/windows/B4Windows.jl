@@ -231,13 +231,14 @@ function host_piecewise_stencil(w::B4ProlateWindow, ::Type{T}; subintervals::Int
     return ProlatePiecewiseStencil{w.order,T,subintervals,typeof(htab)}(htab, Int32(w.kernel_id))
 end
 
-@inline function _pw_load_bin(tab::CuDeviceVector{NTuple{8,Float32}}, k::Int32)
-    p = pointer(tab, k)
-    return Base.llvmcall(("""
-    define [8 x float] @entry(ptr addrspace(1) %p) #0 {
-        %v0 = load <4 x float>, ptr addrspace(1) %p, align 16, !invariant.load !0
-        %p1 = getelementptr inbounds <4 x float>, ptr addrspace(1) %p, i64 1
-        %v1 = load <4 x float>, ptr addrspace(1) %p1, align 16, !invariant.load !0
+let (sig, cast, p0, p1) = VERSION >= v"1.12-" ?
+        ("ptr addrspace(1) %p", "", "ptr addrspace(1) %p", "ptr addrspace(1) %p1") :
+        ("i8 addrspace(1)* %p", "%q0 = bitcast i8 addrspace(1)* %p to <4 x float> addrspace(1)*\n        ", "<4 x float> addrspace(1)* %q0", "<4 x float> addrspace(1)* %p1")
+    ir = """
+    define [8 x float] @entry($sig) #0 {
+        $(cast)%v0 = load <4 x float>, $p0, align 16, !invariant.load !0
+        %p1 = getelementptr inbounds <4 x float>, $p0, i64 1
+        %v1 = load <4 x float>, $p1, align 16, !invariant.load !0
         %x0 = extractelement <4 x float> %v0, i32 0
         %x1 = extractelement <4 x float> %v0, i32 1
         %x2 = extractelement <4 x float> %v0, i32 2
@@ -258,7 +259,9 @@ end
     }
     attributes #0 = { alwaysinline nounwind readonly }
     !0 = !{}
-    """, "entry"), NTuple{8,Float32}, Tuple{Core.LLVMPtr{NTuple{8,Float32},1}}, p)
+    """
+    @eval @inline _pw_load_bin(tab::CuDeviceVector{NTuple{8,Float32}}, k::Int32) =
+        Base.llvmcall(($ir, "entry"), NTuple{8,Float32}, Tuple{Core.LLVMPtr{NTuple{8,Float32},1}}, pointer(tab, k))
 end
 @inline _pw_load_bin(tab::CuDeviceVector{NTuple{8,T}}, k::Int32) where {T} = @inbounds CUDA.Const(tab)[k]
 @inline _pw_load_bin(tab::AbstractVector{NTuple{8,T}}, k::Int32) where {T} = @inbounds tab[k]

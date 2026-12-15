@@ -9,11 +9,18 @@
 
 for (T, lt, op) in ((Float32, "float", "fadd"), (Float64, "double", "fadd"), (Int32, "i32", "add"), (Int64, "i64", "add")),
     (AS, scope) in ((1, "device"), (3, "block"))
-    ir = """define void @entry(ptr addrspace($AS) %p, $lt %v) #0 {
-        %old = atomicrmw $op ptr addrspace($AS) %p, $lt %v syncscope("$scope") monotonic
-        ret void
-    }
-    attributes #0 = { alwaysinline }"""
+    ir = VERSION >= v"1.12-" ?
+        """define void @entry(ptr addrspace($AS) %p, $lt %v) #0 {
+            %old = atomicrmw $op ptr addrspace($AS) %p, $lt %v syncscope("$scope") monotonic
+            ret void
+        }
+        attributes #0 = { alwaysinline }""" :
+        """define void @entry(i8 addrspace($AS)* %p, $lt %v) #0 {
+            %q = bitcast i8 addrspace($AS)* %p to $lt addrspace($AS)*
+            %old = atomicrmw $op $lt addrspace($AS)* %q, $lt %v syncscope("$scope") monotonic
+            ret void
+        }
+        attributes #0 = { alwaysinline }"""
     @eval @inline red_add!(p::Core.LLVMPtr{$T,$AS}, v::$T) =
         Base.llvmcall(($ir, "entry"), Cvoid, Tuple{Core.LLVMPtr{$T,$AS},$T}, p, v)
 end

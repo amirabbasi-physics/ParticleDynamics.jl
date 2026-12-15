@@ -78,7 +78,7 @@ end
 
 function _mt_irls_solve(w0_vs, Q_mains, Q_tails, g_wts, nfree::Int)
     z = zeros(nfree); nfree == 0 && return z; m = nfree + 1
-    for _ in 1:12
+    for _ in 1:30
         Qtot = zeros(m, m); vc = vcat(1.0, z)
         for i in eachindex(g_wts)
             w0v = max(abs(dot(w0_vs[i], vc)), 0.04)
@@ -86,7 +86,10 @@ function _mt_irls_solve(w0_vs, Q_mains, Q_tails, g_wts, nfree::Int)
             Q_tails !== nothing && (Qtot .+= Q_tails[i])
         end
         Qzz = Symmetric(Qtot[2:end, 2:end]); reg = 1e-13 * max(maximum(diag(Qzz)), 1e-30)
-        z = 0.5 .* z .+ 0.5 .* ((Matrix(Qzz) + reg * I) \ (-Qtot[2:end, 1]))
+        znew = (Matrix(Qzz) + reg * I) \ (-Qtot[2:end, 1])
+        dz = norm(znew - z)
+        z = 0.5 .* z .+ 0.5 .* znew
+        dz < 1e-12 && break
     end
     return z
 end
@@ -119,13 +122,20 @@ function _solve_quads(P::Int, ck::Int, D::Int, mom_order::Int, alpha_h::Float64)
     F = svd(A_c; full=true); r_c = count(>(1e-11 * F.S[1]), F.S)
     proj_c(v) = F.V[:, 1:r_c] * ((F.U[:, 1:r_c]' * v) ./ F.S[1:r_c])
     c0 = proj_c(rhs); Npoly = F.V[:, (r_c + 1):end]
-    R0, R1, mmax = _mt_shift_grams(bs); th_q, wt_q = gauss_legendre(40; a=0.0, b=Float64(pi))
-    V = hcat(c0, Npoly); nq = length(th_q)
+    th_q, wt_q = gauss_legendre(40; a=0.0, b=Float64(pi))
+    V = hcat(c0, Npoly); nq = length(th_q); mdim = size(V, 2)
     w0_vs = Vector{Vector{Float64}}(undef, nq); Qm = Vector{Matrix{Float64}}(undef, nq); gw = Vector{Float64}(undef, nq)
     for (qi, th) in enumerate(th_q)
-        S0, S1 = _mt_eval_S0_S1(R0, R1, mmax, th)
-        w0 = V' * [_mt_poly_ft(bs[f], th) for f in 1:nb]; w0_vs[qi] = w0; W0M = w0 * w0'
-        Qm[qi] = (th * th) .* (V' * S0 * V .- W0M) .+ (V' * S1 * V .- (th * th) .* W0M)
+        w0_vs[qi] = V' * [_mt_poly_ft(bs[f], th) for f in 1:nb]
+        # Manifestly PSD direct alias sum (eliminates O(1) - O(1) cancellation in Parseval Gram subtraction)
+        Q = zeros(mdim, mdim)
+        for m in -12:12
+            m == 0 && continue
+            thm = th + 2.0 * Float64(pi) * m
+            wm = V' * [_mt_poly_ft(bs[f], thm) for f in 1:nb]
+            Q .+= (th * th + thm * thm) .* (wm * wm')
+        end
+        Qm[qi] = Q
         gw[qi] = wt_q[qi] * exp(-th * th / (2.0 * alpha_h * alpha_h)) / (th * th)
     end
     c_opt = c0 + Npoly * _mt_irls_solve(w0_vs, Qm, nothing, gw, size(Npoly, 2))

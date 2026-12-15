@@ -66,13 +66,13 @@ function _bonded_interaction_kernel!(kind, coeffs, atoms::NTuple{K,<:Any}, ptype
     T = eltype(rx)
     @inbounds begin
         L = map(T, _bonded_box_lengths(box, Val(D)))
-        h = map(x -> T(0.5) * x, L)
+        half = T(0.5); h = map(x -> half * x, L)
         p = ptype_c[t]
         slots = _load_slots(atoms, t, slot_c)
         r = _load_coords(rx_c, ry_c, rz_c, slots, Val(D))
         pos_t = _chain_positions_box(r, box, L, h)
         Tc = _bonded_coeff_eltype(coeffs, eltype(lfx))
-        pos = Tc === T ? pos_t : map(v -> SVector{D,Tc}(v), pos_t)
+        pos = Tc === T ? pos_t : map(SVector{D,Tc}, pos_t)
         F, U, ok = _local_forces(kind, coeffs, p, pos, Val(do_e))
         ok || CUDA.atomic_min!(pointer(status, fam), t % Int32)
         base = (t - 1) * K
@@ -472,7 +472,7 @@ end
         p = _ldg(ptype)[t]
         r = _load_coords(rx, ry, rz, slots, Val(D))
         pos_t = _chain_positions_box(r, box, L, h)
-        pos = Tc === T ? pos_t : map(v -> SVector{D,Tc}(v), pos_t)
+        pos = Tc === T ? pos_t : map(SVector{D,Tc}, pos_t)
         F, U, ok = eval_bonded_term(kind, coeffs, p, pos, Val(do_e))
         if !ok
             _record_bonded_error!(status, state, err_idx, err_code, fam_idx, t)
@@ -521,7 +521,7 @@ end
     end
     T = eltype(rx)
     L = map(T, @inbounds Definitions.box_lengths(box, Val(D)))
-    h = map(x -> T(0.5) * x, L)
+    half = T(0.5); h = map(x -> half * x, L)
     rx_c = CUDA.Const(rx); ry_c = CUDA.Const(ry); rz_c = CUDA.Const(rz)
     slot_c = _const_arr(slot_of)
     fc_slot_c = _const_arr(fc_slot_of)
@@ -569,7 +569,7 @@ end
                                        fc_out, fc_slot_of) where {NF,D,EV}
     T = eltype(rx)
     L = map(T, @inbounds Definitions.box_lengths(box, Val(D)))
-    h = map(x -> T(0.5) * x, L)
+    half = T(0.5); h = map(x -> half * x, L)
     bx = Int(blockIdx().x)
     tx = Int(threadIdx().x)
     bdim = Int(blockDim().x)

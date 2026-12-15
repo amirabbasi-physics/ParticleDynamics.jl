@@ -181,17 +181,20 @@ _SIAdapt.adapt_structure(to, x::CpAsyncGrid) = CpAsyncGrid(_SIAdapt.adapt(to, x.
 @inline _maybe_cpasync_grid(grid, K1::Integer) =
     (eltype(grid) === Float32 && iseven(Int(K1)) && _device_supports_cpasync()) ? CpAsyncGrid(grid) : grid
 
-@inline function _cp_async_8b!(dst::Core.LLVMPtr{Float32,3}, src::Core.LLVMPtr{Float32,1})
-    Base.llvmcall(("""
-    define void @entry(ptr addrspace(3) %dst, ptr addrspace(1) %src) #0 {
-        %sh = ptrtoint ptr addrspace(3) %dst to i32
-        %gl = ptrtoint ptr addrspace(1) %src to i64
+let (p3, p1) = VERSION >= v"1.12-" ? ("ptr addrspace(3)", "ptr addrspace(1)") : ("i8 addrspace(3)*", "i8 addrspace(1)*")
+    ir = """
+    define void @entry($p3 %dst, $p1 %src) #0 {
+        %sh = ptrtoint $p3 %dst to i32
+        %gl = ptrtoint $p1 %src to i64
         call void asm sideeffect "cp.async.ca.shared.global [\$0], [\$1], 8;", "r,l,~{memory}"(i32 %sh, i64 %gl)
         ret void
     }
     attributes #0 = { alwaysinline nounwind }
-    """, "entry"), Cvoid, Tuple{Core.LLVMPtr{Float32,3},Core.LLVMPtr{Float32,1}}, dst, src)
-    return nothing
+    """
+    @eval @inline function _cp_async_8b!(dst::Core.LLVMPtr{Float32,3}, src::Core.LLVMPtr{Float32,1})
+        Base.llvmcall(($ir, "entry"), Cvoid, Tuple{Core.LLVMPtr{Float32,3},Core.LLVMPtr{Float32,1}}, dst, src)
+        return nothing
+    end
 end
 
 @inline function _cp_async_wait_all!()

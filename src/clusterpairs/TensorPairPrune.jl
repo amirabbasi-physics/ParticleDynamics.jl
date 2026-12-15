@@ -204,18 +204,23 @@ end
     attributes #0 = { alwaysinline nounwind readnone }
     """, "entry"), Float32, Tuple{UInt16}, u)
 
-@inline function _sts_v4u32!(a, idx::Int32, w0::UInt32, w1::UInt32, w2::UInt32, w3::UInt32)
-    Base.llvmcall(("""
-    define void @entry(ptr addrspace(3) %p, i32 %w0, i32 %w1, i32 %w2, i32 %w3) #0 {
-        %v0 = insertelement <4 x i32> undef, i32 %w0, i32 0
+let (sig, cast, ptr) = VERSION >= v"1.12-" ?
+        ("ptr addrspace(3) %p", "", "ptr addrspace(3) %p") :
+        ("i8 addrspace(3)* %p", "%q = bitcast i8 addrspace(3)* %p to <4 x i32> addrspace(3)*\n        ", "<4 x i32> addrspace(3)* %q")
+    ir = """
+    define void @entry($sig, i32 %w0, i32 %w1, i32 %w2, i32 %w3) #0 {
+        $(cast)%v0 = insertelement <4 x i32> undef, i32 %w0, i32 0
         %v1 = insertelement <4 x i32> %v0, i32 %w1, i32 1
         %v2 = insertelement <4 x i32> %v1, i32 %w2, i32 2
         %v3 = insertelement <4 x i32> %v2, i32 %w3, i32 3
-        store <4 x i32> %v3, ptr addrspace(3) %p, align 16
+        store <4 x i32> %v3, $ptr, align 16
         ret void }
     attributes #0 = { alwaysinline nounwind }
-    """, "entry"), Cvoid, Tuple{Core.LLVMPtr{UInt128,3},UInt32,UInt32,UInt32,UInt32}, pointer(a, idx), w0, w1, w2, w3)
-    return nothing
+    """
+    @eval @inline function _sts_v4u32!(a, idx::Int32, w0::UInt32, w1::UInt32, w2::UInt32, w3::UInt32)
+        Base.llvmcall(($ir, "entry"), Cvoid, Tuple{Core.LLVMPtr{UInt128,3},UInt32,UInt32,UInt32,UInt32}, pointer(a, idx), w0, w1, w2, w3)
+        return nothing
+    end
 end
 
 # Lowers directly in NVPTX to `mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32`.

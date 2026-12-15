@@ -2,6 +2,14 @@
 
 All notable user-visible changes to this project will be documented in this file.
 
+## 1.3.3 — 2026-12-15
+
+### Bug fixes & Julia 1.11 compatibility
+
+- **`CUDA.jl 6.6` `cuFFT.execute!` compatibility (`Solver.jl`, `BccFFT.jl`):** Dispatched cuFFT plan execution via `CUDA.CUFFT.execute!` when defined (`CUDA.jl >= 6.6`) with fallback to `CUDA.CUFFT.unsafe_execute!` (`CUDA.jl <= 6.5`), restoring full cuFFT fallback compatibility for single-mesh and BCC virial/general-grid transforms on `CUDA.jl 6.6`.
+- **Cancellation-free PSD solver for `MidtownQuadSWindow` (`MidtownWindows.jl`):** Replaced the `O(1) - O(1)` Parseval Gram subtraction in `_solve_quads` with the manifestly positive-semidefinite direct alias outer-product sum and converged IRLS (`<= 30` iterations, `dz < 1e-12`), eliminating x86_64/OpenBLAS catastrophic cancellation in `MidtownQuadSWindow(6)` and yielding 12-digit platform-independent coefficients across ARM64 and x86_64.
+- **Julia 1.11 (LLVM 16 typed-pointer) GPU `Base.llvmcall` & closure-inference fixes:** Emitted LLVM 16 typed-pointer IR (`i8 addrspace(AS)*` + `bitcast`) on `VERSION < v"1.12-"` across all GPU pointer intrinsics (`RelaxedAtomics.jl`, `Primitives.jl`, `TensorPairPrune.jl`, `DenseNeighborCUDA.jl`, `DF64Math.jl`, `Common.jl`, `MeshHelpers.jl`, `SpreadP6.jl`, `B4Windows.jl`, `SIWindows.jl`, `SmallMeshPersistent.jl`) while keeping byte-for-byte identical opaque-pointer IR (`ptr addrspace(AS)`) and PTX on Julia 1.12+. Fixed Julia 1.11 `DataType` closure captures in `TriMeshGather.jl`, `BondedOwnerTiles.jl`, `BondedOwnerTilesV2.jl`, and `BondedGroupedKernels.jl`.
+
 ## 1.3.2 — 2026-12-15
 
 ### Compatibility & CI fixes

@@ -446,7 +446,7 @@ function _gather_ad_tri_lines_kernel!(fx, fy, fz, Epot, rx, ry, rz, q, s6_1, s6_
                 c = ntuple(Val(P)) do j
                     @inbounds begin
                         idx = base + zoff[j]
-                        v = has_q ? qi * grid_q[idx] : zero(T)
+                        v = has_q ? qi * grid_q[idx] : zero(qi)
                         v = has_d1 ? muladd(s1i, grid_d1[idx], v) : v
                         has_d2 ? muladd(s2i, grid_d2[idx], v) : v
                     end

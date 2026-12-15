@@ -11,24 +11,27 @@
 #   - NEVER launched under concurrent saturating Pairs (`concurrent=true` routes to
 #     1-CTA All-in-SMEM `<= 27³` or 3-launch `CompactFFT` in `Dispatch.jl`).
 
-@inline function _fetch_add_u32_dev!(p::Core.LLVMPtr{UInt32,1}, v::UInt32)
-    return Base.llvmcall(("""
-    define i32 @entry(ptr addrspace(1) %p, i32 %v) #0 {
-        %old = atomicrmw add ptr addrspace(1) %p, i32 %v syncscope("device") monotonic
+let (sig, cast, ptr) = VERSION >= v"1.12-" ?
+        ("ptr addrspace(1) %p", "", "ptr addrspace(1) %p") :
+        ("i8 addrspace(1)* %p", "%q = bitcast i8 addrspace(1)* %p to i32 addrspace(1)*\n        ", "i32 addrspace(1)* %q")
+    ir_fa = """
+    define i32 @entry($sig, i32 %v) #0 {
+        $(cast)%old = atomicrmw add $ptr, i32 %v syncscope("device") monotonic
         ret i32 %old
     }
     attributes #0 = { alwaysinline }
-    """, "entry"), UInt32, Tuple{Core.LLVMPtr{UInt32,1},UInt32}, p, v)
-end
-
-@inline function _ld_volatile_u32(p::Core.LLVMPtr{UInt32,1})
-    return Base.llvmcall(("""
-    define i32 @entry(ptr addrspace(1) %p) #0 {
-        %v = load volatile i32, ptr addrspace(1) %p, align 4
+    """
+    ir_ld = """
+    define i32 @entry($sig) #0 {
+        $(cast)%v = load volatile i32, $ptr, align 4
         ret i32 %v
     }
     attributes #0 = { alwaysinline }
-    """, "entry"), UInt32, Tuple{Core.LLVMPtr{UInt32,1}}, p)
+    """
+    @eval @inline _fetch_add_u32_dev!(p::Core.LLVMPtr{UInt32,1}, v::UInt32) =
+        Base.llvmcall(($ir_fa, "entry"), UInt32, Tuple{Core.LLVMPtr{UInt32,1},UInt32}, p, v)
+    @eval @inline _ld_volatile_u32(p::Core.LLVMPtr{UInt32,1}) =
+        Base.llvmcall(($ir_ld, "entry"), UInt32, Tuple{Core.LLVMPtr{UInt32,1}}, p)
 end
 
 @inline function _grid_barrier_sync!(bar::CuDeviceVector{UInt32}, nblocks::UInt32)

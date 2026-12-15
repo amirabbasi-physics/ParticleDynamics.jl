@@ -456,7 +456,7 @@ end
 # spectrum (or the ik scratch) is not read again after its inverse transform,
 # so cuFFT may overwrite it.
 @inline function _c2r!(y, p, x)
-    CUDA.CUFFT.unsafe_execute!(p, x, y)
+    @static isdefined(CUDA.CUFFT, :execute!) ? CUDA.CUFFT.execute!(p, x, y) : CUDA.CUFFT.unsafe_execute!(p, x, y)
     return y
 end
 

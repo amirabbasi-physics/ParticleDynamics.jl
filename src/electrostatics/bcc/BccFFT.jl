@@ -676,12 +676,12 @@ function bcc_fft_convolve!(ws::BccMeshWorkspace{T}, compute_energy::Bool;
     N1, N2, N3 = Int32.(ws.mesh); n3 = N1 * N2 * N3
     thr = 256; blk = cld(Int(n3), thr)
     @cuda threads=thr blocks=blk _bcc_pack_z_kernel!(ws.spec_z_flat, ws.grid_flat, n3)
-    CUDA.CUFFT.unsafe_execute!(ws.cufft_fwd, ws.spec_z, ws.spec_z)
+    @static isdefined(CUDA.CUFFT, :execute!) ? CUDA.CUFFT.execute!(ws.cufft_fwd, ws.spec_z, ws.spec_z) : CUDA.CUFFT.unsafe_execute!(ws.cufft_fwd, ws.spec_z, ws.spec_z)
     compute_energy && fill!(acc, 0.0)
     @cuda threads=thr blocks=blk _bcc_cufft_blend_kernel!(
         ws.spec_z_flat, ws.green_nat, ws.G_plus, ws.G_minus, ws.Vc_plus, ws.Vc_minus,
         ws.ph1, ws.ph2, ws.ph3, acc, N1, N2, N3, Val(compute_energy), Val(virial))
-    CUDA.CUFFT.unsafe_execute!(ws.cufft_bwd, ws.spec_z, ws.spec_z)
+    @static isdefined(CUDA.CUFFT, :execute!) ? CUDA.CUFFT.execute!(ws.cufft_bwd, ws.spec_z, ws.spec_z) : CUDA.CUFFT.unsafe_execute!(ws.cufft_bwd, ws.spec_z, ws.spec_z)
     @cuda threads=thr blocks=blk _bcc_unpack_z_kernel!(ws.grid_flat, ws.spec_z_flat, n3)
     return nothing
 end
